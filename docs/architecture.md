@@ -359,7 +359,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `review_independence: same_provider_fallback` and `review_fallback_reason` (naming the
   unavailable agent or pool) bound to the observed effective launch on the assignment and review
   fact, and still requires a fresh session; once an other-family reviewer returns, new reviews go
-  back to cross-family. Explicit review exceptions (`--words` or `--after aN --why "…"`) remain
+  back to cross-family. The same fallback applies, after the mixed-author rule below, when every
+  candidate route's family authored part of the diff and another non-Claude author family is held
+  for quota: it cannot review either way, so it does not block the fallback reviewer. The rule is per
+  family, whichever family is held (a drained Codex lets Gemini review the same way), and an
+  authoring Claude family never stops it, since Claude never reviews by fallback. Explicit review exceptions (`--words` or `--after aN --why "…"`) remain
   accepted in the quota-fallback case. If no independent candidate remains for any other reason
   (disabled routes, non-quota holds, `--exclude-agent`, unsupported effort, no other-family route
   in the profile, or a pinned author-family route) and at least one otherwise-eligible candidate
