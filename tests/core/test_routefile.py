@@ -806,3 +806,108 @@ class RouteFileTests(PodCase):
             routefile.resolve_dispatch(pinned_codex, role="review", author_families={"OpenAI"}).error_code,
             "reviewer_same_family",
         )
+
+    def test_quota_drained_author_family_does_not_block_fallback_reviewer(self):
+        base = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "preferred: null\n"
+            "pinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
+        )
+        mixed = {"Google", "OpenAI"}
+        # Gemini authored earlier commits and is drained for quota; the Codex-only candidate falls back to Codex.
+        for drain in ("soft_drained_agents:\n  agy-gemini: quota exhausted\n",
+                      "paused_agents: [antigravity]\n"):
+            with self.subTest(drain=drain):
+                prefs = routefile.load(self.write_routes(base + drain))
+                res = routefile.resolve_dispatch(prefs, role="review", profile="review-deep",
+                                                 author_families=mixed, author_counts={"OpenAI": 1})
+                self.assertEqual((res.ok, res.route, res.review_independence),
+                                 (True, "codex/gpt-6.2-sol/high", "same_provider_fallback"))
+                self.assertIn("author-family routes held for quota", res.review_fallback_reason)
+        # Without a drain, a Codex-only candidate on a mixed objective is still refused.
+        undrained = routefile.resolve_dispatch(routefile.load(self.write_routes(base)), role="review",
+                                               profile="review-deep", author_families=mixed,
+                                               author_counts={"OpenAI": 1})
+        self.assertEqual((undrained.ok, undrained.error_code), (False, "reviewer_same_family"))
+        # A non-quota hold on the author family never authorizes the fallback.
+        for hold in ("soft_drained_agents:\n  agy-gemini: maintenance, not quota exhausted\n",
+                     "soft_drained_agents:\n  agy-gemini: scheduled maintenance\n",
+                     "soft_drained_agents:\n  agy-gemini: quota exhausted until Thu, holding for account verification\n"):
+            with self.subTest(hold=hold):
+                refused = routefile.resolve_dispatch(routefile.load(self.write_routes(base + hold)), role="review",
+                                                     profile="review-deep", author_families=mixed,
+                                                     author_counts={"OpenAI": 1})
+                self.assertEqual((refused.ok, refused.error_code), (False, "reviewer_same_family"))
+        # A mixed-author decision main already made stays mixed_author_fallback.
+        drained = routefile.load(self.write_routes(base + "soft_drained_agents:\n  agy-gemini: quota exhausted\n"))
+        kept = routefile.resolve_dispatch(drained, role="review", profile="review-deep", author_families=mixed,
+                                          author_counts={"OpenAI": 3, "Google": 1})
+        self.assertEqual((kept.ok, kept.route, kept.review_independence),
+                         (True, "codex/gpt-6.2-sol/high", "mixed_author_fallback"))
+        # A held Claude author never authorizes Codex, and an unavailable independent route still refuses.
+        claude = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: {gemini}\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\n"
+            "pinned: null\n"
+            "review_agents: [{agents}]\n"
+            "soft_drained_agents:\n  claude-max: quota exhausted\n"
+            "profiles:\n"
+            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high claude/claude-opus-5-5/high\n"
+        )
+        for gemini, agents in (("disabled", "codex, antigravity, claude"), ("enabled", "codex, claude")):
+            with self.subTest(gemini=gemini, agents=agents):
+                prefs = routefile.load(self.write_routes(claude.replace("{gemini}", gemini).replace("{agents}", agents)))
+                res = routefile.resolve_dispatch(prefs, role="review", profile="review-deep",
+                                                 author_families={"OpenAI", "Anthropic"}, author_counts={"OpenAI": 1})
+                self.assertEqual((res.ok, res.error_code), (False, "reviewer_same_family"))
+        no_gemini = routefile.load(self.write_routes(
+            claude.replace("  antigravity/gemini-4-neon/high: {gemini}\n", "").replace("{agents}", "codex, claude")
+            .replace(" antigravity/gemini-4-neon/high", "")))
+        only = routefile.resolve_dispatch(no_gemini, role="review", profile="review-deep",
+                                          author_families={"OpenAI", "Anthropic"}, author_counts={"OpenAI": 1})
+        self.assertEqual((only.ok, only.error_code), (False, "reviewer_same_family"))
+        # An other-family route blocked for a non-quota reason still refuses (here Claude, independent of the diff).
+        three = claude.replace("{gemini}", "enabled").replace("{agents}", "codex, antigravity, claude").replace(
+            "soft_drained_agents:\n  claude-max: quota exhausted\n", "soft_drained_agents:\n  agy-gemini: quota exhausted\n")
+        for extra, exclude in (("", ["claude"]), ("paused_agents:\n  claude-max: scheduled maintenance\n", [])):
+            with self.subTest(extra=extra, exclude=exclude):
+                vetoed = routefile.resolve_dispatch(routefile.load(self.write_routes(three + extra)), role="review",
+                                                    profile="review-deep", author_families=mixed,
+                                                    author_counts={"OpenAI": 1}, exclude_agents=exclude)
+                self.assertEqual((vetoed.ok, vetoed.error_code), (False, "reviewer_same_family"))
+        # The rule is per family, not per agent: a quota-drained Codex lets Gemini review the same way, and an
+        # authoring Claude (never a reviewer) does not stop it.
+        reverse = routefile.resolve_dispatch(routefile.load(self.write_routes(
+            base + "soft_drained_agents:\n  codex: quota exhausted\n")), role="review", profile="review-deep",
+            author_families=mixed, author_counts={"Google": 1})
+        self.assertEqual((reverse.ok, reverse.route, reverse.review_independence),
+                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback"))
+        with_claude = three.replace("review_agents: [codex, antigravity, claude]", "review_agents: [codex, antigravity]")
+        all_three = routefile.resolve_dispatch(routefile.load(self.write_routes(with_claude)), role="review",
+                                               profile="review-deep", author_families=mixed | {"Anthropic"},
+                                               author_counts={"OpenAI": 1})
+        self.assertEqual((all_three.ok, all_three.route, all_three.review_independence),
+                         (True, "codex/gpt-6.2-sol/high", "same_provider_fallback"))
+        # An unusable sibling route of the held family neither adds nor cancels its quota hold.
+        sibling = base.replace("  antigravity/gemini-4-neon/high: enabled\n",
+                               "  antigravity/gemini-4-neon/high: enabled\n  antigravity/gemini-4-neon/ultra: enabled\n")
+        for profile_line in ("review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high antigravity/gemini-4-neon/ultra",
+                             "review antigravity/gemini-4-neon/ultra codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high"):
+            with self.subTest(profile=profile_line):
+                prefs = routefile.load(self.write_routes(
+                    sibling.replace("review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high", profile_line)
+                    + "soft_drained_agents:\n  agy-gemini: quota exhausted\n"))
+                res = routefile.resolve_dispatch(prefs, role="review", profile="review-deep", author_families=mixed,
+                                                 author_counts={"OpenAI": 1})
+                self.assertEqual((res.ok, res.route, res.review_independence),
+                                 (True, "codex/gpt-6.2-sol/high", "same_provider_fallback"))

@@ -833,9 +833,20 @@ def resolve_dispatch(
     same_family_eligible: list[str] = []
     quota_blocked_other: dict[tuple[str, str, str], str] = {}
     other_family_non_quota_blocked = False
+    # Held candidates whose family also authored the diff: a quota-drained author family is unavailable as a
+    # reviewer either way, so it must not block another author family's fallback reviewer.
+    held_author: dict[str, dict[tuple[str, str, str], str]] = {}
 
     def _is_other_family_allowed_enabled(cand: str, agent: str) -> bool:
         if not auto_review_family_check or route_family(cand) in normalized_authors:
+            return False
+        if preferences.review_agents and agent not in preferences.review_agents:
+            return False
+        return preferences.routes.get(cand) == "enabled"
+
+    def _is_author_family_allowed_enabled(cand: str, agent: str) -> bool:
+        if (not auto_review_family_check or route_family(cand) not in normalized_authors
+                or _is_claude_route(cand)):
             return False
         if preferences.review_agents and agent not in preferences.review_agents:
             return False
@@ -868,6 +879,15 @@ def resolve_dispatch(
                         label = "paused" if state_kind == "paused" else "soft-drained"
                         quota_blocked_other.setdefault(
                             (kind, key, state_kind), f"{kind} {key} {label}{_hold_clause(hold)}")
+            elif (_is_author_family_allowed_enabled(cand, agent) and _wire_valid(cand)
+                    and not _matched_exclude(cand, excluded)
+                    and all(_is_quota_hold(hold) for _, _, _, hold in all_hits)):
+                # Only a route that is usable but for its quota hold shows its family is held for quota; an
+                # unusable sibling route adds nothing and takes nothing away.
+                for state_kind, kind, key, hold in all_hits:
+                    label = "paused" if state_kind == "paused" else "soft-drained"
+                    held_author.setdefault(route_family(cand), {}).setdefault(
+                        (kind, key, state_kind), f"{kind} {key} {label}{_hold_clause(hold)}")
             if paused_hits:
                 kind, key, hold = paused_hits[0]
                 trace.append(TraceStep(cand, "skipped", "paused_agent",
@@ -936,6 +956,19 @@ def resolve_dispatch(
         fallback_rank = len(order)
         eligible = sorted(eligible, key=lambda item: (route_family(item) in normalized_authors,
                                                       order.get(split(item)[0], fallback_rank)))
+
+    # The candidate list has no other-family route at all, and another non-Claude author family is held for
+    # quota: that family cannot review either way, so it does not block the fallback reviewer.
+    held_quota_author: dict[tuple[str, str, str], str] = {}
+    for holds in held_author.values():
+        held_quota_author.update(holds)
+    if (not eligible and auto_review_family_check and same_family_eligible and held_quota_author
+            and all(route_family(item) in normalized_authors for item in candidates)):
+        eligible = list(same_family_eligible)
+        review_fallback_reason = (
+            "no other-family review route; author-family routes held for quota: "
+            + "; ".join(held_quota_author.values())
+        )
 
     if eligible:
         chosen = eligible[0]
