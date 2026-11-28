@@ -82,13 +82,15 @@ review by a worker that changed nothing.
   one pass; reviewers report, the writer corrects.
 - Follow the person's `review_agents` list. Pod picks an independent model family when one is
   available; if every other-family reviewer route in `review_agents` is paused or soft-drained for
-  quota (including a drained family that also authored earlier commits), Pod falls back to an available non-Claude author-family route within `review_agents`
+  quota, Pod falls back to an available non-Claude author-family route within `review_agents`
   (never Claude-family routes) in a fresh session and records `same_provider_fallback` with the
   reason, returning to cross-family once another family is available. When every non-Claude family
   authored part of the reviewed commit's history (at least two counted families covering every
   enabled non-Claude family), and no independent or quota fallback applies, review proceeds with the
   least-authored enabled, unheld route's family as `mixed_author_fallback` (refused if every such
-  route is held; an enabled, allowed independent route blocked for a non-quota reason, such as `--exclude-agent`, also prevents it). To use another agent outside
+  route is held; an enabled, allowed independent route blocked for a non-quota reason, such as `--exclude-agent`, also prevents it). When neither applies, every candidate route's
+  family authored part of the diff, and another non-Claude author family is held for quota, the
+  remaining author-family route reviews as `same_provider_fallback`. To use another agent outside
   `review_agents` or override a non-quota same-family refusal, pass their own `--words` for this
   review or use `--after aN --why "…"` for a failed, void, or discarded-unreported allowed assignment on the same commit
   without a review result.

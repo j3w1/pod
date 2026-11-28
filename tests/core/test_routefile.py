@@ -898,3 +898,16 @@ class RouteFileTests(PodCase):
                                                author_counts={"OpenAI": 1})
         self.assertEqual((all_three.ok, all_three.route, all_three.review_independence),
                          (True, "codex/gpt-6.2-sol/high", "same_provider_fallback"))
+        # An unusable sibling route of the held family neither adds nor cancels its quota hold.
+        sibling = base.replace("  antigravity/gemini-4-neon/high: enabled\n",
+                               "  antigravity/gemini-4-neon/high: enabled\n  antigravity/gemini-4-neon/ultra: enabled\n")
+        for profile_line in ("review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high antigravity/gemini-4-neon/ultra",
+                             "review antigravity/gemini-4-neon/ultra codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high"):
+            with self.subTest(profile=profile_line):
+                prefs = routefile.load(self.write_routes(
+                    sibling.replace("review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high", profile_line)
+                    + "soft_drained_agents:\n  agy-gemini: quota exhausted\n"))
+                res = routefile.resolve_dispatch(prefs, role="review", profile="review-deep", author_families=mixed,
+                                                 author_counts={"OpenAI": 1})
+                self.assertEqual((res.ok, res.route, res.review_independence),
+                                 (True, "codex/gpt-6.2-sol/high", "same_provider_fallback"))
