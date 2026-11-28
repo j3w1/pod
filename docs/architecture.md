@@ -134,7 +134,8 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   `author_families` still come from the whole objective, not the reviewed commit; only the
   mixed-author fallback decision and its counts are scoped to integrated work (`contained: true`)
   in the reviewed commit's history (tracked in pod#348).
-  Also: retry recovery matches Tasks by a marker in the title read back from Orca
+  Also: retry recovery of a fresh start, where it falls back to title matching, matches Tasks by a
+  marker in the title read back from Orca
   (truncated to ~80 chars; supported objective ids up to 80 chars can still lose it), may bind a
   Task whose topic quotes another assignment's marker, and does not settle a completed request
   receipt with an unknown start; hardening is tracked in a follow-up issue.
@@ -143,10 +144,11 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   mail to a finished worker into a follow-up Task with its own Dispatch, continuing the same
   terminal (`follow_up`), reopening a closed one (`reopened`) or starting its agent fresh
   (`started_fresh`); the receipt names the Task, the Dispatch, the Dispatch it followed
-  (`followUpOf`) and the launch. Pod records any receipt that names a Task, with the observed
-  launch route, and notes a fresh start (the earlier context is gone) or a followed Dispatch
-  other than aN's. A refusal, or a receipt that shows mail and no Task, voids the assignment; a
-  receipt that shows neither keeps it unknown. `--retry` settles the same way from
+  (`followUpOf`) and the launch. Pod records a start only from a receipt with a delivery, a Task
+  id and a Dispatch id, with the observed launch route, and notes a fresh start (the earlier
+  context is gone) or a followed Dispatch other than aN's. A refusal, a receipt whose state is
+  `failed`, or one that shows mail (a message id) and no delivery voids the assignment. Any other
+  receipt, such as a delivery without both ids or an empty message, keeps it unknown. `--retry` settles the same way from
   `request-show`, and only from Orca's receipt: no title match, and a missing or
   `outcome_unknown` receipt keeps the follow-up unknown. The follow-up is a new
   assignment with `follows: aN` and aN's role, profile, route, worktree and browser scope.

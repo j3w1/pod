@@ -103,7 +103,7 @@ review by a worker that changed nothing.
 - For a correction review, commit the fixes, use `pod dispatch --role review --paths …` on
   the corrected paths, then `pod accept` the new assignment when Orca reports completion.
   The review must cover applicable corrected content and the reviewer must have changed nothing.
-- Same investigation (same goal, profile and worker): `pod dispatch --follow-up aN`. Dispatch
+- Same investigation (same goal, profile and worker): `pod dispatch --follow-up aN --spec "…"`. Dispatch
   fresh when the job or profile changes, the worker's context is spent, or you need an
   independent read. Reviews and implement steps never follow up.
 - A native Orca follow-up sent outside Pod is a different Task/Dispatch that Pod never reads.
