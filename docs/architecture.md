@@ -122,7 +122,7 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   plus `fallback_reason` when recorded) and `events` (`kind` is `dispatched`, `accepted` or
   `review_verdict`, `at` is epoch seconds or null, `detail`, in log order; `dispatched` needs a
   recorded Orca dispatch and `effective_route` is null where no launch was observed; both list
-  keys are always present, possibly empty), plus a
+  keys are always present, possibly empty; a follow-up's record also has `follows`), plus a
   top-level `events` list of `merged` events (only on `pod status --json`). All come from the objective log; Pod records no separate "reported" event.
   `pod config edit` edits a copy and saves under the same `.config.lock` as `pod models`: it
   refuses a symlinked or non-regular file, a failed or missing editor and an editor output that is
@@ -134,10 +134,31 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   `author_families` still come from the whole objective, not the reviewed commit; only the
   mixed-author fallback decision and its counts are scoped to integrated work (`contained: true`)
   in the reviewed commit's history (tracked in pod#348).
-  Also: retry recovery matches Tasks by a marker in the title read back from Orca
+  Also: retry recovery of a fresh start, where it falls back to title matching, matches Tasks by a
+  marker in the title read back from Orca
   (truncated to ~80 chars; supported objective ids up to 80 chars can still lose it), may bind a
   Task whose topic quotes another assignment's marker, and does not settle a completed request
   receipt with an unknown start; hardening is tracked in a follow-up issue.
+- `pod dispatch --follow-up aN` sends the next step of an investigation to aN's Dispatch with
+  `orchestration send --to dispatch:<id>`, under a request id derived like a start's. Orca turns
+  mail to a finished worker into a follow-up Task with its own Dispatch, continuing the same
+  terminal (`follow_up`), reopening a closed one (`reopened`) or starting its agent fresh
+  (`started_fresh`); the receipt names the Task, the Dispatch, the Dispatch it followed
+  (`followUpOf`) and the launch. Pod records a start only from a receipt with a delivery, a Task
+  id and a Dispatch id, with the observed launch route, and notes a fresh start (the earlier
+  context is gone) or a followed Dispatch other than aN's. A refusal, a receipt whose state is
+  `failed`, or one that shows mail (a message id) and no delivery voids the assignment. Any other
+  receipt, such as a delivery without both ids or an empty message, keeps it unknown. `--retry` settles the same way from
+  `request-show`, and only from Orca's receipt: no title match, and a missing or
+  `outcome_unknown` receipt keeps the follow-up unknown. The follow-up is a new
+  assignment with `follows: aN` and aN's role, profile, route, worktree and browser scope.
+  Only investigate work follows up: a review's second look by the same reviewer is not an
+  independent read (`follow_up_review`), and a writer's next step needs a base, a worktree and
+  attribution that a fresh dispatch proves (`follow_up_role`). Pod also refuses a parent a later
+  step already follows (`follow_up_superseded`, naming the newest step: Orca sends mail for a
+  chain to its newest Dispatch), a parent whose Task has no worker report yet (`follow_up_busy`,
+  also when Orca marked it failed without one) and any flag that would change what it inherits,
+  an explicit `--worktree` included (`follow_up_flags`).
 - A merge is at most once because GitHub merges only the exact head Pod names, Pod writes its
   intent first, and every later call reads the pull request before acting.
 
@@ -278,14 +299,15 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   never count; a reviewer exception's review counts like any other. The count follows the
   source issue across its objectives in log time order, so dropping and reopening keeps it; an
   objective with no issue counts alone; the issue's repository name is compared without case.
-  Facts replay in time order, and within one second an earlier-opened objective's facts come
-  first, then a closed or dropped objective's before an open one's; objective names never decide.
-  A `scope` recorded while the count is at the cap and the re-scope is unused, counting facts
-  recorded earlier in the same `pod record` call, carries
-  `review_reset: true` and resets the count, once per source issue; a `scope` recorded below the
+  A reset names the failed reviews it cleared (`cleared`, each as objective and entry number),
+  and the count is the distinct targets of failed reviews no reset cleared, so it never depends
+  on the order facts replay in. A `scope` recorded while the count is at the cap and the re-scope
+  is unused, counting facts recorded earlier in the same `pod record` call, carries
+  `review_reset: true` and clears them, once per source issue; a `scope` recorded below the
   cap keeps that meaning even if the cap changes later. After that only a `decision` carrying the
-  person's nonblank `--words` resets it. A folder review's plan hash covers the text the reviewer
-  receives; folder reviews recorded before 0.23.16 have no hash, so each failed one counts as its
+  person's nonblank `--words` clears what is counted when it is recorded; a decision recorded
+  before 0.23.17 names nothing, so it clears the failed reviews recorded strictly before it. A folder review's plan hash covers the text the reviewer
+  receives; folder reviews recorded before 0.23.17 have no hash, so each failed one counts as its
   own round in the bootstrap count. `pod status` (open, closed or dropped) shows `review_rounds: {failed, cap,
   rescope_left}`; the `pod status --all` listing does not. At the cap a review dispatch is
   refused with `review_cap`, and its fix says whether a re-scope is still available. A review
