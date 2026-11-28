@@ -122,7 +122,41 @@ class ReviewCapTests(CoreCase):
                 commands.open_(self.repo, source=f"acme/Widgets#{number}", objective=second)  # same issue, other case
                 commands.record(self.repo, second, scope="Cut it.")
                 self.assertEqual(commands.status(self.repo, second, remote=False)["review_rounds"]["failed"], 0)
-                commands.drop(self.repo, second, why="next case")
+                commands.drop(self.repo, second, why="next case")                # closing both keeps the reset
+                commands.open_(self.repo, source=str(number), objective=f"{first}-third")
+                self.assertEqual(commands.status(self.repo, f"{first}-third", remote=False)["review_rounds"],
+                                 {"failed": 0, "cap": 2, "rescope_left": 0})
+                commands.drop(self.repo, f"{first}-third", why="next case")
+
+    def test_a_decision_recorded_before_cleared_lists_clears_what_came_before_it(self):
+        from pod import log
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        target, *_ = commands.locate(self.repo, None)
+        with log.writer(target) as writer:          # as Pod 0.23.15 wrote it: words, no `cleared`
+            writer.append({"kind": "fact", "fact": "decision", "text": "Go on.", "words": WORDS})
+        self.assertEqual(self.rounds()["failed"], 0)
+        self.change("c\n")
+        self.failed_review()
+        self.assertEqual(self.rounds()["failed"], 1)
+        commands.record(self.repo, None, decision="Again.", words=WORDS)
+        self.assertEqual(self.rounds()["failed"], 0)
+
+    def test_j3w1s_decision_in_a_reopened_objective_clears_failures_from_the_same_second(self):
+        from unittest import mock
+        from pod import log
+        self.issue(7, "Make the widget", "## Done when\n- it works\n")
+        commands.drop(self.repo, None, why="replaced by the issue objective")
+        with mock.patch.object(log, "now", return_value="2026-11-29T01:00:00Z"):
+            commands.open_(self.repo, source="7", objective="z-old")
+            for text in ("a\n", "b\n"):
+                self.change(text)
+                self.failed_review()
+            commands.drop(self.repo, "z-old", why="reopen it")
+            commands.open_(self.repo, source="7", objective="a-new")
+            commands.record(self.repo, "a-new", decision="Carry on.", words=WORDS)
+        self.assertEqual(commands.status(self.repo, "a-new", remote=False)["review_rounds"]["failed"], 0)
 
     def test_a_scope_sees_a_failed_review_recorded_in_the_same_call(self):
         self.change("a\n")

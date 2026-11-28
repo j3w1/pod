@@ -739,35 +739,52 @@ def _same_source(state: State) -> list[State]:
     return found
 
 
+def _uncounted(state: State, pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool]:
+    """Failed reviews no reset cleared, as {identity: reviewed target}, and whether the re-scope was used.
+
+    `pending` are entries this call is about to append; they get the numbers the log will give them."""
+    failures: dict[str, tuple[str, str, int, str]] = {}
+    cleared: set[str] = set()
+    legacy: list[tuple[str, dict]] = []
+    rescoped = False
+    for one in _same_source(state):
+        entries = list(one.entries)
+        if one is state:
+            entries += [{**entry, "n": len(one.entries) + offset, "at": "~"} for offset, entry in enumerate(pending)]
+        for entry in entries:
+            if entry.get("kind") != "fact":
+                continue
+            if (entry.get("fact") == "review" and entry.get("verdict") == "fail" and not entry.get("wrote")
+                    and not entry.get("same_session") and entry.get("completed", True)):
+                plan = (one.assignments.get(entry.get("reviewer")) or {}).get("plan")
+                failures[f"{one.id}#{entry['n']}"] = (entry.get("commit") or plan or f"{one.id}:{entry.get('reviewer')}",
+                                                      one.id, entry["n"], entry.get("at") or "")
+            elif entry.get("fact") == "scope" and entry.get("review_reset"):
+                rescoped = True
+                cleared.update(entry.get("cleared") or ())
+            elif entry.get("fact") == "decision" and str(entry.get("words") or "").strip():
+                if "cleared" in entry:
+                    cleared.update(entry["cleared"])
+                else:
+                    legacy.append((one.id, entry))
+    for ident, entry in legacy:         # recorded before decisions named what they cleared: what came strictly before
+        cleared.update(key for key, (_, owner, n, at) in failures.items()
+                       if (n < entry["n"] if owner == ident else at < (entry.get("at") or "")))
+    return {key: row[0] for key, row in failures.items() if key not in cleared}, rescoped
+
+
 def review_rounds(state: State, cap: int, pending: list[dict] | tuple = ()) -> dict:
     """j3w1's two-round rule, derived from recorded facts only.
 
     A round is a distinct reviewed target (a commit, or a folder review's plan) that a review failed; two
     reviewers failing the same commit are one round. A review that covers nothing (the reviewer wrote, ran in
     the implementer's session or did not complete) never counts, and neither does one with no verdict, which
-    has no review fact at all. A `scope` recorded at the cap carries `review_reset` and resets the count, once
-    per source issue; after that only a `decision` carrying the person's own words resets it. Facts replay in
-    time order; within one second, an earlier-opened objective's facts come first, and a closed objective's
-    before an open one's (an issue is reopened only after its objective closed), each log in its own order.
-    `pending` are entries this call is about to append, replayed after every recorded one.
+    has no review fact at all. A reset names the failed reviews it cleared, so the count never depends on the
+    order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per source
+    issue; after that only a `decision` carrying the person's own words clears them.
     """
-    timeline = sorted(((entry.get("at") or "", one.entries[0].get("at") or "", 0 if one.closed else 1, one.id,
-                        entry.get("n", 0), entry, one)
-                       for one in _same_source(state) for entry in one.entries), key=lambda item: item[:5])
-    timeline += [(None, None, None, None, None, entry, state) for entry in pending]
-    failed, rescoped = set(), False
-    for *_, entry, one in timeline:
-        if entry.get("kind") != "fact":
-            continue
-        if (entry.get("fact") == "review" and entry.get("verdict") == "fail" and not entry.get("wrote")
-                and not entry.get("same_session") and entry.get("completed", True)):
-            plan = (one.assignments.get(entry.get("reviewer")) or {}).get("plan")
-            failed.add(entry.get("commit") or plan or f"{one.id}:{entry.get('reviewer')}")
-        elif entry.get("fact") == "scope" and entry.get("review_reset") and not rescoped:
-            failed, rescoped = set(), True
-        elif entry.get("fact") == "decision" and str(entry.get("words") or "").strip():
-            failed = set()
-    return {"failed": len(failed), "cap": cap, "rescope_left": 0 if rescoped else 1}
+    uncounted, rescoped = _uncounted(state, pending)
+    return {"failed": len(set(uncounted.values())), "cap": cap, "rescope_left": 0 if rescoped else 1}
 
 
 def _refuse_at_cap(state: State, cap: int) -> None:
@@ -1179,12 +1196,14 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         for kind in ("scope", "decision"):
             if given.get(kind):
                 reset = {}
+                uncounted, rescoped = _uncounted(state, pending=entries)
                 if kind == "scope":            # a re-scope at the cap is the one self-service reset of the review count
-                    rounds = review_rounds(state, routefile.load().review_cap, pending=entries)
-                    if rounds["failed"] >= rounds["cap"] and rounds["rescope_left"]:
-                        reset = {"review_reset": True}
+                    if len(set(uncounted.values())) >= routefile.load().review_cap and not rescoped:
+                        reset = {"review_reset": True, "cleared": sorted(uncounted)}
+                elif str(given.get("words") or "").strip():      # the person's decision clears what is counted now
+                    reset = {"cleared": sorted(uncounted)}
                 entries.append({"kind": "fact", "fact": kind, "text": given[kind], **_words(given), **reset})
-                done.append(f"{kind} recorded" + (" (review rounds reset)" if reset else ""))
+                done.append(f"{kind} recorded" + (" (review rounds reset)" if reset.get("cleared") or reset.get("review_reset") else ""))
         fields = {key: given[key] for key in ("note", "pr", "branch") if given.get(key) is not None}
         if fields:
             entries.append({"kind": "objective", **fields})
