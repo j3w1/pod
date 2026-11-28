@@ -308,17 +308,16 @@ person changes it, through `pod models` or an editor. Coordination reads it with
   filtered out rather than merely deprioritized, and the remaining candidates are ordered by
   `review_agents`. When every enabled other-family reviewer route in the candidate list is
   unavailable because its agent or quota pool has an active quota hold in `paused_agents` or
-  `soft_drained_agents` (unreasoned hold, a quota/rate-limit reason, or "quota exhausted" followed
-  only by when it ends, such as "quota exhausted until Thu" or "quota exhausted for 4 days"; not a
-  non-quota hold such as maintenance, exclusion or unsupported effort), Pod falls back to an eligible non-Claude
+  `soft_drained_agents` (unreasoned hold or quota/rate-limit reason, not a non-quota hold
+  such as maintenance, exclusion or unsupported effort), Pod falls back to an eligible non-Claude
   author-family route within `review_agents` (never selecting Claude-family routes, bypassing
   `review_agents` or manual `Pin`, or using a paused/soft-drained route), records
   `review_independence: same_provider_fallback` and `review_fallback_reason` (naming the
   unavailable agent or pool) bound to the observed effective launch on the assignment and review
   fact, and still requires a fresh session; once an other-family reviewer returns, new reviews go
-  back to cross-family. The same fallback applies, after the mixed-author rule below, when another
-  non-Claude family that authored earlier commits is held for quota: it cannot review either way, so
-  it does not block the fallback reviewer. Explicit review exceptions (`--words` or `--after aN --why "…"`) remain
+  back to cross-family. The same fallback applies, after the mixed-author rule below, when every
+  candidate route's family authored part of the diff and another non-Claude author family is held
+  for quota: it cannot review either way, so it does not block the fallback reviewer. Explicit review exceptions (`--words` or `--after aN --why "…"`) remain
   accepted in the quota-fallback case. If no independent candidate remains for any other reason
   (disabled routes, non-quota holds, `--exclude-agent`, unsupported effort, no other-family route
   in the profile, or a pinned author-family route) and at least one otherwise-eligible candidate
