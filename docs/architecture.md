@@ -308,8 +308,10 @@ person changes it, through `pod models` or an editor. Coordination reads it with
   filtered out rather than merely deprioritized, and the remaining candidates are ordered by
   `review_agents`. When every enabled other-family reviewer route in the candidate list is
   unavailable because its agent or quota pool has an active quota hold in `paused_agents` or
-  `soft_drained_agents` (unreasoned hold or quota/rate-limit reason, not a non-quota hold
-  such as maintenance, exclusion or unsupported effort), Pod falls back to an eligible non-Claude
+  `soft_drained_agents` (unreasoned hold, a quota/rate-limit reason, or a longer reason containing
+  "quota exhausted"; not a non-quota hold such as maintenance, exclusion or unsupported effort), and
+  that candidate list has at least one such held route (a quota-held route whose family also authored
+  earlier commits counts, since it cannot review either way), Pod falls back to an eligible non-Claude
   author-family route within `review_agents` (never selecting Claude-family routes, bypassing
   `review_agents` or manual `Pin`, or using a paused/soft-drained route), records
   `review_independence: same_provider_fallback` and `review_fallback_reason` (naming the

@@ -82,7 +82,7 @@ review by a worker that changed nothing.
   one pass; reviewers report, the writer corrects.
 - Follow the person's `review_agents` list. Pod picks an independent model family when one is
   available; if every other-family reviewer route in `review_agents` is paused or soft-drained for
-  quota, Pod falls back to an available non-Claude author-family route within `review_agents`
+  quota (including a drained family that also authored earlier commits), Pod falls back to an available non-Claude author-family route within `review_agents`
   (never Claude-family routes) in a fresh session and records `same_provider_fallback` with the
   reason, returning to cross-family once another family is available. When every non-Claude family
   authored part of the reviewed commit's history (at least two counted families covering every

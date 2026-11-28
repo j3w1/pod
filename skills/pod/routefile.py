@@ -34,6 +34,7 @@ _QUOTA_NON_QUOTA_TERMS = re.compile(
     r"\b(?:no|not|non|without|never|maintenance|migration|migrate|offline|outage|incident|broken|debug|testing|test)\b",
     re.IGNORECASE,
 )
+_QUOTA_EXHAUSTED_PHRASE = re.compile(r"\bquota[ _-]+exhausted\b", re.IGNORECASE)
 _QUOTA_POSITIVE_REASON = re.compile(
     r"^(?:"
     r"quota(?:[ _-]+(?:exhausted|out|low|empty|hit|reached|exceeded|limit|depleted|cap|capped|full|drain(?:ed)?|hold|pause(?:d)?))?"
@@ -569,7 +570,7 @@ def _is_quota_hold(hold: AgentHold) -> bool:
     cleaned = " ".join(hold.reason.strip().split())
     if _QUOTA_NON_QUOTA_TERMS.search(cleaned):
         return False
-    return bool(_QUOTA_POSITIVE_REASON.fullmatch(cleaned))
+    return bool(_QUOTA_POSITIVE_REASON.fullmatch(cleaned) or _QUOTA_EXHAUSTED_PHRASE.search(cleaned))
 
 
 def _matched_holds(route: str, holds: dict[str, AgentHold]) -> list[tuple[str, str, AgentHold]]:
@@ -833,9 +834,19 @@ def resolve_dispatch(
     same_family_eligible: list[str] = []
     quota_blocked_other: dict[tuple[str, str, str], str] = {}
     other_family_non_quota_blocked = False
+    # Held candidates whose family also authored the diff: a quota-drained author family is unavailable as a
+    # reviewer either way, so it must not block another author family's fallback reviewer.
+    held_author: dict[str, dict[tuple[str, str, str], str] | None] = {}
 
     def _is_other_family_allowed_enabled(cand: str, agent: str) -> bool:
         if not auto_review_family_check or route_family(cand) in normalized_authors:
+            return False
+        if preferences.review_agents and agent not in preferences.review_agents:
+            return False
+        return preferences.routes.get(cand) == "enabled"
+
+    def _is_author_family_allowed_enabled(cand: str, agent: str) -> bool:
+        if not auto_review_family_check or route_family(cand) not in normalized_authors:
             return False
         if preferences.review_agents and agent not in preferences.review_agents:
             return False
@@ -867,6 +878,16 @@ def resolve_dispatch(
                     for state_kind, kind, key, hold in all_hits:
                         label = "paused" if state_kind == "paused" else "soft-drained"
                         quota_blocked_other.setdefault(
+                            (kind, key, state_kind), f"{kind} {key} {label}{_hold_clause(hold)}")
+            elif _is_author_family_allowed_enabled(cand, agent):
+                family = route_family(cand)
+                if (not _wire_valid(cand) or _matched_exclude(cand, excluded)
+                        or any(not _is_quota_hold(hold) for _, _, _, hold in all_hits)):
+                    held_author[family] = None
+                elif held_author.get(family, {}) is not None:
+                    for state_kind, kind, key, hold in all_hits:
+                        label = "paused" if state_kind == "paused" else "soft-drained"
+                        held_author.setdefault(family, {}).setdefault(
                             (kind, key, state_kind), f"{kind} {key} {label}{_hold_clause(hold)}")
             if paused_hits:
                 kind, key, hold = paused_hits[0]
@@ -912,12 +933,16 @@ def resolve_dispatch(
             continue
         eligible.append(cand)
 
+    quota_blocked = dict(quota_blocked_other)
+    for holds in held_author.values():
+        quota_blocked.update(holds or {})
+
     review_fallback_reason: str | None = None
     if (not eligible and auto_review_family_check and same_family_eligible
-            and quota_blocked_other and not other_family_non_quota_blocked):
+            and quota_blocked and not other_family_non_quota_blocked):
         eligible = list(same_family_eligible)
         review_fallback_reason = (
-            "other-family review routes unavailable: " + "; ".join(quota_blocked_other.values())
+            "other-family review routes unavailable: " + "; ".join(quota_blocked.values())
         )
 
     counts = {route_family_: n for route_family_, n in (author_counts or {}).items() if n > 0}
