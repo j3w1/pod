@@ -49,7 +49,7 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--spec-file", metavar="PATH", help="read the task text from a file, or - for standard input")
     one.add_argument("--route", metavar="AGENT/MODEL/EFFORT", help="default: the Pin, else the profile or default profile")
     one.add_argument("--reason", metavar="TEXT", help="required when --route is outside every configured profile")
-    one.add_argument("--exclude-agent", action="append", default=[], metavar="AGENT",
+    one.add_argument("--exclude-agent", action="append", metavar="AGENT",
                      help="exclude an agent from route selection (repeatable)")
     one.add_argument("--dry-run", action="store_true",
                      help="resolve the route and print the decision trace without starting a worker")

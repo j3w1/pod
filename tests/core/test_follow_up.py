@@ -225,8 +225,9 @@ class FollowUpTests(CoreCase):
         self.finish(first["task"], {"outcome": "succeeded"})
         args = cli.parser().parse_args(["dispatch", "--follow-up", "a1", "--worktree", "current", "--spec", "Next."])
         self.refused("follow_up_flags", cli.execute, args, self.repo)
-        args = cli.parser().parse_args(["dispatch", "--follow-up", "a1", "--worktree=", "--spec", "Next."])
-        self.refused("follow_up_flags", cli.execute, args, self.repo)
+        for empty in (["--worktree="], ["--paths="], ["--context=,,"]):
+            args = cli.parser().parse_args(["dispatch", "--follow-up", "a1", *empty, "--spec", "Next."])
+            self.refused("follow_up_flags", cli.execute, args, self.repo)
         self.assertNotIn("sends", self.orca())
         fresh = cli.parser().parse_args(["dispatch", "--role", "investigate", "--title", "t", "--worktree=", "--spec", "x"])
         self.refused("worktree_invalid", cli.execute, fresh, self.repo)
@@ -254,7 +255,8 @@ class FollowUpTests(CoreCase):
                 parent = self.started()
                 self.finish(parent["task"], {"outcome": "succeeded"})
                 self.set_orca(send_reply=partial)
-                self.refused(code, self.follow, parent["assignment"])
+                refusal = self.refused(code, self.follow, parent["assignment"])
+                self.assertNotIn("delivered it as mail", str(refusal))
                 rows = commands.fold(self.entries("widget")).assignments
                 child = [row for row in rows.values() if row.get("follows") == parent["assignment"]][0]
                 self.assertEqual(bool(child.get("void")), code == "follow_up_not_started")

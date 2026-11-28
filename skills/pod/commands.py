@@ -570,7 +570,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         others = {"--role": role, "--profile": profile, "--route": route, "--reason": reason, "--exclude-agent": exclude_agents,
                   "--dry-run": dry_run, "--paths": paths_, "--context": context, "--retry": retry, "--name": name,
                   "--words": words, "--after": after, "--why": why, "--worktree": worktree}
-        given = [flag for flag, value in others.items() if value is not None and value is not False and value != []]
+        given = [flag for flag, value in others.items() if value is not None and value is not False]
         if given:
             raise PodError("follow_up_flags", f"A follow-up keeps {follow_up}'s role, profile, route, worktree and paths; "
                            f"{', '.join(given)} cannot change them.",
@@ -812,8 +812,7 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict) -> dict:
     if failed or not task_started:
         writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "follow_up_not_started",
                        **({"task": got["task"]} if got.get("task") else {})})
-        why = ("Orca delivered it as mail, not as a follow-up Task" if not got.get("delivery")
-               else f"Orca reports the follow-up {got.get('state') or 'without a Task'}")
+        why = ("Orca reports it failed" if failed else "Orca delivered it as mail, not as a follow-up Task")
         raise PodError("follow_up_not_started", f"No follow-up Task started for {ident}: {why}.", fix=FRESH)
     started = {"task": got["task"], "dispatch": got["dispatch"], "state": got.get("state"),
                **({"effective": got["effective"]} if got.get("effective") else {})}
