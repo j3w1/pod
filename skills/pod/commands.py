@@ -570,12 +570,15 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         others = {"--role": role, "--profile": profile, "--route": route, "--reason": reason, "--exclude-agent": exclude_agents,
                   "--dry-run": dry_run, "--paths": paths_, "--context": context, "--retry": retry, "--name": name,
                   "--words": words, "--after": after, "--why": why, "--worktree": worktree}
-        given = [flag for flag, value in others.items() if value]
+        given = [flag for flag, value in others.items() if value is not None and value is not False and value != []]
         if given:
             raise PodError("follow_up_flags", f"A follow-up keeps {follow_up}'s role, profile, route, worktree and paths; "
                            f"{', '.join(given)} cannot change them.",
                            fix="drop those flags, or dispatch fresh work when the job or profile changes")
-    worktree = worktree or "current"
+    if worktree is not None and not worktree.strip():
+        raise PodError("worktree_invalid", "--worktree was given an empty selector.",
+                       fix="omit --worktree for this worktree, or name a selector such as new-child or path:<dir>")
+    worktree = "current" if worktree is None else worktree
     if dry_run:
         return _dry_run_dispatch(cwd, objective, role=role, profile=profile, route=route, reason=reason,
                                  exclude_agents=exclude_agents, commit=commit, words=words, after=after, why=why,
@@ -800,11 +803,13 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict) -> dict:
     """Record what Orca's follow-up receipt says, the same way for the first reply and for `--retry`."""
     row = state.assignments[ident]
     parent = state.assignments[row["follows"]]
-    if not got.get("delivery") and not got.get("mail"):
-        # Neither a follow-up nor mail: Orca's answer proves nothing, so whether a Task started stays unknown.
-        raise PodError("start_unknown", f"Orca's receipt for {ident} names neither a follow-up Task nor mail.",
+    failed = got.get("state") == "failed"
+    task_started = bool(got.get("delivery") and got.get("task") and got.get("dispatch"))
+    if not failed and not task_started and not (got.get("mail") and not got.get("delivery")):
+        # Orca neither reported failure nor proved a follow-up Task or mail: whether a Task started stays unknown.
+        raise PodError("start_unknown", f"Orca's receipt for {ident} proves neither a follow-up Task nor mail.",
                        fix=f"run `pod dispatch --retry {ident}` once Orca records it, or {FRESH}")
-    if got.get("state") == "failed" or not got.get("task") or not got.get("dispatch"):
+    if failed or not task_started:
         writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "follow_up_not_started",
                        **({"task": got["task"]} if got.get("task") else {})})
         why = ("Orca delivered it as mail, not as a follow-up Task" if not got.get("delivery")

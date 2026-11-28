@@ -225,6 +225,11 @@ class FollowUpTests(CoreCase):
         self.finish(first["task"], {"outcome": "succeeded"})
         args = cli.parser().parse_args(["dispatch", "--follow-up", "a1", "--worktree", "current", "--spec", "Next."])
         self.refused("follow_up_flags", cli.execute, args, self.repo)
+        args = cli.parser().parse_args(["dispatch", "--follow-up", "a1", "--worktree=", "--spec", "Next."])
+        self.refused("follow_up_flags", cli.execute, args, self.repo)
+        self.assertNotIn("sends", self.orca())
+        fresh = cli.parser().parse_args(["dispatch", "--role", "investigate", "--title", "t", "--worktree=", "--spec", "x"])
+        self.refused("worktree_invalid", cli.execute, fresh, self.repo)
         args = cli.parser().parse_args(["dispatch", "--follow-up", "a1", "--spec", "Next."])
         self.assertEqual(cli.execute(args, self.repo)["follows"], "a1")
         listed = commands.listing()["objectives"][0]["unaccepted"]
@@ -238,6 +243,21 @@ class FollowUpTests(CoreCase):
         self.assertEqual(then["delivery"], "started_fresh")
         self.assertIn("conversation is gone", then["note"])
 
+    def test_a_partial_receipt_stays_unknown_unless_orca_reports_failure(self):
+        from pod import commands
+        for partial, code in (({"delivery": "follow_up"}, "start_unknown"),
+                              ({"delivery": "follow_up", "taskId": "task_9"}, "start_unknown"),
+                              ({"message": {}}, "start_unknown"), ({"state": "ready"}, "start_unknown"),
+                              ({"state": "failed"}, "follow_up_not_started")):
+            with self.subTest(partial=partial):
+                self.set_orca(send_reply=None)
+                parent = self.started()
+                self.finish(parent["task"], {"outcome": "succeeded"})
+                self.set_orca(send_reply=partial)
+                self.refused(code, self.follow, parent["assignment"])
+                rows = commands.fold(self.entries("widget")).assignments
+                child = [row for row in rows.values() if row.get("follows") == parent["assignment"]][0]
+                self.assertEqual(bool(child.get("void")), code == "follow_up_not_started")
 
 if __name__ == "__main__":
     import unittest
