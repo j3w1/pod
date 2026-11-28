@@ -885,3 +885,16 @@ class RouteFileTests(PodCase):
                                                     profile="review-deep", author_families=mixed,
                                                     author_counts={"OpenAI": 1}, exclude_agents=exclude)
                 self.assertEqual((vetoed.ok, vetoed.error_code), (False, "reviewer_same_family"))
+        # The rule is per family, not per agent: a quota-drained Codex lets Gemini review the same way, and an
+        # authoring Claude (never a reviewer) does not stop it.
+        reverse = routefile.resolve_dispatch(routefile.load(self.write_routes(
+            base + "soft_drained_agents:\n  codex: quota exhausted\n")), role="review", profile="review-deep",
+            author_families=mixed, author_counts={"Google": 1})
+        self.assertEqual((reverse.ok, reverse.route, reverse.review_independence),
+                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback"))
+        with_claude = three.replace("review_agents: [codex, antigravity, claude]", "review_agents: [codex, antigravity]")
+        all_three = routefile.resolve_dispatch(routefile.load(self.write_routes(with_claude)), role="review",
+                                               profile="review-deep", author_families=mixed | {"Anthropic"},
+                                               author_counts={"OpenAI": 1})
+        self.assertEqual((all_three.ok, all_three.route, all_three.review_independence),
+                         (True, "codex/gpt-6.2-sol/high", "same_provider_fallback"))
