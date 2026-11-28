@@ -110,18 +110,27 @@ class ReviewCapTests(CoreCase):
     def test_facts_in_the_same_second_replay_in_objective_order_across_a_reopen(self):
         from unittest import mock
         from pod import log
-        self.issue(5, "Make the widget", "## Done when\n- it works\n")
         commands.drop(self.repo, None, why="replaced by the issue objective")
-        with mock.patch.object(log, "now", return_value="2026-11-29T01:00:00Z"):
-            commands.open_(self.repo, source="5", objective="first")
-            for text in ("a\n", "b\n"):
-                self.change(text)
-                self.failed_review()
-            commands.drop(self.repo, "first", why="reopen it")
-            commands.open_(self.repo, source="acme/Widgets#5", objective="second")     # the same issue, other case
-            commands.record(self.repo, "second", scope="Cut it.")
-        self.assertEqual(commands.status(self.repo, "second", remote=False)["review_rounds"],
-                         {"failed": 0, "cap": 2, "rescope_left": 0})
+        for number, first, second in ((5, "first", "second"), (6, "z-first", "a-second")):   # names never decide
+            self.issue(number, "Make the widget", "## Done when\n- it works\n")
+            with self.subTest(first=first), mock.patch.object(log, "now", return_value="2026-11-29T01:00:00Z"):
+                commands.open_(self.repo, source=str(number), objective=first)
+                for text in ("a\n", "b\n"):
+                    self.change(text + first)
+                    self.failed_review()
+                commands.drop(self.repo, first, why="reopen it")
+                commands.open_(self.repo, source=f"acme/Widgets#{number}", objective=second)  # same issue, other case
+                commands.record(self.repo, second, scope="Cut it.")
+                self.assertEqual(commands.status(self.repo, second, remote=False)["review_rounds"]["failed"], 0)
+                commands.drop(self.repo, second, why="next case")
+
+    def test_a_scope_sees_a_failed_review_recorded_in_the_same_call(self):
+        self.change("a\n")
+        self.failed_review()
+        two = self.commit({"a.py": "b\n"})
+        commands.record(self.repo, None, carried="an earlier review", commit=two, paths=["a.py"], verdict="fail",
+                        scope="Cut it.")
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0})
 
     def test_a_scope_keeps_the_meaning_it_had_when_recorded(self):
         self.write_routes(ROUTES + "review_cap: 3\n")

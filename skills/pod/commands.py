@@ -739,7 +739,7 @@ def _same_source(state: State) -> list[State]:
     return found
 
 
-def review_rounds(state: State, cap: int) -> dict:
+def review_rounds(state: State, cap: int, pending: list[dict] | tuple = ()) -> dict:
     """j3w1's two-round rule, derived from recorded facts only.
 
     A round is a distinct reviewed target (a commit, or a folder review's plan) that a review failed; two
@@ -747,10 +747,14 @@ def review_rounds(state: State, cap: int) -> dict:
     the implementer's session or did not complete) never counts, and neither does one with no verdict, which
     has no review fact at all. A `scope` recorded at the cap carries `review_reset` and resets the count, once
     per source issue; after that only a `decision` carrying the person's own words resets it. Facts replay in
-    time order; within one second, an earlier-opened objective's facts come first, each log in its own order.
+    time order; within one second, an earlier-opened objective's facts come first, and a closed objective's
+    before an open one's (an issue is reopened only after its objective closed), each log in its own order.
+    `pending` are entries this call is about to append, replayed after every recorded one.
     """
-    timeline = sorted(((entry.get("at") or "", one.entries[0].get("at") or "", one.id, entry.get("n", 0), entry, one)
-                       for one in _same_source(state) for entry in one.entries), key=lambda item: item[:4])
+    timeline = sorted(((entry.get("at") or "", one.entries[0].get("at") or "", 0 if one.closed else 1, one.id,
+                        entry.get("n", 0), entry, one)
+                       for one in _same_source(state) for entry in one.entries), key=lambda item: item[:5])
+    timeline += [(None, None, None, None, None, entry, state) for entry in pending]
     failed, rescoped = set(), False
     for *_, entry, one in timeline:
         if entry.get("kind") != "fact":
@@ -1176,7 +1180,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             if given.get(kind):
                 reset = {}
                 if kind == "scope":            # a re-scope at the cap is the one self-service reset of the review count
-                    rounds = review_rounds(state, routefile.load().review_cap)
+                    rounds = review_rounds(state, routefile.load().review_cap, pending=entries)
                     if rounds["failed"] >= rounds["cap"] and rounds["rescope_left"]:
                         reset = {"review_reset": True}
                 entries.append({"kind": "fact", "fact": kind, "text": given[kind], **_words(given), **reset})
