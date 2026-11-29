@@ -163,16 +163,13 @@ def _edit(args) -> None:
         if not args.owner:
             raise PodError("role_hold_invalid", "A role hold names its owner.", fix="pass --owner NAME")
         hold_ttl: int | None = None
-        hold_until: str | None = None
         if args.ttl is not None:
             try:
                 hold_ttl = routefile.parse_ttl(args.ttl)
             except ValueError as exc:
                 raise PodError("role_hold_invalid", str(exc), fix="pass a positive TTL such as 30m, 2h or 1800") from exc
-            hold_until = (datetime.now(timezone.utc) + timedelta(seconds=hold_ttl)).isoformat(
-                timespec="seconds").replace("+00:00", "Z")
-        hold_reason = " ".join(args.reason.split()) if args.reason and args.reason.strip() else None
-        role_changes: dict = {role_key: routefile.RoleHold(role_key, args.owner, hold_reason, hold_until, hold_ttl)
+        hold_reason = args.reason
+        role_changes: dict = {role_key: routefile.RoleHold(role_key, args.owner, hold_reason, None, hold_ttl)
                               for role_key in args.hold_role}
         role_changes.update(dict.fromkeys(args.release_role))
         changes["role_holds"] = role_changes

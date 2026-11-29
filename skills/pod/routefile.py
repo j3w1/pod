@@ -328,7 +328,10 @@ def _parse_iso_utc(stamp: str) -> datetime:
     parsed = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         raise ValueError(f"until timestamp {stamp!r} must include a timezone or Z")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError(f"until timestamp {stamp!r} is out of range") from exc
 
 
 def parse_agent_hold(agent: str, spec: object) -> AgentHold:
@@ -362,41 +365,63 @@ HOLDABLE_ROLES = ("implement", "review")
 OWNER = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 
 
+_HOLD_FIELDS = ("owner=", "until=", "ttl=")
+
+
+def role_hold_reason(text: str | None) -> str | None:
+    """A role hold's reason as stored: one line of plain words, kept literally when written back."""
+    if text is None or not text.strip():
+        return None
+    cleaned = " ".join(text.split())
+    if not cleaned.isprintable():
+        raise ValueError("a role hold's reason must be printable text")
+    if any(token.startswith(_HOLD_FIELDS) for token in cleaned.split()):
+        raise ValueError("a role hold's reason cannot contain owner=, until= or ttl= words")
+    if "'" in cleaned and '"' in cleaned:
+        raise ValueError("a role hold's reason cannot contain both kinds of quote")
+    return cleaned
+
+
 def parse_role_hold(role: str, spec: object) -> RoleHold:
-    """Parse one `role: owner=NAME [reason] [ttl=SECONDS] [until=ISO]` entry of `role_holds`."""
+    """Parse one `role: owner=NAME [reason] [ttl=SECONDS until=ISO | until=ISO]` entry of `role_holds`."""
     if role not in HOLDABLE_ROLES:
         raise ValueError(f"role_holds.{role} must be one of {', '.join(HOLDABLE_ROLES)}")
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError(f"role_holds.{role} must name its owner as owner=NAME")
-    owner: str | None = None
+    found: dict[str, str] = {}
     reason_parts: list[str] = []
-    until: str | None = None
-    ttl: int | None = None
     for token in spec.split():
-        if token.startswith("owner="):
-            if owner is not None:
-                raise ValueError(f"role_holds.{role} names more than one owner")
-            owner = token[len("owner="):]
-        elif token.startswith("until="):
-            until = _parse_iso_utc(token[len("until="):]).isoformat(timespec="seconds").replace("+00:00", "Z")
-        elif token.startswith("ttl="):
-            ttl = parse_ttl(token[len("ttl="):])
-        else:
+        name = next((field for field in _HOLD_FIELDS if token.startswith(field)), None)
+        if name is None:
             reason_parts.append(token)
+        elif name in found:
+            raise ValueError(f"role_holds.{role} names {name[:-1]} more than once")
+        else:
+            found[name] = token[len(name):]
+    owner = found.get("owner=")
     if owner is None or not OWNER.fullmatch(owner):
         raise ValueError(f"role_holds.{role} must name its owner as owner=NAME (lowercase letters, digits, . _ -)")
-    return RoleHold(role=role, owner=owner, reason=" ".join(reason_parts) or None, until=until, ttl=ttl)
+    until = None
+    if "until=" in found:
+        until = _parse_iso_utc(found["until="]).isoformat(timespec="seconds").replace("+00:00", "Z")
+    ttl = parse_ttl(found["ttl="]) if "ttl=" in found else None
+    if ttl is not None and until is None:
+        raise ValueError(f"role_holds.{role} gives ttl= without the until= it sets")
+    return RoleHold(role=role, owner=owner, reason=role_hold_reason(" ".join(reason_parts)), until=until, ttl=ttl)
 
 
 def format_role_hold(hold: RoleHold) -> str:
     parts = [f"owner={hold.owner}"]
     if hold.reason:
-        parts.append(" ".join(hold.reason.split()))
+        parts.append(hold.reason)
     if hold.ttl is not None:
         parts.append(f"ttl={hold.ttl}")
     if hold.until:
         parts.append(f"until={hold.until}")
-    return " ".join(parts)
+    text = " ".join(parts)
+    if not any(char in text for char in "#'\""):
+        return text
+    return f"'{text}'" if '"' in text else f'"{text}"'
 
 
 def active_role_holds(preferences: "Preferences", now: datetime | None = None) -> dict[str, RoleHold]:
@@ -1213,7 +1238,7 @@ def load(path: Path | None = None) -> Preferences:
                 parsed_defaults[role_key] = pname
             result.default_profiles = parsed_defaults
         result.routes, result.status = routes, "ok"
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (OSError, UnicodeError, ValueError, OverflowError) as exc:
         result.status, result.problem = "invalid", str(exc)
         result.routes, result.preferred, result.pinned = {}, None, None
         result.merge_authorization, result.authorization_verifier, result.review_cap = "person", None, 2

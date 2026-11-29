@@ -363,3 +363,59 @@ class RoleHoldCliTests(CliCase):
             code, out, err = self.run_cli("--json", *argv)
             self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"), argv)
         self.assertEqual(routefile.load().role_holds, {})
+
+
+class RoleHoldEditTests(CliCase):
+    def test_reason_is_literal_text_and_releasing_one_role_keeps_the_other(self):
+        self.write_routes(ROUTES)
+        code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota",
+                                      "--reason", "late until=2020-01-01T00:00:00Z")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
+        self.assertEqual(routefile.load().role_holds, {})
+        self.assertEqual(self.run_cli("--hold-role", "implement", "--hold-role", "review", "--owner", "ce-dev-quota",
+                                      "--reason", "see #369, it's out")[0], 0)
+        held = routefile.load().role_holds
+        self.assertEqual((held["implement"].reason, held["review"].reason), ("see #369, it's out",) * 2)
+        self.assertEqual(self.run_cli("--release-role", "implement", "--owner", "ce-dev-quota")[0], 0)
+        held = routefile.load().role_holds
+        self.assertEqual((list(held), held["review"].reason), (["review"], "see #369, it's out"))
+
+    def test_reapplying_an_unchanged_hold_keeps_its_expiry(self):
+        from datetime import datetime, timedelta, timezone
+        from pod.models import edit
+        self.write_routes(ROUTES)
+        start = datetime(2026, 11, 29, 8, 0, tzinfo=timezone.utc)
+        hold = routefile.RoleHold("implement", "ce-dev-quota", "quota out", None, 7200)
+        edit.apply(role_holds={"implement": hold}, owner="ce-dev-quota", now=start)
+        first = paths.route_file().read_bytes()
+        self.assertEqual(routefile.load().role_holds["implement"].until, "2026-11-29T10:00:00Z")
+        edit.apply(role_holds={"implement": hold}, owner="ce-dev-quota", now=start + timedelta(hours=1))
+        self.assertEqual(paths.route_file().read_bytes(), first)
+        changed = routefile.RoleHold("implement", "ce-dev-quota", "still out", None, 7200)
+        edit.apply(role_holds={"implement": changed}, owner="ce-dev-quota", now=start + timedelta(hours=1))
+        self.assertEqual(routefile.load().role_holds["implement"].until, "2026-11-29T11:00:00Z")
+
+    def test_an_overflowing_ttl_is_refused_not_raised(self):
+        self.write_routes(ROUTES)
+        code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota",
+                                      "--ttl", "999999999999d")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
+
+    def test_unrelated_edits_keep_holds_and_a_write_that_drops_one_is_refused(self):
+        from pod.models import edit
+        self.write_routes(ROUTES)
+        self.assertEqual(self.run_cli("--hold-role", "review", "--owner", "ce-dev-quota", "--reason", "see #1")[0], 0)
+        for argv in (("--pause", "codex"), ("--drain", "claude"), ("--unpause", "codex", "--unpause", "claude"),
+                     ("--review-agents", "codex,claude")):
+            self.assertEqual(self.run_cli(*argv)[0], 0, argv)
+            self.assertEqual(routefile.load().role_holds["review"].reason, "see #1", argv)
+        before = paths.route_file().read_bytes()
+        original = edit._rewrite_holds
+
+        def dropping(lines, key, holds, ending):
+            return original(lines, key, {} if key == "role_holds" else holds, ending)
+
+        with patch.object(edit, "_rewrite_holds", dropping):
+            code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "preferences_edit_unsafe"))
+        self.assertEqual(paths.route_file().read_bytes(), before)

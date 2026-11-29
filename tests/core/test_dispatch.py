@@ -1415,3 +1415,47 @@ class RoleHoldTests(CoreCase):
                       "role_holds: [implement]\n"):
             self.write_routes(self.CFG + holds)
             self.assertEqual(routefile.load().status, "invalid", holds)
+
+
+class RoleHoldResolutionTests(CoreCase):
+    CFG = RoleHoldTests.CFG.replace(
+        "default_profiles:", "  review-g: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/medium\ndefault_profiles:")
+
+    def test_a_pin_and_a_reviewer_exception_that_would_resolve_are_still_held(self):
+        pinned = self.CFG.replace("pinned: null", "pinned: codex/gpt-6.1-terra/high")
+        free = routefile.load(self.write_routes(pinned))
+        self.assertEqual(routefile.resolve_dispatch(free, role="implement").route, "codex/gpt-6.1-terra/high")
+        held = routefile.load(self.write_routes(pinned + RoleHoldTests.HOLDS))
+        for role in ("implement", "review"):
+            res = routefile.resolve_dispatch(held, role=role)
+            self.assertEqual((res.ok, res.error_code, res.trace), (False, "role_held", []), role)
+        options = {"profile": "review-g", "author_families": {"Google"}, "exclude_agents": ["codex"],
+                   "allow_review_exception": True}
+        free = routefile.load(self.write_routes(self.CFG))
+        eligible = routefile.resolve_dispatch(free, **options)
+        self.assertEqual((eligible.ok, eligible.review_independence), (True, "same_provider_fallback"))
+        held = routefile.load(self.write_routes(self.CFG + RoleHoldTests.HOLDS))
+        res = routefile.resolve_dispatch(held, **options)
+        self.assertEqual((res.ok, res.error_code, res.trace), (False, "role_held", []))
+        self.assertTrue(routefile.resolve_dispatch(held, profile="scout").ok)
+
+    def test_pod_config_json_lists_holds(self):
+        from pod import cli as pod_cli
+        self.write_routes(self.CFG + "role_holds:\n  review: owner=ce-dev-quota out of quota\n")
+        self.assertEqual(routefile.load().status, "ok")
+        self.assertEqual(pod_cli._config(False)["role_holds"],
+                         [{"role": "review", "owner": "ce-dev-quota", "reason": "out of quota", "until": None,
+                           "ttl": None, "active": True}])
+
+    def test_timing_fields_are_strict(self):
+        base = RoleHoldTests.CFG + "role_holds:\n  implement: owner=ce-dev-quota "
+        for bad in ("until=2030-01-01T00:00:00Z until=2031-01-01T00:00:00Z", "ttl=60 ttl=70 until=2030-01-01T00:00:00Z",
+                    "ttl=7200", "until=9999-12-31T23:59:59-01:00", "until=0001-01-01T00:00:00+01:00"):
+            self.write_routes(base + bad + "\n")
+            self.assertEqual(routefile.load().status, "invalid", bad)
+        for good in ("until=2030-01-01T00:00:00Z", "ttl=60 until=2030-01-01T00:00:00Z", "plain reason", "\"see #369\""):
+            text = base + good + "\n" if not good.startswith('"') else (
+                RoleHoldTests.CFG + 'role_holds:\n  implement: "owner=ce-dev-quota see #369"\n')
+            self.write_routes(text)
+            self.assertEqual(routefile.load().status, "ok", good)
+        self.assertEqual(routefile.load().role_holds["implement"].reason, "see #369")

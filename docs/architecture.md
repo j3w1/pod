@@ -369,8 +369,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   every provider fallback are all behind it. `investigate` cannot be held. `pod models
   --hold-role ROLE --owner NAME [--reason] [--ttl]` sets a hold and `--release-role ROLE --owner
   NAME` clears it. Under the preference-file lock, a hold owned by another name is refused
-  (`role_hold_owned`). Re-applying by the same owner rewrites it in place, and an `until` that has
-  passed lifts it. The owner is a stated name, not an authenticated identity, and a hand edit of
+  (`role_hold_owned`). Re-applying an unchanged hold by the same owner keeps its expiry, and an
+  `until` that has passed lifts it. A reason is plain words kept literally (quoted when it holds
+  `#` or a quote). It cannot contain `owner=`, `until=` or `ttl=` words. A `ttl=` always comes
+  with the `until=` it set, and a repeated field, or a time that cannot be represented, makes the
+  file invalid. The owner is a stated name, not an authenticated identity, and a hand edit of
   the file can still remove a hold. Running workers and `pod accept` are unaffected.
   `pod config --json` and `pod models status --json` list `role_holds` as
   `{role, owner, reason, until, ttl, active}`, and `pod status` lists the active ones.
