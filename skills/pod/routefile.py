@@ -1,7 +1,8 @@
 """Read the personal preference file and resolve dispatches. Coordination reads this and nothing else about models.
 
 The file is the only authority for enabled routes, Preferred, Pin, profiles, permitted review
-agents, paused or soft-drained agents and who may authorize a merge. Nothing here writes it.
+agents, paused or soft-drained agents, owned role holds and who may authorize a merge. Nothing here
+writes it.
 A file that cannot be read safely yields no eligible route and says why; it is never repaired
 or replaced.
 """
@@ -80,6 +81,14 @@ class AgentHold:
 
 
 @dataclass(frozen=True)
+class RoleHold:
+    """An owned hold on admitting one role's new dispatches. It lasts until the owner that set it releases it."""
+    role: str
+    owner: str
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
 class TraceStep:
     route: str
     status: str        # selected, skipped or blocked
@@ -125,6 +134,7 @@ class Preferences:
     paused_meta: dict[str, AgentHold] = field(default_factory=dict)
     soft_drained_agents: list[str] = field(default_factory=list)
     soft_drained_meta: dict[str, AgentHold] = field(default_factory=dict)
+    role_holds: dict[str, RoleHold] = field(default_factory=dict)
     profiles: dict[str, Profile] = field(default_factory=dict)
     default_profiles: dict[str, str] = field(default_factory=dict)
 
@@ -316,7 +326,10 @@ def _parse_iso_utc(stamp: str) -> datetime:
     parsed = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         raise ValueError(f"until timestamp {stamp!r} must include a timezone or Z")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError(f"until timestamp {stamp!r} is out of range") from exc
 
 
 def parse_agent_hold(agent: str, spec: object) -> AgentHold:
@@ -344,6 +357,62 @@ def parse_agent_hold(agent: str, spec: object) -> AgentHold:
             reason_parts.append(token)
     reason = " ".join(reason_parts).strip() or None
     return AgentHold(agent=agent, reason=reason, until=until, ttl=ttl)
+
+
+HOLDABLE_ROLES = ("implement", "review")
+OWNER = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+
+
+def role_hold_reason(text: str | None) -> str | None:
+    """A role hold's reason as stored: one line of plain words, kept literally when written back."""
+    if text is None or not text.strip():
+        return None
+    cleaned = " ".join(text.split())
+    if not cleaned.isprintable():
+        raise ValueError("a role hold's reason must be printable text")
+    if any(token.lstrip("'\"([{<").startswith(("owner=", "until=", "ttl=")) for token in cleaned.split()):
+        raise ValueError("a role hold's reason cannot contain owner=, until= or ttl= words; a role hold has no expiry")
+    if "'" in cleaned and '"' in cleaned:
+        raise ValueError("a role hold's reason cannot contain both kinds of quote")
+    return cleaned
+
+
+def parse_role_hold(role: str, spec: object) -> RoleHold:
+    """Parse one `role: owner=NAME [reason]` entry of `role_holds`."""
+    if role not in HOLDABLE_ROLES:
+        raise ValueError(f"role_holds.{role} must be one of {', '.join(HOLDABLE_ROLES)}")
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"role_holds.{role} must name its owner as owner=NAME")
+    first, _, rest = spec.strip().partition(" ")
+    owner = first[len("owner="):] if first.startswith("owner=") else None
+    if owner is None or not OWNER.fullmatch(owner):
+        raise ValueError(f"role_holds.{role} must start with its owner as owner=NAME (lowercase letters, digits, . _ -)")
+    return RoleHold(role=role, owner=owner, reason=role_hold_reason(rest))
+
+
+def load_role_holds(block: yamlsubset.Block) -> dict[str, RoleHold]:
+    if block.value is not None and not block.lines:
+        if block.value.strip() not in ("{}", "null", "~"):
+            raise ValueError("role_holds must be an indented map of role: owner=NAME [reason]")
+        return {}
+    return {role: parse_role_hold(role, spec) for role, spec in yamlsubset.mapping(block).items()}
+
+
+def format_role_hold(hold: RoleHold) -> str:
+    text = f"owner={hold.owner}" + (f" {hold.reason}" if hold.reason else "")
+    if not any(char in text for char in "#'\""):
+        return text
+    return f"'{text}'" if '"' in text else f'"{text}"'
+
+
+def role_holds_view(preferences: "Preferences") -> list[dict]:
+    return [{"role": hold.role, "owner": hold.owner, "reason": hold.reason}
+            for hold in preferences.role_holds.values()]
+
+
+def role_hold_summary(hold: RoleHold) -> str:
+    details = [f"owner {hold.owner}"] + ([hold.reason] if hold.reason else [])
+    return f"{hold.role} ({', '.join(details)})"
 
 
 def format_agent_hold(hold: AgentHold) -> str:
@@ -705,6 +774,14 @@ def resolve_dispatch(
         return Resolution(False, role, None, None, profile, mcp, None, [],
                           "dispatch_incomplete", "A dispatch needs a valid role.",
                           "pass --role implement|review|investigate or --profile NAME",
+                          author_families=sorted_authors, reviewer_notes=kept_notes)
+    held = preferences.role_holds.get(role)
+    if held is not None:
+        return Resolution(False, role, None, None, profile, mcp, None, [],
+                          "role_held",
+                          f"New {role} work is on hold, owned by {held.owner}" + (f" ({held.reason})" if held.reason else "")
+                          + "; no route is tried.",
+                          f"wait until {held.owner} releases it; investigate work is still available",
                           author_families=sorted_authors, reviewer_notes=kept_notes)
     if prof is None and route is None:
         default_name = effective_default_profiles(preferences).get(role)
@@ -1100,6 +1177,8 @@ def load(path: Path | None = None) -> Preferences:
             block = blocks["soft_drained_agents"]
             result.soft_drained_agents, result.soft_drained_meta = _agent_holds(
                 block, raw_lines[block.start], "soft_drained_agents")
+        if "role_holds" in blocks:
+            result.role_holds = load_role_holds(blocks["role_holds"])
         if "profiles" in blocks:
             raw_profiles = yamlsubset.mapping(blocks["profiles"])
             result.profiles = {name: parse_profile(name, spec) for name, spec in raw_profiles.items()}
@@ -1119,11 +1198,11 @@ def load(path: Path | None = None) -> Preferences:
                 parsed_defaults[role_key] = pname
             result.default_profiles = parsed_defaults
         result.routes, result.status = routes, "ok"
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (OSError, UnicodeError, ValueError, OverflowError) as exc:
         result.status, result.problem = "invalid", str(exc)
         result.routes, result.preferred, result.pinned = {}, None, None
         result.merge_authorization, result.authorization_verifier, result.review_cap = "person", None, 2
         result.review_agents, result.paused_agents, result.paused_meta = [], [], {}
         result.soft_drained_agents, result.soft_drained_meta, result.profiles = [], {}, {}
-        result.default_profiles = {}
+        result.default_profiles, result.role_holds = {}, {}
     return result

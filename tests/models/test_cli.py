@@ -6,7 +6,7 @@ import sys
 from os import terminal_size
 from unittest.mock import patch
 
-from pod import routefile
+from pod import paths, routefile
 from pod.models import cli, leaderboard
 from tests.models.support import FIXTURES, ModelCase, ROUTES, current_page, live_page, page, without
 from tests.support import ROOT
@@ -316,6 +316,138 @@ class IsolationTests(CliCase):
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                                 env={**os.environ, "PYTHONPATH": str(ROOT / "skills")})
         self.assertEqual((result.returncode, result.stderr.strip()), (0, "False"), result.stderr)
+
+
+
+class RoleHoldCliTests(CliCase):
+    def test_owned_role_hold_is_set_shown_and_released_only_by_its_owner(self):
+        self.write_routes(ROUTES)
+        code, out, err = self.run_cli("--hold-role", "implement", "--hold-role", "review", "--owner", "ce-dev-quota",
+                                      "--reason", "both quota pools at 0%")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Held implement (owner ce-dev-quota", out)
+        held = routefile.load().role_holds
+        self.assertEqual(sorted(held), ["implement", "review"])
+        self.assertEqual((held["review"].owner, held["review"].reason), ("ce-dev-quota", "both quota pools at 0%"))
+        rows = json.loads(self.run_cli("status", "--json")[1])["status"]["preferences"]["role_holds"]
+        self.assertEqual(rows, [{"role": "implement", "owner": "ce-dev-quota", "reason": "both quota pools at 0%"},
+                                {"role": "review", "owner": "ce-dev-quota", "reason": "both quota pools at 0%"}])
+        before = paths.route_file().read_bytes()
+        # Another owner can neither replace nor release it.
+        code, out, err = self.run_cli("--json", "--release-role", "implement", "--owner", "someone-else")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_owned"))
+        code, out, err = self.run_cli("--json", "--hold-role", "review", "--owner", "someone-else")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_owned"))
+        self.assertEqual(paths.route_file().read_bytes(), before)
+        # Re-applying by the same owner is idempotent; its owner releases it.
+        self.assertEqual(self.run_cli("--hold-role", "implement", "--owner", "ce-dev-quota",
+                                      "--reason", "both quota pools at 0%")[0], 0)
+        self.assertEqual(paths.route_file().read_bytes(), before)
+        code, out, err = self.run_cli("--release-role", "implement", "--release-role", "review", "--owner", "ce-dev-quota")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(routefile.load().role_holds, {})
+        self.assertEqual(routefile.load().status, "ok")
+
+    def test_investigate_cannot_be_held_and_a_hold_names_its_owner(self):
+        self.write_routes(ROUTES)
+        for argv in (("--hold-role", "investigate", "--owner", "ce-dev-quota"),
+                     ("--hold-role", "implement"),
+                     ("--owner", "ce-dev-quota"),
+                     ("--hold-role", "implement", "--release-role", "implement", "--owner", "x"),
+                     ("--hold-role", "implement", "--owner", "Bad Owner")):
+            code, out, err = self.run_cli("--json", *argv)
+            self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"), argv)
+        self.assertEqual(routefile.load().role_holds, {})
+
+
+class RoleHoldEditTests(CliCase):
+    def test_reason_is_literal_text_and_releasing_one_role_keeps_the_other(self):
+        self.write_routes(ROUTES)
+        code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota",
+                                      "--reason", "held owner=someone-else")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
+        self.assertEqual(routefile.load().role_holds, {})
+        self.assertEqual(self.run_cli("--hold-role", "implement", "--hold-role", "review", "--owner", "ce-dev-quota",
+                                      "--reason", "see #369, it's out")[0], 0)
+        held = routefile.load().role_holds
+        self.assertEqual((held["implement"].reason, held["review"].reason), ("see #369, it's out",) * 2)
+        self.assertEqual(self.run_cli("--release-role", "implement", "--owner", "ce-dev-quota")[0], 0)
+        held = routefile.load().role_holds
+        self.assertEqual((list(held), held["review"].reason), (["review"], "see #369, it's out"))
+
+    def test_a_role_hold_is_an_edit_on_its_own_and_has_no_expiry(self):
+        self.write_routes(ROUTES)
+        before = paths.route_file().read_bytes()
+        for argv in (("--ttl", "999999999999d"), ("--ttl", "2h"), ("--unpause", "codex"), ("--pause", "codex"),
+                     ("--enable", "codex/gpt-6.1-terra/high"), ("--review-agents", "codex")):
+            code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota", *argv)
+            self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"), argv)
+        code, out, err = self.run_cli("--json", "--release-role", "implement", "--owner", "ce-dev-quota",
+                                      "--reason", "done")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
+        self.assertEqual(paths.route_file().read_bytes(), before)
+        code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota",
+                                      "--reason", "provider's message was \"quota exhausted\"")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
+        self.assertEqual(self.run_cli("--hold-role", "implement", "--owner", "ce-dev-quota",
+                                      "--reason", 'the "quota exhausted" message')[0], 0)
+        self.assertEqual(routefile.load().role_holds["implement"].reason, 'the "quota exhausted" message')
+
+    def test_unrelated_edits_keep_holds_and_a_write_that_drops_one_is_refused(self):
+        from pod.models import edit
+        self.write_routes(ROUTES)
+        self.assertEqual(self.run_cli("--hold-role", "review", "--owner", "ce-dev-quota", "--reason", "see #1")[0], 0)
+        for argv in (("--pause", "codex"), ("--drain", "claude"), ("--unpause", "codex", "--unpause", "claude"),
+                     ("--review-agents", "codex,claude")):
+            self.assertEqual(self.run_cli(*argv)[0], 0, argv)
+            self.assertEqual(routefile.load().role_holds["review"].reason, "see #1", argv)
+        before = paths.route_file().read_bytes()
+        original = edit._rewrite_holds
+
+        def dropping(lines, key, holds, ending):
+            return original(lines, key, {} if key == "role_holds" else holds, ending)
+
+        with patch.object(edit, "_rewrite_holds", dropping):
+            code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "preferences_edit_unsafe"))
+        self.assertEqual(paths.route_file().read_bytes(), before)
+
+
+class RoleHoldStrictnessTests(CliCase):
+    def test_a_role_hold_with_another_action_or_view_option_does_nothing_and_says_so(self):
+        self.write_routes(ROUTES)
+        before = paths.route_file().read_bytes()
+        from pod.models import snapshot
+        with patch.object(snapshot, "refresh", side_effect=AssertionError("refresh ran")):
+            for argv in (("status",), ("refresh",), ("--plain",), ("--all",)):
+                code, out, err = self.run_cli("--json", *argv, "--hold-role", "implement", "--owner", "alice")
+                self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"), argv)
+        self.assertEqual(paths.route_file().read_bytes(), before)
+
+    def test_quoted_reserved_words_are_refused(self):
+        self.write_routes(ROUTES)
+        for reason in ('"until=1h"', "'owner=alice'", '"ttl=7200"', "(until=soon)"):
+            code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "alice", "--reason", reason)
+            self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"), reason)
+        self.assertEqual(routefile.load().role_holds, {})
+
+    def test_releasing_one_hold_keeps_comments_and_the_other_entry(self):
+        self.write_routes(ROUTES.rstrip("\n") + "\n"
+                          "role_holds:  # set by the quota monitor\n"
+                          "  # keep review held until Friday\n"
+                          "  implement: owner=alice quota out\n"
+                          "  review: owner=bob quota out  # ask bob\n")
+        self.assertEqual(routefile.load().status, "ok")
+        self.assertEqual(self.run_cli("--release-role", "implement", "--owner", "alice")[0], 0)
+        text = paths.route_file().read_text()
+        for kept in ("role_holds:  # set by the quota monitor\n", "  # keep review held until Friday\n",
+                     "  review: owner=bob quota out  # ask bob\n"):
+            self.assertIn(kept, text)
+        self.assertNotIn("alice", text)
+        self.assertEqual(list(routefile.load().role_holds), ["review"])
+        self.assertEqual(self.run_cli("--hold-role", "implement", "--owner", "alice", "--reason", "again")[0], 0)
+        self.assertIn("  review: owner=bob quota out  # ask bob\n", paths.route_file().read_text())
+        self.assertEqual(sorted(routefile.load().role_holds), ["implement", "review"])
 
 
 if __name__ == "__main__":

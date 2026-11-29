@@ -134,6 +134,7 @@ def _config(edit: bool) -> dict:
             "soft_drained_agents": found.soft_drained_agents,
             **({"soft_drained_meta": {k: routefile.hold_as_dict(v) for k, v in found.soft_drained_meta.items() if v.has_metadata}}
                if any(v.has_metadata for v in found.soft_drained_meta.values()) else {}),
+            "role_holds": routefile.role_holds_view(found),
             "default_profiles": routefile.effective_default_profiles(found),
             "profiles": {name: routefile.format_profile(prof) for name, prof in found.profiles.items()},
             "authorization_verifier": "configured" if found.authorization_verifier else None}

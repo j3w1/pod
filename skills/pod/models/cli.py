@@ -31,8 +31,13 @@ def _parser() -> argparse.ArgumentParser:
                         help="soft-drain a quota pool or agent in soft_drained_agents to block new dispatches (repeatable)")
     parser.add_argument("--unpause", action="append", default=[], metavar="POOL|AGENT",
                         help="clear a quota pool or agent from paused_agents and soft_drained_agents (repeatable)")
+    parser.add_argument("--hold-role", action="append", default=[], metavar="ROLE",
+                        help="hold new implement or review dispatches, owned by --owner (repeatable)")
+    parser.add_argument("--release-role", action="append", default=[], metavar="ROLE",
+                        help="release a role hold; only its --owner can (repeatable)")
+    parser.add_argument("--owner", metavar="NAME", help="the owner of --hold-role or --release-role")
     parser.add_argument("--reason", metavar="TEXT",
-                        help="optional reason attached to --pause or --drain")
+                        help="optional reason attached to --pause, --drain or --hold-role")
     parser.add_argument("--ttl", metavar="DURATION",
                         help="optional TTL attached to --pause or --drain (seconds or s/m/h/d such as 30m, 2h)")
     parser.add_argument("--profile", action="append", default=[], metavar="NAME=SPEC",
@@ -100,6 +105,7 @@ def _status(args) -> int:
                         "paused_meta": {k: routefile.hold_as_dict(v) for k, v in preferences.paused_meta.items()},
                         "soft_drained_agents": list(preferences.soft_drained_agents),
                         "soft_drained_meta": {k: routefile.hold_as_dict(v) for k, v in preferences.soft_drained_meta.items()},
+                        "role_holds": routefile.role_holds_view(preferences),
                         "review_agents": list(preferences.review_agents),
                         "default_profiles": routefile.effective_default_profiles(preferences),
                         "profiles": len(preferences.profiles)},
@@ -121,7 +127,9 @@ def _status(args) -> int:
     drained = ", ".join(routefile.hold_summary(v) for v in preferences.soft_drained_meta.values()) or "none"
     print(f"Preferences: {preferences.status} at {preferences.path}; {len(preferences.enabled())} enabled; "
           f"Preferred {preferences.preferred or 'none'}; Pin {preferences.pinned or 'none'}; "
-          f"Paused {paused}; Drained {drained}; Profiles {len(preferences.profiles)}")
+          f"Paused {paused}; Drained {drained}; "
+          f"Held {', '.join(routefile.role_hold_summary(v) for v in preferences.role_holds.values()) or 'none'}; "
+          f"Profiles {len(preferences.profiles)}")
     print("Rows by state: " + ", ".join(f"{state} {count}" for state, count in sorted(counts.items())))
     return 0
 
@@ -139,9 +147,36 @@ def _edit(args) -> None:
         value = getattr(args, flag)
         if value is not None:
             changes[name] = None if value.lower() in ("none", "null") else value
-    if (args.reason is not None or args.ttl is not None) and not (args.pause or args.drain):
+    if args.hold_role or args.release_role:
+        others = [flag for flag, value in (
+            ("--enable", args.enable), ("--disable", args.disable), ("--preferred", args.preferred is not None),
+            ("--pin", args.pin is not None), ("--pause", args.pause), ("--drain", args.drain),
+            ("--unpause", args.unpause), ("--ttl", args.ttl is not None), ("--profile", args.profile),
+            ("--delete-profile", args.delete_profile), ("--default-profile", args.default_profile),
+            ("--clear-default", args.clear_default), ("--review-agents", args.review_agents is not None)) if value]
+        if others:
+            raise PodError("role_hold_invalid", f"A role hold change is made on its own, not with {', '.join(others)}.",
+                           fix="run --hold-role or --release-role with only --owner and an optional --reason")
+        if args.reason is not None and not args.hold_role:
+            raise PodError("role_hold_invalid", "--reason goes with --hold-role.", fix="drop --reason")
+    elif (args.reason is not None or args.ttl is not None) and not (args.pause or args.drain):
         raise PodError("agent_invalid", "--reason and --ttl require --pause or --drain.",
                        fix="pass --pause AGENT or --drain AGENT alongside --reason or --ttl")
+    if args.owner is not None and not (args.hold_role or args.release_role):
+        raise PodError("role_hold_invalid", "--owner requires --hold-role or --release-role.",
+                       fix="pass --hold-role ROLE or --release-role ROLE with --owner")
+    if args.hold_role or args.release_role:
+        if set(args.hold_role) & set(args.release_role):
+            raise PodError("role_hold_invalid", "A role is named by both --hold-role and --release-role.",
+                           fix="name each role under one flag")
+        if not args.owner:
+            raise PodError("role_hold_invalid", "A role hold names its owner.", fix="pass --owner NAME")
+        hold_reason = args.reason
+        role_changes: dict = {role_key: routefile.RoleHold(role_key, args.owner, hold_reason)
+                              for role_key in args.hold_role}
+        role_changes.update(dict.fromkeys(args.release_role))
+        changes["role_holds"] = role_changes
+        changes["owner"] = args.owner
     if args.pause or args.drain or args.unpause:
         pause_set, drain_set, unpause_set = set(args.pause), set(args.drain), set(args.unpause)
         if pause_set & unpause_set or drain_set & unpause_set or pause_set & drain_set:
@@ -216,19 +251,26 @@ def _edit(args) -> None:
     if not args.json:
         paused = ", ".join(routefile.hold_summary(v) for v in result.paused_meta.values()) or "none"
         drained = ", ".join(routefile.hold_summary(v) for v in result.soft_drained_meta.values()) or "none"
+        held = ", ".join(routefile.role_hold_summary(v) for v in result.role_holds.values()) or "none"
         print(f"Saved {result.path}: {len(result.enabled())} enabled; Preferred {result.preferred or 'none'}; "
-              f"Pin {result.pinned or 'none'}; Paused {paused}; Drained {drained}; Profiles {len(result.profiles)}")
+              f"Pin {result.pinned or 'none'}; Paused {paused}; Drained {drained}; Held {held}; "
+              f"Profiles {len(result.profiles)}")
 
 
 def main(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
     try:
+        if (args.hold_role or args.release_role or args.owner is not None) and (args.action or args.plain or args.all):
+            used = [item for item, given in ((args.action, args.action), ("--plain", args.plain), ("--all", args.all)) if given]
+            raise PodError("role_hold_invalid", f"A role hold change is made on its own, not with {', '.join(used)}.",
+                           fix="run --hold-role or --release-role with only --owner, an optional --reason and --json")
         if args.action == "refresh":
             return _refresh(args)
         if args.action == "status":
             return _status(args)
         has_edit = bool(args.enable or args.disable or args.preferred is not None or args.pin is not None
                         or args.pause or args.drain or args.unpause
+                        or args.hold_role or args.release_role or args.owner is not None
                         or args.reason is not None or args.ttl is not None
                         or args.profile or args.delete_profile or args.default_profile
                         or args.clear_default or args.review_agents is not None)
