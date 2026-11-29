@@ -765,10 +765,13 @@ def _history(entries: list[dict]) -> list[tuple[str, str | None, str | None]]:
 
 
 def _as_of(rows: list[tuple[str, str | None, str | None]], at: str) -> tuple[str | None, str | None]:
-    """(when it had ended, its last counting verdict) as the objective stood at time `at`, same second included."""
+    """(when it had ended, its last counting verdict) as the objective stood when another opened at time `at`.
+
+    Entries stamped in that same second count only up to the one that ended it: the two logs cannot say which came
+    first within a second, so a record made after its end never undoes a link the opening could have seen."""
     found = (None, None)
     for when, ended, verdict in rows:
-        if when > at:
+        if when > at or (when == at and found[0] is not None):
             break
         found = (ended, verdict)
     return found
@@ -839,7 +842,10 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
             if other == path or path in upstream[other]:
                 continue
             if other not in histories:
-                histories[other] = _history(logs[other].entries)
+                try:
+                    histories[other] = _history(logs[other].entries)
+                except Exception:                # a history that cannot be replayed joins nothing
+                    histories[other] = []
             ended, verdict = _as_of(histories[other], opened)
             if ended is not None and (best is None or (ended, str(other)) > best[:2]):
                 best = (ended, str(other), other, verdict)

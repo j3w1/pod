@@ -358,6 +358,30 @@ class LineageTests(CoreCase):
                         verdict="pass")                                         # recorded on the parent afterwards
         self.assertEqual(self.rounds("child")["failed"], 1)
 
+    def test_records_in_the_opening_second_after_an_end_never_undo_the_link(self):
+        self.frozen = "2026-11-28T22:00:00Z"
+        commands.open_(self.repo, source="8", objective="parent", criteria=["it works"])
+        self.reviewed("parent", "fail", "a\n")
+        commands.drop(self.repo, "parent", why="reopen")
+        commands.open_(self.repo, source="8", objective="child")
+        commands.record(self.repo, "parent", carried="a later look", commit=self.commit({"a.py": "b\n"}), paths=["a.py"],
+                        verdict="pass")                                         # the same second, after the child opened
+        self.frozen = None
+        self.assertEqual(self.rounds("child")["failed"], 1)
+
+    def test_a_history_that_cannot_be_replayed_joins_nothing(self):
+        import json
+        from pod import paths
+        damaged = paths.objectives_home() / "acme--widgets" / "damaged.jsonl"
+        damaged.parent.mkdir(parents=True, exist_ok=True)
+        rows = [{"kind": "objective", "id": "damaged", "target": "main", "n": 0, "at": "2026-11-28T00:00:00Z",
+                 "source": {"kind": "issue", "repository": "acme/widgets", "number": 8}},
+                {"kind": "criterion", "id": "c1", "text": "x", "n": 1, "at": "2026-11-28T00:00:01Z"},   # no state yet
+                {"kind": "criterion", "id": "c1", "state": "met", "n": 2, "at": "2026-11-28T00:00:02Z"}]
+        damaged.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        commands.open_(self.repo, source="8", objective="healthy")
+        self.assertEqual(self.rounds("healthy")["failed"], 0)
+
     def test_an_objective_never_continues_one_that_continues_it(self):
         self.frozen = "2026-11-28T23:00:00Z"          # before the running clock
         commands.open_(self.repo, source="9", objective="umbrella")
