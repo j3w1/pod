@@ -548,7 +548,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         **({"review_fallback_reason": res.review_fallback_reason} if ok and res.review_fallback_reason else {}),
         "paused_agents": list(active_paused),
         "soft_drained_agents": list(active_drained),
-        "role_holds": sorted(routefile.active_role_holds(preferences)),
+        "role_holds": sorted(preferences.role_holds),
         "excluded_agents": sorted({item.strip() for item in excluded if item and item.strip()}),
         **({"reason": res.reason} if ok and res.reason else {}),
         **({"note": preview_note} if ok and preview_note else {}),
@@ -1582,9 +1582,8 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
                           for row in state.criteria.values()]
     preferences = routefile.load()
     result["review_rounds"] = review_rounds(state, target, preferences.review_cap)
-    held = [row for row in routefile.role_holds_view(preferences) if row["active"]]
-    if held:
-        result["role_holds"] = held
+    if preferences.role_holds:
+        result["role_holds"] = routefile.role_holds_view(preferences)
     if state.closed:
         return result
     live = _live(state) if remote else {}

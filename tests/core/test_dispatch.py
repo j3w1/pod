@@ -1398,20 +1398,21 @@ class RoleHoldTests(CoreCase):
         self.assertEqual([(row["role"], row["owner"]) for row in view["role_holds"]],
                          [("implement", "ce-dev-quota"), ("review", "ce-dev-quota")])
 
-    def test_one_held_role_leaves_the_other_and_an_expired_hold_lifts(self):
+    def test_one_held_role_leaves_the_other_and_a_released_hold_admits_again(self):
         self.write_routes(self.CFG + "role_holds:\n  review: owner=ce-dev-quota\n")
         self.refused(profile="review-x")
         built = commands.dispatch(self.repo, None, profile="build", title="b", spec="Build.")
         self.assertEqual(built["route"], "codex/gpt-6.1-terra/high")
-        self.write_routes(self.CFG + "role_holds:\n  implement: owner=ce-dev-quota until=2020-01-01T00:00:00Z\n")
-        self.assertTrue(commands.dispatch(self.repo, None, profile="build", dry_run=True)["pass"])
+        self.write_routes(self.CFG + "role_holds: {}\n")
+        self.assertTrue(commands.dispatch(self.repo, None, profile="review-x", dry_run=True)["pass"])
         self.assertNotIn("role_holds", commands.status(self.repo, None, remote=False))
 
     def test_a_malformed_or_unowned_hold_is_an_invalid_preference_file(self):
         for holds in ("role_holds:\n  implement: quota out\n",
+                      "role_holds:\n  implement: quota out owner=ce-dev-quota\n",
+                      "role_holds:\n  implement: owner=ce-dev-quota until=2030-01-01T00:00:00Z\n",
                       "role_holds:\n  investigate: owner=ce-dev-quota\n",
                       "role_holds:\n  implement: owner=a owner=b\n",
-                      "role_holds:\n  implement: owner=ce-dev-quota until=soon\n",
                       "role_holds: [implement]\n"):
             self.write_routes(self.CFG + holds)
             self.assertEqual(routefile.load().status, "invalid", holds)
@@ -1440,22 +1441,16 @@ class RoleHoldResolutionTests(CoreCase):
         self.assertTrue(routefile.resolve_dispatch(held, profile="scout").ok)
 
     def test_pod_config_json_lists_holds(self):
+        import contextlib, io, json
         from pod import cli as pod_cli
         self.write_routes(self.CFG + "role_holds:\n  review: owner=ce-dev-quota out of quota\n")
         self.assertEqual(routefile.load().status, "ok")
-        self.assertEqual(pod_cli._config(False)["role_holds"],
-                         [{"role": "review", "owner": "ce-dev-quota", "reason": "out of quota", "until": None,
-                           "ttl": None, "active": True}])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            pod_cli.main(["config", "--json"])
+        self.assertEqual(json.loads(out.getvalue())["role_holds"],
+                         [{"role": "review", "owner": "ce-dev-quota", "reason": "out of quota"}])
 
-    def test_timing_fields_are_strict(self):
-        base = RoleHoldTests.CFG + "role_holds:\n  implement: owner=ce-dev-quota "
-        for bad in ("until=2030-01-01T00:00:00Z until=2031-01-01T00:00:00Z", "ttl=60 ttl=70 until=2030-01-01T00:00:00Z",
-                    "ttl=7200", "until=9999-12-31T23:59:59-01:00", "until=0001-01-01T00:00:00+01:00"):
-            self.write_routes(base + bad + "\n")
-            self.assertEqual(routefile.load().status, "invalid", bad)
-        for good in ("until=2030-01-01T00:00:00Z", "ttl=60 until=2030-01-01T00:00:00Z", "plain reason", "\"see #369\""):
-            text = base + good + "\n" if not good.startswith('"') else (
-                RoleHoldTests.CFG + 'role_holds:\n  implement: "owner=ce-dev-quota see #369"\n')
-            self.write_routes(text)
-            self.assertEqual(routefile.load().status, "ok", good)
+    def test_a_quoted_reason_reads_literally(self):
+        self.write_routes(RoleHoldTests.CFG + 'role_holds:\n  implement: "owner=ce-dev-quota see #369"\n')
         self.assertEqual(routefile.load().role_holds["implement"].reason, "see #369")

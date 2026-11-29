@@ -82,12 +82,10 @@ class AgentHold:
 
 @dataclass(frozen=True)
 class RoleHold:
-    """An owned hold on admitting one role's new dispatches. Only the owner that set it changes or clears it."""
+    """An owned hold on admitting one role's new dispatches. It lasts until the owner that set it releases it."""
     role: str
     owner: str
     reason: str | None = None
-    until: str | None = None
-    ttl: int | None = None
 
 
 @dataclass(frozen=True)
@@ -365,9 +363,6 @@ HOLDABLE_ROLES = ("implement", "review")
 OWNER = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 
 
-_HOLD_FIELDS = ("owner=", "until=", "ttl=")
-
-
 def role_hold_reason(text: str | None) -> str | None:
     """A role hold's reason as stored: one line of plain words, kept literally when written back."""
     if text is None or not text.strip():
@@ -375,76 +370,40 @@ def role_hold_reason(text: str | None) -> str | None:
     cleaned = " ".join(text.split())
     if not cleaned.isprintable():
         raise ValueError("a role hold's reason must be printable text")
-    if any(token.startswith(_HOLD_FIELDS) for token in cleaned.split()):
-        raise ValueError("a role hold's reason cannot contain owner=, until= or ttl= words")
+    if any(token.startswith(("owner=", "until=", "ttl=")) for token in cleaned.split()):
+        raise ValueError("a role hold's reason cannot contain owner=, until= or ttl= words; a role hold has no expiry")
     if "'" in cleaned and '"' in cleaned:
         raise ValueError("a role hold's reason cannot contain both kinds of quote")
     return cleaned
 
 
 def parse_role_hold(role: str, spec: object) -> RoleHold:
-    """Parse one `role: owner=NAME [reason] [ttl=SECONDS until=ISO | until=ISO]` entry of `role_holds`."""
+    """Parse one `role: owner=NAME [reason]` entry of `role_holds`."""
     if role not in HOLDABLE_ROLES:
         raise ValueError(f"role_holds.{role} must be one of {', '.join(HOLDABLE_ROLES)}")
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError(f"role_holds.{role} must name its owner as owner=NAME")
-    found: dict[str, str] = {}
-    reason_parts: list[str] = []
-    for token in spec.split():
-        name = next((field for field in _HOLD_FIELDS if token.startswith(field)), None)
-        if name is None:
-            reason_parts.append(token)
-        elif name in found:
-            raise ValueError(f"role_holds.{role} names {name[:-1]} more than once")
-        else:
-            found[name] = token[len(name):]
-    owner = found.get("owner=")
+    first, _, rest = spec.strip().partition(" ")
+    owner = first[len("owner="):] if first.startswith("owner=") else None
     if owner is None or not OWNER.fullmatch(owner):
-        raise ValueError(f"role_holds.{role} must name its owner as owner=NAME (lowercase letters, digits, . _ -)")
-    until = None
-    if "until=" in found:
-        until = _parse_iso_utc(found["until="]).isoformat(timespec="seconds").replace("+00:00", "Z")
-    ttl = parse_ttl(found["ttl="]) if "ttl=" in found else None
-    if ttl is not None and until is None:
-        raise ValueError(f"role_holds.{role} gives ttl= without the until= it sets")
-    return RoleHold(role=role, owner=owner, reason=role_hold_reason(" ".join(reason_parts)), until=until, ttl=ttl)
+        raise ValueError(f"role_holds.{role} must start with its owner as owner=NAME (lowercase letters, digits, . _ -)")
+    return RoleHold(role=role, owner=owner, reason=role_hold_reason(rest))
 
 
 def format_role_hold(hold: RoleHold) -> str:
-    parts = [f"owner={hold.owner}"]
-    if hold.reason:
-        parts.append(hold.reason)
-    if hold.ttl is not None:
-        parts.append(f"ttl={hold.ttl}")
-    if hold.until:
-        parts.append(f"until={hold.until}")
-    text = " ".join(parts)
+    text = f"owner={hold.owner}" + (f" {hold.reason}" if hold.reason else "")
     if not any(char in text for char in "#'\""):
         return text
     return f"'{text}'" if '"' in text else f'"{text}"'
 
 
-def active_role_holds(preferences: "Preferences", now: datetime | None = None) -> dict[str, RoleHold]:
-    """Role holds in effect: every stored hold whose `until` has not passed."""
-    current = datetime.now(timezone.utc) if now is None else (
-        now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc))
-    return {role: hold for role, hold in preferences.role_holds.items()
-            if not hold.until or current < _parse_iso_utc(hold.until)}
-
-
-def role_hold_as_dict(hold: RoleHold, active: bool) -> dict:
-    return {"role": hold.role, "owner": hold.owner, "reason": hold.reason, "until": hold.until, "ttl": hold.ttl,
-            "active": active}
-
-
-def role_holds_view(preferences: "Preferences", now: datetime | None = None) -> list[dict]:
-    active = active_role_holds(preferences, now)
-    return [role_hold_as_dict(hold, role in active) for role, hold in preferences.role_holds.items()]
+def role_holds_view(preferences: "Preferences") -> list[dict]:
+    return [{"role": hold.role, "owner": hold.owner, "reason": hold.reason}
+            for hold in preferences.role_holds.values()]
 
 
 def role_hold_summary(hold: RoleHold) -> str:
-    details = [f"owner {hold.owner}"] + ([hold.reason] if hold.reason else []) + (
-        [f"until {hold.until}"] if hold.until else [])
+    details = [f"owner {hold.owner}"] + ([hold.reason] if hold.reason else [])
     return f"{hold.role} ({', '.join(details)})"
 
 
@@ -808,12 +767,11 @@ def resolve_dispatch(
                           "dispatch_incomplete", "A dispatch needs a valid role.",
                           "pass --role implement|review|investigate or --profile NAME",
                           author_families=sorted_authors, reviewer_notes=kept_notes)
-    held = active_role_holds(preferences, now).get(role)
+    held = preferences.role_holds.get(role)
     if held is not None:
-        details = "; ".join(part for part in (held.reason, f"until {held.until}" if held.until else None) if part)
         return Resolution(False, role, None, None, profile, mcp, None, [],
                           "role_held",
-                          f"New {role} work is on hold, owned by {held.owner}" + (f" ({details})" if details else "")
+                          f"New {role} work is on hold, owned by {held.owner}" + (f" ({held.reason})" if held.reason else "")
                           + "; no route is tried.",
                           f"wait until {held.owner} releases it; investigate work is still available",
                           author_families=sorted_authors, reviewer_notes=kept_notes)

@@ -327,16 +327,15 @@ class RoleHoldCliTests(CliCase):
     def test_owned_role_hold_is_set_shown_and_released_only_by_its_owner(self):
         self.write_routes(ROUTES)
         code, out, err = self.run_cli("--hold-role", "implement", "--hold-role", "review", "--owner", "ce-dev-quota",
-                                      "--reason", "both quota pools at 0%", "--ttl", "2h")
+                                      "--reason", "both quota pools at 0%")
         self.assertEqual((code, err), (0, ""), out)
         self.assertIn("Held implement (owner ce-dev-quota", out)
         held = routefile.load().role_holds
         self.assertEqual(sorted(held), ["implement", "review"])
-        self.assertEqual((held["review"].owner, held["review"].reason, held["review"].ttl),
-                         ("ce-dev-quota", "both quota pools at 0%", 7200))
+        self.assertEqual((held["review"].owner, held["review"].reason), ("ce-dev-quota", "both quota pools at 0%"))
         rows = json.loads(self.run_cli("status", "--json")[1])["status"]["preferences"]["role_holds"]
-        self.assertEqual([(row["role"], row["owner"], row["active"]) for row in rows],
-                         [("implement", "ce-dev-quota", True), ("review", "ce-dev-quota", True)])
+        self.assertEqual(rows, [{"role": "implement", "owner": "ce-dev-quota", "reason": "both quota pools at 0%"},
+                                {"role": "review", "owner": "ce-dev-quota", "reason": "both quota pools at 0%"}])
         before = paths.route_file().read_bytes()
         # Another owner can neither replace nor release it.
         code, out, err = self.run_cli("--json", "--release-role", "implement", "--owner", "someone-else")
@@ -347,7 +346,7 @@ class RoleHoldCliTests(CliCase):
         # Re-applying by the same owner is idempotent; its owner releases it.
         self.assertEqual(self.run_cli("--hold-role", "implement", "--owner", "ce-dev-quota",
                                       "--reason", "both quota pools at 0%")[0], 0)
-        self.assertEqual(sorted(routefile.load().role_holds), ["implement", "review"])
+        self.assertEqual(paths.route_file().read_bytes(), before)
         code, out, err = self.run_cli("--release-role", "implement", "--release-role", "review", "--owner", "ce-dev-quota")
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(routefile.load().role_holds, {})
@@ -369,7 +368,7 @@ class RoleHoldEditTests(CliCase):
     def test_reason_is_literal_text_and_releasing_one_role_keeps_the_other(self):
         self.write_routes(ROUTES)
         code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota",
-                                      "--reason", "late until=2020-01-01T00:00:00Z")
+                                      "--reason", "held owner=someone-else")
         self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
         self.assertEqual(routefile.load().role_holds, {})
         self.assertEqual(self.run_cli("--hold-role", "implement", "--hold-role", "review", "--owner", "ce-dev-quota",
@@ -380,26 +379,23 @@ class RoleHoldEditTests(CliCase):
         held = routefile.load().role_holds
         self.assertEqual((list(held), held["review"].reason), (["review"], "see #369, it's out"))
 
-    def test_reapplying_an_unchanged_hold_keeps_its_expiry(self):
-        from datetime import datetime, timedelta, timezone
-        from pod.models import edit
+    def test_a_role_hold_is_an_edit_on_its_own_and_has_no_expiry(self):
         self.write_routes(ROUTES)
-        start = datetime(2026, 11, 29, 8, 0, tzinfo=timezone.utc)
-        hold = routefile.RoleHold("implement", "ce-dev-quota", "quota out", None, 7200)
-        edit.apply(role_holds={"implement": hold}, owner="ce-dev-quota", now=start)
-        first = paths.route_file().read_bytes()
-        self.assertEqual(routefile.load().role_holds["implement"].until, "2026-11-29T10:00:00Z")
-        edit.apply(role_holds={"implement": hold}, owner="ce-dev-quota", now=start + timedelta(hours=1))
-        self.assertEqual(paths.route_file().read_bytes(), first)
-        changed = routefile.RoleHold("implement", "ce-dev-quota", "still out", None, 7200)
-        edit.apply(role_holds={"implement": changed}, owner="ce-dev-quota", now=start + timedelta(hours=1))
-        self.assertEqual(routefile.load().role_holds["implement"].until, "2026-11-29T11:00:00Z")
-
-    def test_an_overflowing_ttl_is_refused_not_raised(self):
-        self.write_routes(ROUTES)
-        code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota",
-                                      "--ttl", "999999999999d")
+        before = paths.route_file().read_bytes()
+        for argv in (("--ttl", "999999999999d"), ("--ttl", "2h"), ("--unpause", "codex"), ("--pause", "codex"),
+                     ("--enable", "codex/gpt-6.1-terra/high"), ("--review-agents", "codex")):
+            code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota", *argv)
+            self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"), argv)
+        code, out, err = self.run_cli("--json", "--release-role", "implement", "--owner", "ce-dev-quota",
+                                      "--reason", "done")
         self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
+        self.assertEqual(paths.route_file().read_bytes(), before)
+        code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota",
+                                      "--reason", "provider's message was \"quota exhausted\"")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
+        self.assertEqual(self.run_cli("--hold-role", "implement", "--owner", "ce-dev-quota",
+                                      "--reason", 'the "quota exhausted" message')[0], 0)
+        self.assertEqual(routefile.load().role_holds["implement"].reason, 'the "quota exhausted" message')
 
     def test_unrelated_edits_keep_holds_and_a_write_that_drops_one_is_refused(self):
         from pod.models import edit

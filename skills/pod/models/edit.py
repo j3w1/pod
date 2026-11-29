@@ -6,7 +6,6 @@ leave a file Pod cannot read. Refresh, discovery and update never call this modu
 """
 
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
 import fcntl
 import os
 from pathlib import Path
@@ -337,7 +336,6 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
           default_profiles: dict[str, str | None] | None = None,
           paused_agents=KEEP, soft_drained_agents=KEEP, review_agents=KEEP,
           role_holds: dict[str, routefile.RoleHold | None] | None = None, owner: str | None = None,
-          now: datetime | None = None,
           expected: bytes | None = None, path: Path | None = None, models=None) -> routefile.Preferences:
     """Apply one explicit change. `expected` is the file content the person was looking at.
 
@@ -464,20 +462,9 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                     continue
                 try:
                     reason = routefile.role_hold_reason(hold.reason)
-                    until = None
-                    if hold.ttl is not None:
-                        ttl = routefile.parse_ttl(hold.ttl)
-                        same = (existing is not None and existing.reason == reason and existing.ttl == ttl
-                                and role_key in routefile.active_role_holds(current, now))
-                        until = existing.until if same else (
-                            (now or datetime.now(timezone.utc)) + timedelta(seconds=ttl)).isoformat(
-                            timespec="seconds").replace("+00:00", "Z")
-                    else:
-                        ttl = None
-                except (ValueError, OverflowError) as exc:
-                    raise PodError("role_hold_invalid", str(exc),
-                                   fix="give a plain reason and a positive TTL such as 30m or 2h") from exc
-                wanted_role_holds[role_key] = routefile.RoleHold(role_key, owner, reason, until, ttl)
+                except ValueError as exc:
+                    raise PodError("role_hold_invalid", str(exc), fix="give the reason as plain words") from exc
+                wanted_role_holds[role_key] = routefile.RoleHold(role_key, owner, reason)
             if wanted_role_holds != current.role_holds:
                 hold_updates["role_holds"] = wanted_role_holds
 

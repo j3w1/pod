@@ -362,21 +362,25 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `resolve_dispatch()` function, respecting active `paused_agents` and `soft_drained_agents`
   holds (by quota pool id such as `agy-gemini`, `agy-claude`, `codex`, `claude-max`, or by agent
   name, with optional reason and TTL/`until` expiry), `--exclude-agent` and fail-closed `Pin`.
-- **Role holds.** `role_holds` maps `implement` or `review` to
-  `owner=NAME [reason] [ttl=SECONDS until=ISO]`. Once `resolve_dispatch()` knows the effective
-  role (from `--role`, a profile or a default profile) and before it walks any route, an active
-  hold on that role refuses with `role_held`, so `--route`, the Pin, a reviewer exception and
-  every provider fallback are all behind it. `investigate` cannot be held. `pod models
-  --hold-role ROLE --owner NAME [--reason] [--ttl]` sets a hold and `--release-role ROLE --owner
-  NAME` clears it. Under the preference-file lock, a hold owned by another name is refused
-  (`role_hold_owned`). Re-applying an unchanged hold by the same owner keeps its expiry, and an
-  `until` that has passed lifts it. A reason is plain words kept literally (quoted when it holds
-  `#` or a quote). It cannot contain `owner=`, `until=` or `ttl=` words. A `ttl=` always comes
-  with the `until=` it set, and a repeated field, or a time that cannot be represented, makes the
-  file invalid. The owner is a stated name, not an authenticated identity, and a hand edit of
-  the file can still remove a hold. Running workers and `pod accept` are unaffected.
-  `pod config --json` and `pod models status --json` list `role_holds` as
-  `{role, owner, reason, until, ttl, active}`, and `pod status` lists the active ones.
+- **Role holds.** `role_holds` maps `implement` or `review` to `owner=NAME [reason]`. Once
+  `resolve_dispatch()` knows the effective role (from `--role`, a profile or a default profile),
+  and before it walks any route, a hold on that role refuses with `role_held`. That puts
+  `--route`, the Pin, a reviewer exception and every provider fallback behind it.
+  - `investigate` cannot be held.
+  - A hold has no expiry; it lasts until its owner releases it.
+  - `pod models --hold-role ROLE --owner NAME [--reason TEXT]` sets a hold and `--release-role
+    ROLE --owner NAME` clears it. Either is an edit on its own, not combined with other `pod
+    models` flags.
+  - Under the preference-file lock, a hold owned by another name is refused (`role_hold_owned`).
+    Re-applying by the same owner is idempotent.
+  - A reason is plain words kept literally, quoted when it holds `#` or a quote. It cannot contain
+    an `owner=`, `until=` or `ttl=` word, or both kinds of quote.
+  - A hand-edited hold that cannot be read makes the file invalid, like any other invalid
+    preference.
+  - The owner is a stated name, not an authenticated identity, and a hand edit of the file can
+    still remove a hold. Running workers and `pod accept` are unaffected.
+  - `pod config --json` and `pod models status --json` list `role_holds` as
+    `{role, owner, reason}`, and `pod status` lists them while any is set.
 - **Review agents & reviewer notes.** An optional `review_agents` list such as
   `[codex, antigravity, claude]` limits new review dispatches to those agents in preference order.
   Review independence compares model families (`provider`: `Anthropic`, `OpenAI`, `Google`) rather
@@ -440,8 +444,9 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
 only that command imports. The view, adapters and TUI are scoped strictly to Anthropic, Google and
 OpenAI. Every route, profile, `default_profiles`, `paused_agents` and `soft_drained_agents` edit
 has a CLI flag twin (`--enable`, `--disable`, `--preferred`, `--pin`, `--pause`, `--drain`,
-`--unpause`, `--hold-role`, `--release-role`, `--owner`, `--reason`, `--ttl`, `--profile`, `--delete-profile`, `--default-profile`,
-`--clear-default`, `--review-agents`).
+`--unpause`, `--reason`, `--ttl`, `--profile`, `--delete-profile`, `--default-profile`,
+`--clear-default`, `--review-agents`). `--hold-role`, `--release-role` and `--owner` edit
+`role_holds` only.
 
 | State | Source |
 | --- | --- |

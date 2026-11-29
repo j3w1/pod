@@ -39,7 +39,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--reason", metavar="TEXT",
                         help="optional reason attached to --pause, --drain or --hold-role")
     parser.add_argument("--ttl", metavar="DURATION",
-                        help="optional TTL attached to --pause, --drain or --hold-role (seconds or s/m/h/d such as 30m, 2h)")
+                        help="optional TTL attached to --pause or --drain (seconds or s/m/h/d such as 30m, 2h)")
     parser.add_argument("--profile", action="append", default=[], metavar="NAME=SPEC",
                         help="set or update a profile: NAME='<role>[+mcp[:none|readonly|full]] <route> ...' (repeatable)")
     parser.add_argument("--delete-profile", action="append", default=[], metavar="NAME",
@@ -147,12 +147,21 @@ def _edit(args) -> None:
         value = getattr(args, flag)
         if value is not None:
             changes[name] = None if value.lower() in ("none", "null") else value
-    if (args.reason is not None or args.ttl is not None) and not (args.pause or args.drain or args.hold_role):
-        raise PodError("agent_invalid", "--reason and --ttl require --pause, --drain or --hold-role.",
-                       fix="pass --pause AGENT, --drain AGENT or --hold-role ROLE alongside --reason or --ttl")
-    if (args.hold_role or args.release_role) and (args.pause or args.drain):
-        raise PodError("role_hold_invalid", "--hold-role and --release-role cannot be combined with --pause or --drain.",
-                       fix="make the role hold change on its own")
+    if args.hold_role or args.release_role:
+        others = [flag for flag, value in (
+            ("--enable", args.enable), ("--disable", args.disable), ("--preferred", args.preferred is not None),
+            ("--pin", args.pin is not None), ("--pause", args.pause), ("--drain", args.drain),
+            ("--unpause", args.unpause), ("--ttl", args.ttl is not None), ("--profile", args.profile),
+            ("--delete-profile", args.delete_profile), ("--default-profile", args.default_profile),
+            ("--clear-default", args.clear_default), ("--review-agents", args.review_agents is not None)) if value]
+        if others:
+            raise PodError("role_hold_invalid", f"A role hold change is made on its own, not with {', '.join(others)}.",
+                           fix="run --hold-role or --release-role with only --owner and an optional --reason")
+        if args.reason is not None and not args.hold_role:
+            raise PodError("role_hold_invalid", "--reason goes with --hold-role.", fix="drop --reason")
+    elif (args.reason is not None or args.ttl is not None) and not (args.pause or args.drain):
+        raise PodError("agent_invalid", "--reason and --ttl require --pause or --drain.",
+                       fix="pass --pause AGENT or --drain AGENT alongside --reason or --ttl")
     if args.owner is not None and not (args.hold_role or args.release_role):
         raise PodError("role_hold_invalid", "--owner requires --hold-role or --release-role.",
                        fix="pass --hold-role ROLE or --release-role ROLE with --owner")
@@ -162,14 +171,8 @@ def _edit(args) -> None:
                            fix="name each role under one flag")
         if not args.owner:
             raise PodError("role_hold_invalid", "A role hold names its owner.", fix="pass --owner NAME")
-        hold_ttl: int | None = None
-        if args.ttl is not None:
-            try:
-                hold_ttl = routefile.parse_ttl(args.ttl)
-            except ValueError as exc:
-                raise PodError("role_hold_invalid", str(exc), fix="pass a positive TTL such as 30m, 2h or 1800") from exc
         hold_reason = args.reason
-        role_changes: dict = {role_key: routefile.RoleHold(role_key, args.owner, hold_reason, None, hold_ttl)
+        role_changes: dict = {role_key: routefile.RoleHold(role_key, args.owner, hold_reason)
                               for role_key in args.hold_role}
         role_changes.update(dict.fromkeys(args.release_role))
         changes["role_holds"] = role_changes
