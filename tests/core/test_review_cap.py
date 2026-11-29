@@ -1,0 +1,264 @@
+"""j3w1's two-round rule: after two failed review rounds, a third waits for a re-scope or j3w1's decision."""
+
+from pod import cli, commands
+from tests.core.support import CoreCase, ROUTES
+
+WORDS = "Ship the smaller cut."
+
+
+class ReviewCapTests(CoreCase):
+    def setUp(self):
+        super().setUp()
+        self.opened()
+
+    def rounds(self):
+        return commands.status(self.repo, None, remote=False)["review_rounds"]
+
+    def failed_review(self, **result):
+        return self.review("fail", [{"path": "a.py", "required": True, "text": "no"}], **result)
+
+    def change(self, text):
+        self.commit({"a.py": text})
+
+    def test_distinct_failed_targets_count_and_a_pass_does_not_reset(self):
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 1})
+        self.change("a\n")
+        self.failed_review()
+        self.failed_review()                                  # a second reviewer failing the same commit is the same round
+        self.assertEqual(self.rounds()["failed"], 1)
+        self.change("b\n")
+        self.review("pass")
+        self.assertEqual(self.rounds()["failed"], 1)
+        self.change("c\n")
+        self.failed_review()
+        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 1})
+
+    def test_reviews_that_cover_nothing_never_count(self):
+        self.change("a\n")
+        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.", route="codex/sol/high",
+                                    reason="r")
+        self.finish(started["task"], {"outcome": "failed", "verdict": "fail", "findings": []}, outcome="failed")
+        commands.accept(self.repo, None, started["assignment"])                  # did not complete
+        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.", route="codex/sol/high",
+                                    reason="r")
+        wrote = self.commit({"b.py": "b\n"})
+        self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "commit": wrote, "findings": []})
+        commands.accept(self.repo, None, started["assignment"])                  # the reviewer changed files
+        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.", route="codex/sol/high",
+                                    reason="r")
+        self.finish(started["task"], {"outcome": "succeeded", "summary": "no verdict"})
+        commands.accept(self.repo, None, started["assignment"])
+        self.assertEqual(self.rounds()["failed"], 0)
+
+    def test_at_the_cap_a_review_waits_for_one_re_scope_then_only_for_j3w1s_words(self):
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        before = self.entries("widget")
+        refusal = self.refused("review_cap", self.review)
+        self.assertIn("--scope", refusal.fix)
+        self.assertIn("--words", refusal.fix)
+        self.assertEqual(self.entries("widget"), before)
+        commands.record(self.repo, None, scope="Cut it to the parser change.")
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0})
+        for text in ("c\n", "d\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, None, scope="Cut again.")                     # the one re-scope is used
+        commands.record(self.repo, None, decision="Keep going.")                 # no words: not j3w1's decision
+        refusal = self.refused("review_cap", self.review)
+        self.assertNotIn("--scope", refusal.fix)
+        self.assertIn("only j3w1", refusal.fix)
+        commands.record(self.repo, None, decision="Ship the smaller cut.", words=WORDS)
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0})
+        self.assertEqual(self.review()["verdict"], "pass")
+
+    def test_a_scope_before_the_cap_neither_resets_nor_uses_the_re_scope(self):
+        self.change("a\n")
+        self.failed_review()
+        commands.record(self.repo, None, scope="Narrower.")
+        self.assertEqual(self.rounds(), {"failed": 1, "cap": 2, "rescope_left": 1})
+
+    def test_the_count_follows_the_source_issue_across_objectives(self):
+        self.issue(5, "Make the widget", "## Done when\n- it works\n")
+        commands.drop(self.repo, None, why="replaced by the issue objective")
+        commands.open_(self.repo, source="5", objective="first")
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        commands.drop(self.repo, "first", why="reopen it")
+        commands.open_(self.repo, source="5", objective="second")
+        self.assertEqual(commands.status(self.repo, "second", remote=False)["review_rounds"]["failed"], 2)
+        self.refused("review_cap", commands.dispatch, self.repo, "second", role="review", title="r", spec="Review.",
+                     route="codex/sol/high", reason="r")
+
+    def test_a_failed_review_in_the_implementers_session_never_counts(self):
+        import json
+        first = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.")
+        one = self.commit({"a.py": "a\n"})
+        self.finish(first["task"], {"outcome": "succeeded", "commit": one})
+        commands.accept(self.repo, None, "a1", integrated=one)
+        review = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.", route="codex/sol/high",
+                                   reason="r")
+        state = self.orca()
+        state["workers"][review["dispatch"]]["agentTerminalHandle"] = state["workers"][first["dispatch"]]["agentTerminalHandle"]
+        self.orca_file.write_text(json.dumps(state))
+        self.finish(review["task"], {"outcome": "succeeded", "verdict": "fail", "findings": []})
+        commands.accept(self.repo, None, review["assignment"])
+        self.assertEqual(self.rounds()["failed"], 0)
+
+    def test_facts_in_the_same_second_replay_in_objective_order_across_a_reopen(self):
+        from unittest import mock
+        from pod import log
+        commands.drop(self.repo, None, why="replaced by the issue objective")
+        for number, first, second in ((5, "first", "second"), (6, "z-first", "a-second")):   # names never decide
+            self.issue(number, "Make the widget", "## Done when\n- it works\n")
+            with self.subTest(first=first), mock.patch.object(log, "now", return_value="2026-11-29T01:00:00Z"):
+                commands.open_(self.repo, source=str(number), objective=first)
+                for text in ("a\n", "b\n"):
+                    self.change(text + first)
+                    self.failed_review()
+                commands.drop(self.repo, first, why="reopen it")
+                commands.open_(self.repo, source=f"acme/Widgets#{number}", objective=second)  # same issue, other case
+                commands.record(self.repo, second, scope="Cut it.")
+                self.assertEqual(commands.status(self.repo, second, remote=False)["review_rounds"]["failed"], 0)
+                commands.drop(self.repo, second, why="next case")                # closing both keeps the reset
+                commands.open_(self.repo, source=str(number), objective=f"{first}-third")
+                self.assertEqual(commands.status(self.repo, f"{first}-third", remote=False)["review_rounds"],
+                                 {"failed": 0, "cap": 2, "rescope_left": 0})
+                commands.drop(self.repo, f"{first}-third", why="next case")
+
+    def test_a_decision_recorded_before_cleared_lists_clears_what_came_before_it(self):
+        from pod import log
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        target, *_ = commands.locate(self.repo, None)
+        with log.writer(target) as writer:          # as Pod 0.23.15 wrote it: words, no `cleared`
+            writer.append({"kind": "fact", "fact": "decision", "text": "Go on.", "words": WORDS})
+        self.assertEqual(self.rounds()["failed"], 0)
+        self.change("c\n")
+        self.failed_review()
+        self.assertEqual(self.rounds()["failed"], 1)
+        commands.record(self.repo, None, decision="Again.", words=WORDS)
+        self.assertEqual(self.rounds()["failed"], 0)
+
+    def test_j3w1s_decision_in_a_reopened_objective_clears_failures_from_the_same_second(self):
+        from unittest import mock
+        from pod import log
+        self.issue(7, "Make the widget", "## Done when\n- it works\n")
+        commands.drop(self.repo, None, why="replaced by the issue objective")
+        with mock.patch.object(log, "now", return_value="2026-11-29T01:00:00Z"):
+            commands.open_(self.repo, source="7", objective="z-old")
+            for text in ("a\n", "b\n"):
+                self.change(text)
+                self.failed_review()
+            commands.drop(self.repo, "z-old", why="reopen it")
+            commands.open_(self.repo, source="7", objective="a-new")
+            commands.record(self.repo, "a-new", decision="Carry on.", words=WORDS)
+        self.assertEqual(commands.status(self.repo, "a-new", remote=False)["review_rounds"]["failed"], 0)
+
+    def test_a_fork_with_the_same_objective_id_keeps_its_own_failed_reviews(self):
+        self.issue(5, "Make the widget", "## Done when\n- it works\n")
+        commands.drop(self.repo, None, why="replaced by the issue objective")
+        upstream, fork = self.repo, self.tmp / "fork"
+        self.git(self.tmp, "clone", "-q", str(self.bare), str(fork))
+        url = "https://github.com/someone/widgets.git"                 # another log namespace, the same issue
+        self.git(fork, "config", f"url.{self.bare}.insteadOf", url)
+        self.git(fork, "remote", "set-url", "origin", url)
+        self.git(fork, "switch", "-q", "-c", "work")
+        for where in (upstream, fork):                                  # the same entries, so the same numbers
+            self.repo = where
+            commands.open_(where, source="acme/widgets#5", objective="first")
+            for text in ("a\n", "b\n"):
+                self.change(text + where.name)
+                self.failed_review()
+            if where is upstream:
+                commands.record(where, "first", scope="Cut it.")          # clears upstream's two only
+                commands.drop(where, "first", why="carried on in the fork")
+        self.assertEqual(commands.status(fork, "first", remote=False)["review_rounds"],
+                         {"failed": 2, "cap": 2, "rescope_left": 0})
+
+    def test_an_objective_keeps_its_reset_when_the_host_listing_cannot_see_its_log(self):
+        from unittest import mock
+        from pod import log
+        self.issue(5, "Make the widget", "## Done when\n- it works\n")
+        commands.drop(self.repo, None, why="replaced by the issue objective")
+        commands.open_(self.repo, source="5", objective="first")
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, "first", scope="Cut it.")
+        with mock.patch.object(log, "every", return_value=[]):          # its directory cannot be listed
+            self.assertEqual(commands.status(self.repo, "first", remote=False)["review_rounds"],
+                             {"failed": 0, "cap": 2, "rescope_left": 0})
+
+    def test_an_objective_with_no_issue_reads_only_its_own_log(self):
+        from unittest import mock
+        from pod import log
+        self.change("a\n")
+        self.failed_review()
+        with mock.patch.object(log, "every", side_effect=PermissionError("another log")):
+            self.assertEqual(commands.status(self.repo, "widget", remote=False)["review_rounds"]["failed"], 1)
+
+    def test_a_scope_sees_a_failed_review_recorded_in_the_same_call(self):
+        self.change("a\n")
+        self.failed_review()
+        two = self.commit({"a.py": "b\n"})
+        commands.record(self.repo, None, carried="an earlier review", commit=two, paths=["a.py"], verdict="fail",
+                        scope="Cut it.")
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0})
+
+    def test_a_scope_keeps_the_meaning_it_had_when_recorded(self):
+        self.write_routes(ROUTES + "review_cap: 3\n")
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, None, scope="Narrower.")                     # 2 of 3: no reset
+        self.write_routes(ROUTES)                                                # the cap goes back to 2
+        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 1})
+
+    def test_a_configured_cap_refuses_at_its_own_limit(self):
+        self.write_routes(ROUTES + "review_cap: 3\n")
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        self.change("c\n")
+        self.failed_review()                                                     # the third round still runs
+        self.refused("review_cap", self.review)
+
+    def test_blank_words_are_not_j3w1s_decision(self):
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, None, decision="Go on.", words="   ")
+        self.assertEqual(self.rounds()["failed"], 2)
+
+    def test_a_dropped_objective_still_shows_its_rounds(self):
+        self.change("a\n")
+        self.failed_review()
+        commands.drop(self.repo, None, why="done with it")
+        self.assertEqual(self.rounds()["failed"], 1)
+
+    def test_the_cap_is_j3w1s_config_value_shown_by_pod_config(self):
+        self.assertEqual(cli._config(False)["review_cap"], 2)
+        self.write_routes(ROUTES + "review_cap: 3\n")
+        self.assertEqual(cli._config(False)["review_cap"], 3)
+        self.assertEqual(self.rounds()["cap"], 3)
+        for bad in ("0", "21", "two", "true"):
+            self.write_routes(ROUTES + f"review_cap: {bad}\n")
+            self.assertEqual(cli._config(False)["status"], "invalid", bad)
+            self.assertEqual(cli._config(False)["review_cap"], 2)
+
+
+class ExceptionMarkerTests(CoreCase):
+    def test_a_review_under_a_recorded_exception_shows_a_flag_on_its_tab(self):
+        self.opened()
+        self.commit({"src/a.py": "a\n"})
+        self.write_routes(ROUTES + "review_agents: [codex]\n")
+        args = cli.parser().parse_args(["dispatch", "--role", "review", "--title", "review", "--spec", "Review.",
+                                       "--words", "Please use Claude for this review."])
+        cli.execute(args, self.repo)
+        self.assertTrue(self.orca()["rename_calls"][-1]["title"].startswith("⚑ Reviewer"))
+        commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.")
+        self.assertFalse(self.orca()["rename_calls"][-1]["title"].startswith("⚑"))

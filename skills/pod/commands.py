@@ -158,7 +158,8 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
         rows = rows or [{"text": text.strip().splitlines()[0][:300]}]
         objective = objective or (re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:32].strip("-") + "-"
                                   + hashlib.sha256(text.encode()).hexdigest()[:6])
-    with log.writer(log.path(repository, objective), create=True) as writer:
+    where = log.path(repository, objective)
+    with log.writer(where, create=True) as writer:
         if writer.entries:
             state = guard(fold(writer.entries), workspace)          # a sibling workspace never reuses this objective
             if workspace is None and folder(state):
@@ -167,7 +168,7 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
             if state.objective.get("source") != described:
                 raise PodError("objective_exists", f"Objective {objective} already exists with a different source.",
                                fix="choose another --objective id, or continue it with `pod resume`")
-            return view(root, state, remote=False, gate=False)
+            return view(root, state, where, remote=False, gate=False)
         if run:
             busy = [row["dispatch"] for row in orca.workers(run) if orca.live(row)]
             if busy:
@@ -186,7 +187,7 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
             {"kind": "objective", "id": objective, "source": described, **bound, "run": run, "continues": continues},
             *({"kind": "criterion", "id": f"c{index}", "text": row["text"], "state": "open",
                **({"line": row["line"]} if "line" in row else {})} for index, row in enumerate(rows, 1)))
-        return view(root, fold(writer.entries), remote=False, gate=False)
+        return view(root, fold(writer.entries), where, remote=False, gate=False)
 
 
 # --- dispatch --------------------------------------------------------------------------------------
@@ -397,8 +398,9 @@ _TAB_DESCRIPTION_MAX = 34
 
 
 def _tab_title(profile: str | None, role: str, route: str, title: str, requested: str | None = None, *,
-               in_folder: bool = False) -> str:
-    """`<Role> │ <model>/<effort> │ <description>` (U+2502 bar, one space each side); the description is cut to 34 characters."""
+               in_folder: bool = False, flagged: bool = False) -> str:
+    """`<Role> │ <model>/<effort> │ <description>` (U+2502 bar, one space each side); the description is cut to 34 characters.
+    A review that runs under a recorded reviewer exception starts with `⚑ `, so the exception shows on its tab."""
     segments = route.split("/")
     raw_model = segments[1] if len(segments) > 1 and segments[1] != "None" else ""
     effort = segments[2] if len(segments) > 2 and segments[2] != "None" else ""
@@ -412,7 +414,8 @@ def _tab_title(profile: str | None, role: str, route: str, title: str, requested
     short = _clean_topic(bare) or " ".join(bare.split())
     if len(short) > _TAB_DESCRIPTION_MAX:
         short = short[:_TAB_DESCRIPTION_MAX - 1].rstrip() + "…"
-    return " │ ".join(part for part in (_tab_role(profile, role, in_folder=in_folder), model_part, short) if part)
+    role_part = ("⚑ " if flagged else "") + _tab_role(profile, role, in_folder=in_folder)
+    return " │ ".join(part for part in (role_part, model_part, short) if part)
 
 
 def _task_title(profile: str | None, role: str, route: str, objective: str, ident: str, title: str) -> str:
@@ -635,6 +638,8 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                            fix=res.error_fix)
         role = res.role
         route = res.route
+        if role == "review":
+            _refuse_at_cap(state, target, preferences.review_cap)
         if role == "review" and in_folder:
             pass                    # a plan review reads the task text; there is no commit or change to bind it to
         elif role == "review":
@@ -680,6 +685,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                       "browser_scope": routefile.browser_scope(preferences.profiles.get(res.profile) if res.profile else None),
                       **({"reason": res.reason} if res.reason else {}),
                       **({"context": context} if context else {}),
+                      **({"plan": hashlib.sha256(spec.strip().encode()).hexdigest()} if role == "review" and in_folder else {}),
                       **({"review_exception": exception} if exception else {}),
                       **({"requested_review_fallback_reason": res.review_fallback_reason}
                          if res.review_fallback_reason else {})}
@@ -720,13 +726,102 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                           primary_agent=preferences.review_agents[0] if preferences.review_agents else None)
         try:
             failed = orca.rename(run, started, _tab_title(res.profile, role, routefile.canonical_effective(
-                started.get("effective")) or route, title, route, in_folder=in_folder), task_title=task_title, marker=f"[{state.id}:{ident}]",
+                started.get("effective")) or route, title, route, in_folder=in_folder, flagged=bool(exception)),
+                task_title=task_title, marker=f"[{state.id}:{ident}]",
                 workspace=state.objective.get("workspace_id") if in_folder else None)
         except Exception as exc:                 # cosmetic: never fail a started worker
             failed = type(exc).__name__
         if failed:
             result["note"] = f"the worker tab may keep Orca's title (rename: {failed})"
         return result
+
+
+def _log_name(target: Path) -> str:
+    """An objective's identity on this host: its log's namespace and objective id; the id alone is not unique."""
+    return f"{target.parent.name}/{target.stem}"
+
+
+def _same_source(state: State, target: Path) -> list[tuple[str, State]]:
+    """Every objective on this host that delivers the same source issue, this one (read from `target`) first,
+    each with its log name. A text or folder objective with no issue is only itself. Closing and reopening an
+    issue's objective therefore keeps its count."""
+    source = state.objective["source"]
+    found = [(_log_name(target), state)]
+    if source.get("kind") != "issue":
+        return found
+    for other_target in log.every():
+        if other_target == target:
+            continue
+        try:
+            other = fold(log.read(other_target))
+        except PodError:
+            continue
+        theirs = other.objective.get("source") or {} if other.entries else {}
+        if (theirs.get("kind") == "issue" and str(theirs.get("repository") or "").lower() == str(
+                source.get("repository") or "").lower() and theirs.get("number") == source.get("number")
+                and other.entries[0] != state.entries[0]):          # GitHub names are case-insensitive
+            found.append((_log_name(other_target), other))
+    return found
+
+
+def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool]:
+    """Failed reviews no reset cleared, as {identity: reviewed target}, and whether the re-scope was used.
+
+    `pending` are entries this call is about to append; they get the numbers the log will give them."""
+    failures: dict[str, tuple[str, str, int, str]] = {}
+    cleared: set[str] = set()
+    unnamed: list[tuple[str, dict]] = []
+    rescoped = False
+    for name, one in _same_source(state, target):
+        entries = list(one.entries)
+        if one is state:
+            entries += [{**entry, "n": len(one.entries) + offset, "at": "~"} for offset, entry in enumerate(pending)]
+        for entry in entries:
+            if entry.get("kind") != "fact":
+                continue
+            if (entry.get("fact") == "review" and entry.get("verdict") == "fail" and not entry.get("wrote")
+                    and not entry.get("same_session") and entry.get("completed", True)):
+                plan = (one.assignments.get(entry.get("reviewer")) or {}).get("plan")
+                failures[f"{name}#{entry['n']}"] = (entry.get("commit") or plan or f"{name}:{entry.get('reviewer')}",
+                                                    name, entry["n"], entry.get("at") or "")
+            elif entry.get("fact") == "scope" and entry.get("review_reset"):
+                rescoped = True
+                cleared.update(entry.get("cleared") or ())
+            elif entry.get("fact") == "decision" and str(entry.get("words") or "").strip():
+                if "cleared" in entry:
+                    cleared.update(entry["cleared"])
+                else:
+                    unnamed.append((name, entry))
+    for ident, entry in unnamed:         # recorded before decisions named what they cleared: what came strictly before
+        cleared.update(key for key, (_, owner, n, at) in failures.items()
+                       if (n < entry["n"] if owner == ident else at < (entry.get("at") or "")))
+    return {key: row[0] for key, row in failures.items() if key not in cleared}, rescoped
+
+
+def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tuple = ()) -> dict:
+    """j3w1's two-round rule, derived from recorded facts only.
+
+    A round is a distinct reviewed target (a commit, or a folder review's plan) that a review failed; two
+    reviewers failing the same commit are one round. A review that covers nothing (the reviewer wrote, ran in
+    the implementer's session or did not complete) never counts, and neither does one with no verdict, which
+    has no review fact at all. A reset names the failed reviews it cleared, so the count never depends on the
+    order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per source
+    issue; after that only a `decision` carrying the person's own words clears them.
+    """
+    uncounted, rescoped = _uncounted(state, target, pending)
+    return {"failed": len(set(uncounted.values())), "cap": cap, "rescope_left": 0 if rescoped else 1}
+
+
+def _refuse_at_cap(state: State, target: Path, cap: int) -> None:
+    rounds = review_rounds(state, target, cap)
+    if rounds["failed"] < cap:
+        return
+    decide = "send it to j3w1 as a decision with options and record `pod record --decision \"…\" --words \"<j3w1's words>\"`"
+    raise PodError("review_cap", f"Reviews failed {rounds['failed']} rounds on this work (cap {cap}); a further round waits "
+                   "for a re-scope or j3w1's decision.",
+                   fix=(f"cut it to the smallest change that meets j3w1's words and record `pod record --scope \"<what was cut>\"` "
+                        f"(the one re-scope left), or {decide}") if rounds["rescope_left"] else
+                   f"the re-scope was used, so only j3w1 decides: {decide}")
 
 
 FRESH = "dispatch the next step as fresh work (`pod dispatch --role …` or `--profile …`)"
@@ -961,7 +1056,7 @@ def _settle_start(writer, state: State, ident: str) -> dict:
                     failed = orca.rename(
                         run, started_info,
                         _tab_title(row.get("profile"), row["role"], effective_canon, row["title"], row["route"],
-                                   in_folder=folder(state)),
+                                   in_folder=folder(state), flagged=bool(row.get("review_exception"))),
                         task_title=task_title, marker=f"[{state.id}:{ident}]",
                         workspace=state.objective.get("workspace_id") if folder(state) else None,
                     )
@@ -1234,8 +1329,15 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             done.append(f"review carried from {given['carried']}")
         for kind in ("scope", "decision"):
             if given.get(kind):
-                entries.append({"kind": "fact", "fact": kind, "text": given[kind], **_words(given)})
-                done.append(f"{kind} recorded")
+                reset = {}
+                uncounted, rescoped = _uncounted(state, target, pending=entries)
+                if kind == "scope":            # a re-scope at the cap is the one self-service reset of the review count
+                    if len(set(uncounted.values())) >= routefile.load().review_cap and not rescoped:
+                        reset = {"review_reset": True, "cleared": sorted(uncounted)}
+                elif str(given.get("words") or "").strip():      # the person's decision clears what is counted now
+                    reset = {"cleared": sorted(uncounted)}
+                entries.append({"kind": "fact", "fact": kind, "text": given[kind], **_words(given), **reset})
+                done.append(f"{kind} recorded" + (" (review rounds reset)" if reset.get("cleared") or reset.get("review_reset") else ""))
         fields = {key: given[key] for key in ("note", "pr", "branch") if given.get(key) is not None}
         if fields:
             entries.append({"kind": "objective", **fields})
@@ -1341,7 +1443,7 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
     return records, merged
 
 
-def view(root: Path, state: State, *, remote: bool = True, gate: bool = True) -> dict:
+def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: bool = True) -> dict:
     """The derived picture of one objective. `open` shows it without the gate, which has nothing to say yet."""
     from . import gate as gates
     info = state.objective
@@ -1357,6 +1459,7 @@ def view(root: Path, state: State, *, remote: bool = True, gate: bool = True) ->
         result["note"] = info["note"]
     result["criteria"] = [f"{row['id']} {row['state']}{' (after merge)' if row.get('after_merge') else ''}: {row['text'][:160]}"
                           for row in state.criteria.values()]
+    result["review_rounds"] = review_rounds(state, target, routefile.load().review_cap)
     if state.closed:
         return result
     live = _live(state) if remote else {}
@@ -1398,7 +1501,7 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
     if not entries:
         raise PodError("objective_unknown", f"There is no objective {target.stem}.", fix="run `pod status --all`")
     folded = guard(fold(entries), here)
-    result = view(root, folded, remote=remote)
+    result = view(root, folded, target, remote=remote)
     if typed:                                  # the typed projection is for `--json` readers only
         result["assignment_records"], result["events"] = _assignment_records(folded)
     return result
@@ -1436,7 +1539,7 @@ def resume(cwd: Path, objective: str | None) -> dict:
             bound = orca.run_use(run)
             writer.append({"kind": "fact", "fact": "takeover", "run": run, "generation": bound.get("consumer_generation")})
             state = fold(writer.entries)
-    return view(root, state)
+    return view(root, state, target)
 
 
 def _target_head(root: Path, state: State) -> str | None:

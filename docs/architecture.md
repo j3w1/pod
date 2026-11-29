@@ -286,9 +286,35 @@ No file means no rule. A file this version cannot read requires review and says 
 
 `<config home>/config.yaml` (`schema: pod/v2`) is the only authority for enabled routes,
 Preferred, Pin, `profiles`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
-`merge_authorization` (`person` by default, or `coordinator`) and the verifier command. Only the
-person changes it, through `pod models` or an editor. Coordination reads it with
-`skills/pod/routefile.py` and loads nothing else about models.
+`merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20, default 2)
+and the verifier command. Only the person changes it, through `pod models` or an editor.
+Coordination reads it with `skills/pod/routefile.py` and loads nothing else about models.
+
+- **Review rounds.** `review_cap` is how many failed review rounds a piece of work may have
+  before a further review waits for a re-scope or the person's decision. Pod derives the count
+  from recorded facts and stores none. A round is a distinct reviewed target with a `fail`
+  verdict: a commit, or the hash of a folder review's plan text (`plan` on its assignment). Two
+  reviewers failing the same commit are one round. A review that covers nothing (the reviewer
+  wrote, shared the implementer's session or did not complete) and a result with no verdict
+  never count; a reviewer exception's review counts like any other. The count follows the
+  source issue across its objectives in log time order, so dropping and reopening keeps it; an
+  objective with no issue counts alone; the issue's repository name is compared without case.
+  A reset names the failed reviews it cleared (`cleared`, each as the objective's log, that is its
+  repository key and objective id, and entry number, so a fork's objective of the same id stays apart),
+  and the count is the distinct targets of failed reviews no reset cleared, so it never depends
+  on the order facts replay in. A `scope` recorded while the count is at the cap and the re-scope
+  is unused, counting facts recorded earlier in the same `pod record` call, carries
+  `review_reset: true` and clears them, once per source issue; a `scope` recorded below the
+  cap keeps that meaning even if the cap changes later. After that only a `decision` carrying the
+  person's nonblank `--words` clears what is counted when it is recorded; a decision recorded
+  before 0.23.17 names nothing, so it clears the failed reviews recorded strictly before it.
+  Known limit: two objectives of the same issue open at once each fold under their own lock, so
+  a `scope` recorded in both at the same moment can each take the one re-scope (pod#364). A folder review's plan hash covers the text the reviewer
+  receives; folder reviews recorded before 0.23.17 have no hash, so each failed one counts as its
+  own round in the bootstrap count. `pod status` (open, closed or dropped) shows `review_rounds: {failed, cap,
+  rescope_left}`; the `pod status --all` listing does not. At the cap a review dispatch is
+  refused with `review_cap`, and its fix says whether a re-scope is still available. A review
+  dispatched under a recorded reviewer exception gets `⚑ ` before the role in its tab title.
 
 - **Profiles and role defaults.** An optional flat `profiles:` map defines one line per profile:
   `<role>[+mcp[:none|readonly|full]] <route1> [<route2> ...]`. The first route is the default and the rest are the

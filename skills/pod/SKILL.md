@@ -102,6 +102,11 @@ review by a worker that changed nothing.
 - A required finding stays open until a later review of the corrected file passes, or fails
   only over other files, or the person waives it; a second reviewer's pass on the same content
   does not close it: `pod record --waive a2.1 --why "…" --words "what they said"`.
+- After `review_cap` failed review rounds (default 2, shown in `pod status` as `review_rounds`),
+  Pod refuses another review (`review_cap`). Once per issue you may cut the work yourself to the
+  smallest change that still meets the person's existing words and record
+  `pod record --scope "<what was cut>"`. After that only the person's decision resets
+  the count: send it as a decision with options and record `pod record --decision "…" --words "…"`.
 - For a correction review, commit the fixes, use `pod dispatch --role review --paths …` on
   the corrected paths, then `pod accept` the new assignment when Orca reports completion.
   The review must cover applicable corrected content and the reviewer must have changed nothing.
@@ -119,8 +124,8 @@ review by a worker that changed nothing.
   so; it stays unknown. Never restate a worker's claim as your own observation.
 - Worker success, local checks, hosted checks, independent review, project acceptance and the
   merge are separate facts. Report them separately.
-- The person's decisions are theirs. For a merge authorization, a waiver or a scope change,
-  ask, then record their words with `--words`. Only when their preference file says
+- The person's decisions are theirs. For a merge authorization, a waiver or a scope change
+  beyond the one cut at `review_cap` above, ask, then record their words with `--words`. Only when their preference file says
   `merge_authorization: coordinator` may you authorize a merge yourself.
 
 ## Continuing and stopping
