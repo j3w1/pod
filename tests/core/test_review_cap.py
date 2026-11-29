@@ -381,6 +381,13 @@ class LineageTests(CoreCase):
         damaged.write_text("".join(json.dumps(row) + "\n" for row in rows))
         commands.open_(self.repo, source="8", objective="healthy")
         self.assertEqual(self.rounds("healthy")["failed"], 0)
+        self.reviewed("healthy", "fail", "a\n")
+        commands.drop(self.repo, "healthy", why="reopen")
+        rows[0]["at"] = rows[1]["at"] = rows[2]["at"] = "2026-11-29T23:00:00Z"          # now it opens after healthy ended
+        rows.append({"kind": "fact", "fact": "review", "verdict": "fail", "commit": "f" * 40, "paths": ["a.py"],
+                     "reviewer": "a1", "findings": [], "n": 3, "at": "2026-11-29T23:00:01Z"})
+        damaged.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertEqual(self.rounds("healthy")["failed"], 1)                  # it never joins as a child either
 
     def test_an_objective_never_continues_one_that_continues_it(self):
         self.frozen = "2026-11-28T23:00:00Z"          # before the running clock

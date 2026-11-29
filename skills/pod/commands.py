@@ -758,7 +758,8 @@ def _history(entries: list[dict]) -> list[tuple[str, str | None, str | None]]:
         if _counts(entry):
             verdict = entry["verdict"]
         now = entry.get("at") or ""
-        ended = (ended or now) if (state.dropped or state.closed) else None
+        if entry.get("kind") in ("objective", "criterion", "effect"):     # nothing else opens or ends an objective
+            ended = (ended or now) if (state.dropped or state.closed) else None
         if not rows or rows[-1][1:] != (ended, verdict):
             rows.append((now, ended, verdict))
     return rows
@@ -797,7 +798,7 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
     found = [(_log_name(target), state)]
     if folder(state):
         return found
-    logs = {target: state}
+    logs, histories = {target: state}, {}
     try:
         every = log.every()
     except OSError:
@@ -809,6 +810,8 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
             other = fold(log.read(path))
             if other.entries and not folder(other):
                 other.objective["source"], other.entries[0]["at"]        # a log missing these joins nothing
+                if _issue_key(other.objective["source"]) is not None:
+                    histories[path] = _history(other.entries)            # and so does one that cannot be replayed
                 logs[path] = other
         except Exception:                        # another objective's damaged log never breaks this count
             continue
@@ -830,8 +833,6 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
         key = _issue_key(other.objective.get("source") or {})
         if key is not None:
             by_issue.setdefault(key, []).append(path)
-    histories: dict[Path, list] = {}
-
     def latest_ended(path: Path) -> tuple[Path, str | None] | None:
         """The issue's objective that had ended last when `path` opened, and its last counting verdict then."""
         key = _issue_key(logs[path].objective.get("source") or {})
@@ -841,11 +842,8 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
         for other in by_issue[key]:
             if other == path or path in upstream[other]:
                 continue
-            if other not in histories:
-                try:
-                    histories[other] = _history(logs[other].entries)
-                except Exception:                # a history that cannot be replayed joins nothing
-                    histories[other] = []
+            if other not in histories:           # this objective itself: its own history, replayed on demand
+                histories[other] = _history(logs[other].entries)
             ended, verdict = _as_of(histories[other], opened)
             if ended is not None and (best is None or (ended, str(other)) > best[:2]):
                 best = (ended, str(other), other, verdict)
