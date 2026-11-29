@@ -193,7 +193,7 @@ class ReviewCapTests(CoreCase):
             self.assertEqual(commands.status(self.repo, "first", remote=False)["review_rounds"],
                              {"failed": 0, "cap": 2, "rescope_left": 0})
 
-    def test_an_objective_with_no_issue_reads_only_its_own_log(self):
+    def test_a_host_listing_that_cannot_be_read_never_breaks_a_count(self):
         from unittest import mock
         from pod import log
         self.change("a\n")
@@ -249,6 +249,110 @@ class ReviewCapTests(CoreCase):
             self.write_routes(ROUTES + f"review_cap: {bad}\n")
             self.assertEqual(cli._config(False)["status"], "invalid", bad)
             self.assertEqual(cli._config(False)["review_cap"], 2)
+
+
+class LineageTests(CoreCase):
+    """The count belongs to a line of work: an objective and what it continues, not every objective of an issue."""
+
+    def setUp(self):
+        super().setUp()
+        import itertools
+        from unittest import mock
+        from pod import log
+        seconds = itertools.count()                 # every entry a second apart, so "ended before it opened" is exact
+        clock = mock.patch.object(log, "now", side_effect=lambda: f"2026-11-29T{(n := next(seconds)) // 3600:02d}:"
+                                  f"{n // 60 % 60:02d}:{n % 60:02d}Z")
+        clock.start()
+        self.addCleanup(clock.stop)
+        for number in (8, 9):
+            self.issue(number, "Make the widget", "## Done when\n- it works\n")
+
+    def rounds(self, objective):
+        return commands.status(self.repo, objective, remote=False)["review_rounds"]
+
+    def reviewed(self, objective, verdict, text):
+        self.commit({"a.py": text})
+        started = commands.dispatch(self.repo, objective, role="review", title="r", spec="Review.", route="codex/sol/high",
+                                    reason="r")
+        self.finish(started["task"], {"outcome": "succeeded", "verdict": verdict, "summary": "read",
+                                      "findings": [{"path": "a.py", "required": True, "text": "no"}] if verdict == "fail" else []})
+        commands.accept(self.repo, objective, started["assignment"])
+
+    def test_objectives_open_at_once_on_one_issue_keep_separate_counts_resets_and_re_scopes(self):
+        commands.open_(self.repo, source="8", objective="item-a")
+        commands.open_(self.repo, source="8", objective="item-b")
+        for text in ("a\n", "b\n"):
+            self.reviewed("item-a", "fail", text)
+        self.reviewed("item-b", "fail", "c\n")
+        self.assertEqual(self.rounds("item-a")["failed"], 2)
+        self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1})
+        commands.record(self.repo, "item-a", scope="Cut it.")                 # item-a's own re-scope
+        self.assertEqual(self.rounds("item-a"), {"failed": 0, "cap": 2, "rescope_left": 0})
+        self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1})
+        commands.drop(self.repo, "item-a", why="done")                          # ended after item-b opened: not its past
+        self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1})
+
+    def test_a_decision_in_one_line_of_work_leaves_another_alone_with_or_without_cleared(self):
+        from pod import log
+        commands.open_(self.repo, source="8", objective="item-a")
+        commands.open_(self.repo, source="8", objective="item-b")
+        for text in ("a\n", "b\n"):
+            self.reviewed("item-a", "fail", text)
+        self.reviewed("item-b", "fail", "c\n")
+        commands.record(self.repo, "item-b", decision="Go on.", words=WORDS)
+        self.assertEqual((self.rounds("item-a")["failed"], self.rounds("item-b")["failed"]), (2, 0))
+        self.reviewed("item-b", "fail", "d\n")
+        with log.writer(log.path("acme--widgets", "item-b")) as writer:      # as Pod 0.23.16 wrote it: no `cleared`
+            writer.append({"kind": "fact", "fact": "decision", "text": "Go on.", "words": WORDS})
+        self.assertEqual((self.rounds("item-a")["failed"], self.rounds("item-b")["failed"]), (2, 0))
+
+    def test_continues_carries_the_count_through_every_objective_it_names(self):
+        commands.open_(self.repo, text="Make the widget", objective="line-a")
+        self.reviewed("line-a", "fail", "a\n")
+        commands.drop(self.repo, "line-a", why="reopen")
+        commands.open_(self.repo, text="Make the widget again", objective="line-b", continues="line-a")
+        self.reviewed("line-b", "fail", "b\n")
+        commands.drop(self.repo, "line-b", why="reopen")
+        commands.open_(self.repo, text="Make the widget once more", objective="line-c", continues="line-b")
+        self.assertEqual(self.rounds("line-c")["failed"], 2)
+        self.refused("review_cap", commands.dispatch, self.repo, "line-c", role="review", title="r", spec="Review.",
+                     route="codex/sol/high", reason="r")
+
+    def test_every_objective_of_a_line_sees_the_same_count_while_the_one_it_continues_is_open(self):
+        commands.open_(self.repo, source="8", objective="parent")
+        self.reviewed("parent", "fail", "a\n")
+        commands.open_(self.repo, source="8", objective="child", continues="parent")   # the parent stays open
+        self.reviewed("child", "fail", "b\n")
+        self.assertEqual((self.rounds("parent")["failed"], self.rounds("child")["failed"]), (2, 2))
+        self.refused("review_cap", commands.dispatch, self.repo, "parent", role="review", title="r", spec="Review.",
+                     route="codex/sol/high", reason="r")
+        commands.record(self.repo, "child", decision="Go on.", words=WORDS)       # j3w1's words downstream
+        self.assertEqual((self.rounds("parent")["failed"], self.rounds("child")["failed"]), (0, 0))
+        commands.open_(self.repo, source="8", objective="sibling", continues="parent")  # continuing it joins the line
+        self.reviewed("sibling", "fail", "c\n")
+        self.assertEqual(self.rounds("child")["failed"], 1)
+
+    def test_an_ended_objective_with_no_review_that_carried_nothing_joins_no_later_item(self):
+        commands.open_(self.repo, source="9", objective="umbrella")
+        commands.open_(self.repo, source="9", objective="item", continues="umbrella")
+        for text in ("a\n", "b\n"):
+            self.reviewed("item", "fail", text)
+        commands.drop(self.repo, "umbrella", why="split into items")               # never reviewed itself
+        commands.open_(self.repo, source="9", objective="other-item")
+        self.assertEqual(self.rounds("other-item")["failed"], 0)
+
+    def test_a_reopen_carries_a_failed_end_and_nothing_after_a_pass(self):
+        commands.open_(self.repo, source="8", objective="failed-end")
+        self.reviewed("failed-end", "fail", "a\n")
+        commands.drop(self.repo, "failed-end", why="reopen")
+        commands.open_(self.repo, source="8", objective="reopened")
+        self.assertEqual(self.rounds("reopened")["failed"], 1)
+        commands.open_(self.repo, source="9", objective="passed-end")
+        self.reviewed("passed-end", "fail", "b\n")
+        self.reviewed("passed-end", "pass", "c\n")
+        commands.drop(self.repo, "passed-end", why="next item")
+        commands.open_(self.repo, source="9", objective="next-item")
+        self.assertEqual(self.rounds("next-item")["failed"], 0)
 
 
 class ExceptionMarkerTests(CoreCase):

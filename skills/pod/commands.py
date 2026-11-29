@@ -741,27 +741,94 @@ def _log_name(target: Path) -> str:
     return f"{target.parent.name}/{target.stem}"
 
 
-def _same_source(state: State, target: Path) -> list[tuple[str, State]]:
-    """Every objective on this host that delivers the same source issue, this one (read from `target`) first,
-    each with its log name. A text or folder objective with no issue is only itself. Closing and reopening an
-    issue's objective therefore keeps its count."""
-    source = state.objective["source"]
-    found = [(_log_name(target), state)]
+def _counts(entry: dict) -> bool:
+    """A review fact that counts toward the two-round rule: a verdict from a completed review that changed nothing
+    and ran apart from the implementer."""
+    return (entry.get("kind") == "fact" and entry.get("fact") == "review" and entry.get("verdict") in ("pass", "fail")
+            and not entry.get("wrote") and not entry.get("same_session") and entry.get("completed", True))
+
+
+def _ended_at(state: State) -> str | None:
+    """When a dropped or closed objective ended: the time of the entry that ended it; None while it is open."""
+    if not (state.dropped or state.closed):
+        return None
+    entries = state.entries
+    for i in range(len(entries) - 1, 0, -1):
+        if entries[i].get("kind") in ("objective", "criterion", "effect"):
+            before = fold(entries[:i])
+            if not (before.dropped or before.closed):
+                return entries[i].get("at") or ""
+    return entries[0].get("at") or ""
+
+
+def _same_issue(one: dict, other: dict) -> bool:
+    return (one.get("kind") == "issue" and other.get("kind") == "issue" and one.get("number") == other.get("number")
+            and str(one.get("repository") or "").lower() == str(other.get("repository") or "").lower())   # GitHub names ignore case
+
+
+def _continued(path: Path, state: State, logs: dict[Path, State], ended: dict[Path, str | None],
+               asking: frozenset = frozenset()) -> Path | None:
+    """The log of the objective this one continues, if any (see `_lineage`)."""
+    named = state.objective.get("continues")
+    if named and log.NAME.fullmatch(str(named)) and path.parent / f"{named}.jsonl" in logs:
+        return path.parent / f"{named}.jsonl"
+    source = state.objective.get("source") or {}
     if source.get("kind") != "issue":
-        return found
-    for other_target in log.every():
-        if other_target == target:
+        return None
+    opened = state.entries[0].get("at") or ""
+    for other_path in logs:
+        if other_path not in ended:
+            ended[other_path] = _ended_at(logs[other_path])
+    before = [(ended[other_path], str(other_path), other_path) for other_path, other in logs.items()
+              if other_path != path and not folder(other) and _same_issue(source, other.objective.get("source") or {})
+              and ended[other_path] is not None and ended[other_path] <= opened]
+    if not before:
+        return None
+    parent = max(before)[2]
+    last = [entry for entry in logs[parent].entries if _counts(entry)]
+    if last:
+        return parent if last[-1]["verdict"] == "fail" else None
+    carried = parent not in asking and _continued(parent, logs[parent], logs, ended, asking | {path}) is not None
+    return parent if carried else None          # one with no review passes on what it carried, and only that
+
+
+def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
+    """The line of work this objective is on, itself first, each with its log name.
+
+    An objective continues the one it names with `--continues` (an objective id in its own log namespace). One that
+    names none continues its issue's latest objective that ended before it opened (or in the same second) when
+    that one's last counting review failed, or when it had no review and continued another itself: an objective
+    that ended on a pass passes nothing on, and one with no review passes on only what it carried. A line is every objective joined by continuing, upstream and downstream, so
+    each objective of it sees the same count. Objectives open at the same time on one issue and not joined are
+    separate items, and a folder objective is only itself. A log that cannot be listed or read joins nothing."""
+    found = [(_log_name(target), state)]
+    logs = {target: state}
+    try:
+        every = log.every()
+    except OSError:
+        every = []
+    for path in every:
+        if path == target:
             continue
         try:
-            other = fold(log.read(other_target))
-        except PodError:
+            other = fold(log.read(path))
+        except (PodError, OSError):
             continue
-        theirs = other.objective.get("source") or {} if other.entries else {}
-        if (theirs.get("kind") == "issue" and str(theirs.get("repository") or "").lower() == str(
-                source.get("repository") or "").lower() and theirs.get("number") == source.get("number")
-                and other.entries[0] != state.entries[0]):          # GitHub names are case-insensitive
-            found.append((_log_name(other_target), other))
-    return found
+        if other.entries and not folder(other):
+            logs[path] = other
+    ended: dict[Path, str | None] = {}
+    joined: dict[Path, set[Path]] = {path: set() for path in logs}
+    for path, other in logs.items():
+        parent = _continued(path, other, logs, ended)
+        if parent is not None:
+            joined[path].add(parent)
+            joined[parent].add(path)
+    line, todo = {target}, [target]
+    while todo:
+        for near in joined[todo.pop()] - line:
+            line.add(near)
+            todo.append(near)
+    return found + [(_log_name(path), logs[path]) for path in sorted(line - {target})]
 
 
 def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool]:
@@ -772,15 +839,14 @@ def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> 
     cleared: set[str] = set()
     unnamed: list[tuple[str, dict]] = []
     rescoped = False
-    for name, one in _same_source(state, target):
+    for name, one in _lineage(state, target):
         entries = list(one.entries)
         if one is state:
             entries += [{**entry, "n": len(one.entries) + offset, "at": "~"} for offset, entry in enumerate(pending)]
         for entry in entries:
             if entry.get("kind") != "fact":
                 continue
-            if (entry.get("fact") == "review" and entry.get("verdict") == "fail" and not entry.get("wrote")
-                    and not entry.get("same_session") and entry.get("completed", True)):
+            if _counts(entry) and entry["verdict"] == "fail":
                 plan = (one.assignments.get(entry.get("reviewer")) or {}).get("plan")
                 failures[f"{name}#{entry['n']}"] = (entry.get("commit") or plan or f"{name}:{entry.get('reviewer')}",
                                                     name, entry["n"], entry.get("at") or "")
@@ -805,8 +871,8 @@ def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tu
     reviewers failing the same commit are one round. A review that covers nothing (the reviewer wrote, ran in
     the implementer's session or did not complete) never counts, and neither does one with no verdict, which
     has no review fact at all. A reset names the failed reviews it cleared, so the count never depends on the
-    order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per source
-    issue; after that only a `decision` carrying the person's own words clears them.
+    order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per line of
+    work (`_lineage`); after that only a `decision` carrying the person's own words clears them.
     """
     uncounted, rescoped = _uncounted(state, target, pending)
     return {"failed": len(set(uncounted.values())), "cap": cap, "rescope_left": 0 if rescoped else 1}
