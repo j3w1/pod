@@ -179,6 +179,28 @@ class ReviewCapTests(CoreCase):
         self.assertEqual(commands.status(fork, "first", remote=False)["review_rounds"],
                          {"failed": 2, "cap": 2, "rescope_left": 0})
 
+    def test_an_objective_keeps_its_reset_when_the_host_listing_cannot_see_its_log(self):
+        from unittest import mock
+        from pod import log
+        self.issue(5, "Make the widget", "## Done when\n- it works\n")
+        commands.drop(self.repo, None, why="replaced by the issue objective")
+        commands.open_(self.repo, source="5", objective="first")
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, "first", scope="Cut it.")
+        with mock.patch.object(log, "every", return_value=[]):          # its directory cannot be listed
+            self.assertEqual(commands.status(self.repo, "first", remote=False)["review_rounds"],
+                             {"failed": 0, "cap": 2, "rescope_left": 0})
+
+    def test_an_objective_with_no_issue_reads_only_its_own_log(self):
+        from unittest import mock
+        from pod import log
+        self.change("a\n")
+        self.failed_review()
+        with mock.patch.object(log, "every", side_effect=PermissionError("another log")):
+            self.assertEqual(commands.status(self.repo, "widget", remote=False)["review_rounds"]["failed"], 1)
+
     def test_a_scope_sees_a_failed_review_recorded_in_the_same_call(self):
         self.change("a\n")
         self.failed_review()
