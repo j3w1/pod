@@ -799,6 +799,11 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
     if folder(state):
         return found
     logs, histories = {target: state}, {}
+    if _issue_key(state.objective.get("source") or {}) is not None:
+        try:
+            histories[target] = _history(state.entries)
+        except Exception:                        # its own history cannot be replayed: it counts alone
+            return found
     try:
         every = log.every()
     except OSError:
@@ -842,8 +847,6 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
         for other in by_issue[key]:
             if other == path or path in upstream[other]:
                 continue
-            if other not in histories:           # this objective itself: its own history, replayed on demand
-                histories[other] = _history(logs[other].entries)
             ended, verdict = _as_of(histories[other], opened)
             if ended is not None and (best is None or (ended, str(other)) > best[:2]):
                 best = (ended, str(other), other, verdict)

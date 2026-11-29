@@ -310,7 +310,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   The links are resolved without recursion, so a long line of reopens costs no more per step. Objectives open at the same time on one issue and not joined are
   separate items with separate counts, resets and re-scopes; two objectives that continue the
   same one are one line. A folder objective counts alone even when it names one it continues;
-  a log that cannot be listed, read, folded or replayed joins nothing; the issue's repository name is compared
+  a log that cannot be listed, read, folded or replayed joins nothing, and an objective whose own
+  history cannot be replayed counts alone; the issue's repository name is compared
   without case.
   A reset names the failed reviews it cleared (`cleared`, each as the objective's log, that is its
   repository key and objective id, and entry number, so a fork's objective of the same id stays apart),

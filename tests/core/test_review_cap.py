@@ -375,7 +375,7 @@ class LineageTests(CoreCase):
         damaged = paths.objectives_home() / "acme--widgets" / "damaged.jsonl"
         damaged.parent.mkdir(parents=True, exist_ok=True)
         rows = [{"kind": "objective", "id": "damaged", "target": "main", "n": 0, "at": "2026-11-28T00:00:00Z",
-                 "source": {"kind": "issue", "repository": "acme/widgets", "number": 8}},
+                 "source": {"kind": "issue", "repository": "acme/widgets", "number": 8, "title": "Damaged"}},
                 {"kind": "criterion", "id": "c1", "text": "x", "n": 1, "at": "2026-11-28T00:00:01Z"},   # no state yet
                 {"kind": "criterion", "id": "c1", "state": "met", "n": 2, "at": "2026-11-28T00:00:02Z"}]
         damaged.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -388,6 +388,7 @@ class LineageTests(CoreCase):
                      "reviewer": "a1", "findings": [], "n": 3, "at": "2026-11-29T23:00:01Z"})
         damaged.write_text("".join(json.dumps(row) + "\n" for row in rows))
         self.assertEqual(self.rounds("healthy")["failed"], 1)                  # it never joins as a child either
+        self.assertEqual(self.rounds("damaged")["failed"], 1)                  # and viewed itself, it counts alone
 
     def test_an_objective_never_continues_one_that_continues_it(self):
         self.frozen = "2026-11-28T23:00:00Z"          # before the running clock
