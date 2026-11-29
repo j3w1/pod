@@ -260,7 +260,8 @@ class LineageTests(CoreCase):
         from unittest import mock
         from pod import log
         seconds = itertools.count()                 # every entry a second apart, so "ended before it opened" is exact
-        clock = mock.patch.object(log, "now", side_effect=lambda: f"2026-11-29T{(n := next(seconds)) // 3600:02d}:"
+        self.frozen = None                          # or one second for every entry, while a test holds it
+        clock = mock.patch.object(log, "now", side_effect=lambda: self.frozen or f"2026-11-29T{(n := next(seconds)) // 3600:02d}:"
                                   f"{n // 60 % 60:02d}:{n % 60:02d}Z")
         clock.start()
         self.addCleanup(clock.stop)
@@ -340,6 +341,61 @@ class LineageTests(CoreCase):
         commands.drop(self.repo, "umbrella", why="split into items")               # never reviewed itself
         commands.open_(self.repo, source="9", objective="other-item")
         self.assertEqual(self.rounds("other-item")["failed"], 0)
+
+    def test_a_named_objective_with_no_log_joins_nothing_and_nothing_is_inferred(self):
+        commands.open_(self.repo, source="8", objective="failed-end")
+        self.reviewed("failed-end", "fail", "a\n")
+        commands.drop(self.repo, "failed-end", why="reopen")
+        commands.open_(self.repo, source="8", objective="renamed", continues="no-such-objective")
+        self.assertEqual(self.rounds("renamed")["failed"], 0)
+
+    def test_a_link_is_judged_as_the_earlier_objective_stood_when_the_later_one_opened(self):
+        commands.open_(self.repo, source="8", objective="parent", criteria=["it works"])
+        self.reviewed("parent", "fail", "a\n")
+        commands.drop(self.repo, "parent", why="reopen")
+        commands.open_(self.repo, source="8", objective="child")
+        commands.record(self.repo, "parent", carried="a later look", commit=self.commit({"a.py": "b\n"}), paths=["a.py"],
+                        verdict="pass")                                         # recorded on the parent afterwards
+        self.assertEqual(self.rounds("child")["failed"], 1)
+
+    def test_an_objective_never_continues_one_that_continues_it(self):
+        self.frozen = "2026-11-28T23:00:00Z"          # before the running clock
+        commands.open_(self.repo, source="9", objective="umbrella")
+        commands.open_(self.repo, source="9", objective="item", continues="umbrella")
+        self.reviewed("item", "fail", "a\n")
+        commands.drop(self.repo, "item", why="done")
+        self.frozen = "2026-11-28T23:00:01Z"
+        commands.drop(self.repo, "umbrella", why="split")                     # its line is only what it continued
+        self.frozen = None
+        commands.open_(self.repo, source="9", objective="other-item")
+        self.assertEqual(self.rounds("other-item")["failed"], 0)
+
+    def test_a_damaged_log_of_another_objective_never_breaks_a_count(self):
+        import json
+        from pod import paths
+        commands.open_(self.repo, source="8", objective="healthy")
+        damaged = paths.objectives_home() / "acme--widgets" / "damaged.jsonl"
+        damaged.write_text(json.dumps({"kind": "objective", "id": "damaged", "n": 0, "at": "2026-11-28T00:00:00Z",
+                                       "source": {"kind": "issue", "repository": "acme/widgets", "number": 8}}) + "\n"
+                           + json.dumps({"kind": "criterion", "n": 1, "at": "2026-11-28T00:00:01Z"}) + "\n")
+        self.assertEqual(self.rounds("healthy")["failed"], 0)
+
+    def test_a_long_line_of_reopens_resolves_without_recursion(self):
+        import json
+        from pod import paths
+        home = paths.objectives_home() / "acme--widgets"
+        home.mkdir(parents=True, exist_ok=True)
+        source = {"kind": "issue", "repository": "acme/widgets", "number": 9}
+        for step in range(1050):                    # one failure, then 1,049 reopens that are never reviewed
+            at = f"2026-11-28T{step // 3600:02d}:{step // 60 % 60:02d}:{step % 60:02d}Z"
+            rows = [{"kind": "objective", "id": f"r{step}", "source": source, "target": "main", "n": 0, "at": at}]
+            if step == 0:
+                rows.append({"kind": "fact", "fact": "review", "verdict": "fail", "commit": "f" * 40, "paths": ["a.py"],
+                             "reviewer": "a1", "findings": [], "n": 1, "at": at})
+            rows.append({"kind": "objective", "dropped": True, "why": "reopen", "n": len(rows), "at": at})
+            (home / f"r{step}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        commands.open_(self.repo, source="9", objective="latest")
+        self.assertEqual(self.rounds("latest")["failed"], 1)
 
     def test_a_reopen_carries_a_failed_end_and_nothing_after_a_pass(self):
         commands.open_(self.repo, source="8", objective="failed-end")

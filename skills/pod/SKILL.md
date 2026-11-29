@@ -105,7 +105,7 @@ review by a worker that changed nothing.
 - After `review_cap` failed review rounds (default 2, shown in `pod status` as `review_rounds`),
   Pod refuses another review (`review_cap`). The count belongs to the line of work: objectives
   joined by continuing (`pod open --continues ID`, or a reopen of an issue whose last ended
-  objective ended on a failed review). Once per line of work you may cut the work yourself to the
+  objective ended on a failed review, or ended unreviewed while carrying a line). Once per line of work you may cut the work yourself to the
   smallest change that still meets the person's existing words and record
   `pod record --scope "<what was cut>"`. After that only the person's decision resets
   the count: send it as a decision with options and record `pod record --decision "…" --words "…"`.

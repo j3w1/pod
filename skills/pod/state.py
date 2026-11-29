@@ -142,22 +142,27 @@ class State:
 def fold(entries: list[dict]) -> State:
     state = State(entries=entries)
     for entry in entries:
-        kind = entry.get("kind")
-        if kind == "objective":
-            state.objective.update({key: value for key, value in entry.items() if key not in ("kind", "n", "at")})
-            state.objective.setdefault("opened", entry["at"])
-        elif kind == "criterion":
-            state.criteria[entry["id"]] = {**state.criteria.get(entry["id"], {}), **entry}
-        elif kind == "assignment":
-            state.assignments[entry["id"]] = {**state.assignments.get(entry["id"], {}), **entry}
-        elif kind == "fact":
-            state.facts.append(entry)
-        elif kind == "effect":
-            slot = state.effects.setdefault(entry["id"], {"intent": None, "outcome": None})
-            slot["outcome" if entry["phase"] == "outcome" else "intent"] = entry
-        else:
-            raise PodError("log_damaged", f"Entry {entry.get('n')} has an unknown kind {kind!r}.",
-                           fix="update Pod; this log was written by a newer version")
+        apply(state, entry)
     if entries and "id" not in state.objective:
         raise PodError("log_damaged", "The log does not begin with an objective.", fix="restore the log file from a copy")
     return state
+
+
+def apply(state: State, entry: dict) -> None:
+    """Fold one more entry into `state`, as `fold` does for each in turn."""
+    kind = entry.get("kind")
+    if kind == "objective":
+        state.objective.update({key: value for key, value in entry.items() if key not in ("kind", "n", "at")})
+        state.objective.setdefault("opened", entry["at"])
+    elif kind == "criterion":
+        state.criteria[entry["id"]] = {**state.criteria.get(entry["id"], {}), **entry}
+    elif kind == "assignment":
+        state.assignments[entry["id"]] = {**state.assignments.get(entry["id"], {}), **entry}
+    elif kind == "fact":
+        state.facts.append(entry)
+    elif kind == "effect":
+        slot = state.effects.setdefault(entry["id"], {"intent": None, "outcome": None})
+        slot["outcome" if entry["phase"] == "outcome" else "intent"] = entry
+    else:
+        raise PodError("log_damaged", f"Entry {entry.get('n')} has an unknown kind {kind!r}.",
+                       fix="update Pod; this log was written by a newer version")

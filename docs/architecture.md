@@ -300,15 +300,17 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   of work: every objective joined to this one by continuing, upstream and downstream, so each
   objective of a line sees the same count whether or not the one it continues is still open. An
   objective continues the one it names with `--continues` (an objective id in its own log
-  namespace; a name with no log there joins nothing). One that names none continues its issue's
-  latest objective that ended (dropped or closed) before it opened or in the same second, when
-  that objective's last counting review failed, or when it had no review and continued another
-  itself. An objective that ended on a pass passes nothing on, and one with no review passes on
-  only what it carried, so dropping and reopening keeps the count while an unreviewed umbrella
-  objective joins nothing. Objectives open at the same time on one issue and not joined are
+  namespace; a name with no log there joins nothing, and nothing is inferred for it). One that
+  names none continues its issue's latest objective that had ended (dropped or closed) when it
+  opened, the same second included, judged as that objective stood then, so a record added to it
+  later never changes the link: when its last counting review had failed, or when it had no review
+  and continued another itself. An objective that ended on a pass passes nothing on, one with no
+  review passes on only what it carried, and an objective never continues one that continues it,
+  so dropping and reopening keeps the count while an unreviewed umbrella objective joins nothing.
+  The links are resolved without recursion, so a long line of reopens costs no more per step. Objectives open at the same time on one issue and not joined are
   separate items with separate counts, resets and re-scopes; two objectives that continue the
   same one are one line. A folder objective counts alone even when it names one it continues;
-  a log that cannot be listed or read joins nothing; the issue's repository name is compared
+  a log that cannot be listed, read or folded joins nothing; the issue's repository name is compared
   without case.
   A reset names the failed reviews it cleared (`cleared`, each as the objective's log, that is its
   repository key and objective id, and entry number, so a fork's objective of the same id stays apart),

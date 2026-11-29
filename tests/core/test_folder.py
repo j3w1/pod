@@ -258,6 +258,15 @@ class FolderWorkspaceTests(CoreCase):
         commands.open_(self.folder, text="Again", objective="again", criteria=["x"], delivery=False, continues="layout")
         self.assertEqual(commands.status(self.folder, "again", remote=False)["review_rounds"]["failed"], 0)
 
+    def test_a_folder_objective_on_an_issue_counts_alone(self):
+        self.issue(8, "Make the widget", "## Done when\n- it works\n")
+        commands.open_(self.repo, source="8", objective="git-side")
+        self.commit({"a.py": "a\n"})
+        self.review("fail", [{"path": "a.py", "required": True, "text": "no"}])
+        commands.drop(self.repo, "git-side", why="moved to the folder")
+        commands.open_(self.folder, source="acme/widgets#8", objective="from-issue", delivery=False)
+        self.assertEqual(commands.status(self.folder, "from-issue", remote=False)["review_rounds"]["failed"], 0)
+
     def test_git_repositories_never_ask_orca_for_a_folder_and_config_states_the_capability(self):
         commands.open_(self.repo, text="Make the widget", objective="widget", criteria=["it works"])
         commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.", paths_=["src"])

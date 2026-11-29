@@ -14,7 +14,7 @@ import subprocess
 
 from . import cleanup, github, gitio, issue, log, orca, proof, routefile
 from .errors import PodError
-from .state import ROLES, State, fold
+from .state import ROLES, State, apply, fold
 
 RESULT_FORMAT = ('{"outcome": "succeeded" or "failed", "commit": "<full id of your result commit, or null>", '
                  '"checks": [{"command": "<what you ran>", "exit": 0}], "summary": "<one or two sentences>"}')
@@ -748,60 +748,52 @@ def _counts(entry: dict) -> bool:
             and not entry.get("wrote") and not entry.get("same_session") and entry.get("completed", True))
 
 
-def _ended_at(state: State) -> str | None:
-    """When a dropped or closed objective ended: the time of the entry that ended it; None while it is open."""
-    if not (state.dropped or state.closed):
-        return None
-    entries = state.entries
-    for i in range(len(entries) - 1, 0, -1):
-        if entries[i].get("kind") in ("objective", "criterion", "effect"):
-            before = fold(entries[:i])
-            if not (before.dropped or before.closed):
-                return entries[i].get("at") or ""
-    return entries[0].get("at") or ""
+def _history(entries: list[dict]) -> list[tuple[str, str | None, str | None]]:
+    """How an objective stood after each entry, where that changed: (at, when it ended or None while open, the
+    verdict of its last counting review so far). Replayed once per log, so a later record never rewrites what an
+    objective was when another opened."""
+    state, rows, ended, verdict = State(entries=entries), [], None, None
+    for entry in entries:
+        apply(state, entry)
+        if _counts(entry):
+            verdict = entry["verdict"]
+        now = entry.get("at") or ""
+        ended = (ended or now) if (state.dropped or state.closed) else None
+        if not rows or rows[-1][1:] != (ended, verdict):
+            rows.append((now, ended, verdict))
+    return rows
 
 
-def _same_issue(one: dict, other: dict) -> bool:
-    return (one.get("kind") == "issue" and other.get("kind") == "issue" and one.get("number") == other.get("number")
-            and str(one.get("repository") or "").lower() == str(other.get("repository") or "").lower())   # GitHub names ignore case
+def _as_of(rows: list[tuple[str, str | None, str | None]], at: str) -> tuple[str | None, str | None]:
+    """(when it had ended, its last counting verdict) as the objective stood at time `at`, same second included."""
+    found = (None, None)
+    for when, ended, verdict in rows:
+        if when > at:
+            break
+        found = (ended, verdict)
+    return found
 
 
-def _continued(path: Path, state: State, logs: dict[Path, State], ended: dict[Path, str | None],
-               asking: frozenset = frozenset()) -> Path | None:
-    """The log of the objective this one continues, if any (see `_lineage`)."""
-    named = state.objective.get("continues")
-    if named and log.NAME.fullmatch(str(named)) and path.parent / f"{named}.jsonl" in logs:
-        return path.parent / f"{named}.jsonl"
-    source = state.objective.get("source") or {}
+def _issue_key(source: dict) -> tuple[str, object] | None:
     if source.get("kind") != "issue":
         return None
-    opened = state.entries[0].get("at") or ""
-    for other_path in logs:
-        if other_path not in ended:
-            ended[other_path] = _ended_at(logs[other_path])
-    before = [(ended[other_path], str(other_path), other_path) for other_path, other in logs.items()
-              if other_path != path and not folder(other) and _same_issue(source, other.objective.get("source") or {})
-              and ended[other_path] is not None and ended[other_path] <= opened]
-    if not before:
-        return None
-    parent = max(before)[2]
-    last = [entry for entry in logs[parent].entries if _counts(entry)]
-    if last:
-        return parent if last[-1]["verdict"] == "fail" else None
-    carried = parent not in asking and _continued(parent, logs[parent], logs, ended, asking | {path}) is not None
-    return parent if carried else None          # one with no review passes on what it carried, and only that
+    return str(source.get("repository") or "").lower(), source.get("number")     # GitHub names ignore case
 
 
 def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
     """The line of work this objective is on, itself first, each with its log name.
 
-    An objective continues the one it names with `--continues` (an objective id in its own log namespace). One that
-    names none continues its issue's latest objective that ended before it opened (or in the same second) when
-    that one's last counting review failed, or when it had no review and continued another itself: an objective
-    that ended on a pass passes nothing on, and one with no review passes on only what it carried. A line is every objective joined by continuing, upstream and downstream, so
+    An objective continues the one it names with `--continues` (an objective id in its own log namespace; a name
+    with no log there joins nothing, and nothing is inferred for it). One that names none continues its issue's
+    latest objective that had ended when it opened (the same second included), as that objective stood then: when
+    its last counting review had failed, or when it had no review and continued another itself. An objective that
+    ended on a pass passes nothing on, one with no review passes on only what it carried, and an objective never
+    continues one that continues it. A line is every objective joined by continuing, upstream and downstream, so
     each objective of it sees the same count. Objectives open at the same time on one issue and not joined are
-    separate items, and a folder objective is only itself. A log that cannot be listed or read joins nothing."""
+    separate items, a folder objective is only itself, and a log that cannot be listed or read joins nothing."""
     found = [(_log_name(target), state)]
+    if folder(state):
+        return found
     logs = {target: state}
     try:
         every = log.every()
@@ -812,17 +804,72 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
             continue
         try:
             other = fold(log.read(path))
-        except (PodError, OSError):
+            if other.entries and not folder(other):
+                other.objective["source"], other.entries[0]["at"]        # a log missing these joins nothing
+                logs[path] = other
+        except Exception:                        # another objective's damaged log never breaks this count
             continue
-        if other.entries and not folder(other):
-            logs[path] = other
-    ended: dict[Path, str | None] = {}
-    joined: dict[Path, set[Path]] = {path: set() for path in logs}
+    parent: dict[Path, Path | None] = {}
     for path, other in logs.items():
-        parent = _continued(path, other, logs, ended)
-        if parent is not None:
-            joined[path].add(parent)
-            joined[parent].add(path)
+        named = other.objective.get("continues")
+        if named:
+            candidate = path.parent / f"{named}.jsonl" if log.NAME.fullmatch(str(named)) else None
+            parent[path] = candidate if candidate in logs and candidate != path else None
+    upstream: dict[Path, set[Path]] = {}         # what each objective continues by name, transitively
+    for path in logs:
+        seen, step = set(), parent.get(path)
+        while step is not None and step not in seen:
+            seen.add(step)
+            step = parent.get(step)
+        upstream[path] = seen
+    by_issue: dict[tuple, list[Path]] = {}
+    for path, other in logs.items():
+        key = _issue_key(other.objective.get("source") or {})
+        if key is not None:
+            by_issue.setdefault(key, []).append(path)
+    histories: dict[Path, list] = {}
+
+    def latest_ended(path: Path) -> tuple[Path, str | None] | None:
+        """The issue's objective that had ended last when `path` opened, and its last counting verdict then."""
+        key = _issue_key(logs[path].objective.get("source") or {})
+        if key is None:
+            return None
+        opened, best = logs[path].entries[0]["at"], None
+        for other in by_issue[key]:
+            if other == path or path in upstream[other]:
+                continue
+            if other not in histories:
+                histories[other] = _history(logs[other].entries)
+            ended, verdict = _as_of(histories[other], opened)
+            if ended is not None and (best is None or (ended, str(other)) > best[:2]):
+                best = (ended, str(other), other, verdict)
+        return None if best is None else (best[2], best[3])
+
+    for start in logs:                           # resolved without recursion: a long line is as cheap as a short one
+        stack, waiting = [start], {start}
+        while stack:
+            path = stack[-1]
+            if path in parent:
+                stack.pop()
+                waiting.discard(path)
+                continue
+            found_ = latest_ended(path)
+            if found_ is None or found_[1] == "pass":
+                parent[path] = None
+            elif found_[1] == "fail":
+                parent[path] = found_[0]
+            elif found_[0] in parent:            # no review: it passes on only what it carried, never this one
+                parent[path] = found_[0] if parent[found_[0]] not in (None, path) else None
+            elif found_[0] in waiting:
+                parent[path] = None
+            else:
+                stack.append(found_[0])
+                waiting.add(found_[0])
+    joined: dict[Path, set[Path]] = {path: set() for path in logs}
+    for path, step in parent.items():
+        if step is not None:
+            joined[path].add(step)
+            joined[step].add(path)
     line, todo = {target}, [target]
     while todo:
         for near in joined[todo.pop()] - line:
