@@ -158,6 +158,27 @@ class ReviewCapTests(CoreCase):
             commands.record(self.repo, "a-new", decision="Carry on.", words=WORDS)
         self.assertEqual(commands.status(self.repo, "a-new", remote=False)["review_rounds"]["failed"], 0)
 
+    def test_a_fork_with_the_same_objective_id_keeps_its_own_failed_reviews(self):
+        self.issue(5, "Make the widget", "## Done when\n- it works\n")
+        commands.drop(self.repo, None, why="replaced by the issue objective")
+        upstream, fork = self.repo, self.tmp / "fork"
+        self.git(self.tmp, "clone", "-q", str(self.bare), str(fork))
+        url = "https://github.com/someone/widgets.git"                 # another log namespace, the same issue
+        self.git(fork, "config", f"url.{self.bare}.insteadOf", url)
+        self.git(fork, "remote", "set-url", "origin", url)
+        self.git(fork, "switch", "-q", "-c", "work")
+        for where in (upstream, fork):                                  # the same entries, so the same numbers
+            self.repo = where
+            commands.open_(where, source="acme/widgets#5", objective="first")
+            for text in ("a\n", "b\n"):
+                self.change(text + where.name)
+                self.failed_review()
+            if where is upstream:
+                commands.record(where, "first", scope="Cut it.")          # clears upstream's two only
+                commands.drop(where, "first", why="carried on in the fork")
+        self.assertEqual(commands.status(fork, "first", remote=False)["review_rounds"],
+                         {"failed": 2, "cap": 2, "rescope_left": 0})
+
     def test_a_scope_sees_a_failed_review_recorded_in_the_same_call(self):
         self.change("a\n")
         self.failed_review()

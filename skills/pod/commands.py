@@ -735,24 +735,28 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         return result
 
 
-def _same_source(state: State) -> list[State]:
-    """Every objective on this host that delivers the same source issue, this one included; a text or folder
-    objective with no issue is only itself. Closing and reopening an issue's objective therefore keeps its count."""
+def _same_source(state: State) -> list[tuple[str, State]]:
+    """Every objective on this host that delivers the same source issue, this one included, each with its log's
+    name (repository key and objective), which an objective id alone is not: two checkouts can both open `o1`.
+    A text or folder objective with no issue is only itself. Closing and reopening an issue's objective therefore
+    keeps its count."""
     source = state.objective["source"]
-    if source.get("kind") != "issue":
-        return [state]
-    found = [state]
+    own, found = state.id, []
     for target in log.every():
         try:
             other = fold(log.read(target))
         except PodError:
             continue
+        name = f"{target.parent.name}/{target.stem}"
+        if other.entries and other.entries[0] == state.entries[0]:
+            own = name
+            continue
         theirs = other.objective.get("source") or {} if other.entries else {}
-        if (theirs.get("kind") == "issue" and str(theirs.get("repository") or "").lower() == str(
-                source.get("repository") or "").lower() and theirs.get("number") == source.get("number")
-                and other.entries[0] != state.entries[0]):          # GitHub names are case-insensitive
-            found.append(other)
-    return found
+        if (source.get("kind") == "issue" and theirs.get("kind") == "issue"
+                and str(theirs.get("repository") or "").lower() == str(source.get("repository") or "").lower()
+                and theirs.get("number") == source.get("number")):          # GitHub names are case-insensitive
+            found.append((name, other))
+    return [(own, state)] + found
 
 
 def _uncounted(state: State, pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool]:
@@ -761,9 +765,9 @@ def _uncounted(state: State, pending: list[dict] | tuple = ()) -> tuple[dict[str
     `pending` are entries this call is about to append; they get the numbers the log will give them."""
     failures: dict[str, tuple[str, str, int, str]] = {}
     cleared: set[str] = set()
-    legacy: list[tuple[str, dict]] = []
+    unnamed: list[tuple[str, dict]] = []
     rescoped = False
-    for one in _same_source(state):
+    for name, one in _same_source(state):
         entries = list(one.entries)
         if one is state:
             entries += [{**entry, "n": len(one.entries) + offset, "at": "~"} for offset, entry in enumerate(pending)]
@@ -773,8 +777,8 @@ def _uncounted(state: State, pending: list[dict] | tuple = ()) -> tuple[dict[str
             if (entry.get("fact") == "review" and entry.get("verdict") == "fail" and not entry.get("wrote")
                     and not entry.get("same_session") and entry.get("completed", True)):
                 plan = (one.assignments.get(entry.get("reviewer")) or {}).get("plan")
-                failures[f"{one.id}#{entry['n']}"] = (entry.get("commit") or plan or f"{one.id}:{entry.get('reviewer')}",
-                                                      one.id, entry["n"], entry.get("at") or "")
+                failures[f"{name}#{entry['n']}"] = (entry.get("commit") or plan or f"{name}:{entry.get('reviewer')}",
+                                                    name, entry["n"], entry.get("at") or "")
             elif entry.get("fact") == "scope" and entry.get("review_reset"):
                 rescoped = True
                 cleared.update(entry.get("cleared") or ())
@@ -782,8 +786,8 @@ def _uncounted(state: State, pending: list[dict] | tuple = ()) -> tuple[dict[str
                 if "cleared" in entry:
                     cleared.update(entry["cleared"])
                 else:
-                    legacy.append((one.id, entry))
-    for ident, entry in legacy:         # recorded before decisions named what they cleared: what came strictly before
+                    unnamed.append((name, entry))
+    for ident, entry in unnamed:         # recorded before decisions named what they cleared: what came strictly before
         cleared.update(key for key, (_, owner, n, at) in failures.items()
                        if (n < entry["n"] if owner == ident else at < (entry.get("at") or "")))
     return {key: row[0] for key, row in failures.items() if key not in cleared}, rescoped
