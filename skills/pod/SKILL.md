@@ -159,8 +159,10 @@ plain-English skip trace). Without `--profile` or `--route`, it uses the Pin, el
 default profile (`default_profiles`, defaulting to `build-fast`, `review-fast` and `scout` when
 present), else `preferred` on pre-profile configs. Host-wide `paused_agents` and
 `soft_drained_agents` (by quota pool or agent, with optional reason and TTL) skip unavailable or
-draining pools automatically. Choose by the task: its difficulty, risk and size. `pod models` is the person's TUI (and CLI flag twins `--pause`, `--drain`, `--unpause`,
-`--profile`, `--default-profile`, `--clear-default`) for comparing and configuring routes,
+draining pools automatically. An owned `role_holds` entry for `implement` or `review` refuses that
+role's new dispatches with `role_held` before any route is tried, so nothing falls back to another
+provider; `investigate` is never held. Wait for its owner to release it; never edit it away. Choose by the task: its difficulty, risk and size. `pod models` is the person's TUI (and CLI flag twins `--pause`, `--drain`, `--unpause`,
+`--profile`, `--default-profile`, `--clear-default`, `--hold-role`, `--release-role`) for comparing and configuring routes,
 profiles and pool holds; do not change their preferences without their direction.
 
 ## Document types

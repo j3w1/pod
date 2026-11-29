@@ -231,6 +231,15 @@ def _rewrite_mapping(lines: list[str], key: str, updates: dict[str, str | None],
 def _rewrite_holds(lines: list[str], key: str, holds: dict[str, routefile.AgentHold], ending: str) -> list[str]:
     blocks = yamlsubset.parse("\n".join(lines))
     block = blocks.get(key)
+    if key == "role_holds":
+        entries = [f"  {role}: {routefile.format_role_hold(hold)}{ending}" for role, hold in holds.items()]
+        header = [f"{key}:{ending}"] if entries else [f"{key}: {{}}{ending}"]
+        if block is None:
+            if lines and lines[-1] == "":
+                lines.pop()
+            return lines + [*header, *entries, ""]
+        lines[block.start:block.end] = [*header, *entries]
+        return lines
     use_map = any(hold.has_metadata for hold in holds.values())
     if not use_map:
         written = "[" + ", ".join(holds) + "]"
@@ -326,11 +335,13 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
           profiles: dict[str, str | None] | None = None,
           default_profiles: dict[str, str | None] | None = None,
           paused_agents=KEEP, soft_drained_agents=KEEP, review_agents=KEEP,
+          role_holds: dict[str, routefile.RoleHold | None] | None = None, owner: str | None = None,
           expected: bytes | None = None, path: Path | None = None, models=None) -> routefile.Preferences:
     """Apply one explicit change. `expected` is the file content the person was looking at.
 
     Enabling needs a route in the shipped registry; a stored key the registry does not list can
-    only be disabled. Preferred and Pin name an enabled route or None.
+    only be disabled. Preferred and Pin name an enabled route or None. `role_holds` sets (a hold) or
+    clears (None) a role's hold for `owner`; a role held by another owner is refused.
     """
     path = paths.route_file() if path is None else path
     routes = dict(routes or {})
@@ -432,6 +443,33 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
             if wanted_drained_meta != current.soft_drained_meta or list(wanted_drained_meta) != current.soft_drained_agents:
                 hold_updates["soft_drained_agents"] = wanted_drained_meta
 
+        wanted_role_holds = dict(current.role_holds)
+        if role_holds:
+            if not isinstance(owner, str) or not routefile.OWNER.fullmatch(owner):
+                raise PodError("role_hold_invalid", "A role hold names its owner.",
+                               fix="pass --owner NAME (lowercase letters, digits, . _ -)")
+            for role_key, hold in role_holds.items():
+                if role_key not in routefile.HOLDABLE_ROLES:
+                    raise PodError("role_hold_invalid", f"{role_key!r} cannot be held; only "
+                                   f"{' and '.join(routefile.HOLDABLE_ROLES)} can.",
+                                   fix="hold implement or review; investigate work always stays available")
+                existing = current.role_holds.get(role_key)
+                if existing is not None and existing.owner != owner:
+                    raise PodError("role_hold_owned", f"The {role_key} hold is owned by {existing.owner}, not {owner}.",
+                                   fix=f"only {existing.owner} can change or release it")
+                if hold is None:
+                    wanted_role_holds.pop(role_key, None)
+                else:
+                    try:
+                        wanted_role_holds[role_key] = routefile.parse_role_hold(
+                            role_key, routefile.format_role_hold(
+                                routefile.RoleHold(role_key, owner, hold.reason, hold.until, hold.ttl)))
+                    except ValueError as exc:
+                        raise PodError("role_hold_invalid", str(exc),
+                                       fix="supply reason text, a positive ttl and an ISO-8601 UTC until") from exc
+            if wanted_role_holds != current.role_holds:
+                hold_updates["role_holds"] = wanted_role_holds
+
         wanted_review = current.review_agents
         if review_agents is not KEEP:
             wanted_review = _validate_agent_list(review_agents, "review_agents")
@@ -491,6 +529,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                     or result.paused_meta != wanted_paused_meta
                     or result.soft_drained_agents != list(wanted_drained_meta)
                     or result.soft_drained_meta != wanted_drained_meta
+                    or result.role_holds != wanted_role_holds
                     or result.review_agents != expected_review
                     or result.profiles != expected_profiles
                     or result.default_profiles != expected_defaults):

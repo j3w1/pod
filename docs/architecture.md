@@ -286,8 +286,9 @@ No file means no rule. A file this version cannot read requires review and says 
 
 `<config home>/config.yaml` (`schema: pod/v2`) is the only authority for enabled routes,
 Preferred, Pin, `profiles`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
-`merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20, default 2)
-and the verifier command. Only the person changes it, through `pod models` or an editor.
+`role_holds`, `merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20, default 2)
+and the verifier command. Only the person changes it, through `pod models` or an editor; a role
+hold is set and released by the owner the person names for it (for example a quota monitor).
 Coordination reads it with `skills/pod/routefile.py` and loads nothing else about models.
 
 - **Review rounds.** `review_cap` is how many failed review rounds a piece of work may have
@@ -361,6 +362,18 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `resolve_dispatch()` function, respecting active `paused_agents` and `soft_drained_agents`
   holds (by quota pool id such as `agy-gemini`, `agy-claude`, `codex`, `claude-max`, or by agent
   name, with optional reason and TTL/`until` expiry), `--exclude-agent` and fail-closed `Pin`.
+- **Role holds.** `role_holds` maps `implement` or `review` to
+  `owner=NAME [reason] [ttl=SECONDS until=ISO]`. Once `resolve_dispatch()` knows the effective
+  role (from `--role`, a profile or a default profile) and before it walks any route, an active
+  hold on that role refuses with `role_held`, so `--route`, the Pin, a reviewer exception and
+  every provider fallback are all behind it. `investigate` cannot be held. `pod models
+  --hold-role ROLE --owner NAME [--reason] [--ttl]` sets a hold and `--release-role ROLE --owner
+  NAME` clears it. Under the preference-file lock, a hold owned by another name is refused
+  (`role_hold_owned`). Re-applying by the same owner rewrites it in place, and an `until` that has
+  passed lifts it. The owner is a stated name, not an authenticated identity, and a hand edit of
+  the file can still remove a hold. Running workers and `pod accept` are unaffected.
+  `pod config --json` and `pod models status --json` list `role_holds` as
+  `{role, owner, reason, until, ttl, active}`, and `pod status` lists the active ones.
 - **Review agents & reviewer notes.** An optional `review_agents` list such as
   `[codex, antigravity, claude]` limits new review dispatches to those agents in preference order.
   Review independence compares model families (`provider`: `Anthropic`, `OpenAI`, `Google`) rather
@@ -424,7 +437,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
 only that command imports. The view, adapters and TUI are scoped strictly to Anthropic, Google and
 OpenAI. Every route, profile, `default_profiles`, `paused_agents` and `soft_drained_agents` edit
 has a CLI flag twin (`--enable`, `--disable`, `--preferred`, `--pin`, `--pause`, `--drain`,
-`--unpause`, `--reason`, `--ttl`, `--profile`, `--delete-profile`, `--default-profile`,
+`--unpause`, `--hold-role`, `--release-role`, `--owner`, `--reason`, `--ttl`, `--profile`, `--delete-profile`, `--default-profile`,
 `--clear-default`, `--review-agents`).
 
 | State | Source |

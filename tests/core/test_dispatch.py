@@ -2,6 +2,7 @@ import os
 import unittest.mock
 
 from pod import cli, commands, log, maintenance, orca, routefile, state
+from pod.errors import PodError
 from tests.core.support import CoreCase, ROUTES
 
 
@@ -1347,3 +1348,70 @@ class BrowserScopeTests(CoreCase):
                          (True, "full", "investigate+mcp:full codex/sol/high"))
         self.assertEqual(routefile.parse_profile("x", "investigate+mcp codex/sol/high").browser_scope, None)
         self.assertEqual(maintenance.doctor()["preferences"]["browser_scope_missing"]["profiles"], ["look-bare"])
+
+
+class RoleHoldTests(CoreCase):
+    CFG = ("schema: pod/v2\nroutes:\n"
+           "  antigravity/gemini-4-neon/medium: enabled\n"
+           "  codex/gpt-6.1-terra/high: enabled\n"
+           "  claude/claude-sonnet-5-5/high: enabled\n"
+           "preferred: null\npinned: null\n"
+           "review_agents: [codex, claude, antigravity]\n"
+           "profiles:\n"
+           "  scout: investigate+mcp antigravity/gemini-4-neon/medium claude/claude-sonnet-5-5/high\n"
+           "  build: implement codex/gpt-6.1-terra/high claude/claude-sonnet-5-5/high\n"
+           "  review-x: review codex/gpt-6.1-terra/high claude/claude-sonnet-5-5/high\n"
+           "default_profiles:\n  implement: build\n")
+    HOLDS = ("role_holds:\n"
+             "  implement: owner=ce-dev-quota both pools at 0%\n"
+             "  review: owner=ce-dev-quota both pools at 0%\n")
+
+    def setUp(self):
+        super().setUp()
+        self.opened()
+
+    def refused(self, **options):
+        before = self.entries("widget")
+        with self.assertRaises(PodError) as caught:
+            commands.dispatch(self.repo, None, **{"title": "t", "spec": "Do it.", **options})
+        self.assertEqual(caught.exception.code, "role_held")
+        self.assertIn("ce-dev-quota", str(caught.exception))
+        self.assertIn("investigate", caught.exception.fix)
+        self.assertEqual(self.entries("widget"), before)
+        return caught.exception
+
+    def test_held_roles_are_refused_before_any_route_and_investigate_still_runs(self):
+        self.write_routes(self.CFG + self.HOLDS)
+        self.refused(profile="build")
+        self.refused(role="implement")                              # through the default profile
+        self.refused(role="implement", route="claude/claude-sonnet-5-5/high", reason="any other provider")
+        self.refused(profile="review-x")
+        self.refused(role="review", route="claude/claude-sonnet-5-5/high", reason="r",
+                     words="go ahead", why="exception")             # a reviewer exception does not reach past it
+        self.assertFalse(self.orca_file.exists())
+        dry = commands.dispatch(self.repo, None, profile="build", dry_run=True)
+        self.assertEqual((dry["pass"], dry["refused"]["code"], dry["trace"], dry["role_holds"]),
+                         (False, "role_held", [], ["implement", "review"]))
+        scout = commands.dispatch(self.repo, None, profile="scout", title="look", spec="Look.")
+        self.assertEqual(scout["route"], "antigravity/gemini-4-neon/medium")
+        view = commands.status(self.repo, None, remote=False)
+        self.assertEqual([(row["role"], row["owner"]) for row in view["role_holds"]],
+                         [("implement", "ce-dev-quota"), ("review", "ce-dev-quota")])
+
+    def test_one_held_role_leaves_the_other_and_an_expired_hold_lifts(self):
+        self.write_routes(self.CFG + "role_holds:\n  review: owner=ce-dev-quota\n")
+        self.refused(profile="review-x")
+        built = commands.dispatch(self.repo, None, profile="build", title="b", spec="Build.")
+        self.assertEqual(built["route"], "codex/gpt-6.1-terra/high")
+        self.write_routes(self.CFG + "role_holds:\n  implement: owner=ce-dev-quota until=2020-01-01T00:00:00Z\n")
+        self.assertTrue(commands.dispatch(self.repo, None, profile="build", dry_run=True)["pass"])
+        self.assertNotIn("role_holds", commands.status(self.repo, None, remote=False))
+
+    def test_a_malformed_or_unowned_hold_is_an_invalid_preference_file(self):
+        for holds in ("role_holds:\n  implement: quota out\n",
+                      "role_holds:\n  investigate: owner=ce-dev-quota\n",
+                      "role_holds:\n  implement: owner=a owner=b\n",
+                      "role_holds:\n  implement: owner=ce-dev-quota until=soon\n",
+                      "role_holds: [implement]\n"):
+            self.write_routes(self.CFG + holds)
+            self.assertEqual(routefile.load().status, "invalid", holds)
