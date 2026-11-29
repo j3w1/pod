@@ -246,6 +246,27 @@ class FolderWorkspaceTests(CoreCase):
         self.refused("review_cap", commands.dispatch, self.folder, "layout", role="review", title="plan",
                      spec="Review plan C.", route="codex/sol/high", reason="r")
 
+    def test_a_folder_objective_counts_alone_even_when_it_names_one_it_continues(self):
+        self.write_routes(ROUTES + PROFILES + "review_agents: [codex]\n")
+        self.opened()
+        for plan in ("Review plan A.", "Review plan B."):
+            started = commands.dispatch(self.folder, "layout", role="review", title="plan", spec=plan,
+                                        route="codex/sol/high", reason="r")
+            self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "findings": []})
+            commands.accept(self.folder, "layout", started["assignment"])
+        commands.drop(self.folder, "layout", why="start again")
+        commands.open_(self.folder, text="Again", objective="again", criteria=["x"], delivery=False, continues="layout")
+        self.assertEqual(commands.status(self.folder, "again", remote=False)["review_rounds"]["failed"], 0)
+
+    def test_a_folder_objective_on_an_issue_counts_alone(self):
+        self.issue(8, "Make the widget", "## Done when\n- it works\n")
+        commands.open_(self.repo, source="8", objective="git-side")
+        self.commit({"a.py": "a\n"})
+        self.review("fail", [{"path": "a.py", "required": True, "text": "no"}])
+        commands.drop(self.repo, "git-side", why="moved to the folder")
+        commands.open_(self.folder, source="acme/widgets#8", objective="from-issue", delivery=False)
+        self.assertEqual(commands.status(self.folder, "from-issue", remote=False)["review_rounds"]["failed"], 0)
+
     def test_git_repositories_never_ask_orca_for_a_folder_and_config_states_the_capability(self):
         commands.open_(self.repo, text="Make the widget", objective="widget", criteria=["it works"])
         commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.", paths_=["src"])

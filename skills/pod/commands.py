@@ -14,7 +14,7 @@ import subprocess
 
 from . import cleanup, github, gitio, issue, log, orca, proof, routefile
 from .errors import PodError
-from .state import ROLES, State, fold
+from .state import ROLES, State, apply, fold
 
 RESULT_FORMAT = ('{"outcome": "succeeded" or "failed", "commit": "<full id of your result commit, or null>", '
                  '"checks": [{"command": "<what you ran>", "exit": 0}], "summary": "<one or two sentences>"}')
@@ -741,27 +741,148 @@ def _log_name(target: Path) -> str:
     return f"{target.parent.name}/{target.stem}"
 
 
-def _same_source(state: State, target: Path) -> list[tuple[str, State]]:
-    """Every objective on this host that delivers the same source issue, this one (read from `target`) first,
-    each with its log name. A text or folder objective with no issue is only itself. Closing and reopening an
-    issue's objective therefore keeps its count."""
-    source = state.objective["source"]
-    found = [(_log_name(target), state)]
+def _counts(entry: dict) -> bool:
+    """A review fact that counts toward the two-round rule: a verdict from a completed review that changed nothing
+    and ran apart from the implementer."""
+    return (entry.get("kind") == "fact" and entry.get("fact") == "review" and entry.get("verdict") in ("pass", "fail")
+            and not entry.get("wrote") and not entry.get("same_session") and entry.get("completed", True))
+
+
+def _history(entries: list[dict]) -> list[tuple[str, str | None, str | None]]:
+    """How an objective stood after each entry, where that changed: (at, when it ended or None while open, the
+    verdict of its last counting review so far). Replayed once per log, so a later record never rewrites what an
+    objective was when another opened."""
+    state, rows, ended, verdict = State(entries=entries), [], None, None
+    for entry in entries:
+        apply(state, entry)
+        if _counts(entry):
+            verdict = entry["verdict"]
+        now = entry.get("at") or ""
+        if entry.get("kind") in ("objective", "criterion", "effect"):     # nothing else opens or ends an objective
+            ended = (ended or now) if (state.dropped or state.closed) else None
+        if not rows or rows[-1][1:] != (ended, verdict):
+            rows.append((now, ended, verdict))
+    return rows
+
+
+def _as_of(rows: list[tuple[str, str | None, str | None]], at: str) -> tuple[str | None, str | None]:
+    """(when it had ended, its last counting verdict) as the objective stood when another opened at time `at`.
+
+    Entries stamped in that same second count only up to the one that ended it: the two logs cannot say which came
+    first within a second, so a record made after its end never undoes a link the opening could have seen."""
+    found = (None, None)
+    for when, ended, verdict in rows:
+        if when > at or (when == at and found[0] is not None):
+            break
+        found = (ended, verdict)
+    return found
+
+
+def _issue_key(source: dict) -> tuple[str, object] | None:
     if source.get("kind") != "issue":
+        return None
+    return str(source.get("repository") or "").lower(), source.get("number")     # GitHub names ignore case
+
+
+def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
+    """The line of work this objective is on, itself first, each with its log name.
+
+    An objective continues the one it names with `--continues` (an objective id in its own log namespace; a name
+    with no log there joins nothing, and nothing is inferred for it). One that names none continues its issue's
+    latest objective that had ended when it opened (the same second included), as that objective stood then: when
+    its last counting review had failed, or when it had no review and continued another itself. An objective that
+    ended on a pass passes nothing on, one with no review passes on only what it carried, and an objective never
+    continues one that continues it. A line is every objective joined by continuing, upstream and downstream, so
+    each objective of it sees the same count. Objectives open at the same time on one issue and not joined are
+    separate items, a folder objective is only itself, and a log that cannot be listed or read joins nothing."""
+    found = [(_log_name(target), state)]
+    if folder(state):
         return found
-    for other_target in log.every():
-        if other_target == target:
+    logs, histories = {target: state}, {}
+    if _issue_key(state.objective.get("source") or {}) is not None:
+        try:
+            histories[target] = _history(state.entries)
+        except Exception:                        # its own history cannot be replayed: it counts alone
+            return found
+    try:
+        every = log.every()
+    except OSError:
+        every = []
+    for path in every:
+        if path == target:
             continue
         try:
-            other = fold(log.read(other_target))
-        except PodError:
+            other = fold(log.read(path))
+            if other.entries and not folder(other):
+                other.objective["source"], other.entries[0]["at"]        # a log missing these joins nothing
+                if _issue_key(other.objective["source"]) is not None:
+                    histories[path] = _history(other.entries)            # and so does one that cannot be replayed
+                logs[path] = other
+        except Exception:                        # another objective's damaged log never breaks this count
             continue
-        theirs = other.objective.get("source") or {} if other.entries else {}
-        if (theirs.get("kind") == "issue" and str(theirs.get("repository") or "").lower() == str(
-                source.get("repository") or "").lower() and theirs.get("number") == source.get("number")
-                and other.entries[0] != state.entries[0]):          # GitHub names are case-insensitive
-            found.append((_log_name(other_target), other))
-    return found
+    parent: dict[Path, Path | None] = {}
+    for path, other in logs.items():
+        named = other.objective.get("continues")
+        if named:
+            candidate = path.parent / f"{named}.jsonl" if log.NAME.fullmatch(str(named)) else None
+            parent[path] = candidate if candidate in logs and candidate != path else None
+    upstream: dict[Path, set[Path]] = {}         # what each objective continues by name, transitively
+    for path in logs:
+        seen, step = set(), parent.get(path)
+        while step is not None and step not in seen:
+            seen.add(step)
+            step = parent.get(step)
+        upstream[path] = seen
+    by_issue: dict[tuple, list[Path]] = {}
+    for path, other in logs.items():
+        key = _issue_key(other.objective.get("source") or {})
+        if key is not None:
+            by_issue.setdefault(key, []).append(path)
+    def latest_ended(path: Path) -> tuple[Path, str | None] | None:
+        """The issue's objective that had ended last when `path` opened, and its last counting verdict then."""
+        key = _issue_key(logs[path].objective.get("source") or {})
+        if key is None:
+            return None
+        opened, best = logs[path].entries[0]["at"], None
+        for other in by_issue[key]:
+            if other == path or path in upstream[other]:
+                continue
+            ended, verdict = _as_of(histories[other], opened)
+            if ended is not None and (best is None or (ended, str(other)) > best[:2]):
+                best = (ended, str(other), other, verdict)
+        return None if best is None else (best[2], best[3])
+
+    for start in logs:                           # resolved without recursion: a long line is as cheap as a short one
+        stack, waiting = [start], {start}
+        while stack:
+            path = stack[-1]
+            if path in parent:
+                stack.pop()
+                waiting.discard(path)
+                continue
+            found_ = latest_ended(path)
+            if found_ is None or found_[1] == "pass":
+                parent[path] = None
+            elif found_[1] == "fail":
+                parent[path] = found_[0]
+            elif found_[0] in parent:            # no review: it passes on only what it carried, never this one
+                parent[path] = found_[0] if parent[found_[0]] not in (None, path) else None
+            elif found_[0] in waiting:
+                parent[path] = None
+            else:
+                stack.append(found_[0])
+                waiting.add(found_[0])
+    joined: dict[Path, set[Path]] = {path: set() for path in logs}
+    for path, step in parent.items():
+        if step is not None:
+            joined[path].add(step)
+            joined[step].add(path)
+    line, todo = {target}, [target]
+    while todo:
+        for near in joined[todo.pop()] - line:
+            line.add(near)
+            todo.append(near)
+    return found + [(_log_name(path), logs[path]) for path in sorted(line - {target})]
 
 
 def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool]:
@@ -772,15 +893,14 @@ def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> 
     cleared: set[str] = set()
     unnamed: list[tuple[str, dict]] = []
     rescoped = False
-    for name, one in _same_source(state, target):
+    for name, one in _lineage(state, target):
         entries = list(one.entries)
         if one is state:
             entries += [{**entry, "n": len(one.entries) + offset, "at": "~"} for offset, entry in enumerate(pending)]
         for entry in entries:
             if entry.get("kind") != "fact":
                 continue
-            if (entry.get("fact") == "review" and entry.get("verdict") == "fail" and not entry.get("wrote")
-                    and not entry.get("same_session") and entry.get("completed", True)):
+            if _counts(entry) and entry["verdict"] == "fail":
                 plan = (one.assignments.get(entry.get("reviewer")) or {}).get("plan")
                 failures[f"{name}#{entry['n']}"] = (entry.get("commit") or plan or f"{name}:{entry.get('reviewer')}",
                                                     name, entry["n"], entry.get("at") or "")
@@ -805,8 +925,8 @@ def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tu
     reviewers failing the same commit are one round. A review that covers nothing (the reviewer wrote, ran in
     the implementer's session or did not complete) never counts, and neither does one with no verdict, which
     has no review fact at all. A reset names the failed reviews it cleared, so the count never depends on the
-    order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per source
-    issue; after that only a `decision` carrying the person's own words clears them.
+    order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per line of
+    work (`_lineage`); after that only a `decision` carrying the person's own words clears them.
     """
     uncounted, rescoped = _uncounted(state, target, pending)
     return {"failed": len(set(uncounted.values())), "cap": cap, "rescope_left": 0 if rescoped else 1}

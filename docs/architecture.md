@@ -296,20 +296,35 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   verdict: a commit, or the hash of a folder review's plan text (`plan` on its assignment). Two
   reviewers failing the same commit are one round. A review that covers nothing (the reviewer
   wrote, shared the implementer's session or did not complete) and a result with no verdict
-  never count; a reviewer exception's review counts like any other. The count follows the
-  source issue across its objectives in log time order, so dropping and reopening keeps it; an
-  objective with no issue counts alone; the issue's repository name is compared without case.
+  never count; a reviewer exception's review counts like any other. The count belongs to a line
+  of work: every objective joined to this one by continuing, upstream and downstream, so each
+  objective of a line sees the same count whether or not the one it continues is still open. An
+  objective continues the one it names with `--continues` (an objective id in its own log
+  namespace; a name with no log there joins nothing, and nothing is inferred for it). One that
+  names none continues its issue's latest objective that had ended (dropped or closed) when it
+  opened, the same second included, judged as that objective stood then (entries in that second
+  count only up to the one that ended it), so a record added to it later never changes the link: when its last counting review had failed, or when it had no review
+  and continued another itself. An objective that ended on a pass passes nothing on, one with no
+  review passes on only what it carried, and an objective never continues one that continues it,
+  so dropping and reopening keeps the count while an unreviewed umbrella objective joins nothing.
+  The links are resolved without recursion, so a long line of reopens costs no more per step. Objectives open at the same time on one issue and not joined are
+  separate items with separate counts, resets and re-scopes; two objectives that continue the
+  same one are one line. A folder objective counts alone even when it names one it continues;
+  a log that cannot be listed, read, folded or replayed joins nothing, and an objective whose own
+  history cannot be replayed counts alone; the issue's repository name is compared
+  without case.
   A reset names the failed reviews it cleared (`cleared`, each as the objective's log, that is its
   repository key and objective id, and entry number, so a fork's objective of the same id stays apart),
   and the count is the distinct targets of failed reviews no reset cleared, so it never depends
   on the order facts replay in. A `scope` recorded while the count is at the cap and the re-scope
   is unused, counting facts recorded earlier in the same `pod record` call, carries
-  `review_reset: true` and clears them, once per source issue; a `scope` recorded below the
+  `review_reset: true` and clears them, once per line of work; a `scope` recorded below the
   cap keeps that meaning even if the cap changes later. After that only a `decision` carrying the
   person's nonblank `--words` clears what is counted when it is recorded; a decision recorded
-  before 0.23.17 names nothing, so it clears the failed reviews recorded strictly before it.
-  Known limit: two objectives of the same issue open at once each fold under their own lock, so
-  a `scope` recorded in both at the same moment can each take the one re-scope (pod#364). A folder review's plan hash covers the text the reviewer
+  before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
+  strictly before it. Before 0.23.18 the count followed the whole source issue. Known limit: two
+  objectives open at once that continue the same line each fold under their own lock, so a
+  `scope` recorded in both at the same moment can each take the one re-scope (pod#364). A folder review's plan hash covers the text the reviewer
   receives; folder reviews recorded before 0.23.17 have no hash, so each failed one counts as its
   own round in the bootstrap count. `pod status` (open, closed or dropped) shows `review_rounds: {failed, cap,
   rescope_left}`; the `pod status --all` listing does not. At the cap a review dispatch is
