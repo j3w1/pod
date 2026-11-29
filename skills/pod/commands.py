@@ -600,6 +600,9 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
             raise PodError("dispatch_incomplete", "A dispatch needs a role (or profile), a title and the task text.",
                            fix="pass --role implement|review|investigate (or --profile NAME), --title and --spec or --spec-file")
         preferences = routefile.load()
+        admission = routefile.resolve_dispatch(preferences, role=role, profile=profile, route=route, reason=reason)
+        if admission.error_code == "role_held":    # the admission decision comes before anything else is checked
+            raise PodError(admission.error_code, admission.error_message, fix=admission.error_fix)
         authors = state.author_families()
         in_folder = folder(state)
         if in_folder:

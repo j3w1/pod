@@ -1385,6 +1385,8 @@ class RoleHoldTests(CoreCase):
         self.refused(profile="build")
         self.refused(role="implement")                              # through the default profile
         self.refused(role="implement", route="claude/claude-sonnet-5-5/high", reason="any other provider")
+        self.refused(profile="build", paths_=["../outside"])     # admission is decided before paths are checked
+        self.refused(profile="review-x", context=["../outside"])
         self.refused(profile="review-x")
         self.refused(role="review", route="claude/claude-sonnet-5-5/high", reason="r",
                      words="go ahead", why="exception")             # a reviewer exception does not reach past it

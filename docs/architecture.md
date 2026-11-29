@@ -369,8 +369,9 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   - `investigate` cannot be held.
   - A hold has no expiry; it lasts until its owner releases it.
   - `pod models --hold-role ROLE --owner NAME [--reason TEXT]` sets a hold and `--release-role
-    ROLE --owner NAME` clears it. Either is an edit on its own, not combined with other `pod
-    models` flags.
+    ROLE --owner NAME` clears it. Either is an edit on its own, not combined with another `pod
+    models` action or flag (`--json` aside), and it rewrites only the entries it changes, so
+    comments and other holds stay.
   - Under the preference-file lock, a hold owned by another name is refused (`role_hold_owned`).
     Re-applying by the same owner is idempotent.
   - A reason is plain words kept literally, quoted when it holds `#` or a quote. It cannot contain

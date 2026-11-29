@@ -231,15 +231,12 @@ def _rewrite_mapping(lines: list[str], key: str, updates: dict[str, str | None],
 def _rewrite_holds(lines: list[str], key: str, holds: dict[str, routefile.AgentHold], ending: str) -> list[str]:
     blocks = yamlsubset.parse("\n".join(lines))
     block = blocks.get(key)
-    if key == "role_holds":
-        entries = [f"  {role}: {routefile.format_role_hold(hold)}{ending}" for role, hold in holds.items()]
-        header = [f"{key}:{ending}"] if entries else [f"{key}: {{}}{ending}"]
-        if block is None:
-            if lines and lines[-1] == "":
-                lines.pop()
-            return lines + [*header, *entries, ""]
-        lines[block.start:block.end] = [*header, *entries]
-        return lines
+    if key == "role_holds":           # only the changed entries are rewritten; comments and other entries stay
+        before = routefile.load_role_holds(block) if block is not None else {}
+        updates = {role: None for role in before if role not in holds}
+        updates.update({role: routefile.format_role_hold(hold) for role, hold in holds.items()
+                        if before.get(role) != hold})
+        return _rewrite_mapping(lines, key, updates, ending)
     use_map = any(hold.has_metadata for hold in holds.values())
     if not use_map:
         written = "[" + ", ".join(holds) + "]"

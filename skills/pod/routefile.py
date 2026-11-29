@@ -370,7 +370,7 @@ def role_hold_reason(text: str | None) -> str | None:
     cleaned = " ".join(text.split())
     if not cleaned.isprintable():
         raise ValueError("a role hold's reason must be printable text")
-    if any(token.startswith(("owner=", "until=", "ttl=")) for token in cleaned.split()):
+    if any(token.lstrip("'\"([{<").startswith(("owner=", "until=", "ttl=")) for token in cleaned.split()):
         raise ValueError("a role hold's reason cannot contain owner=, until= or ttl= words; a role hold has no expiry")
     if "'" in cleaned and '"' in cleaned:
         raise ValueError("a role hold's reason cannot contain both kinds of quote")
@@ -388,6 +388,14 @@ def parse_role_hold(role: str, spec: object) -> RoleHold:
     if owner is None or not OWNER.fullmatch(owner):
         raise ValueError(f"role_holds.{role} must start with its owner as owner=NAME (lowercase letters, digits, . _ -)")
     return RoleHold(role=role, owner=owner, reason=role_hold_reason(rest))
+
+
+def load_role_holds(block: yamlsubset.Block) -> dict[str, RoleHold]:
+    if block.value is not None and not block.lines:
+        if block.value.strip() not in ("{}", "null", "~"):
+            raise ValueError("role_holds must be an indented map of role: owner=NAME [reason]")
+        return {}
+    return {role: parse_role_hold(role, spec) for role, spec in yamlsubset.mapping(block).items()}
 
 
 def format_role_hold(hold: RoleHold) -> str:
@@ -1170,13 +1178,7 @@ def load(path: Path | None = None) -> Preferences:
             result.soft_drained_agents, result.soft_drained_meta = _agent_holds(
                 block, raw_lines[block.start], "soft_drained_agents")
         if "role_holds" in blocks:
-            block = blocks["role_holds"]
-            if block.value is not None and not block.lines:
-                if block.value.strip() not in ("{}", "null", "~"):
-                    raise ValueError("role_holds must be an indented map of role: owner=NAME [reason]")
-            else:
-                result.role_holds = {role: parse_role_hold(role, spec)
-                                     for role, spec in yamlsubset.mapping(block).items()}
+            result.role_holds = load_role_holds(blocks["role_holds"])
         if "profiles" in blocks:
             raw_profiles = yamlsubset.mapping(blocks["profiles"])
             result.profiles = {name: parse_profile(name, spec) for name, spec in raw_profiles.items()}

@@ -260,6 +260,10 @@ def _edit(args) -> None:
 def main(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
     try:
+        if (args.hold_role or args.release_role or args.owner is not None) and (args.action or args.plain or args.all):
+            used = [item for item, given in ((args.action, args.action), ("--plain", args.plain), ("--all", args.all)) if given]
+            raise PodError("role_hold_invalid", f"A role hold change is made on its own, not with {', '.join(used)}.",
+                           fix="run --hold-role or --release-role with only --owner, an optional --reason and --json")
         if args.action == "refresh":
             return _refresh(args)
         if args.action == "status":
