@@ -131,6 +131,23 @@ class FolderWorkspaceTests(CoreCase):
         self.assertEqual(commands.status(self.folder, "layout")["state"], "closed")
         self.assertEqual(commands.listing()["objectives"], [])
 
+    def test_status_and_resume_show_recorded_plan_findings_without_git_proof(self):
+        self.opened()
+        review = commands.dispatch(self.folder, "layout", profile="review-deep", title="challenge the plan",
+                                   spec="Challenge this plan.")
+        self.finish(review["task"], {"outcome": "succeeded", "verdict": "fail", "findings": [
+            {"path": "Rollout", "required": True, "text": "Specify a rollback."},
+            {"path": "Rollout", "required": False, "text": "Add an example."},
+        ]})
+        accepted = commands.accept(self.folder, "layout", review["assignment"])
+        expected = [f"{review['assignment']}.1 required Rollout: Specify a rollback.",
+                    f"{review['assignment']}.2 advisory Rollout: Add an example."]
+        with mock.patch.object(commands.gitio, "commit", side_effect=AssertionError("a plan has no Git commit")):
+            for result in (commands.status(self.folder, None, remote=False), commands.resume(self.folder, None)):
+                self.assertEqual(result.get("plan_review_findings"), expected)
+            commands.record(self.folder, None, met=["c1"], facts=[str(accepted["facts"][-1])])
+            self.assertEqual(commands.status(self.folder, None, remote=False).get("plan_review_findings"), expected)
+
     def test_sibling_workspaces_in_one_path_keep_their_own_objectives(self):
         self.opened()
         self.terminal("term_b")                                     # a sibling workspace in the same path
@@ -164,6 +181,11 @@ class FolderWorkspaceTests(CoreCase):
         self.set_orca(terminals={"term_m": "folder:several workspaces"})     # a missing selector is not ambiguous
         self.terminal("term_m")
         self.refused("not_a_repository", commands.status, self.folder, None)
+
+    def test_implicit_dispatch_preview_reports_an_unknown_orca_workspace(self):
+        self.set_orca(terminal_show_unavailable=True)
+        self.refused("orca_unknown", commands.dispatch, self.folder, None, profile="scout", dry_run=True)
+        self.assertEqual(self.orca()["starts"], 0)
 
     def test_a_workspace_needs_a_native_instance_and_a_non_root_id_is_its_own_address(self):
         ident = f"{PROJECT}::{self.folder}::workspace:u-9"
@@ -210,6 +232,21 @@ class FolderWorkspaceTests(CoreCase):
                      spec="Draw.")
         recovered = commands.dispatch(self.folder, "layout", retry="a1")      # read back from Orca's own receipt
         self.assertEqual(self.orca()["titles"][f"term_{recovered['dispatch']}"], "Designer │ opus/high │ draw it")
+
+    def test_unknown_folder_start_fix_names_path_and_workspace_holds_only_for_implementers(self):
+        self.opened()
+        for index, profile in enumerate(("ui-design", "scout", "review-deep"), 1):
+            with self.subTest(profile=profile):
+                self.set_orca(lose_reply=True)
+                self.refused("orca_unknown", commands.dispatch, self.folder, None, profile=profile, title="work",
+                             spec="Do the work.")
+                self.set_orca(requests={})
+                ident = f"a{index}"
+                refusal = self.refused("start_unknown", commands.dispatch, self.folder, None, retry=ident)
+                expected = f"run `pod dispatch --retry {ident}` once Orca records it"
+                if profile == "ui-design":
+                    expected += "; until then it holds its paths and this workspace"
+                self.assertEqual(refusal.fix, expected)
 
     def test_delivery_uses_one_placement_for_its_refusal_and_lookup(self):
         self.opened()

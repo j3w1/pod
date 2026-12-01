@@ -96,7 +96,7 @@ def parser() -> argparse.ArgumentParser:
 
     one = command("status", "Show the objective: criteria, workers, findings and what delivery still needs.")
     one.add_argument("--all", action="store_true", help="list every open objective on this host (reads no provider)")
-    one.add_argument("--local", action="store_true", help="skip Orca and GitHub reads")
+    one.add_argument("--local", action="store_true", help="skip live worker status and GitHub reads")
 
     one = command("deliver", "Run the gate and merge the exact candidate, once.")
     one.add_argument("--check", action="store_true", help="print the verdict and change nothing")

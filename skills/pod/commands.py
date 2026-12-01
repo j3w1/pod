@@ -462,7 +462,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                       route: str | None = None, reason: str | None = None, exclude_agents: list[str] | None = None,
                       commit: str | None = None, words: str | None = None, after: str | None = None,
                       why: str | None = None, worktree: str = "current") -> dict:
-    """Pure read-only route resolution: never writes to the log and never calls Orca."""
+    """Read-only route resolution. Folder workspace binding may require an Orca read."""
     authors: set[str] = set()
     counts: dict[str, int] = {}
     frozen: str | None = None
@@ -494,7 +494,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                 notes = _reviewer_note_lines(folded)
         except PodError as exc:
             if exc.code.startswith("folder_") or exc.code == "orca_unknown":
-                raise                    # the preview needs no objective, but never hides a refused folder workspace
+                raise                    # an optional objective does not make an unknown folder workspace safe to ignore
         if folded is not None and folder(folded):      # outside the swallow: a folder preview refuses like the start
             _folder_after(folded, after)
             _folder_worktree(folded, worktree, commit)
@@ -1124,7 +1124,8 @@ def _settle_start(writer, state: State, ident: str) -> dict:
     """After a lost reply: learn from Orca whether the worker started. Never start it again here.
 
     Orca's own receipt is read first. Only when Orca holds neither a receipt nor a task for the
-    assignment is the start taken as not having happened; anything unsettled keeps its paths.
+    assignment is the start taken as not having happened in Git. Folder objectives need a receipt.
+    Unsettled implement assignments keep their paths and workspace.
     """
     row = state.assignments.get(ident)
     if not row:
@@ -1149,10 +1150,12 @@ def _settle_start(writer, state: State, ident: str) -> dict:
     markers = (f"· {state.id}:{ident} ", f"[{state.id}:{ident}]")
     if folder(state) and not found:
         # A folder Run can be shared by sibling workspaces, so a title marker proves nothing, and without Orca's own
-        # receipt whether this worker started stays unknown: its paths stay held and nothing is started again.
+        # receipt whether this worker started stays unknown and nothing is started again.
+        fix = f"run `pod dispatch --retry {ident}` once Orca records it"
+        if row["role"] == "implement":
+            fix += "; until then it holds its paths and this workspace"
         raise PodError("start_unknown", f"Orca holds no receipt for {ident}'s request {row['request']}, so whether it "
-                       "started is unknown.", fix=f"run `pod dispatch --retry {ident}` once Orca records it; until then it holds its "
-                       "paths and this workspace")
+                       "started is unknown.", fix=fix)
     if not folder(state):
         found = found or next((key for key, task in orca.tasks(run).items()
                                if any(marker in (task["title"] or "") for marker in markers)), None)
@@ -1579,6 +1582,11 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     if folder(state):
         result.update(worktree=info["worktree"], workspace_id=info["workspace_id"],
                       workspace_instance_id=info.get("workspace_instance_id"), workspace_kind="folder", delivery="none")
+        findings = [f"{row['id']} {'required' if row.get('required') else 'advisory'} "
+                    f"{row['path'] or ''}: {_line(row['text'])}"
+                    for review in state.of("review") for row in review.get("findings", [])]
+        if findings:
+            result["plan_review_findings"] = findings
     if info.get("note"):
         result["note"] = info["note"]
     result["criteria"] = [f"{row['id']} {row['state']}{' (after merge)' if row.get('after_merge') else ''}: {row['text'][:160]}"
