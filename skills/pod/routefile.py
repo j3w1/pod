@@ -7,7 +7,7 @@ A file that cannot be read safely yields no eligible route and says why; it is n
 or replaced.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import functools
 import json
@@ -606,14 +606,40 @@ def _route_hint(preferences: Preferences, route: str) -> str:
     return f"--route {route} --reason 'why this route is needed'"
 
 
-def _review_disallowed_fix(preferences: Preferences) -> str:
+def _review_disallowed_fix(
+    preferences: Preferences,
+    *,
+    exclude_agents: list[str] | tuple[str, ...] | set[str] = (),
+    author_families: set[str] | frozenset[str] = frozenset(),
+    author_counts: dict[str, int] | None = None,
+    now: datetime | None = None,
+) -> str:
     agents = preferences.review_agents
-    allowed = next((key for key in preferences.enabled() if key.partition("/")[0] in agents), None)
-    fix = f"pass {_route_hint(preferences, allowed)}" if allowed else "enable a route on an allowed agent in `pod models`"
+    probe = replace(preferences, pinned=None) if preferences.pinned else preferences
+    allowed = None
+    for key in preferences.enabled():
+        if agents and split(key)[0] not in agents:
+            continue
+        if resolve_dispatch(
+            probe,
+            role="review",
+            route=key,
+            reason="hint",
+            exclude_agents=exclude_agents,
+            author_families=author_families,
+            author_counts=author_counts,
+            now=now,
+        ).ok:
+            allowed = key
+            break
+    if allowed:
+        fix = f"pass {_route_hint(preferences, allowed)}"
+        return f"clear or change the Pin in `pod models`, then {fix}" if preferences.pinned else fix
     if preferences.pinned:
-        fix = (f"clear or change the Pin in `pod models`, then {fix}" if allowed
-               else "enable a route on an allowed agent and clear or change the Pin in `pod models`")
-    return fix
+        return ("clear or change the Pin in `pod models`, and enable or unpause an eligible route on an allowed "
+                "agent, wait for a pool, or pass a review exception (--words or --after/--why)")
+    return ("enable or unpause an eligible route on an allowed agent in `pod models`, wait for a pool, "
+            "or pass a review exception (--words or --after/--why)")
 
 
 def _hold_clause(hold: AgentHold) -> str:
@@ -861,7 +887,9 @@ def resolve_dispatch(
             return Resolution(False, role, None, None, profile, mcp, None, trace,
                               "reviewer_agent_not_allowed",
                               f"The review agent {pin_agent} is outside review_agents.",
-                              _review_disallowed_fix(preferences),
+                              _review_disallowed_fix(preferences, exclude_agents=excluded_list,
+                                                     author_families=normalized_authors,
+                                                     author_counts=author_counts, now=now),
                               author_families=sorted_authors, reviewer_notes=kept_notes)
         if (role == "review" and route is None and normalized_authors
                 and route_family(preferences.pinned) in normalized_authors and not allow_review_exception):
@@ -1085,7 +1113,9 @@ def resolve_dispatch(
             return Resolution(False, role, None, None, profile, mcp, None, trace,
                               "reviewer_agent_not_allowed",
                               f"The review agent {agent} is outside review_agents.",
-                              _review_disallowed_fix(preferences),
+                              _review_disallowed_fix(preferences, exclude_agents=excluded_list,
+                                                     author_families=normalized_authors,
+                                                     author_counts=author_counts, now=now),
                               author_families=sorted_authors, reviewer_notes=kept_notes)
         if only.code == "effort_not_supported" and only.route in effort_errors:
             exc = effort_errors[only.route]
