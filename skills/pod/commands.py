@@ -456,6 +456,28 @@ def _task_title(profile: str | None, role: str, route: str, objective: str, iden
     return f"[{objective}:{ident}] {label} · {model}/{effort} · {title}"
 
 
+def _rename_worker_tab(run: str, state: State, ident: str, started: dict, *, profile: str | None, role: str,
+                       requested_route: str, effective_route: str, title: str,
+                       flagged: bool = False, v0232: bool = False,
+                       exclude_dispatch: str | None = None) -> str | None:
+    """Apply the guarded tab rename for a started worker; returns a note string on failure, or None."""
+    in_folder = folder(state)
+    title_args = (profile, role, requested_route, state.id, ident, title)
+    try:
+        failed = orca.rename(
+            run, started,
+            _tab_title(profile, role, effective_route, title, requested_route,
+                       in_folder=in_folder, flagged=flagged),
+            task_title=_task_title(*title_args), marker=f"[{state.id}:{ident}]",
+            workspace=state.objective.get("workspace_id") if in_folder else None,
+            v0232_task_title=_task_title(*title_args, v0232=True) if v0232 else None,
+            exclude_dispatch=exclude_dispatch,
+        )
+    except Exception as exc:                     # cosmetic: never fail a started worker
+        failed = type(exc).__name__
+    return f"the worker tab may keep Orca's title (rename: {failed})" if failed else None
+
+
 def _validate_dry_run_review_exception(folded: State | None, root: Path | None, agents: list[str],
                                        *, commit: str | None, words: str | None, after: str | None,
                                        why: str | None) -> tuple[bool, str | None]:
@@ -755,15 +777,12 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                            fix="dispatch the review in a fresh worker session")
         result = _started(writer, ident, started, route, resolution=res, authors=authors,
                           primary_agent=preferences.review_agents[0] if preferences.review_agents else None)
-        try:
-            failed = orca.rename(run, started, _tab_title(res.profile, role, routefile.canonical_effective(
-                started.get("effective")) or route, title, route, in_folder=in_folder, flagged=bool(exception)),
-                task_title=task_title, marker=f"[{state.id}:{ident}]",
-                workspace=state.objective.get("workspace_id") if in_folder else None)
-        except Exception as exc:                 # cosmetic: never fail a started worker
-            failed = type(exc).__name__
-        if failed:
-            result["note"] = f"the worker tab may keep Orca's title (rename: {failed})"
+        note = _rename_worker_tab(run, state, ident, started, profile=res.profile, role=role,
+                                  requested_route=route,
+                                  effective_route=routefile.canonical_effective(started.get("effective")) or route,
+                                  title=title, flagged=bool(exception))
+        if note:
+            result["note"] = note
         return result
 
 
@@ -1070,6 +1089,16 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict) -> dict:
     if got["delivery"] == "started_fresh":
         notes.append(f"Orca could not resume {row['follows']}'s session and started its agent fresh: its earlier "
                      "conversation is gone; state the context this step needs, or dispatch fresh")
+    if row.get("title") and got.get("new_terminal"):
+        rename_note = _rename_worker_tab(
+            state.objective["run"], state, ident, started, profile=row.get("profile"), role=row["role"],
+            requested_route=row["route"],
+            effective_route=routefile.canonical_effective(started.get("effective")) or row["route"],
+            title=row["title"],
+            exclude_dispatch=parent["dispatch"],
+        )
+        if rename_note:
+            notes.append(rename_note)
     if notes:
         result["note"] = "; ".join(notes)
     return result
@@ -1251,20 +1280,13 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
     )
     effective_canon = routefile.canonical_effective(effective_raw)
     if effective_canon and row.get("title"):
-        title_args = (row.get("profile"), row["role"], row["route"], state.id, ident, row["title"])
-        try:
-            rename_note = orca.rename(
-                run, started_info,
-                _tab_title(row.get("profile"), row["role"], effective_canon, row["title"], row["route"],
-                           in_folder=in_folder, flagged=bool(row.get("review_exception"))),
-                task_title=_task_title(*title_args), marker=f"[{state.id}:{ident}]",
-                workspace=state.objective.get("workspace_id") if in_folder else None,
-                v0232_task_title=_task_title(*title_args, v0232=True),
-            )
-        except Exception as exc:
-            rename_note = type(exc).__name__
+        rename_note = _rename_worker_tab(
+            run, state, ident, started_info, profile=row.get("profile"), role=row["role"],
+            requested_route=row["route"], effective_route=effective_canon, title=row["title"],
+            flagged=bool(row.get("review_exception")), v0232=True,
+        )
         if rename_note:
-            result["note"] = f"the worker tab may keep Orca's title (rename: {rename_note})"
+            result["note"] = rename_note
     return result
 
 

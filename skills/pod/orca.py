@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import unicodedata
 import uuid
 
 from .errors import PodError
@@ -181,19 +182,143 @@ def follow_up(*, run: str, dispatch: str, spec: str, subject: str, request: str)
     return follow_up_receipt(result)
 
 
+_NEW_TERMINAL_DELIVERIES = ("reopened", "started_fresh")
+
+
 def follow_up_receipt(result: dict) -> dict:
     """What a send receipt says, from the reply or from `request-show`: a follow-up Task only with a delivery."""
     delivery = result.get("delivery")
     launch = result.get("launch") if isinstance(result.get("launch"), dict) else {}
+    effects = result.get("effects")
+    agent_terminals = [
+        item for item in effects
+        if isinstance(item, dict) and item.get("kind") == "terminal" and item.get("role") == "agent"
+    ] if isinstance(effects, list) else []
+    new_terminal = (
+        delivery in _NEW_TERMINAL_DELIVERIES
+        and len(agent_terminals) == 1
+        and agent_terminals[0].get("action") == "created"
+    )
     return {"task": result.get("taskId") if delivery else None, "dispatch": result.get("dispatchId") if delivery else None,
-            "state": result.get("state"), "delivery": delivery, "mail": isinstance(result.get("message"), dict) and bool(result["message"].get("id")),
+            "state": result.get("state"), "delivery": delivery, "new_terminal": new_terminal,
+            "mail": isinstance(result.get("message"), dict) and bool(result["message"].get("id")),
             "follow_up_of": result.get("followUpOf"),
             "effective": launch.get("effective"), "replayed": bool((result.get("mutation") or {}).get("replayed"))}
 
 
+_ORCA_TASK_TITLE_LIMIT = 80
+_ORCA_HUMANIZE_MAX_INPUT = 512
+_ORCA_HUMANIZE_LIMIT = 40
+# ECMAScript WhiteSpace + LineTerminator (matching JS `\s`, `String.prototype.trim`, and `VAw` in orcad-server.js).
+_JS_WS_CHARS = "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_JS_WS_CLASS = r"[\t\n\x0b\x0c\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+_JS_NON_WS_CLASS = r"[^\t\n\x0b\x0c\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+_JS_WS_RUN_RE = re.compile(rf"{_JS_WS_CLASS}+")
+_ORCA_URL_RE = re.compile(rf"https?://{_JS_NON_WS_CLASS}+", re.I)
+_ORCA_PREFIX_RE = re.compile(rf"^(?:issue|task|bug|feature|pr){_JS_WS_CLASS}*(?:#?\d+)?{_JS_WS_CLASS}*[:-]{_JS_WS_CLASS}*", re.I)
+_ORCA_POLITE_PREFIXES = (
+    re.compile(rf"^(?:can|could|would){_JS_WS_CLASS}+you(?:{_JS_WS_CLASS}+please)?{_JS_WS_CLASS}+", re.I),
+    re.compile(rf"^please(?:{_JS_WS_CLASS}+|$)", re.I),
+    re.compile(rf"^i{_JS_WS_CLASS}+(?:want|need){_JS_WS_CLASS}+(?:you{_JS_WS_CLASS}+)?to{_JS_WS_CLASS}+", re.I),
+    re.compile(rf"^help{_JS_WS_CLASS}+me(?:{_JS_WS_CLASS}+to)?{_JS_WS_CLASS}+", re.I),
+    re.compile(rf"^help{_JS_WS_CLASS}+", re.I),
+    re.compile(rf"^let'?s{_JS_WS_CLASS}+", re.I),
+    re.compile(rf"^we{_JS_WS_CLASS}+need{_JS_WS_CLASS}+to{_JS_WS_CLASS}+", re.I),
+    re.compile(rf"^need{_JS_WS_CLASS}+to{_JS_WS_CLASS}+", re.I),
+)
+
+
+def _utf16_len(text: str) -> int:
+    """Length of `text` in UTF-16 code units, matching JavaScript `String.prototype.length`."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _utf16_slice(text: str, limit: int) -> str:
+    """First `limit` UTF-16 code units of `text`, matching JS `String.prototype.slice(0, limit)` (including lone surrogates)."""
+    return text.encode("utf-16-le", "surrogatepass")[: limit * 2].decode("utf-16-le", "surrogatepass")
+
+
+def _orca_project_task_title(text: str, limit: int = _ORCA_TASK_TITLE_LIMIT) -> str:
+    """Orca's Task title projection (`Jln` via `AKs` -> `Jco` -> `jB` in orcad-server.js)."""
+    collapsed = _JS_WS_RUN_RE.sub(" ", text.strip(_JS_WS_CHARS))
+    if not collapsed or _utf16_len(collapsed) <= limit:
+        return collapsed
+    prefix = _utf16_slice(collapsed, limit - 3)
+    if prefix and 0xD800 <= ord(prefix[-1]) <= 0xDBFF:
+        prefix = prefix[:-1]
+    return f"{prefix.rstrip(_JS_WS_CHARS)}..."
+
+
+def _orca_words(text: str) -> str:
+    """Keep Unicode letters, numbers and JS whitespace; collapse runs of whitespace to single ASCII spaces."""
+    chars = [" " if ch in _JS_WS_CHARS else (ch if unicodedata.category(ch)[0] in ("L", "N") else " ") for ch in text]
+    return " ".join("".join(chars).split())
+
+
+def _capitalize_first_letter(text: str) -> str:
+    """Uppercase the first Unicode letter, matching Orca's `e.replace(/\\p{L}/u, ...)`."""
+    for index, ch in enumerate(text):
+        if unicodedata.category(ch)[0] == "L":
+            return text[:index] + ch.upper() + text[index + 1:]
+    return text
+
+
+def _orca_truncate(text: str, limit: int = _ORCA_HUMANIZE_LIMIT) -> str:
+    """Orca's word-boundary truncation (`qAw` in orcad-server.js) at 40 UTF-16 code units."""
+    if _utf16_len(text) <= limit:
+        return text
+    head = _utf16_slice(text, limit)
+    trimmed = head.strip(_JS_WS_CHARS)
+    if len(trimmed) < len(head):
+        return trimmed
+    cut = trimmed.rfind(" ")
+    return trimmed[:cut].strip(_JS_WS_CHARS) if cut >= 0 and _utf16_len(trimmed[:cut]) >= int(limit * 0.55) else trimmed
+
+
+def _orca_humanized_full(text: str) -> str:
+    """Orca's pre-truncation tab-title humanization (`AKs` -> `Jco` -> `jB` -> `XAw` -> `emm` in orcad-server.js)."""
+    projected = _orca_project_task_title(text)
+    if not projected:
+        return ""
+    raw = _utf16_slice(projected, _ORCA_HUMANIZE_MAX_INPUT).strip(_JS_WS_CHARS)
+    raw = _ORCA_URL_RE.sub(" ", raw)
+    raw = re.sub(r"[`*_~#>\[\]{}()]", " ", raw)
+    raw = _ORCA_PREFIX_RE.sub("", raw)
+    head = re.split(r"[.!?;\n\r\u2028\u2029]", raw, maxsplit=1)[0].strip(_JS_WS_CHARS)
+    if not head:
+        return ""
+    for _ in range(3):
+        before = head
+        for pattern in _ORCA_POLITE_PREFIXES:
+            head = pattern.sub("", head)
+        head = head.strip(_JS_WS_CHARS)
+        if head == before:
+            break
+    words = _orca_words(head)
+    return _capitalize_first_letter(words) if words else ""
+
+
+def _is_humanized_task_title(current: str, task_title: str, marker: str) -> bool:
+    """Match only the exact output of Orca's humanize-then-truncate pipeline for this assignment's task title."""
+    if not (marker.startswith("[") and marker.endswith("]")):
+        return False
+    obj_part, sep, ident_part = marker[1:-1].rpartition(":")
+    if not sep or not obj_part or not ident_part:
+        return False
+    obj_words, ident_words = _orca_words(obj_part), _orca_words(ident_part)
+    if not obj_words or not ident_words:
+        return False
+    marker_prefix = _capitalize_first_letter(f"{obj_words} {ident_words}")
+    full = _orca_humanized_full(task_title)
+    if not (full == marker_prefix or full.startswith(marker_prefix + " ")):
+        return False
+    truncated = _orca_truncate(full)
+    return bool(truncated) and current == truncated and (truncated == marker_prefix or truncated.startswith(marker_prefix + " "))
+
+
 def _is_default_tab_title(current: str, task_id: str | None = None, task_title: str | None = None,
                           marker: str | None = None, v0232_task_title: str | None = None) -> bool:
-    """Match Orca's default, the exact Task title (including 0.23.2), or the daemon's guarded rename."""
+    """Match Orca's default, the exact or humanized Task title (including 0.23.2), or the daemon's guarded rename."""
     if not current.strip():
         return True
     if task_id and current == f"worker-{task_id}":
@@ -201,6 +326,8 @@ def _is_default_tab_title(current: str, task_id: str | None = None, task_title: 
     if current in (task_title, v0232_task_title):
         return True
     if marker and task_title and task_title.startswith(marker + " "):
+        if _is_humanized_task_title(current, task_title, marker):
+            return True
         head, sep, rest = current.partition(" · ")
         if sep and re.fullmatch(r"[A-Za-z][A-Za-z ()]{0,23}", head):
             if rest in (task_title, v0232_task_title):
@@ -215,13 +342,16 @@ def _is_default_tab_title(current: str, task_id: str | None = None, task_title: 
 
 def rename(run: str, started: dict, title: str, *, task_title: str | None = None,
            marker: str | None = None, workspace: str | None = None,
-           v0232_task_title: str | None = None) -> str | None:
+           v0232_task_title: str | None = None, exclude_dispatch: str | None = None) -> str | None:
     """Give a default-titled worker tab a readable title. Returns why it could not, or None; never raises."""
     try:
-        worker = next((row for row in workers(run, 15, started.get("dispatch")) if row["dispatch"] == started.get("dispatch")), None)
+        rows = workers(run, 15, started.get("dispatch"))
+        worker = next((row for row in rows if row["dispatch"] == started.get("dispatch")), None)
         handle = worker.get("handle") if isinstance(worker, dict) else None
         if not handle:
             return "Orca named no terminal for the worker"
+        if exclude_dispatch and any(row["dispatch"] == exclude_dispatch and row.get("handle") == handle for row in rows):
+            return None
         worktree = worker.get("worktree")
         # Orca has no atomic conditional rename; reading the title first accepts a narrow concurrent-rename window.
         # A folder workspace shares its path with the project's other workspaces, so only its own address names it.
