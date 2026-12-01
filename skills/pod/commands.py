@@ -488,47 +488,54 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
             if exc.code.startswith("folder_") or exc.code == "orca_unknown":
                 raise                    # an optional objective does not make an unknown folder workspace safe to ignore
     if folded is not None:
-        if folder(folded):               # outside the swallow: a folder preview refuses like the start
-            _folder_after(folded, after)
-            _folder_worktree(folded, worktree, commit)
-        else:
-            frozen = gitio.commit(root, commit or "HEAD")
-            counts = folded.author_counts(root, frozen)
         authors = folded.author_families()
         notes = _reviewer_note_lines(folded)
     preferences = routefile.load()
     excluded = list(exclude_agents or ())
-    has_exception_flags = not (words is after is why is None)
-    res = routefile.resolve_dispatch(
-        preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
-        author_families=authors, author_counts=counts, reviewer_notes=notes, allow_review_exception=False)
+    admission = routefile.resolve_dispatch(
+        preferences, role=role, profile=profile, route=route, reason=reason,
+        author_families=authors, reviewer_notes=notes)
     refused_override: dict | None = None
     preview_note: str | None = None
-    if has_exception_flags:
-        if res.ok and not res.review_fallback_reason:
-            refused_override = {
-                "code": "review_exception_invalid",
-                "message": "This dispatch needs no reviewer exception.",
-                "fix": "omit --words, --after and --why",
-            }
-        else:
-            disallowed_seen = (bool(res.review_fallback_reason)
-                               or res.error_code in ("reviewer_agent_not_allowed", "reviewer_same_family")
-                               or any(step.code in ("reviewer_agent_not_allowed", "author_family") for step in res.trace))
-            if disallowed_seen:
-                res = routefile.resolve_dispatch(
-                    preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
-                    author_families=authors, author_counts=counts, reviewer_notes=notes, allow_review_exception=True)
-                if res.ok:
-                    valid_exc, preview_note = _validate_dry_run_review_exception(
-                        folded, root, preferences.review_agents, commit=frozen, words=words, after=after, why=why)
-                    if not valid_exc:
-                        refused_override = {
-                            "code": "review_exception_invalid",
-                            "message": "The review exception is incomplete or the prior review is ineligible.",
-                            "fix": ("pass the person's own --words, or use --after with --why for a failed or void review "
-                                    "by an allowed agent on the same commit without a review result"),
-                        }
+    if admission.error_code == "role_held":    # the admission decision comes before Git and folder checks
+        res = admission
+    else:
+        if folded is not None:
+            if folder(folded):               # outside the swallow: a folder preview refuses like the start
+                _folder_after(folded, after)
+                _folder_worktree(folded, worktree, commit)
+            else:
+                frozen = gitio.commit(root, commit or "HEAD")
+                counts = folded.author_counts(root, frozen)
+        has_exception_flags = not (words is after is why is None)
+        res = routefile.resolve_dispatch(
+            preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
+            author_families=authors, author_counts=counts, reviewer_notes=notes, allow_review_exception=False)
+        if has_exception_flags:
+            if res.ok and not res.review_fallback_reason:
+                refused_override = {
+                    "code": "review_exception_invalid",
+                    "message": "This dispatch needs no reviewer exception.",
+                    "fix": "omit --words, --after and --why",
+                }
+            else:
+                disallowed_seen = (bool(res.review_fallback_reason)
+                                   or res.error_code in ("reviewer_agent_not_allowed", "reviewer_same_family")
+                                   or any(step.code in ("reviewer_agent_not_allowed", "author_family") for step in res.trace))
+                if disallowed_seen:
+                    res = routefile.resolve_dispatch(
+                        preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
+                        author_families=authors, author_counts=counts, reviewer_notes=notes, allow_review_exception=True)
+                    if res.ok:
+                        valid_exc, preview_note = _validate_dry_run_review_exception(
+                            folded, root, preferences.review_agents, commit=frozen, words=words, after=after, why=why)
+                        if not valid_exc:
+                            refused_override = {
+                                "code": "review_exception_invalid",
+                                "message": "The review exception is incomplete or the prior review is ineligible.",
+                                "fix": ("pass the person's own --words, or use --after with --why for a failed or void review "
+                                        "by an allowed agent on the same commit without a review result"),
+                            }
     ok = res.ok and refused_override is None
     active_paused = routefile.active_holds(preferences.paused_meta, agents=preferences.paused_agents)
     active_drained = routefile.active_holds(preferences.soft_drained_meta, agents=preferences.soft_drained_agents)

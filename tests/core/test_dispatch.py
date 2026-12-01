@@ -1772,13 +1772,14 @@ class DryRunParityTests(CoreCase):
         self.commit({"src/a.py": "change\n"})
         commands.open_(self.repo, text="Parity check", objective="widget", criteria=["done"])
 
-    def _dispatch_result(self, objective, *, dry_run: bool, **kwargs):
-        call = dict(role="review", **kwargs)
+    def _dispatch_result(self, objective, *, dry_run: bool, cwd=None, **kwargs):
+        call = dict(kwargs)
+        call.setdefault("role", "review")
         if not dry_run:
             call.setdefault("title", "review")
             call.setdefault("spec", "Review.")
         try:
-            res = commands.dispatch(self.repo, objective, dry_run=dry_run, **call)
+            res = commands.dispatch(cwd or self.repo, objective, dry_run=dry_run, **call)
         except PodError as exc:
             return ("refused", exc.code)
         if dry_run and not res["ok"]:
@@ -1838,3 +1839,41 @@ class DryRunParityTests(CoreCase):
                     real = self._dispatch_result(objective, dry_run=False, **flags)
                     self.assertEqual(preview, ("refused", expected))
                     self.assertEqual(preview, real)
+
+    def test_role_hold_precedes_bad_commit_in_preview_and_real_dispatch(self):
+        self.write_routes(self.CFG + "role_holds:\n  review: owner=ce-dev-quota out of quota\n")
+        for objective in (None, "widget"):
+            for extra in ({}, {"role": None, "profile": "review-deep"}):
+                with self.subTest(objective=objective, extra=extra):
+                    preview = self._dispatch_result(objective, dry_run=True, commit="bad-ref", **extra)
+                    real = self._dispatch_result(objective, dry_run=False, commit="bad-ref", **extra)
+                    self.assertEqual(preview, ("refused", "role_held"))
+                    self.assertEqual(preview, real)
+
+    def test_role_hold_precedes_folder_flags_in_preview_and_real_dispatch(self):
+        project = "11111111-2222-3333-4444-555555555555"
+        folder = (self.tmp / "analysts").resolve()
+        folder.mkdir(parents=True)
+        self.set_orca(
+            folders=[
+                {"id": "folder:f-1", "repoId": project, "path": str(folder), "address": "folder:f-1", "instanceId": "i-1"},
+                {"id": "folder:f-2", "repoId": project, "path": str(folder), "address": "folder:f-2", "instanceId": "i-2"},
+            ],
+            repos={project: "folder"},
+            terminals={"term_a": "folder:f-1"},
+        )
+        with unittest.mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_a"}):
+            commands.open_(folder, text="Folder parity", objective="layout", criteria=["done"], delivery=False)
+            self.write_routes(self.CFG + "role_holds:\n  review: owner=ce-dev-quota out of quota\n")
+            for objective in (None, "layout"):
+                for flags in (
+                    {"commit": "bad-ref"},
+                    {"worktree": "new-child"},
+                    {"after": "a1", "why": "first review failed"},
+                    {"worktree": "folder:f-2"},
+                ):
+                    with self.subTest(objective=objective, flags=flags):
+                        preview = self._dispatch_result(objective, dry_run=True, cwd=folder, **flags)
+                        real = self._dispatch_result(objective, dry_run=False, cwd=folder, **flags)
+                        self.assertEqual(preview, ("refused", "role_held"))
+                        self.assertEqual(preview, real)
