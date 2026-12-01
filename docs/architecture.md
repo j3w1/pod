@@ -104,16 +104,31 @@ Identity is never a terminal handle. Orca binds one coordinator to a Run and ref
 request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps no lease:
 
 - `pod resume` rebinds the Run to the current conversation and logs the takeover.
-- `pod dispatch` derives its request id from the objective and the assignment, records the
+- `pod dispatch` derives its request id from the repository, objective and assignment, records the
   assignment before calling Orca, and after a lost reply `--retry` reads Orca instead of
-  starting again. It looks up the request's receipt first. For a Git objective with an absent
-  receipt, it compares the logged packet digest with the full Task specs in the Run. Recovery
-  requires exactly one matching Task and one visible Dispatch for it. Titles can quote another
-  assignment or be truncated, including for an 80-character objective id. A receipt that names
-  only a Task requires one visible Dispatch for that Task. An `outcome_unknown` receipt also
-  requires that readback, even if it names a Dispatch. Unresolved starts return `start_unknown`
-  and keep their paths and workspace held. Pod voids a start when the receipt reports failure,
-  or when a Git start's request is absent and Orca lists no Tasks in the Run.
+  starting again. It returns a logged void as-is and checks Orca's request receipt for unsettled
+  starts. A pending request stays pending. A receipt that names only a Task requires one visible
+  Dispatch for that Task. An `outcome_unknown` receipt also requires that readback, even if it
+  names a Dispatch.
+  An `absent` receipt can mean Orca pruned it. For fresh Git starts, Pod reads the Run's full
+  Task specs as well. The frozen packet starts with the assignment heading and its
+  repository-scoped request id. Pod can recover one Task only when it is the sole candidate,
+  it matches both the request id and logged digest, and Orca lists one Dispatch for it. A packet
+  for another request is excluded. Older packets with the matching digest, or with the exact
+  assignment heading when the digest was never logged, can keep an assignment held. A Task
+  with an unavailable spec can also keep it held. Titles can quote other assignments or be
+  truncated, so they are never used for recovery. Pod voids a start when the receipt reports
+  failure or Orca reports the Git request absent and lists no candidate Task, even if the Run
+  has unrelated Tasks. An unsettled worker without a listed Task keeps the hold in place.
+  Folder starts and follow-ups require their receipt.
+  An unresolved start keeps its paths and workspace held. For a fresh Git start with an
+  absent receipt, `pod accept aN --discarded` can void the assignment without attributing any
+  Task or result. Pod reads Orca again. Each candidate Task must have settled or have a
+  confirmed stopped worker, and every candidate Dispatch must have reported, been confirmed
+  stopped, or settled with observed process exit. Abandonment alone leaves the hold in
+  place. If settlement is unavailable, retain the hold and retry once Orca can show it. To
+  end the objective while the worker remains unresolved, use `pod drop`, keep the unresolved
+  worker's resources, and leave its work unassigned until there is evidence it has stopped.
   For `new-*` worktrees it derives a human `--display-name` and `--name` slug from
   the assignment title (unless `--name` is given). After a successful start it reads the worker's
   current tab title and, only when it is empty, matches `worker-<taskId>` for the observed task,
