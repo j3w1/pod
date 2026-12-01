@@ -18,8 +18,12 @@ from .state import ROLES, State, apply, fold
 
 RESULT_FORMAT = ('{"outcome": "succeeded" or "failed", "commit": "<full id of your result commit, or null>", '
                  '"checks": [{"command": "<what you ran>", "exit": 0}], "summary": "<one or two sentences>"}')
-REVIEW_FORMAT = ('{"outcome": "succeeded" or "failed", "verdict": "pass" or "fail", "findings": [{"path": "<file>", '
-                 '"required": true, "text": "<what is wrong and why>"}], "summary": "<one or two sentences>"}')
+REVIEW_FORMAT = (
+    '{"outcome": "succeeded" or "failed", "verdict": "pass" or "fail", "findings": [{"path": "<file>", '
+    '"required": true, "text": "<what is wrong and why>"}], "summary": "<one or two sentences>"}\n'
+    'A finding may carry an optional "basis" ("a", "b" or "advisory") when the project\'s review rules ask for one.'
+)
+FINDING_BASES = ("a", "b", "advisory")
 
 
 # --- finding the objective -------------------------------------------------------------------------
@@ -192,6 +196,24 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
 
 # --- dispatch --------------------------------------------------------------------------------------
 
+def _normalize_basis(value: object) -> str | None:
+    return value if isinstance(value, str) and value in FINDING_BASES else None
+
+
+def _basis_tag(finding: dict) -> str:
+    basis = _normalize_basis(finding.get("basis"))
+    if basis:
+        return f" (basis: {basis})"
+    if finding.get("required"):
+        return " (basis: none)"
+    return ""
+
+
+def _format_finding(row: dict, *, kind: bool = True) -> str:
+    label = f" {'required' if row.get('required') else 'advisory'}" if kind else ""
+    return f"{row['id']}{label}{_basis_tag(row)} {row['path'] or ''}: {_line(row['text'])}"
+
+
 def _reviewer_note_lines(state: State, *, commit: str | None = None) -> list[str]:
     lines: list[str] = []
     for item in state.reviewer_notes():
@@ -204,7 +226,7 @@ def _reviewer_note_lines(state: State, *, commit: str | None = None) -> list[str
         for finding in item.get("partial_findings") or []:
             req = "required" if finding.get("required") else "advisory"
             where = finding.get("path") or ""
-            lines.append(f"- {who} partial {req} {where}: {_line(str(finding.get('text') or ''), 200)}")
+            lines.append(f"- {who} partial {req}{_basis_tag(finding)} {where}: {_line(str(finding.get('text') or ''), 200)}")
     return lines[-10:]
 
 
@@ -1341,9 +1363,14 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
         elif row["role"] == "review":
             verdict = stated.get("verdict") if stated.get("verdict") in ("pass", "fail") else None
             reviewer_notes = _normalize_notes(stated.get("notes"))
-            found = [{"id": f"{ident}.{index}", "path": item.get("path") or None,
-                      "required": bool(item.get("required")), "text": str(item.get("text") or "")[:1000]}
-                     for index, item in enumerate(stated.get("findings") or [], 1) if isinstance(item, dict)]
+            found = []
+            for index, item in enumerate(stated.get("findings") or [], 1):
+                if not isinstance(item, dict):
+                    continue
+                basis = _normalize_basis(item.get("basis"))
+                found.append({"id": f"{ident}.{index}", "path": item.get("path") or None,
+                              "required": bool(item.get("required")), "text": str(item.get("text") or "")[:1000],
+                              **({"basis": basis} if basis is not None else {})})
             if discarded:
                 output["note"] = "discarded: no review is recorded"
             elif verdict:
@@ -1381,8 +1408,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                               **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
                               **({"author_families": authors} if authors else {}),
                               **({"notes": reviewer_notes} if reviewer_notes else {}),
-                              findings=[f"{item['id']} {'required' if item['required'] else 'advisory'} "
-                                        f"{item['path'] or ''}: {_line(item['text'])}" for item in found])
+                              findings=[_format_finding(item) for item in found])
                 if same_session:
                     output["note"] = "the review ran in the same session as an implementer, so this review covers nothing"
                 elif changed:
@@ -1396,8 +1422,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                     output["reviewer_notes"] = reviewer_notes
                 if found:
                     fact["partial_findings"] = found
-                    output["partial_findings"] = [f"{item['id']} {'required' if item['required'] else 'advisory'} "
-                                                  f"{item['path'] or ''}: {_line(item['text'])}" for item in found]
+                    output["partial_findings"] = [_format_finding(item) for item in found]
                 output["note"] = ("the reviewer's message has no result object with a verdict, so no review is recorded; "
                                   "dispatch the review again if it is needed")
         if fact["summary"]:
@@ -1629,9 +1654,7 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     if folder(state):
         result.update(worktree=info["worktree"], workspace_id=info["workspace_id"],
                       workspace_instance_id=info.get("workspace_instance_id"), workspace_kind="folder", delivery="none")
-        findings = [f"{row['id']} {'required' if row.get('required') else 'advisory'} "
-                    f"{row['path'] or ''}: {_line(row['text'])}"
-                    for review in state.of("review") for row in review.get("findings", [])]
+        findings = [_format_finding(row) for review in state.of("review") for row in review.get("findings", [])]
         if findings:
             result["plan_review_findings"] = findings
     if info.get("note"):
@@ -1655,7 +1678,7 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
         rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}")
     if rows:
         result["assignments"] = rows
-    found = [] if folder(state) else [f"{row['id']} {row['path'] or ''}: {_line(row['text'])}"
+    found = [] if folder(state) else [_format_finding(row, kind=False)
                                       for row in proof.open_required(root, state, gitio.commit(root))]
     if found:
         result["open_required_findings"] = found

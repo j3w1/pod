@@ -83,6 +83,19 @@ class GateTests(GateCase):
         self.pull_request()
         self.assertTrue(any("finding a2.1" in need for need in self.needs()))
 
+    def test_a_required_finding_with_advisory_basis_still_blocks_the_gate(self):
+        self.implement({"src/a.py": "a\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "basis": "advisory", "text": "must fix"}])
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed")
+        self.pull_request()
+        self.assertTrue(any("finding a2.1" in need for need in self.needs()))
+        self.assertEqual(commands.status(self.repo, None, remote=False)["open_required_findings"],
+                         ["a2.1 (basis: advisory) src/a.py: must fix"])
+        self.implement({"src/a.py": "fixed\n"})
+        self.review("pass", paths_=["src/a.py"])
+        self.pull_request()
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+
     def test_a_review_can_close_a_finding_on_a_file_added_then_deleted_in_the_pr(self):
         path = "tests/live/retry.mjs"
         self.implement({path: "bad\n", "keep.py": "keep\n"})

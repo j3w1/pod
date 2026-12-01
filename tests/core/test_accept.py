@@ -75,10 +75,100 @@ class AcceptTests(CoreCase):
         output = self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"},
                                       {"path": None, "required": False, "text": "naming"}])
         self.assertEqual(output["verdict"], "fail")
-        self.assertEqual(output["findings"], ["a2.1 required src/a.py: off by one", "a2.2 advisory : naming"])
+        self.assertEqual(output["findings"], ["a2.1 required (basis: none) src/a.py: off by one", "a2.2 advisory : naming"])
         review = self.facts("review")[0]
         self.assertEqual((review["commit"], review["paths"], review["reviewer"], review["wrote"]),
                          (commit, ["src/a.py"], "a2", False))
+        self.assertNotIn("basis", review["findings"][0])
+        self.assertNotIn("basis", review["findings"][1])
+
+    def test_finding_basis_is_stored_when_valid_normalised_when_malformed_and_shown_in_status_and_resume(self):
+        self.implement({"src/a.py": "a\n"})
+        output = self.review("fail", [
+            {"path": "src/a.py", "required": True, "basis": "a", "text": "repro bug"},
+            {"path": "src/a.py", "required": True, "basis": "b", "text": "data loss"},
+            {"path": "src/a.py", "required": True, "basis": "advisory", "text": "flagged"},
+            {"path": "src/a.py", "required": True, "text": "missing basis"},
+            {"path": "src/a.py", "required": True, "basis": "c", "text": "unknown string"},
+            {"path": "src/a.py", "required": True, "basis": "A", "text": "wrong case"},
+            {"path": "src/a.py", "required": True, "basis": 123, "text": "non-string int"},
+            {"path": "src/a.py", "required": True, "basis": True, "text": "non-string bool"},
+            {"path": "src/a.py", "required": False, "basis": "advisory", "text": "style note"},
+            {"path": "src/a.py", "required": False, "text": "plain note"},
+            {"path": "src/a.py", "required": False, "basis": ["a"], "text": "bad list basis"},
+        ])
+        stored = self.facts("review")[0]["findings"]
+        self.assertEqual([row.get("basis") for row in stored[:3]], ["a", "b", "advisory"])
+        for row in stored[3:8]:
+            self.assertNotIn("basis", row)
+        self.assertEqual(stored[8].get("basis"), "advisory")
+        self.assertNotIn("basis", stored[9])
+        self.assertNotIn("basis", stored[10])
+        self.assertEqual(output["findings"][0], "a2.1 required (basis: a) src/a.py: repro bug")
+        self.assertEqual(output["findings"][3], "a2.4 required (basis: none) src/a.py: missing basis")
+        self.assertEqual(output["findings"][4], "a2.5 required (basis: none) src/a.py: unknown string")
+        self.assertEqual(output["findings"][8], "a2.9 advisory (basis: advisory) src/a.py: style note")
+        self.assertEqual(output["findings"][9], "a2.10 advisory src/a.py: plain note")
+        self.assertEqual(output["findings"][10], "a2.11 advisory src/a.py: bad list basis")
+        expected_open = [
+            "a2.1 (basis: a) src/a.py: repro bug",
+            "a2.2 (basis: b) src/a.py: data loss",
+            "a2.3 (basis: advisory) src/a.py: flagged",
+            "a2.4 (basis: none) src/a.py: missing basis",
+            "a2.5 (basis: none) src/a.py: unknown string",
+            "a2.6 (basis: none) src/a.py: wrong case",
+            "a2.7 (basis: none) src/a.py: non-string int",
+            "a2.8 (basis: none) src/a.py: non-string bool",
+        ]
+        for view in (commands.status(self.repo, None, remote=False),
+                     commands.status(self.repo, None, remote=False, typed=True),
+                     commands.resume(self.repo, None)):
+            self.assertEqual(view["open_required_findings"], expected_open)
+
+    def test_partial_findings_without_a_verdict_preserve_and_display_basis(self):
+        self.implement({"src/a.py": "a\n"})
+        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",
+                                    route="codex/sol/high", reason="test review")
+        self.finish(started["task"], {
+            "outcome": "succeeded",
+            "findings": [
+                {"path": "src/a.py", "required": True, "basis": "a", "text": "repro bug"},
+                {"path": "src/a.py", "required": True, "text": "missing basis"},
+                {"path": "src/a.py", "required": False, "text": "style note"},
+            ],
+        })
+        output = commands.accept(self.repo, None, "a2")
+        self.assertEqual(self.facts("review"), [])
+        self.assertEqual(output["partial_findings"], [
+            "a2.1 required (basis: a) src/a.py: repro bug",
+            "a2.2 required (basis: none) src/a.py: missing basis",
+            "a2.3 advisory src/a.py: style note",
+        ])
+        stored = self.facts("result")[-1]["partial_findings"]
+        self.assertEqual(stored[0].get("basis"), "a")
+        self.assertNotIn("basis", stored[1])
+        self.assertNotIn("basis", stored[2])
+        expected_notes = [
+            "- a2 partial required (basis: a) src/a.py: repro bug",
+            "- a2 partial required (basis: none) src/a.py: missing basis",
+            "- a2 partial advisory src/a.py: style note",
+        ]
+        for view in (commands.status(self.repo, None, remote=False),
+                     commands.resume(self.repo, None)):
+            self.assertEqual(view["reviewer_notes"], expected_notes)
+        retry = commands.dispatch(self.repo, None, role="review", title="r2", spec="Review again.",
+                                  route="codex/sol/high", reason="retry review")
+        packet = self.orca()["tasks"][retry["task"]]["spec"]
+        for line in expected_notes:
+            self.assertIn(line, packet)
+
+    def test_review_packet_mentions_optional_finding_basis(self):
+        self.implement({"src/a.py": "a\n"})
+        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",
+                                    route="codex/sol/high", reason="test review")
+        packet = self.orca()["tasks"][started["task"]]["spec"]
+        self.assertIn('optional "basis" ("a", "b" or "advisory")', packet)
+        self.assertIn("project's review rules", packet)
 
     def test_a_review_without_a_verdict_or_by_a_reviewer_who_changed_files_proves_nothing(self):
         self.implement({"src/a.py": "a\n"})

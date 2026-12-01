@@ -198,7 +198,12 @@ takes the last JSON object in the message body that states an `outcome`:
  "checks": [{"command": "…", "exit": 0}], "summary": "…"}
 ```
 
-A review states `"verdict": "pass" | "fail"` and `"findings": [{"path", "required", "text"}]`.
+A review states `"verdict": "pass" | "fail"` and `"findings": [{"path", "required", "text"}]`,
+where each finding may carry an optional `"basis": "a" | "b" | "advisory"` (any other value is
+normalised to absent, and `basis` is stored on the finding row only when given). `pod status`,
+`pod resume` and `pod accept` show the basis when present, mark required findings without one as
+`basis: none`, and add nothing to advisory findings without one; the gate, waivers, closure,
+coverage and review-round count never decide from `basis`.
 Without a verdict no review is recorded; without a commit nothing about content is recorded.
 
 ## The gate
