@@ -261,6 +261,87 @@ class FollowUpTests(CoreCase):
                 child = [row for row in rows.values() if row.get("follows") == parent["assignment"]][0]
                 self.assertEqual(bool(child.get("void")), code == "follow_up_not_started")
 
+    def test_a_reopened_follow_up_with_humanized_title_is_renamed_on_reply_and_retry(self):
+        from pod import commands
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        # First reply: Orca reopens into a new terminal with its humanized form of a2's subject.
+        self.set_orca(delivery="reopened", follow_new_terminal=True,
+                      follow_title="Widget a2 investigate opus high look")
+        second = self.follow("a1", title="look again")
+        handle = self.orca()["workers"][second["dispatch"]]["agentTerminalHandle"]
+        self.assertNotEqual(handle, self.orca()["workers"][first["dispatch"]]["agentTerminalHandle"])
+        self.assertEqual(self.orca()["titles"][handle], "Scout │ opus/high │ look again")
+        self.assertNotIn("note", second)
+
+        # --retry settlement: same guarded rename, using effective route when Orca reports one.
+        self.finish(second["task"], {"outcome": "succeeded"})
+        self.set_orca(delivery="started_fresh", follow_new_terminal=True, lose_reply=True,
+                      follow_title="Widget a3 investigate opus high third",
+                      follow_launch={"agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
+        self.refused("orca_unknown", self.follow, "a2", title="third step")
+        third = commands.dispatch(self.repo, None, retry="a3")
+        handle3 = self.orca()["workers"][third["dispatch"]]["agentTerminalHandle"]
+        self.assertEqual(self.orca()["titles"][handle3], "Scout │ sol/med │ third step")
+        self.assertIn("conversation is gone", third["note"])
+
+    def test_a_follow_up_keeps_custom_and_other_assignment_titles_and_never_renames_mail_or_live(self):
+        from pod import commands
+        first = self.started()
+        first_handle = self.orca()["workers"][first["dispatch"]]["agentTerminalHandle"]
+        renames_after_first = len(self.orca().get("rename_calls", []))
+        # Live worker (follow_up_busy): no rename.
+        self.refused("follow_up_busy", self.follow, "a1")
+        self.assertEqual(len(self.orca().get("rename_calls", [])), renames_after_first)
+        self.assertEqual(self.orca()["titles"][first_handle], "Scout │ opus/high │ look")
+
+        # Mail delivery (no follow-up Task): no rename.
+        self.finish(first["task"], {"outcome": "succeeded"})
+        self.set_orca(send_as_mail=True)
+        self.refused("follow_up_not_started", self.follow, "a1")
+        self.assertEqual(len(self.orca().get("rename_calls", [])), renames_after_first)
+        self.assertEqual(self.orca()["titles"][first_handle], "Scout │ opus/high │ look")
+
+        # Follow-up joining the existing worker's terminal keeps its existing title.
+        self.set_orca(send_as_mail=False, delivery="follow_up", follow_new_terminal=False, follow_title=None)
+        joined = self.follow("a1", title="same tab")
+        self.assertEqual(len(self.orca().get("rename_calls", [])), renames_after_first)
+        self.assertEqual(self.orca()["titles"][first_handle], "Scout │ opus/high │ look")
+
+        # Custom title on a new terminal is kept.
+        self.finish(joined["task"], {"outcome": "succeeded"})
+        self.set_orca(delivery="reopened", follow_new_terminal=True, follow_title="My custom tab")
+        custom = self.follow(joined["assignment"], title="keep custom")
+        custom_handle = self.orca()["workers"][custom["dispatch"]]["agentTerminalHandle"]
+        self.assertEqual(self.orca()["titles"][custom_handle], "My custom tab")
+        self.assertEqual(len(self.orca().get("rename_calls", [])), renames_after_first)
+
+        # Humanized subject of another assignment or objective is kept.
+        self.finish(custom["task"], {"outcome": "succeeded"})
+        self.set_orca(delivery="reopened", follow_new_terminal=True,
+                      follow_title="Widget a1 investigate opus high look")
+        other_id = self.follow(custom["assignment"], title="other assignment")
+        other_handle = self.orca()["workers"][other_id["dispatch"]]["agentTerminalHandle"]
+        self.assertEqual(self.orca()["titles"][other_handle], "Widget a1 investigate opus high look")
+        self.assertEqual(len(self.orca().get("rename_calls", [])), renames_after_first)
+
+        self.finish(other_id["task"], {"outcome": "succeeded"})
+        self.set_orca(delivery="reopened", follow_new_terminal=True,
+                      follow_title="Other a6 investigate opus high look")
+        other_obj = self.follow(other_id["assignment"], title="other objective")
+        other_obj_handle = self.orca()["workers"][other_obj["dispatch"]]["agentTerminalHandle"]
+        self.assertEqual(self.orca()["titles"][other_obj_handle], "Other a6 investigate opus high look")
+        self.assertEqual(len(self.orca().get("rename_calls", [])), renames_after_first)
+
+    def test_a_follow_up_rename_failure_is_only_a_note(self):
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        self.set_orca(delivery="started_fresh", follow_new_terminal=True, rename_fails=True,
+                      follow_title="Widget a2 investigate opus high look")
+        second = self.follow("a1")
+        self.assertIn("conversation is gone", second["note"])
+        self.assertIn("rename: terminal_not_found", second["note"])
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

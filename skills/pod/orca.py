@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import unicodedata
 import uuid
 
 from .errors import PodError
@@ -191,9 +192,95 @@ def follow_up_receipt(result: dict) -> dict:
             "effective": launch.get("effective"), "replayed": bool((result.get("mutation") or {}).get("replayed"))}
 
 
+_ORCA_HUMANIZE_MAX_INPUT = 512
+_ORCA_HUMANIZE_LIMIT = 40
+_ORCA_POLITE_PREFIXES = (
+    re.compile(r"^(?:can|could|would)\s+you(?:\s+please)?\s+", re.I),
+    re.compile(r"^please(?:\s+|$)", re.I),
+    re.compile(r"^i\s+(?:want|need)\s+(?:you\s+)?to\s+", re.I),
+    re.compile(r"^help\s+me(?:\s+to)?\s+", re.I),
+    re.compile(r"^help\s+", re.I),
+    re.compile(r"^let'?s\s+", re.I),
+    re.compile(r"^we\s+need\s+to\s+", re.I),
+    re.compile(r"^need\s+to\s+", re.I),
+)
+
+
+def _orca_words(text: str) -> str:
+    """Keep Unicode letters, numbers and whitespace; collapse runs of whitespace to single spaces."""
+    chars = [ch if (ch.isspace() or unicodedata.category(ch)[0] in ("L", "N")) else " " for ch in text]
+    return " ".join("".join(chars).split())
+
+
+def _capitalize_first_letter(text: str) -> str:
+    """Uppercase the first Unicode letter, matching Orca's `e.replace(/\\p{L}/u, ...)`."""
+    for index, ch in enumerate(text):
+        if unicodedata.category(ch)[0] == "L":
+            return text[:index] + ch.upper() + text[index + 1:]
+    return text
+
+
+def _orca_truncate(text: str, limit: int = _ORCA_HUMANIZE_LIMIT) -> str:
+    """Orca's word-boundary truncation (`qAw` in orcad-server.js) at 40 characters."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    trimmed = head.strip()
+    if len(trimmed) < len(head):
+        return trimmed
+    cut = trimmed.rfind(" ")
+    return trimmed[:cut].strip() if cut >= int(limit * 0.55) else trimmed
+
+
+def _orca_humanized_full(text: str) -> str:
+    """Orca's pre-truncation tab-title humanization (`emm` in orcad-server.js)."""
+    raw = text[:_ORCA_HUMANIZE_MAX_INPUT].strip()
+    raw = re.sub(r"https?://\S+", " ", raw, flags=re.I)
+    raw = re.sub(r"[`*_~#>\[\]{}()]", " ", raw)
+    raw = re.sub(r"^(?:issue|task|bug|feature|pr)\s*(?:#?\d+)?\s*[:-]\s*", "", raw, flags=re.I)
+    head = re.split(r"[.!?;\n\r\u2028\u2029]", raw, maxsplit=1)[0].strip()
+    if not head:
+        return ""
+    for _ in range(3):
+        before = head
+        for pattern in _ORCA_POLITE_PREFIXES:
+            head = pattern.sub("", head)
+        head = head.strip()
+        if head == before:
+            break
+    words = _orca_words(head)
+    return _capitalize_first_letter(words) if words else ""
+
+
+def _is_humanized_task_title(current: str, task_title: str, marker: str) -> bool:
+    """Match Orca's humanized form of this assignment's task title (or a prefix still carrying its objective and id)."""
+    if not (marker.startswith("[") and marker.endswith("]")):
+        return False
+    obj_part, sep, ident_part = marker[1:-1].rpartition(":")
+    if not sep or not obj_part or not ident_part:
+        return False
+    obj_words, ident_words = _orca_words(obj_part), _orca_words(ident_part)
+    if not obj_words or not ident_words:
+        return False
+    marker_prefix = _capitalize_first_letter(f"{obj_words} {ident_words}")
+    full = _orca_humanized_full(task_title)
+    if not (full == marker_prefix or full.startswith(marker_prefix + " ")):
+        return False
+    truncated = _orca_truncate(full)
+    if current == truncated and (truncated == marker_prefix or truncated.startswith(marker_prefix + " ")):
+        return True
+    has_ellipsis = current.endswith("…") or current.endswith("...")
+    candidate = (current[:-1] if current.endswith("…") else current[:-3]).rstrip() if has_ellipsis else current
+    if not (candidate == marker_prefix or candidate.startswith(marker_prefix + " ")):
+        return False
+    if has_ellipsis:
+        return full.startswith(candidate)
+    return full == candidate or full.startswith(candidate + " ")
+
+
 def _is_default_tab_title(current: str, task_id: str | None = None, task_title: str | None = None,
                           marker: str | None = None, v0232_task_title: str | None = None) -> bool:
-    """Match Orca's default, the exact Task title (including 0.23.2), or the daemon's guarded rename."""
+    """Match Orca's default, the exact or humanized Task title (including 0.23.2), or the daemon's guarded rename."""
     if not current.strip():
         return True
     if task_id and current == f"worker-{task_id}":
@@ -201,6 +288,8 @@ def _is_default_tab_title(current: str, task_id: str | None = None, task_title: 
     if current in (task_title, v0232_task_title):
         return True
     if marker and task_title and task_title.startswith(marker + " "):
+        if _is_humanized_task_title(current, task_title, marker):
+            return True
         head, sep, rest = current.partition(" · ")
         if sep and re.fullmatch(r"[A-Za-z][A-Za-z ()]{0,23}", head):
             if rest in (task_title, v0232_task_title):

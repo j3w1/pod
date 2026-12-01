@@ -344,6 +344,33 @@ class DispatchTests(CoreCase):
                    f"Builder · {mark} build-deep · gemini-4-neon/high · my private notes")
         for title in refused:
             self.assertFalse(orca._is_default_tab_title(title, "t", task, mark), title)
+        # Orca's humanized tab title (emm in orcad-server.js): observed sample, truncations, and narrow rejections
+        obs_task = commands._task_title("scout-deep", "investigate", "antigravity/gemini-4-neon/medium",
+                                        "issue-696", "a4", "Investigate follow-up tab title")
+        obs_mark = "[issue-696:a4]"
+        for title in (
+            "Issue 696 a4 scout deep gemini 4 neon",
+            "Issue 696 a4 scout deep",
+            "Issue 696 a4 scout d…",
+            "Issue 696 a4 scout d...",
+            "Issue 696 a4",
+        ):
+            self.assertTrue(orca._is_default_tab_title(title, "t", obs_task, obs_mark), title)
+        for title in (
+            "Issue 696",
+            "Issue 696 a…",
+            "Issue 696 a5 scout deep gemini 4 neon",
+            "Issue 696 a40 scout deep gemini 4 neon",
+            "Issue 697 a4 scout deep gemini 4 neon",
+            "Issue 696 a4 my custom notes",
+            "Scout (deep) │ neon/med │ Investigate",
+            "Custom tab",
+        ):
+            self.assertFalse(orca._is_default_tab_title(title, "t", obs_task, obs_mark), title)
+        dot_model = commands._task_title("scout", "investigate", "codex/gpt-5.4/low", "issue-696", "a4", "Check")
+        self.assertTrue(orca._is_default_tab_title("Issue 696 a4 scout gpt 5", "t", dot_model, obs_mark))
+        dot_obj = commands._task_title("scout", "investigate", "codex/sol/low", "v1.2", "a4", "Check")
+        self.assertFalse(orca._is_default_tab_title("V1", "t", dot_obj, "[v1.2:a4]"))
         self.assertEqual(commands._tab_title("review-fast", "review", "codex/gpt-6.1-terra/high", "[widget:a1] review notes"),
                          "Reviewer (fast) │ terra/high │ review notes")
         self.assertEqual(commands._tab_title("build-fast", "implement", "codex/gpt-6.2-sol/high", "Fix[widget:a1] regression"),

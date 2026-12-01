@@ -157,9 +157,14 @@ def main():
         task, dispatch = f"task_{number}", f"ctx_{number}"
         state["tasks"][task] = {"id": task, "run_id": old["runId"], "task_title": option(args, "--subject"),
                                 "status": "dispatched", "result": None, "spec": body}
-        state["workers"][dispatch] = {**json.loads(json.dumps(old)), "dispatchId": dispatch, "taskId": task,
-                                      "workerState": "running", "dispatchStatus": "dispatched", "terminalState": "active",
-                                      "followUpOf": old["dispatchId"]}
+        worker_row = {**json.loads(json.dumps(old)), "dispatchId": dispatch, "taskId": task,
+                      "workerState": "running", "dispatchStatus": "dispatched", "terminalState": "active",
+                      "followUpOf": old["dispatchId"]}
+        if state.get("follow_new_terminal"):
+            worker_row["agentTerminalHandle"] = f"term_{dispatch}"
+        if state.get("follow_title") is not None:
+            state.setdefault("titles", {})[worker_row["agentTerminalHandle"]] = state["follow_title"]
+        state["workers"][dispatch] = worker_row
         receipt = {"taskId": task, "dispatchId": dispatch, "runId": old["runId"], "state": "ready",
                    "delivery": state.get("delivery", "follow_up"), "followUpOf": old["dispatchId"],
                    "launch": {"requested": {"agent": None, "model": None, "effort": None},
