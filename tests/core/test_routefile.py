@@ -911,3 +911,70 @@ class RouteFileTests(PodCase):
                                                  author_counts={"OpenAI": 1})
                 self.assertEqual((res.ok, res.route, res.review_independence),
                                  (True, "codex/gpt-6.2-sol/high", "same_provider_fallback"))
+
+    def test_reviewer_remediation_hint_only_names_eligible_routes(self):
+        base = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/ultra: enabled\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+        )
+        # 1. Unsupported effort: skips antigravity/gemini-4-neon/ultra, suggests codex/gpt-6.2-sol/high.
+        prefs = routefile.load(self.write_routes(base))
+        res = routefile.resolve_dispatch(prefs, role="review", route="claude/claude-opus-5-5/high", reason="try")
+        self.assertEqual(res.error_code, "reviewer_agent_not_allowed")
+        self.assertNotIn("antigravity/gemini-4-neon/ultra", res.error_fix)
+        self.assertIn("codex/gpt-6.2-sol/high", res.error_fix)
+        self.assertTrue(routefile.resolve_dispatch(prefs, role="review", route="codex/gpt-6.2-sol/high", reason="hint").ok)
+
+        # 2. Paused or soft-drained pool: skips held codex, suggests antigravity/gemini-4-neon/high.
+        for hold_block in ("paused_agents:\n  codex: quota\n", "soft_drained_agents:\n  codex: quota\n"):
+            with self.subTest(hold=hold_block.strip()):
+                held = routefile.load(self.write_routes(base + hold_block))
+                res = routefile.resolve_dispatch(held, role="review", route="claude/claude-opus-5-5/high", reason="try")
+                self.assertEqual(res.error_code, "reviewer_agent_not_allowed")
+                self.assertNotIn("codex/gpt-6.2-sol/high", res.error_fix)
+                self.assertIn("antigravity/gemini-4-neon/high", res.error_fix)
+                self.assertTrue(routefile.resolve_dispatch(
+                    held, role="review", route="antigravity/gemini-4-neon/high", reason="hint").ok)
+
+        # 3. Excluded by --exclude-agent: skips excluded codex, suggests antigravity/gemini-4-neon/high.
+        res = routefile.resolve_dispatch(prefs, role="review", route="claude/claude-opus-5-5/high", reason="try",
+                                         exclude_agents=["codex"])
+        self.assertEqual(res.error_code, "reviewer_agent_not_allowed")
+        self.assertNotIn("codex/gpt-6.2-sol/high", res.error_fix)
+        self.assertIn("antigravity/gemini-4-neon/high", res.error_fix)
+        self.assertTrue(routefile.resolve_dispatch(
+            prefs, role="review", route="antigravity/gemini-4-neon/high", reason="hint",
+            exclude_agents=["codex"]).ok)
+
+        # 4. Role hold on review: hint never names any route.
+        role_held = routefile.load(self.write_routes(base + "role_holds:\n  review: owner=ce-dev-quota\n"))
+        fix = routefile._review_disallowed_fix(role_held)
+        self.assertNotIn("--route", fix)
+        self.assertNotIn("codex/gpt-6.2-sol/high", fix)
+        self.assertNotIn("antigravity/gemini-4-neon/high", fix)
+
+        # 5. No eligible route remains (all allowed routes ineligible via effort/hold/exclusion): non-specific remedy.
+        none_left = routefile.load(self.write_routes(
+            base + "paused_agents:\n  codex: quota\nsoft_drained_agents:\n  agy-gemini: quota\n"))
+        res = routefile.resolve_dispatch(none_left, role="review", route="claude/claude-opus-5-5/high", reason="try")
+        self.assertEqual(res.error_code, "reviewer_agent_not_allowed")
+        self.assertNotIn("--route", res.error_fix)
+        self.assertNotIn("antigravity/gemini-4-neon/ultra", res.error_fix)
+        self.assertNotIn("codex/gpt-6.2-sol/high", res.error_fix)
+        self.assertNotIn("antigravity/gemini-4-neon/high", res.error_fix)
+        self.assertIn("wait for a pool", res.error_fix)
+
+        # Same with a disallowed Pin when no allowed route is eligible: mentions Pin and gives no refused route.
+        pinned_none = routefile.load(self.write_routes(
+            base.replace("pinned: null", "pinned: claude/claude-opus-5-5/high")
+            + "paused_agents:\n  codex: quota\nsoft_drained_agents:\n  agy-gemini: quota\n"))
+        res_pin = routefile.resolve_dispatch(pinned_none, role="review")
+        self.assertEqual(res_pin.error_code, "reviewer_agent_not_allowed")
+        self.assertNotIn("--route", res_pin.error_fix)
+        self.assertIn("Pin", res_pin.error_fix)
+        self.assertIn("wait for a pool", res_pin.error_fix)

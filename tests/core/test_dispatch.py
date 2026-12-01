@@ -1293,13 +1293,11 @@ class DispatchTests(CoreCase):
                                          after=rev["assignment"], why="first review failed")
         self.assertTrue(ok_after_dry["ok"])
         self.assertIn("not verified against Orca", ok_after_dry["note"])
-        # An unresolvable candidate cannot establish --after eligibility (it is not silently HEAD).
-        missing = commands.dispatch(self.repo, None, role="review", dry_run=True, commit="no-such-ref",
-                                    after=rev["assignment"], why="first review failed")
-        self.assertFalse(missing["ok"])
-        self.assertEqual(missing["refused"]["code"], "review_exception_invalid")
+        # An unresolvable commit refuses with commit_unknown in dry-run, just like real dispatch.
+        self.refused("commit_unknown", commands.dispatch, self.repo, None, role="review", dry_run=True,
+                     commit="no-such-ref", after=rev["assignment"], why="first review failed")
         # Eligibility uses the one SHA the dry run froze, even if the ref then moves.
-        with unittest.mock.patch.object(commands, "_resolved", return_value="0" * 40):
+        with unittest.mock.patch.object(commands.gitio, "commit", return_value="0" * 40):
             moved = commands.dispatch(self.repo, None, role="review", dry_run=True,
                                       after=rev["assignment"], why="first review failed")
         self.assertFalse(moved["ok"])
@@ -1753,3 +1751,129 @@ class RoleHoldResolutionTests(CoreCase):
     def test_a_quoted_reason_reads_literally(self):
         self.write_routes(RoleHoldTests.CFG + 'role_holds:\n  implement: "owner=ce-dev-quota see #369"\n')
         self.assertEqual(routefile.load().role_holds["implement"].reason, "see #369")
+
+
+class DryRunParityTests(CoreCase):
+    CFG = (
+        "schema: pod/v2\nroutes:\n"
+        "  codex/gpt-6.2-sol/high: enabled\n"
+        "  claude/claude-opus-5-5/high: enabled\n"
+        "preferred: null\npinned: null\n"
+        "review_agents: [codex]\n"
+        "profiles:\n"
+        "  review-deep: review codex/gpt-6.2-sol/high\n"
+        "default_profiles:\n"
+        "  review: review-deep\n"
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.write_routes(self.CFG)
+        self.commit({"src/a.py": "change\n"})
+        commands.open_(self.repo, text="Parity check", objective="widget", criteria=["done"])
+
+    def _dispatch_result(self, objective, *, dry_run: bool, cwd=None, **kwargs):
+        call = dict(kwargs)
+        call.setdefault("role", "review")
+        if not dry_run:
+            call.setdefault("title", "review")
+            call.setdefault("spec", "Review.")
+        try:
+            res = commands.dispatch(cwd or self.repo, objective, dry_run=dry_run, **call)
+        except PodError as exc:
+            return ("refused", exc.code)
+        if dry_run and not res["ok"]:
+            return ("refused", res["refused"]["code"])
+        return ("ok", res["route"])
+
+    def test_unresolvable_commit_agrees_in_preview_and_real_dispatch(self):
+        for objective in (None, "widget"):
+            for extra in ({}, {"route": "claude/claude-opus-5-5/high", "reason": "r", "words": "Use Claude."}):
+                with self.subTest(objective=objective, extra=extra):
+                    preview = self._dispatch_result(objective, dry_run=True, commit="no-such-ref", **extra)
+                    real = self._dispatch_result(objective, dry_run=False, commit="no-such-ref", **extra)
+                    self.assertEqual(preview, ("refused", "commit_unknown"))
+                    self.assertEqual(preview, real)
+
+    def test_exception_route_resolved_before_exception_flags_and_agrees_with_real_dispatch(self):
+        prior = commands.dispatch(self.repo, "widget", role="review", title="r1", spec="Review.")
+        self.finish(prior["task"], None, outcome="failed")
+
+        # 1. Exception whose route only becomes eligible once the exception applies (words & after/why).
+        for objective in (None, "widget"):
+            for flags in (
+                {"route": "claude/claude-opus-5-5/high", "reason": "need claude", "words": "Use Claude."},
+                {"route": "claude/claude-opus-5-5/high", "reason": "need claude",
+                 "after": prior["assignment"], "why": "first review failed"},
+            ):
+                with self.subTest(case="accepted", objective=objective, flags=flags):
+                    preview = self._dispatch_result(objective, dry_run=True, **flags)
+                    real = self._dispatch_result(objective, dry_run=False, **flags)
+                    self.assertEqual(preview, ("ok", "claude/claude-opus-5-5/high"))
+                    self.assertEqual(preview, real)
+
+        # 2. Route enabled by exception still fails resolution (missing --reason) BEFORE flag validation:
+        # even with invalid exception flags, both preview and real dispatch refuse with route_outside_profiles.
+        for objective in (None, "widget"):
+            for flags in (
+                {"route": "claude/claude-opus-5-5/high", "after": "a999", "why": "missing"},
+                {"route": "claude/claude-opus-5-5/high", "words": "   "},
+            ):
+                with self.subTest(case="route_before_flags", objective=objective, flags=flags):
+                    preview = self._dispatch_result(objective, dry_run=True, **flags)
+                    real = self._dispatch_result(objective, dry_run=False, **flags)
+                    self.assertEqual(preview, ("refused", "route_outside_profiles"))
+                    self.assertEqual(preview, real)
+
+    def test_refused_exception_agrees_in_preview_and_real_dispatch(self):
+        for objective in (None, "widget"):
+            for expected, flags in (
+                ("review_exception_invalid", {"route": "claude/claude-opus-5-5/high", "reason": "r", "words": "   "}),
+                ("review_exception_invalid", {"route": "claude/claude-opus-5-5/high", "reason": "r",
+                                              "after": "a999", "why": "missing"}),
+                ("review_exception_invalid", {"words": "not needed"}),
+                ("route_not_enabled", {"route": "antigravity/gemini-4-neon/high", "reason": "r", "words": "Use Gemini."}),
+            ):
+                with self.subTest(objective=objective, expected=expected, flags=flags):
+                    preview = self._dispatch_result(objective, dry_run=True, **flags)
+                    real = self._dispatch_result(objective, dry_run=False, **flags)
+                    self.assertEqual(preview, ("refused", expected))
+                    self.assertEqual(preview, real)
+
+    def test_role_hold_precedes_bad_commit_in_preview_and_real_dispatch(self):
+        self.write_routes(self.CFG + "role_holds:\n  review: owner=ce-dev-quota out of quota\n")
+        for objective in (None, "widget"):
+            for extra in ({}, {"role": None, "profile": "review-deep"}):
+                with self.subTest(objective=objective, extra=extra):
+                    preview = self._dispatch_result(objective, dry_run=True, commit="bad-ref", **extra)
+                    real = self._dispatch_result(objective, dry_run=False, commit="bad-ref", **extra)
+                    self.assertEqual(preview, ("refused", "role_held"))
+                    self.assertEqual(preview, real)
+
+    def test_role_hold_precedes_folder_flags_in_preview_and_real_dispatch(self):
+        project = "11111111-2222-3333-4444-555555555555"
+        folder = (self.tmp / "analysts").resolve()
+        folder.mkdir(parents=True)
+        self.set_orca(
+            folders=[
+                {"id": "folder:f-1", "repoId": project, "path": str(folder), "address": "folder:f-1", "instanceId": "i-1"},
+                {"id": "folder:f-2", "repoId": project, "path": str(folder), "address": "folder:f-2", "instanceId": "i-2"},
+            ],
+            repos={project: "folder"},
+            terminals={"term_a": "folder:f-1"},
+        )
+        with unittest.mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_a"}):
+            commands.open_(folder, text="Folder parity", objective="layout", criteria=["done"], delivery=False)
+            self.write_routes(self.CFG + "role_holds:\n  review: owner=ce-dev-quota out of quota\n")
+            for objective in (None, "layout"):
+                for flags in (
+                    {"commit": "bad-ref"},
+                    {"worktree": "new-child"},
+                    {"after": "a1", "why": "first review failed"},
+                    {"worktree": "folder:f-2"},
+                ):
+                    with self.subTest(objective=objective, flags=flags):
+                        preview = self._dispatch_result(objective, dry_run=True, cwd=folder, **flags)
+                        real = self._dispatch_result(objective, dry_run=False, cwd=folder, **flags)
+                        self.assertEqual(preview, ("refused", "role_held"))
+                        self.assertEqual(preview, real)
