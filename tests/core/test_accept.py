@@ -125,6 +125,43 @@ class AcceptTests(CoreCase):
                      commands.resume(self.repo, None)):
             self.assertEqual(view["open_required_findings"], expected_open)
 
+    def test_partial_findings_without_a_verdict_preserve_and_display_basis(self):
+        self.implement({"src/a.py": "a\n"})
+        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",
+                                    route="codex/sol/high", reason="test review")
+        self.finish(started["task"], {
+            "outcome": "succeeded",
+            "findings": [
+                {"path": "src/a.py", "required": True, "basis": "a", "text": "repro bug"},
+                {"path": "src/a.py", "required": True, "text": "missing basis"},
+                {"path": "src/a.py", "required": False, "text": "style note"},
+            ],
+        })
+        output = commands.accept(self.repo, None, "a2")
+        self.assertEqual(self.facts("review"), [])
+        self.assertEqual(output["partial_findings"], [
+            "a2.1 required (basis: a) src/a.py: repro bug",
+            "a2.2 required (basis: none) src/a.py: missing basis",
+            "a2.3 advisory src/a.py: style note",
+        ])
+        stored = self.facts("result")[-1]["partial_findings"]
+        self.assertEqual(stored[0].get("basis"), "a")
+        self.assertNotIn("basis", stored[1])
+        self.assertNotIn("basis", stored[2])
+        expected_notes = [
+            "- a2 partial required (basis: a) src/a.py: repro bug",
+            "- a2 partial required (basis: none) src/a.py: missing basis",
+            "- a2 partial advisory src/a.py: style note",
+        ]
+        for view in (commands.status(self.repo, None, remote=False),
+                     commands.resume(self.repo, None)):
+            self.assertEqual(view["reviewer_notes"], expected_notes)
+        retry = commands.dispatch(self.repo, None, role="review", title="r2", spec="Review again.",
+                                  route="codex/sol/high", reason="retry review")
+        packet = self.orca()["tasks"][retry["task"]]["spec"]
+        for line in expected_notes:
+            self.assertIn(line, packet)
+
     def test_review_packet_mentions_optional_finding_basis(self):
         self.implement({"src/a.py": "a\n"})
         started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",
