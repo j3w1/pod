@@ -232,6 +232,8 @@ def main():
                 if row["run_id"] == option(args, "--run")]
         reply(True, {"tasks": rows})
     if args[:2] == ["terminal", "show"]:            # the workspace Orca started this terminal in
+        if state.get("terminal_show_unavailable"):
+            reply(False, {"code": "runtime_unavailable", "message": "terminal lookup unavailable"})
         held = state.get("terminals", {}).get(option(args, "--terminal"))
         if held is None:
             reply(False, {"code": "terminal_not_found", "message": "no such terminal"})
