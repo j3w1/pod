@@ -104,9 +104,32 @@ Identity is never a terminal handle. Orca binds one coordinator to a Run and ref
 request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps no lease:
 
 - `pod resume` rebinds the Run to the current conversation and logs the takeover.
-- `pod dispatch` derives its request id from the objective and the assignment, records the
+- `pod dispatch` derives its request id from the repository, objective and assignment, records the
   assignment before calling Orca, and after a lost reply `--retry` reads Orca instead of
-  starting again. For `new-*` worktrees it derives a human `--display-name` and `--name` slug from
+  starting again. It returns a logged void as-is and checks Orca's request receipt for unsettled
+  starts. A pending request stays pending. A receipt that names only a Task requires one visible
+  Dispatch for that Task. An `outcome_unknown` receipt also requires that readback, even if it
+  names a Dispatch.
+  An `absent` receipt can mean Orca pruned it. For fresh Git starts, Pod reads the Run's full
+  Task specs as well. The frozen packet starts with the assignment heading and its
+  repository-scoped request id. Pod can recover one Task only when it is the sole candidate,
+  it matches both the request id and logged digest, and Orca lists one Dispatch for it. A packet
+  for another request is excluded. Older packets with the matching digest, or with the exact
+  assignment heading when the digest was never logged, can keep an assignment held. A Task
+  with an unavailable spec can also keep it held. Titles can quote other assignments or be
+  truncated, so they are never used for recovery. Pod voids a start when the receipt reports
+  failure or Orca reports the Git request absent and lists no candidate Task, even if the Run
+  has unrelated Tasks. An unsettled worker without a listed Task keeps the hold in place.
+  Folder starts and follow-ups require their receipt.
+  An unresolved start keeps its paths and workspace held. For a fresh Git start with an
+  absent receipt, `pod accept aN --discarded` can void the assignment without attributing any
+  Task or result. Pod reads Orca again. Each candidate Task must have settled or have a
+  confirmed stopped worker, and every candidate Dispatch must have reported, been confirmed
+  stopped, or settled with observed process exit. Abandonment alone leaves the hold in
+  place. If settlement is unavailable, retain the hold and retry once Orca can show it. To
+  end the objective while the worker remains unresolved, use `pod drop`, keep the unresolved
+  worker's resources, and leave its work unassigned until there is evidence it has stopped.
+  For `new-*` worktrees it derives a human `--display-name` and `--name` slug from
   the assignment title (unless `--name` is given). After a successful start it reads the worker's
   current tab title and, only when it is empty, matches `worker-<taskId>` for the observed task,
   matches the exact `--task-title` Pod passed, or is a daemon's `<Role> · <task title>` rename that begins the task title with this assignment's own `[<objective>:<ident>]` marker, renames it to
@@ -116,12 +139,11 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   or failed rename is a `note`. Single-owner rule: Pod names only the workers it dispatches, once,
   and only from a default title; it never touches role or coordinator tabs. Downstream daemons can
   identify Pod dispatches by two stable markers: the `worker-start` `--task-title` begins with
-  `[<objective>:<ident>]` (objective id and assignment id, e.g. `[pod-…:a3]`, placed first so
-  80-character readback truncation usually preserves it; `--retry` recovery also recognizes the
-  earlier `· <objective>:<ident> ` form), and request ids are derived from the objective and
-  assignment (`orca.request_id`). Orca has no atomic conditional rename, so this read-then-rename
+  `[<objective>:<ident>]` (objective id and assignment id, e.g. `[pod-…:a3]`), and request ids are
+  derived from the repository, objective and assignment (`orca.request_id`). Orca has no atomic conditional rename, so this read-then-rename
   guard accepts a narrow concurrent-rename window. A start recovered by `--retry` also applies the
-  guarded rename when its effective route is known.
+  guarded rename when its effective route is known. It recognizes the exact 0.23.2 Task title
+  as a default tab title, including when wrapped by the naming daemon.
   `pod status --json` keeps the formatted `assignments` strings and adds `assignment_records`:
   per assignment `requested_route` and `effective_route` (`{agent, model, effort, fallback_tag}`,
   plus `fallback_reason` when recorded) and `events` (`kind` is `dispatched`, `accepted` or
@@ -139,11 +161,6 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   `author_families` still come from the whole objective, not the reviewed commit; only the
   mixed-author fallback decision and its counts are scoped to integrated work (`contained: true`)
   in the reviewed commit's history (tracked in pod#348).
-  Also: retry recovery of a fresh start, where it falls back to title matching, matches Tasks by a
-  marker in the title read back from Orca
-  (truncated to ~80 chars; supported objective ids up to 80 chars can still lose it), may bind a
-  Task whose topic quotes another assignment's marker, and does not settle a completed request
-  receipt with an unknown start; hardening is tracked in a follow-up issue.
 - `pod dispatch --follow-up aN` sends the next step of an investigation to aN's Dispatch with
   `orchestration send --to dispatch:<id>`, under a request id derived like a start's. Orca turns
   mail to a finished worker into a follow-up Task with its own Dispatch, continuing the same

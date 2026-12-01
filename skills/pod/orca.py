@@ -5,6 +5,7 @@ request id the caller derives, so a repeated start replays Orca's recorded outco
 starting a second worker, and a coordinator that no longer holds the Run is refused by Orca.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -191,22 +192,21 @@ def follow_up_receipt(result: dict) -> dict:
 
 
 def _is_default_tab_title(current: str, task_id: str | None = None, task_title: str | None = None,
-                          marker: str | None = None) -> bool:
-    """True for an empty title, exact `worker-<taskId>`, the exact `task_title` Pod passed, or a daemon's
-    `<Role> · <task title…>` rename that starts the task title with this assignment's own marker."""
+                          marker: str | None = None, v0232_task_title: str | None = None) -> bool:
+    """Match Orca's default, the exact Task title (including 0.23.2), or the daemon's guarded rename."""
     if not current.strip():
         return True
     if task_id and current == f"worker-{task_id}":
         return True
-    if task_title and current == task_title:
+    if current in (task_title, v0232_task_title):
         return True
     if marker and task_title and task_title.startswith(marker + " "):
         head, sep, rest = current.partition(" · ")
         if sep and re.fullmatch(r"[A-Za-z][A-Za-z ()]{0,23}", head):
-            if rest == task_title:
+            if rest in (task_title, v0232_task_title):
                 return True
             rest = re.sub(r" · [A-Za-z0-9.\-]+/[a-z]+$", "", rest)       # a daemon's trailing model/effort
-            if rest == task_title:
+            if rest in (task_title, v0232_task_title):
                 return True
             # Orca's readback truncation: the task title's own leading words, then an ellipsis
             return rest.endswith("…") and len(rest) > len(marker) + 2 and task_title.startswith(rest[:-1])
@@ -214,7 +214,8 @@ def _is_default_tab_title(current: str, task_id: str | None = None, task_title: 
 
 
 def rename(run: str, started: dict, title: str, *, task_title: str | None = None,
-           marker: str | None = None, workspace: str | None = None) -> str | None:
+           marker: str | None = None, workspace: str | None = None,
+           v0232_task_title: str | None = None) -> str | None:
     """Give a default-titled worker tab a readable title. Returns why it could not, or None; never raises."""
     try:
         worker = next((row for row in workers(run, 15, started.get("dispatch")) if row["dispatch"] == started.get("dispatch")), None)
@@ -235,7 +236,7 @@ def rename(run: str, started: dict, title: str, *, task_title: str | None = None
         if not isinstance(current, str):
             return "terminal title could not be read"
         task_id = started.get("task") or (worker.get("task") if isinstance(worker, dict) else None)
-        if not _is_default_tab_title(current, task_id=task_id, task_title=task_title, marker=marker):
+        if not _is_default_tab_title(current, task_id, task_title, marker, v0232_task_title):
             return None
         try:
             call("terminal", "rename", "--terminal", handle, "--title", title, timeout=15)
@@ -262,19 +263,25 @@ def workers(run: str, timeout: int = 90, until: str | None = None) -> list[dict]
     while True:
         args = ["orchestration", "worker-list", "--run", run, "--limit", "100"] + (["--cursor", cursor] if cursor else [])
         result = call(*args, timeout=timeout)
-        for row in result.get("workers", []):
+        listed = result.get("workers")
+        if not isinstance(listed, list):
+            raise PodError("orca_unknown", "Orca did not return the Run's worker list.", fix=REPEAT)
+        for row in listed:
             held = row.get("resource") or {}
             rows.append({"dispatch": row.get("dispatchId"), "task": row.get("taskId"), "state": row.get("workerState"),
                          "status": row.get("dispatchStatus"), "terminal": row.get("terminalState"),
                          "handle": row.get("agentTerminalHandle"),
+                         "liveness": ((row.get("projection") or {}).get("liveness") or {}).get("verdict"),
                          "owned": held.get("ownershipState") == "owned", "retained": held.get("retainedReason"),
                          "worktree": str(held.get("worktreeId") or "").partition("::")[2] or None})
         if until and any(row["dispatch"] == until for row in rows):
             return rows
         page = result.get("page") or {}
         cursor = page.get("nextCursor")
-        if not page.get("hasMore") or not cursor:
+        if not page.get("hasMore"):
             return rows
+        if not cursor:
+            raise PodError("orca_unknown", "Orca did not return the next page of the Run's workers.", fix=REPEAT)
 
 
 def live(row: dict) -> bool:
@@ -282,16 +289,31 @@ def live(row: dict) -> bool:
     return str(row.get("status") or "").lower() not in SETTLED and str(row.get("state") or "").lower() not in SETTLED
 
 
+def start_attempt_settled(row: dict) -> bool:
+    """Require a report, a confirmed stop, or a settled Dispatch whose process Orca saw exit."""
+    return (row["state"] == "stopped"
+            or (row["status"] == "completed" and row["state"] in ("succeeded", "failed"))
+            or (row["liveness"] == "exited" and not live(row)))
+
+
 def tasks(run: str) -> dict:
-    """Tasks of the Run by id, each with the worker's own result when it has reported one."""
+    """Tasks of the Run by id, with a digest of the full spec and the worker's reported result."""
+    rows = call("orchestration", "task-list", "--run", run).get("tasks")
+    if not isinstance(rows, list):
+        raise PodError("orca_unknown", "Orca did not return the Run's Task list.", fix=REPEAT)
     result = {}
-    for row in call("orchestration", "task-list", "--run", run).get("tasks", []):
+    for row in rows:
         report = row.get("result")
         if isinstance(report, str):
             try:
                 report = json.loads(report, strict=False)
             except ValueError:
                 report = None
-        result[row["id"]] = {"status": row.get("status"), "title": row.get("task_title"),
+        spec = row.get("spec")
+        heading, _, rest = spec.partition("\n") if isinstance(spec, str) else (None, "", "")
+        request = re.fullmatch(r"Pod request: ([0-9a-f-]{36})", rest.partition("\n")[0])
+        result[row["id"]] = {"status": row.get("status"),
+                             "packet": hashlib.sha256(spec.encode()).hexdigest() if isinstance(spec, str) else None,
+                             "heading": heading, "request": request[1] if request else None,
                              "report": report if isinstance(report, dict) else None}
     return result
