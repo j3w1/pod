@@ -280,7 +280,7 @@ def _failed_review(state: State, ident: str, base: str, agents: list[str]) -> bo
     if any(review["reviewer"] == ident for review in state.of("review")):
         return False
     if prior.get("void"):
-        return True
+        return prior.get("refused") != "start_discarded"
     if not prior.get("dispatch") or not prior.get("task"):
         return False
     run = state.objective["run"]
@@ -454,7 +454,7 @@ def _validate_dry_run_review_exception(folded: State | None, root: Path | None, 
         if any(review["reviewer"] == after for review in folded.of("review")):
             return False, None
         if prior.get("void"):
-            return True, None
+            return prior.get("refused") != "start_discarded", None
         if not prior.get("dispatch") or not prior.get("task"):
             return False, None
         return True, f"dry-run does not call Orca: prior failure of {after} was not verified against Orca"
@@ -1190,8 +1190,6 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
                            fix=f"inspect the Run in Orca, then repeat `pod dispatch --retry {ident}` once it "
                                "can account for the worker")
         candidates = _start_candidates(state, row, tasks)
-        if discarded:
-            return _discard_unbound_start(writer, ident, candidates, workers, why)
         if len(candidates) == 1:
             key, task = next(iter(candidates.items()))
             if task["request"] == row["request"] and row.get("packet") == task["packet"] and task["packet"]:
@@ -1199,7 +1197,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
         no_start = not candidates
     elif discarded:
         raise PodError("start_unknown", f"Whether {ident} started is not known yet.", fix=f"run `pod dispatch --retry {ident}`")
-    if failed or no_start:
+    if not discarded and (failed or no_start):
         writer.append({"kind": "assignment", "id": ident, "void": True, "task": found,
                        "refused": "start failed" if failed else "start_not_recorded"})
         return {"assignment": ident, "void": True,
@@ -1209,6 +1207,11 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
             workers = orca.workers(run)
         visible = {worker["dispatch"] for worker in workers if worker["task"] == found and worker["dispatch"]}
         dispatch_ = next(iter(visible)) if len(visible) == 1 and (not dispatch_ or dispatch_ in visible) else None
+    if discarded:
+        if found and dispatch_:
+            raise PodError("start_unknown", f"Whether {ident} started is not known yet.",
+                           fix=f"run `pod dispatch --retry {ident}`")
+        return _discard_unbound_start(writer, ident, candidates, workers, why)
     if not (found and dispatch_):
         fix = f"run `pod dispatch --retry {ident}` once Orca records it"
         if row["role"] == "implement":

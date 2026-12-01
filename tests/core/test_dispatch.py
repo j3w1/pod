@@ -569,6 +569,81 @@ class DispatchTests(CoreCase):
         self.assertEqual(self.orca()["starts"], 1)
         self.assertEqual(self.start(paths_=["src"])["assignment"], "a2")
 
+    def test_accept_discarded_refuses_an_absent_receipt_start_that_uniquely_recovers(self):
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", self.start, paths_=["src"])
+        self.finish("task_1", {"outcome": "succeeded"})
+        self.set_orca(requests={})
+        before = self.entries("widget")
+
+        problem = self.refused("start_unknown", commands.accept, self.repo, None, "a1", discarded=True)
+        self.assertIn("pod dispatch --retry a1", problem.fix)
+        self.assertEqual(self.entries("widget"), before)
+
+        recovered = commands.dispatch(self.repo, None, retry="a1")
+        self.assertEqual((recovered["task"], recovered["dispatch"]), ("task_1", "ctx_1"))
+        self.assertEqual(commands.accept(self.repo, None, "a1", discarded=True, why="not wanted")["decision"], "discarded")
+        row = state.fold(self.entries("widget")).assignments["a1"]
+        self.assertEqual((row["task"], row["dispatch"]), ("task_1", "ctx_1"))
+
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", self.start, paths_=["src"])
+        self.finish("task_2", {"outcome": "succeeded"})
+        native = self.orca()
+        native["workers"]["ctx_2b"] = {**native["workers"]["ctx_2"], "dispatchId": "ctx_2b"}
+        self.set_orca(workers=native["workers"], requests={})
+        self.refused("start_unknown", commands.dispatch, self.repo, None, retry="a2")
+        self.assertEqual(commands.accept(self.repo, None, "a2", discarded=True),
+                         {"assignment": "a2", "void": True, "decision": "discarded"})
+
+    def test_retry_holds_when_a_listed_task_has_no_available_spec(self):
+        scout = self.start(role="investigate", title="Look around")
+        self.finish(scout["task"], {"outcome": "succeeded"})
+        tasks = self.orca()["tasks"]
+        tasks[scout["task"]].pop("spec")
+        self.set_orca(tasks=tasks, fail="worker-start")
+        self.refused("orca_unknown", self.start, paths_=["src"])
+
+        self.refused("start_unknown", commands.dispatch, self.repo, None, retry="a2")
+        self.assertNotIn("void", state.fold(self.entries("widget")).assignments["a2"])
+        self.refused("paths_overlap", self.start, paths_=["src"])
+
+    def test_retry_holds_a_row_without_a_digest_when_an_unscoped_task_matches_its_heading(self):
+        scout = self.start(role="investigate", title="Look around")
+        self.finish(scout["task"], {"outcome": "succeeded"})
+        tasks = self.orca()["tasks"]
+        tasks[scout["task"]]["spec"] = "# Assignment widget a2 (implement)\n\nDo it.\n"
+        self.set_orca(tasks=tasks)
+        with log.writer(log.path("acme--widgets", "widget")) as writer:
+            writer.append({"kind": "assignment", "id": "a2", "role": "implement", "paths": ["src"],
+                           "request": orca.request_id("acme--widgets", "widget", "a2", 1), "worktree": "current"})
+
+        self.refused("start_unknown", commands.dispatch, self.repo, None, retry="a2")
+        self.assertNotIn("void", state.fold(self.entries("widget")).assignments["a2"])
+        self.refused("paths_overlap", self.start, paths_=["src"])
+
+    def test_start_attempt_settled_accepts_exited_liveness_only_on_settled_dispatches(self):
+        self.assertTrue(orca.start_attempt_settled({"state": "failed", "status": "failed", "liveness": "exited"}))
+        self.assertTrue(orca.start_attempt_settled({"state": "abandoned", "status": "failed", "liveness": "exited"}))
+        self.assertFalse(orca.start_attempt_settled({"state": "running", "status": "dispatched", "liveness": "exited"}))
+        self.assertFalse(orca.start_attempt_settled({"state": "abandoned", "status": "failed", "liveness": "unverifiable"}))
+        self.assertFalse(orca.start_attempt_settled({"state": "failed", "status": "failed", "liveness": None}))
+
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", self.start, paths_=["src"])
+        native = self.orca()
+        native["tasks"]["task_1"]["status"] = "failed"
+        native["workers"]["ctx_1"].update(workerState="failed", dispatchStatus="failed",
+                                          projection={"liveness": {"verdict": "exited"}})
+        native["tasks"]["task_other"] = {**native["tasks"]["task_1"], "id": "task_other"}
+        native["workers"]["ctx_other"] = {**native["workers"]["ctx_1"], "dispatchId": "ctx_other", "taskId": "task_other",
+                                          "workerState": "abandoned", "dispatchStatus": "failed",
+                                          "projection": {"liveness": {"verdict": "exited"}}}
+        self.set_orca(tasks=native["tasks"], workers=native["workers"], requests={})
+
+        self.assertEqual(commands.accept(self.repo, None, "a1", discarded=True),
+                         {"assignment": "a1", "void": True, "decision": "discarded"})
+
     def test_retry_holds_when_two_tasks_have_the_same_packet(self):
         self.set_orca(lose_reply=True)
         self.refused("orca_unknown", self.start, paths_=["src"])
@@ -860,6 +935,31 @@ class DispatchTests(CoreCase):
                 commands.accept(self.repo, None, prior["assignment"], discarded=True, why="not wanted")
                 self.refused("review_exception_invalid", self.start_review, after=prior["assignment"],
                              why="Try another agent.")
+
+    def test_after_exception_refuses_an_unbound_discarded_review(self):
+        self.commit({"src/a.py": "a\n"})
+        self.write_routes(ROUTES + "review_agents: [codex]\n")
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", self.start_review, route="codex/sol/high", reason="test review")
+        self.finish("task_1", {"outcome": "succeeded", "verdict": "fail", "findings": []})
+        native = self.orca()
+        native["tasks"]["task_other"] = {**native["tasks"]["task_1"], "id": "task_other"}
+        native["workers"]["ctx_other"] = {**native["workers"]["ctx_1"], "dispatchId": "ctx_other", "taskId": "task_other"}
+        self.set_orca(tasks=native["tasks"], workers=native["workers"], requests={})
+
+        self.assertEqual(commands.accept(self.repo, None, "a1", discarded=True, why="unattributed candidates"),
+                         {"assignment": "a1", "void": True, "decision": "discarded"})
+        row = state.fold(self.entries("widget")).assignments["a1"]
+        self.assertEqual((row["void"], row["refused"]), (True, "start_discarded"))
+        entries, starts = self.entries("widget"), self.orca()["starts"]
+
+        dry = commands.dispatch(self.repo, None, role="review", route="claude/opus/high", reason="try another",
+                                after="a1", why="First review lost.", dry_run=True)
+        self.assertEqual((dry["ok"], dry["refused"]["code"]), (False, "review_exception_invalid"))
+        self.refused("review_exception_invalid", self.start_review, route="claude/opus/high", reason="try another",
+                     after="a1", why="First review lost.")
+        self.assertEqual(self.entries("widget"), entries)
+        self.assertEqual(self.orca()["starts"], starts)
 
     def test_after_exception_cannot_use_a_later_dispatch_failure_on_the_same_task(self):
         self.commit({"src/a.py": "a\n"})

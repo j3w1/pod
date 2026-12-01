@@ -140,7 +140,7 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   and only from a default title; it never touches role or coordinator tabs. Downstream daemons can
   identify Pod dispatches by two stable markers: the `worker-start` `--task-title` begins with
   `[<objective>:<ident>]` (objective id and assignment id, e.g. `[pod-…:a3]`), and request ids are
-  derived from the objective and assignment (`orca.request_id`). Orca has no atomic conditional rename, so this read-then-rename
+  derived from the repository, objective and assignment (`orca.request_id`). Orca has no atomic conditional rename, so this read-then-rename
   guard accepts a narrow concurrent-rename window. A start recovered by `--retry` also applies the
   guarded rename when its effective route is known. It recognizes the exact 0.23.2 Task title
   as a default tab title, including when wrapped by the naming daemon.
