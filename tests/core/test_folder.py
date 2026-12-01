@@ -140,13 +140,35 @@ class FolderWorkspaceTests(CoreCase):
             {"path": "Rollout", "required": False, "text": "Add an example."},
         ]})
         accepted = commands.accept(self.folder, "layout", review["assignment"])
-        expected = [f"{review['assignment']}.1 required Rollout: Specify a rollback.",
+        expected = [f"{review['assignment']}.1 required (basis: none) Rollout: Specify a rollback.",
                     f"{review['assignment']}.2 advisory Rollout: Add an example."]
         with mock.patch.object(commands.gitio, "commit", side_effect=AssertionError("a plan has no Git commit")):
             for result in (commands.status(self.folder, None, remote=False), commands.resume(self.folder, None)):
                 self.assertEqual(result.get("plan_review_findings"), expected)
             commands.record(self.folder, None, met=["c1"], facts=[str(accepted["facts"][-1])])
             self.assertEqual(commands.status(self.folder, None, remote=False).get("plan_review_findings"), expected)
+
+    def test_plan_review_findings_show_basis_when_present_and_none_for_required_without_basis(self):
+        self.opened()
+        review = commands.dispatch(self.folder, "layout", profile="review-deep", title="challenge the plan",
+                                   spec="Challenge this plan.")
+        self.finish(review["task"], {"outcome": "succeeded", "verdict": "fail", "findings": [
+            {"path": "Rollout", "required": True, "basis": "a", "text": "Specify a rollback."},
+            {"path": "Rollout", "required": True, "text": "Missing guard."},
+            {"path": "Rollout", "required": False, "basis": "advisory", "text": "Clarify terms."},
+            {"path": "Rollout", "required": False, "text": "Add an example."},
+        ]})
+        commands.accept(self.folder, "layout", review["assignment"])
+        expected = [
+            f"{review['assignment']}.1 required (basis: a) Rollout: Specify a rollback.",
+            f"{review['assignment']}.2 required (basis: none) Rollout: Missing guard.",
+            f"{review['assignment']}.3 advisory (basis: advisory) Rollout: Clarify terms.",
+            f"{review['assignment']}.4 advisory Rollout: Add an example.",
+        ]
+        for result in (commands.status(self.folder, None, remote=False),
+                       commands.status(self.folder, None, remote=False, typed=True),
+                       commands.resume(self.folder, None)):
+            self.assertEqual(result.get("plan_review_findings"), expected)
 
     def test_sibling_workspaces_in_one_path_keep_their_own_objectives(self):
         self.opened()
