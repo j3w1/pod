@@ -418,9 +418,12 @@ def _tab_title(profile: str | None, role: str, route: str, title: str, requested
     return " │ ".join(part for part in (role_part, model_part, short) if part)
 
 
-def _task_title(profile: str | None, role: str, route: str, objective: str, ident: str, title: str) -> str:
+def _task_title(profile: str | None, role: str, route: str, objective: str, ident: str, title: str, *,
+                legacy: bool = False) -> str:
     _, model, effort = routefile.split(route)
     label = profile or role
+    if legacy:
+        return f"{label} · {model}/{effort} · {objective}:{ident} {title}"
     return f"[{objective}:{ident}] {label} · {model}/{effort} · {title}"
 
 
@@ -1123,9 +1126,8 @@ def _started(writer, ident: str, started: dict, route: str, *, resolution: route
 def _settle_start(writer, state: State, ident: str) -> dict:
     """After a lost reply: learn from Orca whether the worker started. Never start it again here.
 
-    Orca's own receipt is read first. Only when Orca holds neither a receipt nor a task for the
-    assignment is the start taken as not having happened in Git. Folder objectives need a receipt.
-    Unsettled implement assignments keep their paths and workspace.
+    A receipt ties the Task to the request. For Git, an absent receipt allows recovery by packet
+    digest, or a void if Orca lists no Tasks in the Run. Unsettled starts keep their paths and workspace.
     """
     row = state.assignments.get(ident)
     if not row:
@@ -1145,60 +1147,62 @@ def _settle_start(writer, state: State, ident: str) -> dict:
             return _settle_follow_up(writer, state, ident, orca.follow_up_receipt(answer["receipt"]))
         raise PodError("start_unknown", f"Orca holds no receipt for {ident}'s request {row['request']}, so whether the "
                        "follow-up was sent is unknown.", fix=f"run `pod dispatch --retry {ident}` once Orca records it, or {FRESH}")
-    receipt = answer.get("receipt") or {}
-    found = receipt.get("taskId") if answer.get("state") == "completed" else None
-    markers = (f"· {state.id}:{ident} ", f"[{state.id}:{ident}]")
-    if folder(state) and not found:
-        # A folder Run can be shared by sibling workspaces, so a title marker proves nothing, and without Orca's own
-        # receipt whether this worker started stays unknown and nothing is started again.
+    in_folder = folder(state)
+    receipt = answer.get("receipt") if answer.get("state") == "completed" else None
+    receipt = receipt if isinstance(receipt, dict) else {}
+    found, dispatch_ = receipt.get("taskId"), receipt.get("dispatchId")
+    failed = receipt.get("state") == "failed"
+    empty_run = False
+    if not in_folder and answer.get("state") == "absent":
+        tasks = orca.tasks(run)
+        packet_digest = row.get("packet")
+        matches = [key for key, task in tasks.items() if packet_digest and task["packet"] == packet_digest]
+        if len(matches) == 1:
+            found = matches[0]
+        empty_run = not tasks
+    if failed or empty_run:
+        writer.append({"kind": "assignment", "id": ident, "void": True, "task": found,
+                       "refused": "start failed" if failed else "start_not_recorded"})
+        return {"assignment": ident, "void": True,
+                "next": "Orca started no worker for it; dispatch the work again as a new assignment"}
+    if found and (not dispatch_ or receipt.get("state") == "outcome_unknown"):
+        visible = {worker["dispatch"] for worker in orca.workers(run) if worker["task"] == found and worker["dispatch"]}
+        dispatch_ = next(iter(visible)) if len(visible) == 1 and (not dispatch_ or dispatch_ in visible) else None
+    if not (found and dispatch_):
         fix = f"run `pod dispatch --retry {ident}` once Orca records it"
         if row["role"] == "implement":
             fix += "; until then it holds its paths and this workspace"
-        raise PodError("start_unknown", f"Orca holds no receipt for {ident}'s request {row['request']}, so whether it "
-                       "started is unknown.", fix=fix)
-    if not folder(state):
-        found = found or next((key for key, task in orca.tasks(run).items()
-                               if any(marker in (task["title"] or "") for marker in markers)), None)
-    if found:
-        worker = next((item for item in orca.workers(run) if item["task"] == found), {})
-        dispatch_ = receipt.get("dispatchId") or worker.get("dispatch")
-        if dispatch_ and receipt.get("state") != "failed":
-            launch = receipt.get("launch") if isinstance(receipt.get("launch"), dict) else {}
-            prefs = routefile.load()
-            primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
-            effective_raw = launch.get("effective")
-            started_info = {"task": found, "dispatch": dispatch_,
-                            **({"effective": effective_raw} if effective_raw else {})}
-            result = _started(
-                writer, ident, started_info, row["route"],
-                role=row.get("role"),
-                authors=state.author_families() if row.get("role") == "review" else None,
-                primary_agent=primary_agent,
-                fallback_reason=row.get("requested_review_fallback_reason"),
+        raise PodError("start_unknown", f"Orca has yet to confirm one Task and Dispatch for {ident}'s request "
+                       f"{row['request']}.", fix=fix)
+    launch = receipt.get("launch") if isinstance(receipt.get("launch"), dict) else {}
+    prefs = routefile.load()
+    primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
+    effective_raw = launch.get("effective")
+    started_info = {"task": found, "dispatch": dispatch_, **({"effective": effective_raw} if effective_raw else {})}
+    result = _started(
+        writer, ident, started_info, row["route"],
+        role=row.get("role"),
+        authors=state.author_families() if row.get("role") == "review" else None,
+        primary_agent=primary_agent,
+        fallback_reason=row.get("requested_review_fallback_reason"),
+    )
+    effective_canon = routefile.canonical_effective(effective_raw)
+    if effective_canon and row.get("title"):
+        title_args = (row.get("profile"), row["role"], row["route"], state.id, ident, row["title"])
+        try:
+            rename_note = orca.rename(
+                run, started_info,
+                _tab_title(row.get("profile"), row["role"], effective_canon, row["title"], row["route"],
+                           in_folder=in_folder, flagged=bool(row.get("review_exception"))),
+                task_title=_task_title(*title_args), marker=f"[{state.id}:{ident}]",
+                workspace=state.objective.get("workspace_id") if in_folder else None,
+                legacy_task_title=_task_title(*title_args, legacy=True),
             )
-            effective_canon = routefile.canonical_effective(effective_raw)
-            if effective_canon and row.get("title"):
-                task_title = _task_title(row.get("profile"), row["role"], row["route"], state.id, ident, row["title"])
-                try:
-                    failed = orca.rename(
-                        run, started_info,
-                        _tab_title(row.get("profile"), row["role"], effective_canon, row["title"], row["route"],
-                                   in_folder=folder(state), flagged=bool(row.get("review_exception"))),
-                        task_title=task_title, marker=f"[{state.id}:{ident}]",
-                        workspace=state.objective.get("workspace_id") if folder(state) else None,
-                    )
-                except Exception as exc:
-                    failed = type(exc).__name__
-                if failed:
-                    result["note"] = f"the worker tab may keep Orca's title (rename: {failed})"
-            return result
-        if answer.get("state") != "completed" and not dispatch_:
-            raise PodError("start_pending", f"Orca has a task for {ident} and no worker yet.",
-                           fix=f"run `pod dispatch --retry {ident}` again shortly")
-    writer.append({"kind": "assignment", "id": ident, "void": True, "task": found,
-                   "refused": "start failed" if found else "start_not_recorded"})
-    return {"assignment": ident, "void": True,
-            "next": "Orca started no worker for it; dispatch the work again as a new assignment"}
+        except Exception as exc:
+            rename_note = type(exc).__name__
+        if rename_note:
+            result["note"] = f"the worker tab may keep Orca's title (rename: {rename_note})"
+    return result
 
 
 # --- accept ----------------------------------------------------------------------------------------

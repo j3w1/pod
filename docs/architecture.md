@@ -106,7 +106,15 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
 - `pod resume` rebinds the Run to the current conversation and logs the takeover.
 - `pod dispatch` derives its request id from the objective and the assignment, records the
   assignment before calling Orca, and after a lost reply `--retry` reads Orca instead of
-  starting again. For `new-*` worktrees it derives a human `--display-name` and `--name` slug from
+  starting again. It looks up the request's receipt first. For a Git objective with an absent
+  receipt, it compares the logged packet digest with the full Task specs in the Run. Recovery
+  requires exactly one matching Task and one visible Dispatch for it. Titles can quote another
+  assignment or be truncated, including for an 80-character objective id. A receipt that names
+  only a Task requires one visible Dispatch for that Task. An `outcome_unknown` receipt also
+  requires that readback, even if it names a Dispatch. Unresolved starts return `start_unknown`
+  and keep their paths and workspace held. Pod voids a start when the receipt reports failure,
+  or when a Git start's request is absent and Orca lists no Tasks in the Run.
+  For `new-*` worktrees it derives a human `--display-name` and `--name` slug from
   the assignment title (unless `--name` is given). After a successful start it reads the worker's
   current tab title and, only when it is empty, matches `worker-<taskId>` for the observed task,
   matches the exact `--task-title` Pod passed, or is a daemon's `<Role> · <task title>` rename that begins the task title with this assignment's own `[<objective>:<ident>]` marker, renames it to
@@ -116,12 +124,11 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   or failed rename is a `note`. Single-owner rule: Pod names only the workers it dispatches, once,
   and only from a default title; it never touches role or coordinator tabs. Downstream daemons can
   identify Pod dispatches by two stable markers: the `worker-start` `--task-title` begins with
-  `[<objective>:<ident>]` (objective id and assignment id, e.g. `[pod-…:a3]`, placed first so
-  80-character readback truncation usually preserves it; `--retry` recovery also recognizes the
-  earlier `· <objective>:<ident> ` form), and request ids are derived from the objective and
-  assignment (`orca.request_id`). Orca has no atomic conditional rename, so this read-then-rename
+  `[<objective>:<ident>]` (objective id and assignment id, e.g. `[pod-…:a3]`), and request ids are
+  derived from the objective and assignment (`orca.request_id`). Orca has no atomic conditional rename, so this read-then-rename
   guard accepts a narrow concurrent-rename window. A start recovered by `--retry` also applies the
-  guarded rename when its effective route is known.
+  guarded rename when its effective route is known. It recognizes the exact 0.23.2 Task title
+  as a default tab title, including when wrapped by the naming daemon.
   `pod status --json` keeps the formatted `assignments` strings and adds `assignment_records`:
   per assignment `requested_route` and `effective_route` (`{agent, model, effort, fallback_tag}`,
   plus `fallback_reason` when recorded) and `events` (`kind` is `dispatched`, `accepted` or
@@ -139,11 +146,6 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   `author_families` still come from the whole objective, not the reviewed commit; only the
   mixed-author fallback decision and its counts are scoped to integrated work (`contained: true`)
   in the reviewed commit's history (tracked in pod#348).
-  Also: retry recovery of a fresh start, where it falls back to title matching, matches Tasks by a
-  marker in the title read back from Orca
-  (truncated to ~80 chars; supported objective ids up to 80 chars can still lose it), may bind a
-  Task whose topic quotes another assignment's marker, and does not settle a completed request
-  receipt with an unknown start; hardening is tracked in a follow-up issue.
 - `pod dispatch --follow-up aN` sends the next step of an investigation to aN's Dispatch with
   `orchestration send --to dispatch:<id>`, under a request id derived like a start's. Orca turns
   mail to a finished worker into a follow-up Task with its own Dispatch, continuing the same

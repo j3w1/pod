@@ -108,6 +108,11 @@ def main():
             state["tasks"][task]["status"] = "failed"
             receipt["state"] = "failed"
             reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
+        if state.get("start_task_only"):
+            del state["workers"][dispatch], titles[handle]
+            state["tasks"][task]["status"] = "pending"
+            receipt.pop("dispatchId")
+            receipt["state"] = "outcome_unknown"
         if state.get("lose_reply"):
             state["lose_reply"] = False
             with open(STATE, "w") as stream:
@@ -228,8 +233,13 @@ def main():
         rows = [row for row in state["workers"].values() if row["runId"] == option(args, "--run")]
         reply(True, {"workers": rows, "page": {"hasMore": False, "nextCursor": None}})
     if command == "task-list":
-        rows = [{key: value for key, value in row.items() if key not in ("spec", "base_branch", "repo")} for row in state["tasks"].values()
+        hidden = ("base_branch", "repo") if "--full" in sys.argv else ("spec", "base_branch", "repo")
+        rows = [{key: value for key, value in row.items() if key not in hidden} for row in state["tasks"].values()
                 if row["run_id"] == option(args, "--run")]
+        if (limit := state.get("task_title_limit")) is not None:
+            for row in rows:
+                if len(row["task_title"]) > limit:
+                    row["task_title"] = row["task_title"][:limit - 1] + "…"
         reply(True, {"tasks": rows})
     if args[:2] == ["terminal", "show"]:            # the workspace Orca started this terminal in
         if state.get("terminal_show_unavailable"):

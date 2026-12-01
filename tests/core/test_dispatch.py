@@ -200,7 +200,7 @@ class DispatchTests(CoreCase):
         self.assertEqual(titles[f"term_{challenger['dispatch']}"], "Challenger │ sol/med │ stress check")
         self.assertEqual(titles[f"term_{reviewer['dispatch']}"], "Reviewer (fast) │ terra/high │ check diff")
         self.assertEqual(titles[f"term_{scout['dispatch']}"], "Scout (deep) │ neon/high │ find callers")
-        # worker-start --task-title starts with the stable '[<objective>:<ident>]' marker so 80-char truncation keeps it.
+        # worker-start --task-title starts with the stable '[<objective>:<ident>]' marker used by the naming daemon.
         self.assertTrue(
             self.orca()["tasks"][deep["task"]]["task_title"].startswith(f"[widget:{deep['assignment']}] ")
         )
@@ -453,6 +453,90 @@ class DispatchTests(CoreCase):
         self.assertEqual((settled["task"], settled["dispatch"]), ("task_1", "ctx_1"))
         self.assertEqual(commands.dispatch(self.repo, None, retry="a1")["already"], True)
         self.assertEqual(self.orca()["starts"], 1)
+
+    def test_retry_binds_the_packet_even_when_another_title_quotes_its_markers(self):
+        other = self.start(role="investigate", title="Quote [widget:a2] · widget:a2 in notes")
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", self.start, paths_=["src"])
+        native = self.orca()
+        receipt = next(row["receipt"] for row in native["requests"].values() if row["receipt"]["taskId"] != other["task"])
+        self.set_orca(requests={})
+
+        recovered = commands.dispatch(self.repo, None, retry="a2")
+        self.assertEqual((recovered["task"], recovered["dispatch"]), (receipt["taskId"], receipt["dispatchId"]))
+        self.assertEqual(self.orca()["starts"], 2)
+
+    def test_retry_holds_when_the_only_candidate_quotes_a_marker_in_its_title(self):
+        self.start(role="investigate", title="Quote [widget:a2] · widget:a2 in notes")
+        self.set_orca(fail="worker-start")
+        self.refused("orca_unknown", self.start, paths_=["src"])
+
+        self.refused("start_unknown", commands.dispatch, self.repo, None, retry="a2")
+        self.refused("paths_overlap", self.start, paths_=["src"])
+        self.assertEqual(self.orca()["starts"], 1)
+
+    def test_retry_holds_when_two_tasks_have_the_same_packet(self):
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", self.start, paths_=["src"])
+        native = self.orca()
+        original = next(iter(native["tasks"].values()))
+        native["tasks"]["task_duplicate"] = {**original, "id": "task_duplicate"}
+        self.set_orca(tasks=native["tasks"], requests={})
+
+        self.refused("start_unknown", commands.dispatch, self.repo, None, retry="a1")
+        self.refused("paths_overlap", self.start, paths_=["src"])
+        self.assertEqual(self.orca()["starts"], 1)
+
+    def test_retry_recovers_an_80_character_objective_under_task_title_truncation(self):
+        objective = "p" * 80
+        commands.open_(self.repo, text="Long objective ID", objective=objective, criteria=["it works"])
+        self.set_orca(lose_reply=True, task_title_limit=77)
+        self.refused("orca_unknown", commands.dispatch, self.repo, objective, role="implement", title="write",
+                     spec="Vérifier le résultat.", paths_=["src"])
+        native = self.orca()
+        task = next(iter(native["tasks"].values()))
+        dispatch_id = next(iter(native["workers"]))
+        self.set_orca(requests={})
+        readback = orca.call("orchestration", "task-list", "--run", task["run_id"])["tasks"][0]
+        self.assertEqual(readback["task_title"], task["task_title"][:76] + "…")
+        self.assertNotIn(f"[{objective}:a1]", readback["task_title"])
+
+        recovered = commands.dispatch(self.repo, objective, retry="a1")
+        self.assertEqual((recovered["task"], recovered["dispatch"]), (task["id"], dispatch_id))
+        self.assertEqual(self.orca()["starts"], 1)
+
+    def test_retry_keeps_paths_held_when_a_completed_unknown_receipt_only_names_a_task(self):
+        self.set_orca(start_task_only=True)
+        self.refused("orca_unknown", self.start, paths_=["src"])
+        native = self.orca()
+        receipt = next(iter(native["requests"].values()))["receipt"]
+        self.assertEqual(receipt["state"], "outcome_unknown")
+        self.assertIn(receipt["taskId"], native["tasks"])
+        self.assertNotIn("dispatchId", receipt)
+        self.assertEqual(native["workers"], {})
+
+        self.refused("start_unknown", commands.dispatch, self.repo, None, retry="a1")
+        self.refused("paths_overlap", self.start, paths_=["src"])
+        self.assertEqual(self.orca()["starts"], 1)
+
+    def test_retry_can_rename_a_default_tab_using_the_0_23_2_title(self):
+        for index, prefix in enumerate(("", "Scout · "), 1):
+            with self.subTest(prefix=prefix):
+                self.set_orca(lose_reply=True)
+                self.refused("orca_unknown", self.start, role="investigate", title="read code", route="codex/sol/high",
+                             reason="test route")
+                native = self.orca()
+                ident = f"a{index}"
+                task = native["tasks"][f"task_{index}"]
+                task["task_title"] = f"investigate · sol/high · widget:{ident} read code"
+                handle = f"term_ctx_{index}"
+                native["titles"][handle] = prefix + task["task_title"]
+                self.set_orca(tasks=native["tasks"], titles=native["titles"])
+
+                recovered = commands.dispatch(self.repo, None, retry=ident)
+                self.assertEqual(recovered["task"], task["id"])
+                self.assertEqual(self.orca()["titles"][handle], "Scout │ sol/high │ read code")
+                self.assertEqual(self.orca()["starts"], index)
 
     def test_a_start_that_never_reached_orca_is_voided_and_frees_its_paths(self):
         self.set_orca(fail="worker-start")
