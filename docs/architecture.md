@@ -171,11 +171,12 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   (`started_fresh`); the receipt names the Task, the Dispatch, the Dispatch it followed
   (`followUpOf`) and the launch. Pod records a start only from a receipt with a delivery, a Task
   id and a Dispatch id, with the observed launch route, applies the same guarded tab rename only
-  when the receipt shows the follow-up started in a new terminal (`reopened` or `started_fresh`,
-  not `follow_up`, unknown deliveries, or a receipt whose `effects` show a reused agent terminal)
-  using the effective route (falling back to the assignment's route; on both the first reply and
-  `--retry`, leaving custom titles and existing worker titles untouched and reporting any failure
-  as a `note`), and notes a fresh start (the earlier
+  when the receipt shows the follow-up started in a new terminal (`reopened` or `started_fresh`
+  plus `effects` containing exactly one agent-terminal entry with action `"created"`; `follow_up`,
+  unknown deliveries, and any receipt—including `reopened`—without that created agent-terminal
+  effect keep their title) using the effective route (falling back to the assignment's route; on
+  both the first reply and `--retry`, leaving custom titles and existing worker titles untouched
+  and reporting any failure as a `note`), and notes a fresh start (the earlier
   context is gone) or a followed Dispatch other than aN's. A refusal, a receipt whose state is
   `failed`, or one that shows mail (a message id) and no delivery voids the assignment. Any other
   receipt, such as a delivery without both ids or an empty message, keeps it unknown. `--retry` settles the same way from

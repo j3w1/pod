@@ -391,10 +391,26 @@ class DispatchTests(CoreCase):
         self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(multiline_task)), "X a1 scout opus high x second line")
         self.assertTrue(orca._is_default_tab_title("X a1 scout opus high x second line", "t", multiline_task, "[x:a1]"))
         self.assertFalse(orca._is_default_tab_title("X a1 scout opus high x", "t", multiline_task, "[x:a1]"))
-        long_url_task = "[x:a1] http://example.com/" + "a" * 52 + " tail"
+        long_url_task = "[x:a1] http://example.com/" + "a" * 50 + " tail is intentionally long"
         self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(long_url_task)), "X a1")
         self.assertTrue(orca._is_default_tab_title("X a1", "t", long_url_task, "[x:a1]"))
-        self.assertFalse(orca._is_default_tab_title("X a1 tail", "t", long_url_task, "[x:a1]"))
+        self.assertFalse(orca._is_default_tab_title("X a1 t", "t", long_url_task, "[x:a1]"))
+        exact_80_task = "[x:a1] http://example.com/" + "a" * 52 + " z"
+        self.assertEqual(orca._utf16_len(exact_80_task), 80)
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(exact_80_task)), "X a1 z")
+        self.assertTrue(orca._is_default_tab_title("X a1 z", "t", exact_80_task, "[x:a1]"))
+        self.assertFalse(orca._is_default_tab_title("X a1", "t", exact_80_task, "[x:a1]"))
+        exact_81_task = "[x:a1] http://example.com/" + "a" * 50 + " tail"
+        self.assertEqual(orca._utf16_len(exact_81_task), 81)
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(exact_81_task)), "X a1")
+        self.assertTrue(orca._is_default_tab_title("X a1", "t", exact_81_task, "[x:a1]"))
+        self.assertFalse(orca._is_default_tab_title("X a1 tail", "t", exact_81_task, "[x:a1]"))
+        # Jln/CTh: 76 ASCII units + astral letter + more text drops the high surrogate at unit 77 before trimEnd + "...".
+        surrogate_proj = "[x:a1] " + "a" * 69 + "\U0001D400 more"
+        self.assertEqual(orca._orca_project_task_title(surrogate_proj), "[x:a1] " + "a" * 69 + "...")
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(surrogate_proj)), "X a1 " + "a" * 35)
+        surrogate_proj_space = "[x:a1] " + "a" * 68 + " \U0001D400 more"
+        self.assertEqual(orca._orca_project_task_title(surrogate_proj_space), "[x:a1] " + "a" * 68 + "...")
         # UTF-16 code units: astral letters count as 2 units, and qAw's slice(0, 40) keeps a straddling high surrogate.
         astral_9 = "[x:a1] scout · opus/high · " + "\U0001D400" * 9 + " end"
         self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(astral_9)), "X a1 scout opus high " + "\U0001D400" * 9)
