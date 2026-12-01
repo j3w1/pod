@@ -190,15 +190,14 @@ def follow_up_receipt(result: dict) -> dict:
     delivery = result.get("delivery")
     launch = result.get("launch") if isinstance(result.get("launch"), dict) else {}
     effects = result.get("effects")
-    agent_terminal = next(
-        (item for item in effects
-         if isinstance(item, dict) and item.get("kind") == "terminal" and item.get("role") == "agent"),
-        None,
-    ) if isinstance(effects, list) else None
-    terminal_action = agent_terminal.get("action") if isinstance(agent_terminal, dict) else None
+    agent_terminals = [
+        item for item in effects
+        if isinstance(item, dict) and item.get("kind") == "terminal" and item.get("role") == "agent"
+    ] if isinstance(effects, list) else []
     new_terminal = (
         delivery in _NEW_TERMINAL_DELIVERIES
-        and (terminal_action is None or terminal_action == "created")
+        and len(agent_terminals) == 1
+        and agent_terminals[0].get("action") == "created"
     )
     return {"task": result.get("taskId") if delivery else None, "dispatch": result.get("dispatchId") if delivery else None,
             "state": result.get("state"), "delivery": delivery, "new_terminal": new_terminal,
@@ -207,12 +206,14 @@ def follow_up_receipt(result: dict) -> dict:
             "effective": launch.get("effective"), "replayed": bool((result.get("mutation") or {}).get("replayed"))}
 
 
+_ORCA_TASK_TITLE_LIMIT = 80
 _ORCA_HUMANIZE_MAX_INPUT = 512
 _ORCA_HUMANIZE_LIMIT = 40
 # ECMAScript WhiteSpace + LineTerminator (matching JS `\s`, `String.prototype.trim`, and `VAw` in orcad-server.js).
 _JS_WS_CHARS = "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _JS_WS_CLASS = r"[\t\n\x0b\x0c\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
 _JS_NON_WS_CLASS = r"[^\t\n\x0b\x0c\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+_JS_WS_RUN_RE = re.compile(rf"{_JS_WS_CLASS}+")
 _ORCA_URL_RE = re.compile(rf"https?://{_JS_NON_WS_CLASS}+", re.I)
 _ORCA_PREFIX_RE = re.compile(rf"^(?:issue|task|bug|feature|pr){_JS_WS_CLASS}*(?:#?\d+)?{_JS_WS_CLASS}*[:-]{_JS_WS_CLASS}*", re.I)
 _ORCA_POLITE_PREFIXES = (
@@ -229,18 +230,23 @@ _ORCA_POLITE_PREFIXES = (
 
 def _utf16_len(text: str) -> int:
     """Length of `text` in UTF-16 code units, matching JavaScript `String.prototype.length`."""
-    return len(text.encode("utf-16-le")) // 2
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
-def _utf16_prefix(text: str, limit: int) -> str:
-    """Longest prefix of `text` fitting within `limit` UTF-16 code units without splitting a surrogate pair."""
-    units = 0
-    for index, ch in enumerate(text):
-        step = 2 if ord(ch) > 0xFFFF else 1
-        if units + step > limit:
-            return text[:index]
-        units += step
-    return text
+def _utf16_slice(text: str, limit: int) -> str:
+    """First `limit` UTF-16 code units of `text`, matching JS `String.prototype.slice(0, limit)` (including lone surrogates)."""
+    return text.encode("utf-16-le", "surrogatepass")[: limit * 2].decode("utf-16-le", "surrogatepass")
+
+
+def _orca_project_task_title(text: str, limit: int = _ORCA_TASK_TITLE_LIMIT) -> str:
+    """Orca's Task title projection (`Jln` via `AKs` -> `Jco` -> `jB` in orcad-server.js)."""
+    collapsed = _JS_WS_RUN_RE.sub(" ", text.strip(_JS_WS_CHARS))
+    if not collapsed or _utf16_len(collapsed) <= limit:
+        return collapsed
+    prefix = _utf16_slice(collapsed, limit - 3)
+    if prefix and 0xD800 <= ord(prefix[-1]) <= 0xDBFF:
+        prefix = prefix[:-1]
+    return f"{prefix.rstrip(_JS_WS_CHARS)}..."
 
 
 def _orca_words(text: str) -> str:
@@ -261,7 +267,7 @@ def _orca_truncate(text: str, limit: int = _ORCA_HUMANIZE_LIMIT) -> str:
     """Orca's word-boundary truncation (`qAw` in orcad-server.js) at 40 UTF-16 code units."""
     if _utf16_len(text) <= limit:
         return text
-    head = _utf16_prefix(text, limit)
+    head = _utf16_slice(text, limit)
     trimmed = head.strip(_JS_WS_CHARS)
     if len(trimmed) < len(head):
         return trimmed
@@ -270,8 +276,11 @@ def _orca_truncate(text: str, limit: int = _ORCA_HUMANIZE_LIMIT) -> str:
 
 
 def _orca_humanized_full(text: str) -> str:
-    """Orca's pre-truncation tab-title humanization (`emm` in orcad-server.js)."""
-    raw = _utf16_prefix(text, _ORCA_HUMANIZE_MAX_INPUT).strip(_JS_WS_CHARS)
+    """Orca's pre-truncation tab-title humanization (`AKs` -> `Jco` -> `jB` -> `XAw` -> `emm` in orcad-server.js)."""
+    projected = _orca_project_task_title(text)
+    if not projected:
+        return ""
+    raw = _utf16_slice(projected, _ORCA_HUMANIZE_MAX_INPUT).strip(_JS_WS_CHARS)
     raw = _ORCA_URL_RE.sub(" ", raw)
     raw = re.sub(r"[`*_~#>\[\]{}()]", " ", raw)
     raw = _ORCA_PREFIX_RE.sub("", raw)

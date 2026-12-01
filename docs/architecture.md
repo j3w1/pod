@@ -142,7 +142,9 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   `[<objective>:<ident>]` (objective id and assignment id, e.g. `[pod-…:a3]`), and request ids are
   derived from the repository, objective and assignment (`orca.request_id`). Orca has no atomic conditional rename, so this read-then-rename
   guard accepts a narrow concurrent-rename window. A custom title identical to Orca's generated one
-  cannot be told apart, because Orca exposes no title provenance. A start recovered by `--retry` also applies the
+  cannot be told apart, because Orca exposes no title provenance. Objective ids that humanize identically
+  (for example `issue-696`, `issue_696` and `issue--696`) produce the same title and cannot be told
+  apart by the guard; it is applied only to the worker's own new terminal. A start recovered by `--retry` also applies the
   guarded rename when its effective route is known. It recognizes the exact 0.23.2 Task title
   as a default tab title, including when wrapped by the naming daemon.
   `pod status --json` keeps the formatted `assignments` strings and adds `assignment_records`:

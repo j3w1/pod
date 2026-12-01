@@ -386,11 +386,23 @@ class DispatchTests(CoreCase):
         below_55_task = "[x:a1] scout · opus/highz · bbbbbbbbbbbbbbbbbbbb"
         self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(below_55_task)), "X a1 scout opus highz bbbbbbbbbbbbbbbbbb")
         self.assertTrue(orca._is_default_tab_title("X a1 scout opus highz bbbbbbbbbbbbbbbbbb", "t", below_55_task, "[x:a1]"))
-        # UTF-16 code units: astral letters count as 2 units and are never split across a surrogate pair.
+        # Task projection (AKs -> Jco -> jB -> Jln) collapses JS whitespace and caps at 80 UTF-16 units before emm.
+        multiline_task = "[x:a1] scout · opus/high · x\nsecond line"
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(multiline_task)), "X a1 scout opus high x second line")
+        self.assertTrue(orca._is_default_tab_title("X a1 scout opus high x second line", "t", multiline_task, "[x:a1]"))
+        self.assertFalse(orca._is_default_tab_title("X a1 scout opus high x", "t", multiline_task, "[x:a1]"))
+        long_url_task = "[x:a1] http://example.com/" + "a" * 52 + " tail"
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(long_url_task)), "X a1")
+        self.assertTrue(orca._is_default_tab_title("X a1", "t", long_url_task, "[x:a1]"))
+        self.assertFalse(orca._is_default_tab_title("X a1 tail", "t", long_url_task, "[x:a1]"))
+        # UTF-16 code units: astral letters count as 2 units, and qAw's slice(0, 40) keeps a straddling high surrogate.
         astral_9 = "[x:a1] scout · opus/high · " + "\U0001D400" * 9 + " end"
         self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(astral_9)), "X a1 scout opus high " + "\U0001D400" * 9)
         astral_10 = "[x:a1] scout · opus/high · " + "\U0001D400" * 10 + " end"
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(astral_10)), "X a1 scout opus high " + "\U0001D400" * 9)
+        astral_10_orca = "X a1 scout opus high " + "\U0001D400" * 9 + "\ud835"
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(astral_10)), astral_10_orca)
+        self.assertTrue(orca._is_default_tab_title(astral_10_orca, "t", astral_10, "[x:a1]"))
+        self.assertFalse(orca._is_default_tab_title("X a1 scout opus high " + "\U0001D400" * 9, "t", astral_10, "[x:a1]"))
         self.assertEqual(commands._tab_title("review-fast", "review", "codex/gpt-6.1-terra/high", "[widget:a1] review notes"),
                          "Reviewer (fast) │ terra/high │ review notes")
         self.assertEqual(commands._tab_title("build-fast", "implement", "codex/gpt-6.2-sol/high", "Fix[widget:a1] regression"),
