@@ -344,19 +344,17 @@ class DispatchTests(CoreCase):
                    f"Builder · {mark} build-deep · gemini-4-neon/high · my private notes")
         for title in refused:
             self.assertFalse(orca._is_default_tab_title(title, "t", task, mark), title)
-        # Orca's humanized tab title (emm in orcad-server.js): observed sample, truncations, and narrow rejections
+        # Orca's humanized tab title (emm + qAw in orcad-server.js): exact output only, no prefixes or ellipsis
         obs_task = commands._task_title("scout-deep", "investigate", "antigravity/gemini-4-neon/medium",
                                         "issue-696", "a4", "Investigate follow-up tab title")
         obs_mark = "[issue-696:a4]"
+        self.assertTrue(orca._is_default_tab_title("Issue 696 a4 scout deep gemini 4 neon", "t", obs_task, obs_mark))
         for title in (
-            "Issue 696 a4 scout deep gemini 4 neon",
             "Issue 696 a4 scout deep",
             "Issue 696 a4 scout d…",
             "Issue 696 a4 scout d...",
             "Issue 696 a4",
-        ):
-            self.assertTrue(orca._is_default_tab_title(title, "t", obs_task, obs_mark), title)
-        for title in (
+            "Issue 696 a1…",
             "Issue 696",
             "Issue 696 a…",
             "Issue 696 a5 scout deep gemini 4 neon",
@@ -367,10 +365,32 @@ class DispatchTests(CoreCase):
             "Custom tab",
         ):
             self.assertFalse(orca._is_default_tab_title(title, "t", obs_task, obs_mark), title)
+        # Humanized title of [issue-696-a4.audit:a1] ("Issue 696 a4") is not accepted for issue-696:a4.
+        audit_task = commands._task_title("scout", "investigate", "claude/opus/high", "issue-696-a4.audit", "a1", "Check")
+        audit_humanized = orca._orca_truncate(orca._orca_humanized_full(audit_task))
+        self.assertEqual(audit_humanized, "Issue 696 a4")
+        self.assertFalse(orca._is_default_tab_title(audit_humanized, "t", obs_task, obs_mark))
         dot_model = commands._task_title("scout", "investigate", "codex/gpt-5.4/low", "issue-696", "a4", "Check")
         self.assertTrue(orca._is_default_tab_title("Issue 696 a4 scout gpt 5", "t", dot_model, obs_mark))
         dot_obj = commands._task_title("scout", "investigate", "codex/sol/low", "v1.2", "a4", "Check")
         self.assertFalse(orca._is_default_tab_title("V1", "t", dot_obj, "[v1.2:a4]"))
+        # JS whitespace semantics: U+FEFF (BOM) terminates https?://\S+ and collapses like JS \s.
+        bom_task = "[x:a1] scout · opus/high · x http://host\ufeffy"
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(bom_task)), "X a1 scout opus high x y")
+        self.assertTrue(orca._is_default_tab_title("X a1 scout opus high x y", "t", bom_task, "[x:a1]"))
+        # Truncation pinned: word-boundary cut at 55% (index 22) vs hard cut when last space is below 55% (index 21).
+        at_55_task = "[x:a1] scout · opus/high · x bbbbbbbbbbbbbbbbbbbb"
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(at_55_task)), "X a1 scout opus high x")
+        self.assertTrue(orca._is_default_tab_title("X a1 scout opus high x", "t", at_55_task, "[x:a1]"))
+        self.assertFalse(orca._is_default_tab_title(orca._orca_humanized_full(at_55_task), "t", at_55_task, "[x:a1]"))
+        below_55_task = "[x:a1] scout · opus/highz · bbbbbbbbbbbbbbbbbbbb"
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(below_55_task)), "X a1 scout opus highz bbbbbbbbbbbbbbbbbb")
+        self.assertTrue(orca._is_default_tab_title("X a1 scout opus highz bbbbbbbbbbbbbbbbbb", "t", below_55_task, "[x:a1]"))
+        # UTF-16 code units: astral letters count as 2 units and are never split across a surrogate pair.
+        astral_9 = "[x:a1] scout · opus/high · " + "\U0001D400" * 9 + " end"
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(astral_9)), "X a1 scout opus high " + "\U0001D400" * 9)
+        astral_10 = "[x:a1] scout · opus/high · " + "\U0001D400" * 10 + " end"
+        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(astral_10)), "X a1 scout opus high " + "\U0001D400" * 9)
         self.assertEqual(commands._tab_title("review-fast", "review", "codex/gpt-6.1-terra/high", "[widget:a1] review notes"),
                          "Reviewer (fast) │ terra/high │ review notes")
         self.assertEqual(commands._tab_title("build-fast", "implement", "codex/gpt-6.2-sol/high", "Fix[widget:a1] regression"),

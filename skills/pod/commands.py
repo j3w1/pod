@@ -458,7 +458,8 @@ def _task_title(profile: str | None, role: str, route: str, objective: str, iden
 
 def _rename_worker_tab(run: str, state: State, ident: str, started: dict, *, profile: str | None, role: str,
                        requested_route: str, effective_route: str, title: str,
-                       flagged: bool = False, v0232: bool = False) -> str | None:
+                       flagged: bool = False, v0232: bool = False,
+                       exclude_dispatch: str | None = None) -> str | None:
     """Apply the guarded tab rename for a started worker; returns a note string on failure, or None."""
     in_folder = folder(state)
     title_args = (profile, role, requested_route, state.id, ident, title)
@@ -470,6 +471,7 @@ def _rename_worker_tab(run: str, state: State, ident: str, started: dict, *, pro
             task_title=_task_title(*title_args), marker=f"[{state.id}:{ident}]",
             workspace=state.objective.get("workspace_id") if in_folder else None,
             v0232_task_title=_task_title(*title_args, v0232=True) if v0232 else None,
+            exclude_dispatch=exclude_dispatch,
         )
     except Exception as exc:                     # cosmetic: never fail a started worker
         failed = type(exc).__name__
@@ -1087,12 +1089,13 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict) -> dict:
     if got["delivery"] == "started_fresh":
         notes.append(f"Orca could not resume {row['follows']}'s session and started its agent fresh: its earlier "
                      "conversation is gone; state the context this step needs, or dispatch fresh")
-    if row.get("title"):
+    if row.get("title") and got.get("new_terminal"):
         rename_note = _rename_worker_tab(
             state.objective["run"], state, ident, started, profile=row.get("profile"), role=row["role"],
             requested_route=row["route"],
             effective_route=routefile.canonical_effective(started.get("effective")) or row["route"],
             title=row["title"],
+            exclude_dispatch=parent["dispatch"],
         )
         if rename_note:
             notes.append(rename_note)

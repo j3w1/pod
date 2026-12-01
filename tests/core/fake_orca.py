@@ -169,6 +169,8 @@ def main():
                    "delivery": state.get("delivery", "follow_up"), "followUpOf": old["dispatchId"],
                    "launch": {"requested": {"agent": None, "model": None, "effort": None},
                               "effective": state.get("follow_launch") or {"agent": None, "model": None, "effort": None}}}
+        if state.get("follow_effects") is not None:
+            receipt["effects"] = state["follow_effects"]
         state["requests"][request] = {"spec": body, "receipt": receipt}
         if state.get("lose_reply"):
             state["lose_reply"] = False

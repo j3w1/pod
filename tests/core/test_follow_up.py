@@ -267,23 +267,77 @@ class FollowUpTests(CoreCase):
         self.finish(first["task"], {"outcome": "succeeded"})
         # First reply: Orca reopens into a new terminal with its humanized form of a2's subject.
         self.set_orca(delivery="reopened", follow_new_terminal=True,
-                      follow_title="Widget a2 investigate opus high look")
+                      follow_title="Widget a2 investigate opus high look",
+                      follow_effects=[{"kind": "terminal", "role": "agent", "action": "created", "id": "term_ctx_2"}])
         second = self.follow("a1", title="look again")
         handle = self.orca()["workers"][second["dispatch"]]["agentTerminalHandle"]
         self.assertNotEqual(handle, self.orca()["workers"][first["dispatch"]]["agentTerminalHandle"])
         self.assertEqual(self.orca()["titles"][handle], "Scout │ opus/high │ look again")
         self.assertNotIn("note", second)
 
-        # --retry settlement: same guarded rename, using effective route when Orca reports one.
+        # --retry settlement: same guarded rename for started_fresh, using effective route when Orca reports one.
         self.finish(second["task"], {"outcome": "succeeded"})
         self.set_orca(delivery="started_fresh", follow_new_terminal=True, lose_reply=True,
                       follow_title="Widget a3 investigate opus high third",
+                      follow_effects=[{"kind": "terminal", "role": "agent", "action": "created", "id": "term_ctx_3"}],
                       follow_launch={"agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
         self.refused("orca_unknown", self.follow, "a2", title="third step")
         third = commands.dispatch(self.repo, None, retry="a3")
         handle3 = self.orca()["workers"][third["dispatch"]]["agentTerminalHandle"]
         self.assertEqual(self.orca()["titles"][handle3], "Scout │ sol/med │ third step")
         self.assertIn("conversation is gone", third["note"])
+
+    def test_a_follow_up_reusing_terminal_or_unknown_delivery_never_renames_even_default_tab(self):
+        from pod import commands, orca
+        self.assertFalse(orca.follow_up_receipt({"delivery": "follow_up", "taskId": "t", "dispatchId": "d"})["new_terminal"])
+        self.assertFalse(orca.follow_up_receipt({"delivery": "queued_unknown", "taskId": "t", "dispatchId": "d"})["new_terminal"])
+        self.assertTrue(orca.follow_up_receipt({"delivery": "reopened", "taskId": "t", "dispatchId": "d"})["new_terminal"])
+        self.assertTrue(orca.follow_up_receipt({"delivery": "started_fresh", "taskId": "t", "dispatchId": "d"})["new_terminal"])
+        # Even when a1 has a blank or default tab title, delivery="follow_up" reuses that terminal and must not rename.
+        first = self.started()
+        first_handle = self.orca()["workers"][first["dispatch"]]["agentTerminalHandle"]
+        self.finish(first["task"], {"outcome": "succeeded"})
+        for blank_or_default, effects in (
+            ("", None),
+            (f"worker-{first['task']}", [{"kind": "terminal", "role": "agent", "action": "reused", "id": first_handle}]),
+        ):
+            self.set_orca(titles={**self.orca()["titles"], first_handle: blank_or_default},
+                          delivery="follow_up", follow_new_terminal=False, follow_title=None,
+                          follow_effects=effects)
+            renames_before = len(self.orca().get("rename_calls", []))
+            joined = self.follow(first["assignment"], title="same tab")
+            self.assertEqual(len(self.orca().get("rename_calls", [])), renames_before)
+            self.assertEqual(self.orca()["titles"][first_handle], blank_or_default)
+            self.finish(joined["task"], {"outcome": "succeeded"})
+            first = joined
+
+        # Receipt recovery (--retry) for delivery="follow_up" on a blank tab also does not rename.
+        renames_before = len(self.orca().get("rename_calls", []))
+        self.set_orca(delivery="follow_up", follow_new_terminal=False, follow_title="", lose_reply=True,
+                      follow_effects=[{"kind": "terminal", "role": "agent", "action": "reused", "id": first_handle}])
+        self.refused("orca_unknown", self.follow, first["assignment"], title="retry same tab")
+        retried = commands.dispatch(self.repo, None, retry=f"a{int(first['assignment'][1:]) + 1}")
+        self.assertEqual(len(self.orca().get("rename_calls", [])), renames_before)
+        self.assertEqual(self.orca()["titles"][first_handle], "")
+        self.finish(retried["task"], {"outcome": "succeeded"})
+
+        # Unknown delivery value never renames, even with a new terminal and blank title.
+        renames_before = len(self.orca().get("rename_calls", []))
+        self.set_orca(delivery="queued_unknown", follow_new_terminal=True, follow_title="", follow_effects=None)
+        unknown = self.follow(retried["assignment"], title="unknown delivery")
+        unknown_handle = self.orca()["workers"][unknown["dispatch"]]["agentTerminalHandle"]
+        self.assertEqual(len(self.orca().get("rename_calls", [])), renames_before)
+        self.assertEqual(self.orca()["titles"][unknown_handle], "")
+        self.finish(unknown["task"], {"outcome": "succeeded"})
+
+        # delivery="reopened" whose receipt effects show a reused agent terminal (Orca chat reopen) does not rename.
+        renames_before = len(self.orca().get("rename_calls", []))
+        self.set_orca(delivery="reopened", follow_new_terminal=True, follow_title="",
+                      follow_effects=[{"kind": "terminal", "role": "agent", "action": "reused", "id": "term_chat"}])
+        reused_chat = self.follow(unknown["assignment"], title="reopened chat")
+        reused_handle = self.orca()["workers"][reused_chat["dispatch"]]["agentTerminalHandle"]
+        self.assertEqual(len(self.orca().get("rename_calls", [])), renames_before)
+        self.assertEqual(self.orca()["titles"][reused_handle], "")
 
     def test_a_follow_up_keeps_custom_and_other_assignment_titles_and_never_renames_mail_or_live(self):
         from pod import commands
