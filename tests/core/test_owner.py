@@ -229,6 +229,25 @@ class OwnerTests(CoreCase):
             self.assertFalse(gate.deliver(self.repo, "widget", check=True)["pass"])
             owner_read.assert_not_called()
 
+    def test_dispatch_previews_check_ownership_before_reading_the_worker_census(self):
+        self.opened()
+        parent = self.scout()
+        self.finish(parent["task"], {"outcome": "succeeded"})
+        self.scout()
+        self.write_routes(ROUTES + "max_active_workers_by_role:\n  investigate: 1\n")
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        entries = self.entries("widget")
+        fresh = (self.scout, (), {})
+        follow = (commands.dispatch, (self.repo, "widget"), {"follow_up": parent["assignment"], "spec": "More."})
+        for command, args, kwargs in (fresh, follow):
+            for dry_run in (False, True):
+                with self.subTest(command=command.__name__, dry_run=dry_run), patch.object(
+                        orca, "call", wraps=orca.call) as native_call:
+                    self.refused("not_current_owner", command, *args, dry_run=dry_run, **kwargs)
+                    native_call.assert_called_once_with("orchestration", "run-current")
+        self.assertEqual(self.entries("widget"), entries)
+        self.assertNotIn("capacity_reads", self.orca())
+
     def test_resume_can_take_over_a_completed_objective_to_retry_cleanup(self):
         self.opened(delivery=False)
         worker = self.scout()

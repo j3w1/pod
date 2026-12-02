@@ -130,7 +130,7 @@ def _write_objective(target: Path, *, create: bool = False, run: str | None = No
 
 
 def _require_owner(state: State, *, run: str | None = None) -> None:
-    """Check Orca's resolved caller binding under the writer locks."""
+    """Check Orca's resolved caller binding for the state being used."""
     run = run or state.objective.get("run")
     if not run:
         return                      # an objective doing direct work has no Orca Run to own
@@ -542,7 +542,7 @@ def _validate_dry_run_review_exception(folded: State | None, root: Path | None, 
             return prior.get("refused") != "start_discarded", None
         if not prior.get("dispatch") or not prior.get("task"):
             return False, None
-        return True, f"dry-run does not call Orca: prior failure of {after} was not verified against Orca"
+        return True, f"The prior failure of {after} was not verified against Orca in the dry-run."
     return False, None
 
 
@@ -574,6 +574,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
             if exc.code.startswith("folder_") or exc.code == "orca_unknown":
                 raise                    # an optional objective does not make an unknown folder workspace safe to ignore
     if folded is not None:
+        _require_owner(folded)
         authors = folded.author_families()
         notes = _reviewer_note_lines(folded)
     preferences = routefile.load()
@@ -728,6 +729,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
             state = guard(fold(log.read(target)), here)
             if not state.entries:
                 raise PodError("objective_unknown", f"There is no objective {target.stem}.", fix="run `pod status --all`")
+            _require_owner(state)
             if state.closed:
                 raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
             try:
