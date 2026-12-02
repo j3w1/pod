@@ -127,9 +127,24 @@ def request_id(repository: str, objective: str, assignment: str, attempt: int) -
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:{repository}:{objective}:{assignment}:{attempt}"))
 
 
-def run_current() -> str | None:
-    result = call("orchestration", "run-current")
-    return (result.get("run") or {}).get("id") or result.get("runId")
+def _run_binding(result: object, *, expected: str | None = None) -> dict | None:
+    if isinstance(result, dict) and "run" in result:
+        run = result["run"]
+        if run is None and expected is None:
+            return None
+        if isinstance(run, dict) and "coordinator_handle" in run:
+            ident, handle, generation = run.get("id"), run["coordinator_handle"], run.get("consumer_generation")
+            # A structured coordinator without a pane has an explicit null handle.
+            if (isinstance(ident, str) and ident and (expected is None or ident == expected)
+                    and (handle is None or isinstance(handle, str) and handle)
+                    and type(generation) is int and generation >= 1):
+                return run
+    raise PodError("orca_unknown", "Orca did not report this conversation's Run binding.", fix=REPEAT)
+
+
+def run_current() -> dict | None:
+    """The full Run record Orca binds to the calling conversation, or explicit absence."""
+    return _run_binding(call("orchestration", "run-current"))
 
 
 def run_create(objective: str) -> str:
@@ -138,7 +153,7 @@ def run_create(objective: str) -> str:
 
 def run_use(run: str) -> dict:
     """Bind this conversation as the Run's coordinator. Orca fences the earlier one."""
-    return call("orchestration", "run-use", "--id", run)["run"]
+    return _run_binding(call("orchestration", "run-use", "--id", run), expected=run)
 
 
 def run_show(run: str) -> dict:

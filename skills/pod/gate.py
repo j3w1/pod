@@ -154,7 +154,7 @@ def _settle(writer, state: State, request: dict | None, candidate: str) -> dict 
 
 
 def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: str | None = None) -> dict:
-    from .commands import locate, place
+    from .commands import _require_owner, _write_objective, locate, place
     placed = place(cwd)                      # read once: the refusal and the lookup see the same placement
     if placed[3] is not None:                # a folder workspace has no Git: nothing here can deliver, whatever its logs hold
         raise PodError("folder_no_delivery", "An Orca folder workspace has no Git checkout, so nothing in it can deliver.",
@@ -168,8 +168,8 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
         if not entries:
             raise PodError("objective_unknown", f"There is no objective {target.stem}.", fix="run `pod status --all`")
         return public(evaluate(root, fold(entries), commit=commit))
-    with log.writer(target) as writer:
-        state = fold(writer.entries)
+    with _write_objective(target) as (writer, state):
+        _require_owner(state)
         if state.dropped:
             raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
         if state.closed and state.objective.get("delivery") == "none":      # nothing to merge: only finish cleaning up

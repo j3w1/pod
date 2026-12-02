@@ -1,4 +1,8 @@
-from pod import commands
+import fcntl
+import os
+from unittest.mock import patch
+
+from pod import commands, log, orca
 from tests.core.support import CoreCase
 
 BODY = """Intro with a box that is not a criterion:
@@ -59,6 +63,42 @@ class OpenTests(CoreCase):
         self.assertEqual((view["run"], view["pr"]), (run, 7))
         self.assertEqual(self.entries("widget-2")[0]["continues"], "widget")
 
+    def test_opening_on_a_run_requires_its_current_owner(self):
+        run = orca.run_create("Widget")
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_unrelated"):
+            orca.run_create("Unrelated work")
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+            orca.run_use(run)
+        before = self.orca()
+        for caller in ("term_unrelated", "term_one"):
+            with self.subTest(caller=caller), patch.dict(os.environ, ORCA_TERMINAL_HANDLE=caller):
+                problem = self.refused("not_current_owner", self.opened, run=run)
+                self.assertIn("pod resume", problem.fix)
+                self.assertIn(f"orca orchestration run-use --id {run}", problem.fix)
+                self.assertEqual(self.entries("widget"), [])
+                self.assertEqual(self.orca(), before)
+
+        flock, current = fcntl.flock, orca.run_current
+
+        def check_binding_read():
+            with (patch.object(fcntl, "flock", side_effect=lambda fd, op: flock(fd, op | fcntl.LOCK_NB)),
+                  self.assertRaises(BlockingIOError), log.run_lock(run)):
+                pass
+            return current()
+
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+            with patch.object(orca, "call", return_value={"run": {"id": run}}):
+                self.refused("orca_unknown", self.opened, run=run)
+            self.assertEqual(self.entries("widget"), [])
+            with patch.object(orca, "run_current", side_effect=check_binding_read) as owner_read:
+                self.opened("first", "second", run=run)
+                owner_read.assert_called_once_with()
+        objective, first, second = self.entries("widget")
+        self.assertEqual((objective["kind"], objective["run"]), ("objective", run))
+        self.assertEqual([(row["kind"], row["text"]) for row in (first, second)],
+                         [("criterion", "first"), ("criterion", "second")])
+        self.assertEqual(self.orca(), before)
+
     def test_the_list_read_names_what_open_objectives_hold_and_asks_no_provider(self):
         self.opened()
         started = commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
@@ -88,8 +128,7 @@ class OpenTests(CoreCase):
         self.opened()
         commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
         commands.record(self.repo, None, note="waiting for a1; then write the parser")
-        import os
-        os.environ["FAKE_ORCA_CALLER"] = "term_two"
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
         view = commands.resume(self.repo, None)
         self.assertEqual(view["note"], "waiting for a1; then write the parser")
         self.assertEqual(self.orca()["runs"]["run_1"]["coordinator_handle"], "term_two")

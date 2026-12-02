@@ -1,10 +1,11 @@
 """The coordinator's commands: open, dispatch, accept, record, status, resume and drop.
 
-Each takes a handful of arguments and holds the objective's lock while it runs. Each asks the
+Writers hold the objective lock and, when bound, the Run lock while they act. Commands ask the
 coordinator only for what software cannot know: the plan, a decision, a person's words.
 Everything else is read from Orca, Git and GitHub at the moment it is needed.
 """
 
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -116,6 +117,44 @@ def guard(state: State, workspace: dict | None) -> State:
     return state
 
 
+@contextmanager
+def _write_objective(target: Path, *, create: bool = False, run: str | None = None):
+    """Acquire the objective lock first so its Run cannot change while acquiring the Run lock."""
+    with log.writer(target, create=create) as writer, ExitStack() as run_locks:
+        state = fold(writer.entries)
+        run = state.objective.get("run") if writer.entries else run
+        if run:
+            run_locks.enter_context(log.rebind_lock(shared=True))
+            run_locks.enter_context(log.run_lock(run))
+        yield writer, state
+
+
+def _require_owner(state: State, *, run: str | None = None) -> None:
+    """Check Orca's resolved caller binding under the writer locks."""
+    run = run or state.objective.get("run")
+    if not run:
+        return                      # an objective doing direct work has no Orca Run to own
+    try:
+        current = orca.run_current()
+    except PodError as exc:
+        if exc.code not in ("consumer_fenced", "stable_pane_required", "no_active_sender_terminal"):
+            raise
+        current = None
+    if state.entries:
+        refusal = PodError("not_current_owner", f"This conversation does not coordinate objective {state.id}'s Run {run}.",
+                           fix=f"run `pod resume --objective {state.id}` in the conversation that should coordinate it")
+    else:
+        refusal = PodError("not_current_owner", f"This conversation does not coordinate Run {run}.",
+                           fix=f"bind it first with `pod resume` on its existing objective or "
+                               f"`orca orchestration run-use --id {run}`")
+    if current is None or current["id"] != run:
+        raise refusal
+    last_generation = next((fact["generation"] for fact in reversed(state.facts) if fact["fact"] == "takeover"
+                            and fact.get("run") == run and type(fact.get("generation")) is int), None)
+    if last_generation is not None and current["consumer_generation"] < last_generation:
+        raise refusal
+
+
 def _folder_after(state: State, after: str | None) -> None:
     """A failed plan review vouches for no other plan: folder reviews carry no content to compare."""
     if after and folder(state):
@@ -163,17 +202,19 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
         objective = objective or (re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:32].strip("-") + "-"
                                   + hashlib.sha256(text.encode()).hexdigest()[:6])
     where = log.path(repository, objective)
-    with log.writer(where, create=True) as writer:
+    with _write_objective(where, create=True, run=run) as (writer, state):
         if writer.entries:
-            state = guard(fold(writer.entries), workspace)          # a sibling workspace never reuses this objective
+            guard(state, workspace)                                # a sibling workspace never reuses this objective
             if workspace is None and folder(state):
                 raise PodError("folder_binding_mismatch", f"Objective {objective} belongs to an Orca folder workspace.",
                                fix="run Pod from the Orca terminal of its folder workspace")
+            _require_owner(state)
             if state.objective.get("source") != described:
                 raise PodError("objective_exists", f"Objective {objective} already exists with a different source.",
                                fix="choose another --objective id, or continue it with `pod resume`")
             return view(root, state, where, remote=False, gate=False)
         if run:
+            _require_owner(state, run=run)
             busy = [row["dispatch"] for row in orca.workers(run) if orca.live(row)]
             if busy:
                 raise PodError("run_busy", f"Run {run} has workers this objective did not start: {', '.join(busy)}.",
@@ -637,8 +678,9 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                  exclude_agents=exclude_agents, commit=commit, words=words, after=after, why=why,
                                  worktree=worktree)
     target, root, _, here = locate(cwd, objective)
-    with log.writer(target) as writer:
-        state = guard(fold(writer.entries), here)
+    with _write_objective(target) as (writer, state), ExitStack() as new_run_lock:
+        guard(state, here)
+        _require_owner(state)
         if state.closed:
             raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
         if retry:
@@ -729,7 +771,10 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                    fix=f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
         run = state.objective.get("run")
         if not run:
+            new_run_lock.enter_context(log.rebind_lock(shared=True))
             run = orca.run_create(f"{state.id}: {state.objective['source'].get('title') or state.objective['source'].get('text', '')}")
+            new_run_lock.enter_context(log.run_lock(run))
+            _require_owner(state, run=run)
             writer.append({"kind": "objective", "run": run})
         ident = state.next_id("a", state.assignments)
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
@@ -1317,8 +1362,9 @@ def parse_result(body: str | None) -> dict:
 def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | None = None, discarded: bool = False,
            why: str | None = None) -> dict:
     target, root, _, here = locate(cwd, objective)
-    with log.writer(target) as writer:
-        state = guard(fold(writer.entries), here)
+    with _write_objective(target) as (writer, state):
+        guard(state, here)
+        _require_owner(state)
         row = state.assignments.get(ident)
         if not row or row.get("void"):
             raise PodError("assignment_unknown", f"There is no started assignment {ident}.", fix="run `pod status` for the ids")
@@ -1467,8 +1513,9 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
 def record(cwd: Path, objective: str | None, **given) -> dict:
     """Add what only the coordinator knows: a criterion met, a decision, a person's words, the note."""
     target, root, slug, here = locate(cwd, objective)
-    with log.writer(target) as writer:
-        state = guard(fold(writer.entries), here)
+    with _write_objective(target) as (writer, state):
+        guard(state, here)
+        _require_owner(state)
         entries, done = [], []
         for flag, what in (("check", "bind a check to a commit"), ("waive", "waive a finding before a delivery"),
                            ("authorize", "authorize a merge"), ("withdraw", "withdraw a merge authorization"),
@@ -1774,10 +1821,19 @@ def resume(cwd: Path, objective: str | None) -> dict:
     with log.writer(target) as writer:
         state = guard(fold(writer.entries), here)
         run = state.objective.get("run")
-        if run and not state.closed:
-            bound = orca.run_use(run)
-            writer.append({"kind": "fact", "fact": "takeover", "run": run, "generation": bound.get("consumer_generation")})
-            state = fold(writer.entries)
+        if run:                      # a closed objective may still need delivery reporting or cleanup
+            with log.rebind_lock(), ExitStack() as run_locks:
+                # Orca can release retained bindings that run-current does not show.
+                # The exclusive rebind lock also covers writes to those Runs.
+                current = orca.run_current()
+                runs = {run}
+                if current:
+                    runs.add(current["id"])
+                for run_id in sorted(runs):
+                    run_locks.enter_context(log.run_lock(run_id))
+                bound = orca.run_use(run)
+                writer.append({"kind": "fact", "fact": "takeover", "run": run, "generation": bound["consumer_generation"]})
+                state = fold(writer.entries)
     return view(root, state, target)
 
 
@@ -1853,11 +1909,10 @@ def drop(cwd: Path, objective: str | None, *, why: str) -> dict:
     A folder objective whose workspace Orca no longer lists can be dropped by id from any terminal;
     that proof is recorded with the drop."""
     target, root, here = _drop_target(cwd, objective)
-    with log.writer(target) as writer:
-        state = fold(writer.entries)
+    with _write_objective(target) as (writer, state):
         gone = _gone_workspace(state, here)
         if gone is None:
-            state = guard(state, here)
+            _require_owner(guard(state, here))
         if not state.dropped:
             writer.append({"kind": "objective", "dropped": True, "why": why, **({"workspace_gone": gone} if gone else {})})
         state = fold(writer.entries)

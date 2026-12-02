@@ -10,6 +10,7 @@ clears it.
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -88,20 +89,45 @@ class Writer:
 
 
 @contextmanager
+def _locked(target: Path, *, shared: bool = False):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle = os.open(target, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield handle
+    finally:
+        os.close(handle)
+
+
+@contextmanager
+def run_lock(run: str | None):
+    """Serialize local writers for this Run. Always acquire after the objective lock."""
+    if not run:
+        yield
+        return
+    key = hashlib.sha256(run.encode()).hexdigest()
+    with _locked(paths.state_home() / "run-locks" / f"{key}.lock"):
+        yield
+
+
+@contextmanager
+def rebind_lock(*, shared: bool = False):
+    """Exclude Run writers during rebinding. Acquire after the objective lock and before Run locks."""
+    with _locked(paths.state_home() / "run-locks" / "rebind.lock", shared=shared):
+        yield
+
+
+@contextmanager
 def writer(target: Path, *, create: bool = False):
     """Hold the objective's lock. Without `create`, a missing log is a refusal."""
     if not create and not target.exists():
         raise PodError("objective_unknown", f"No objective log at {target}.", fix="run `pod status --all` to list objectives")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    handle = os.open(target, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with _locked(target) as handle:
         entries, _ = _entries(os.pread(handle, os.fstat(handle).st_size, 0))
         if not entries and not create:
             raise PodError("objective_unknown", f"No objective log at {target}.", fix="run `pod status --all` to list objectives")
+        # An empty file left by a refused open is not an objective and is reused.
         yield Writer(handle, entries)
-    finally:
-        os.close(handle)               # an empty file left by a refused open is not an objective and is reused
 
 
 def every() -> list[Path]:

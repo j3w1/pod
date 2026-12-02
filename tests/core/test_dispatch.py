@@ -817,17 +817,20 @@ class DispatchTests(CoreCase):
 
     def test_a_second_coordinator_cannot_start_work_until_it_takes_the_run_over(self):
         self.start(paths_=["src"])
-        os.environ["FAKE_ORCA_CALLER"] = "term_two"
-        problem = self.refused("consumer_fenced", self.start, paths_=["docs"], worktree="new-child")
+        before = self.entries("widget")
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        problem = self.refused("not_current_owner", self.start, paths_=["docs"], worktree="new-child")
         self.assertIn("pod resume", problem.fix)
         self.assertEqual(self.orca()["starts"], 1)
-        self.assertTrue(self.entries("widget")[-1]["void"])
+        self.assertEqual(self.entries("widget"), before)
         commands.resume(self.repo, None)
         self.refused("paths_overlap", self.start, paths_=["src"])          # it sees the first coordinator's worker
-        self.assertEqual(self.start(paths_=["docs"], worktree="new-child")["assignment"], "a3")
-        os.environ["FAKE_ORCA_CALLER"] = "term_one"
-        self.refused("consumer_fenced", self.start, paths_=["tests"], worktree="new-child")      # the earlier conversation is fenced now
+        self.assertEqual(self.start(paths_=["docs"], worktree="new-child")["assignment"], "a2")
+        before = self.entries("widget")
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_one"
+        self.refused("not_current_owner", self.start, paths_=["tests"], worktree="new-child")
         self.assertEqual(self.orca()["starts"], 2)
+        self.assertEqual(self.entries("widget"), before)
 
     def test_a_route_orca_did_not_honour_is_recorded_and_shown(self):
         self.set_orca(effective={"agent": "codex", "model": "sol", "effort": "low"})

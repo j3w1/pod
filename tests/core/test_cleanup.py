@@ -230,7 +230,7 @@ class CleanupTests(CleanupCase):
         commands.open_(elsewhere, text="Another", objective="another", delivery=False)
         other = commands.dispatch(elsewhere, "another", role="investigate", title="other", spec="Look.")
         self.finish(other["task"], {"outcome": "succeeded"})
-        os.environ["FAKE_ORCA_CALLER"] = "term_two"                           # each objective has its own Run
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"                       # each objective has its own Run
         self.worker({"src/a.py": "a\n"}, paths=["src"])
         self.finished()
         gate.deliver(self.repo, "issue-5")
