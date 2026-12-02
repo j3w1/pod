@@ -74,10 +74,11 @@ class AgentHold:
     reason: str | None = None
     until: str | None = None      # ISO-8601 UTC timestamp e.g. 2026-11-26T04:00:00Z
     ttl: int | None = None        # positive integer seconds
+    owner: str | None = None
 
     @property
     def has_metadata(self) -> bool:
-        return bool(self.reason or self.until or self.ttl is not None)
+        return bool(self.reason or self.until or self.ttl is not None or self.owner is not None)
 
 
 @dataclass(frozen=True)
@@ -338,20 +339,25 @@ def _parse_iso_utc(stamp: str) -> datetime:
 
 
 def parse_agent_hold(agent: str, spec: object) -> AgentHold:
-    """Parse one `agent: [reason] [ttl=SECONDS] [until=ISO]` mapping entry."""
+    """Parse one `agent: [owner=NAME] [reason] [ttl=SECONDS] [until=ISO]` mapping entry."""
     if not AGENT.fullmatch(agent or ""):
         raise ValueError(f"{agent!r} is not a valid agent name")
     if spec is None or spec is True:
         return AgentHold(agent=agent)
     if not isinstance(spec, str):
         raise ValueError(f"hold metadata for {agent} must be text or null")
-    text = spec.strip()
-    if not text:
-        return AgentHold(agent=agent)
+    owner: str | None = None
+    words = spec.split()
+    first = words[0] if words else ""
+    if first.startswith("owner="):
+        owner = first.removeprefix("owner=")
+        if not OWNER.fullmatch(owner):
+            raise ValueError(f"the hold for {agent} has an invalid owner name {owner!r}")
+        words = words[1:]
     reason_parts: list[str] = []
     until: str | None = None
     ttl: int | None = None
-    for token in text.split():
+    for token in words:
         if token.startswith("until="):
             raw_until = token[len("until="):]
             parsed = _parse_iso_utc(raw_until)
@@ -361,7 +367,7 @@ def parse_agent_hold(agent: str, spec: object) -> AgentHold:
         else:
             reason_parts.append(token)
     reason = " ".join(reason_parts).strip() or None
-    return AgentHold(agent=agent, reason=reason, until=until, ttl=ttl)
+    return AgentHold(agent=agent, reason=reason, until=until, ttl=ttl, owner=owner)
 
 
 HOLDABLE_ROLES = ("implement", "review")
@@ -423,6 +429,8 @@ def role_hold_summary(hold: RoleHold) -> str:
 def format_agent_hold(hold: AgentHold) -> str:
     """Serialize an AgentHold's metadata value for a 1-level YAML mapping."""
     parts = []
+    if hold.owner is not None:
+        parts.append(f"owner={hold.owner}")
     if hold.reason:
         parts.append(" ".join(hold.reason.split()))
     if hold.ttl is not None:
@@ -434,18 +442,14 @@ def format_agent_hold(hold: AgentHold) -> str:
 
 def hold_summary(hold: AgentHold) -> str:
     """Compact human-readable description of an AgentHold."""
-    details = []
-    if hold.reason:
-        details.append(hold.reason)
-    if hold.until:
-        details.append(f"until {hold.until}")
-    elif hold.ttl is not None:
-        details.append(f"ttl {hold.ttl}s")
-    return f"{hold.agent} ({', '.join(details)})" if details else hold.agent
+    return f"{hold.agent}{_hold_clause(hold)}"
 
 
 def hold_as_dict(hold: AgentHold) -> dict:
-    return {"agent": hold.agent, "reason": hold.reason, "until": hold.until, "ttl": hold.ttl}
+    data = {"agent": hold.agent, "reason": hold.reason, "until": hold.until, "ttl": hold.ttl}
+    if hold.owner is not None:
+        data["owner"] = hold.owner
+    return data
 
 
 def active_holds(holds: dict[str, AgentHold], *, agents: list[str] | tuple[str, ...] = (),
@@ -649,6 +653,8 @@ def _review_disallowed_fix(
 
 def _hold_clause(hold: AgentHold) -> str:
     parts = []
+    if hold.owner is not None:
+        parts.append(f"owner {hold.owner}")
     if hold.reason:
         parts.append(hold.reason)
     if hold.until:
@@ -880,15 +886,20 @@ def resolve_dispatch(
             if paused_hit:
                 kind, key, hold = paused_hit
                 why = f"{kind} {key} is paused in paused_agents{_hold_clause(hold)}"
-                fix = f"unpause {key} with `pod models --unpause {key}` or clear the Pin in `pod models`"
             elif drained_hit:
                 kind, key, hold = drained_hit
                 why = f"{kind} {key} is soft-drained in soft_drained_agents{_hold_clause(hold)}"
-                fix = f"unpause {key} with `pod models --unpause {key}` or clear the Pin in `pod models`"
             else:
                 kind, key = excluded_hit
                 why = f"{kind} {key} is excluded by --exclude-agent"
-                fix = f"omit --exclude-agent {key} or clear the Pin in `pod models`"
+            if paused_hit or drained_hit:
+                unpause = f"pod models --unpause {key}"
+                if hold.owner is not None:
+                    unpause += f" --owner {hold.owner}"
+                fix = f"unpause {key} with `{unpause}`"
+            else:
+                fix = f"omit --exclude-agent {key}"
+            fix += " or clear the Pin in `pod models`"
             trace.append(TraceStep(preferences.pinned, "blocked", "pinned_agent_excluded",
                                    f"Blocked Pin {preferences.pinned}: {why}."))
             return Resolution(False, role, None, None, profile, mcp, None, trace,
@@ -1159,7 +1170,10 @@ def resolve_dispatch(
     hints = []
     held_names = sorted(held_keys)
     if held_names:
-        hints.append("unpause " + ", ".join(held_names) + " with `pod models --unpause <pool|agent>`")
+        hint = "unpause " + ", ".join(held_names) + " with `pod models --unpause <pool|agent>`"
+        if any(key in held_keys and hold.owner for holds in (paused, drained) for key, hold in holds.items()):
+            hint += ", supplying `--owner NAME` for an owned hold"
+        hints.append(hint)
     if any(step.code == "excluded_agent" for step in trace):
         hints.append("omit --exclude-agent")
     if any(step.code == "route_not_enabled" for step in trace):

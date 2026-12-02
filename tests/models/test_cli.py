@@ -3,6 +3,8 @@ import io
 import json
 import subprocess
 import sys
+from dataclasses import replace
+from datetime import datetime, timezone
 from os import terminal_size
 from unittest.mock import patch
 
@@ -18,6 +20,144 @@ class CliCase(ModelCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(list(argv))
         return code, out.getvalue(), err.getvalue()
+
+
+class PoolHoldTests(CliCase):
+    def test_owned_pause_and_drain_keep_reason_and_ttl_and_show_the_owner(self):
+        from pod import cli as pod_cli
+
+        self.write_routes(ROUTES)
+        for flag, pool, owner, reason in (("--pause", "codex", "quota.monitor_1", "out of quota"),
+                                          ("--drain", "claude-max", "maintenance", "draining for update")):
+            self.assertEqual(self.run_cli(flag, pool, "--owner", owner, "--reason", reason, "--ttl", "30m")[0], 0)
+        status = json.loads(self.run_cli("status", "--json")[1])["status"]["preferences"]
+        status_text = self.run_cli("status")[1]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(pod_cli.main(["config", "--json"]), 0)
+        config = json.loads(out.getvalue())
+        routing = json.loads(self.run_cli("--json")[1])["routing"]["pauses"]
+        for key, agents, pool, owner, reason in (
+            ("paused_meta", "paused_agents", "codex", "quota.monitor_1", "out of quota"),
+            ("soft_drained_meta", "soft_drained_agents", "claude-max", "maintenance", "draining for update"),
+        ):
+            hold = status[key][pool]
+            self.assertEqual((hold["owner"], hold["reason"], hold["ttl"]), (owner, reason, 1800))
+            self.assertIsNotNone(hold["until"])
+            self.assertIn(f"{pool} (owner {owner}, {reason}", status_text)
+            self.assertEqual(config[key][pool], hold)
+            self.assertEqual(routing[agents], [{**hold, "active": True}])
+
+    def test_one_wrong_owner_refuses_the_whole_edit(self):
+        target = self.write_routes(ROUTES + "paused_agents: [claude]\nsoft_drained_agents:\n  codex: owner=alice\n")
+        before = target.read_bytes()
+        for flags in ((), ("--owner", "bob")):
+            with self.subTest(flags=flags):
+                code, out, _ = self.run_cli("--json", "--unpause", "claude", "--unpause", "codex",
+                                            "--pause", "antigravity", *flags)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(json.loads(out)["error"]["code"], "pool_hold_owned")
+                self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(self.run_cli("--unpause", "codex", "--owner", "alice")[0], 0)
+        prefs = routefile.load()
+        self.assertEqual((prefs.paused_agents, prefs.soft_drained_agents), (["claude"], []))
+        self.assertEqual(self.run_cli("--unpause", "claude")[0], 0)
+        self.assertEqual(routefile.load().paused_agents, [])
+
+    def test_reapplying_or_switching_hold_kind_requires_the_same_owner(self):
+        target = self.write_routes(ROUTES + "soft_drained_agents: [codex]\n")
+        self.assertEqual(self.run_cli("--drain", "codex", "--owner", "alice")[0], 0)
+        self.assertEqual(routefile.load().soft_drained_meta["codex"].owner, "alice")
+        before = target.read_bytes()
+        for flag in ("--pause", "--drain"):
+            for flags in ((), ("--owner", "bob")):
+                with self.subTest(flag=flag, flags=flags):
+                    code, out, _ = self.run_cli("--json", flag, "codex", *flags)
+                    self.assertEqual(code, 2, out)
+                    self.assertEqual(json.loads(out)["error"]["code"], "pool_hold_owned")
+                    self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(self.run_cli("--drain", "codex", "--owner", "alice", "--reason", "quota", "--ttl", "2h")[0], 0)
+        hold = routefile.load().soft_drained_meta["codex"]
+        self.assertEqual((hold.owner, hold.reason, hold.ttl), ("alice", "quota", 7200))
+        self.assertEqual(self.run_cli("--pause", "codex", "--owner", "alice")[0], 0)
+        prefs = routefile.load()
+        self.assertEqual((prefs.paused_meta["codex"].owner, prefs.soft_drained_agents), ("alice", []))
+
+    def test_pool_edits_read_the_live_hold_map_under_the_lock(self):
+        from pod.models import edit
+
+        target = self.write_routes(ROUTES)
+        locked = edit._locked
+        concurrent = ROUTES + "paused_agents:\n  codex: owner=alice\n"
+
+        @contextlib.contextmanager
+        def after_concurrent_edit(path):
+            target.write_text(concurrent)
+            with locked(path):
+                yield
+
+        with patch.object(edit, "_locked", after_concurrent_edit):
+            code, out, _ = self.run_cli("--json", "--unpause", "codex")
+            self.assertEqual(code, 2, out)
+            self.assertEqual(json.loads(out)["error"]["code"], "pool_hold_owned")
+            self.assertEqual(target.read_text(), concurrent)
+            self.assertEqual(self.run_cli("--pause", "antigravity")[0], 0)
+        self.assertEqual(routefile.load().paused_agents, ["codex", "antigravity"])
+        self.assertEqual(routefile.load().paused_meta["codex"].owner, "alice")
+
+    def test_expired_owned_hold_can_be_replaced_by_a_different_owner(self):
+        self.write_routes(ROUTES + "paused_agents:\n  codex: owner=alice ttl=1 until=2026-01-01T00:00:01Z\n")
+        with patch.object(routefile, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 1, 0, 0, 1, tzinfo=timezone.utc)
+            self.assertEqual(self.run_cli("--drain", "codex", "--owner", "bob")[0], 0)
+        prefs = routefile.load()
+        self.assertEqual((prefs.paused_agents, prefs.soft_drained_meta["codex"].owner), ([], "bob"))
+
+    def test_pool_hold_edits_preserve_comments_and_other_entries(self):
+        target = self.write_routes(ROUTES + "paused_agents: [codex]  # pool holds\n"
+                                   'soft_drained_agents:  # soft drains\n'
+                                   '  # Leave the other hold in place.\n'
+                                   '  claude-max: "weekly quota # note"  # Keep this entry verbatim.\n'
+                                   '  agy-gemini: "owner=alice old reason # note"  # Owned hold.\n')
+        self.assertEqual(self.run_cli("--pause", "codex", "--owner", "alice")[0], 0)
+        self.assertEqual(self.run_cli("--drain", "agy-gemini", "--owner", "alice", "--reason", "quota")[0], 0)
+        self.assertIn("  agy-gemini: owner=alice quota  # Owned hold.\n", target.read_text())
+        self.assertEqual(self.run_cli("--unpause", "agy-gemini", "--owner", "alice")[0], 0)
+        self.assertEqual(target.read_text(), ROUTES + "paused_agents:  # pool holds\n  codex: owner=alice\n"
+                         'soft_drained_agents:  # soft drains\n'
+                         '  # Leave the other hold in place.\n'
+                         '  claude-max: "weekly quota # note"  # Keep this entry verbatim.\n'
+                         '  # Owned hold.\n')
+
+    def test_a_staged_write_that_drops_the_owner_is_refused(self):
+        from pod.models import edit
+
+        target = self.write_routes(ROUTES)
+        before = target.read_bytes()
+        original = edit._rewrite_holds
+
+        def dropping(lines, key, holds, ending):
+            return original(lines, key, {agent: replace(hold, owner=None) for agent, hold in holds.items()}, ending)
+
+        with patch.object(edit, "_rewrite_holds", dropping):
+            for flag in ("--pause", "--drain"):
+                code, out, _ = self.run_cli("--json", flag, "codex", "--owner", "alice", "--reason", "quota")
+                self.assertEqual(code, 2, out)
+                self.assertEqual(json.loads(out)["error"]["code"], "preferences_edit_unsafe")
+                self.assertEqual(target.read_bytes(), before)
+
+    def test_invalid_pool_owner_and_a_reason_masquerading_as_owner_are_refused(self):
+        target = self.write_routes(ROUTES + "paused_agents: [codex]\n")
+        before = target.read_bytes()
+        for flag in ("--pause", "--drain", "--unpause"):
+            for owner in ("", "1name", "A Name", "x" * 65):
+                with self.subTest(flag=flag, owner=owner):
+                    code, out, _ = self.run_cli("--json", flag, "codex", "--owner", owner)
+                    self.assertEqual(code, 2, out)
+                    self.assertEqual(json.loads(out)["error"]["code"], "pool_hold_invalid")
+                    self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(self.run_cli("--pause", "codex", "--reason", "owner=alice")[0], 2)
+        self.assertEqual(target.read_bytes(), before)
 
 
 class CliTests(CliCase):

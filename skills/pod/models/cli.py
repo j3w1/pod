@@ -35,7 +35,7 @@ def _parser() -> argparse.ArgumentParser:
                         help="hold new implement or review dispatches, owned by --owner (repeatable)")
     parser.add_argument("--release-role", action="append", default=[], metavar="ROLE",
                         help="release a role hold; only its --owner can (repeatable)")
-    parser.add_argument("--owner", metavar="NAME", help="the owner of --hold-role or --release-role")
+    parser.add_argument("--owner", metavar="NAME", help="name the owner when setting or clearing a pool or role hold")
     parser.add_argument("--reason", metavar="TEXT",
                         help="optional reason attached to --pause, --drain or --hold-role")
     parser.add_argument("--ttl", metavar="DURATION",
@@ -134,11 +134,6 @@ def _status(args) -> int:
     return 0
 
 
-def _build_hold(agent: str, *, reason: str | None, ttl_seconds: int | None, until: str | None) -> routefile.AgentHold:
-    cleaned_reason = " ".join(reason.split()) if reason and reason.strip() else None
-    return routefile.AgentHold(agent=agent, reason=cleaned_reason, until=until, ttl=ttl_seconds)
-
-
 def _edit(args) -> None:
     changes: dict = {"routes": {**dict.fromkeys(args.enable, "enabled"), **dict.fromkeys(args.disable, "disabled")}}
     if set(args.enable) & set(args.disable):
@@ -162,9 +157,11 @@ def _edit(args) -> None:
     elif (args.reason is not None or args.ttl is not None) and not (args.pause or args.drain):
         raise PodError("agent_invalid", "--reason and --ttl require --pause or --drain.",
                        fix="pass --pause AGENT or --drain AGENT alongside --reason or --ttl")
-    if args.owner is not None and not (args.hold_role or args.release_role):
-        raise PodError("role_hold_invalid", "--owner requires --hold-role or --release-role.",
-                       fix="pass --hold-role ROLE or --release-role ROLE with --owner")
+    if args.owner is not None:
+        if not (args.hold_role or args.release_role or args.pause or args.drain or args.unpause):
+            raise PodError("role_hold_invalid", "--owner requires a pool or role hold edit.",
+                           fix="pass --pause, --drain, --unpause, --hold-role or --release-role with --owner")
+        changes["owner"] = args.owner
     if args.hold_role or args.release_role:
         if set(args.hold_role) & set(args.release_role):
             raise PodError("role_hold_invalid", "A role is named by both --hold-role and --release-role.",
@@ -176,7 +173,6 @@ def _edit(args) -> None:
                               for role_key in args.hold_role}
         role_changes.update(dict.fromkeys(args.release_role))
         changes["role_holds"] = role_changes
-        changes["owner"] = args.owner
     if args.pause or args.drain or args.unpause:
         pause_set, drain_set, unpause_set = set(args.pause), set(args.drain), set(args.unpause)
         if pause_set & unpause_set or drain_set & unpause_set or pause_set & drain_set:
@@ -192,20 +188,13 @@ def _edit(args) -> None:
                                fix="pass a positive TTL such as 30m, 2h or 1800") from exc
             until = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat(
                 timespec="seconds").replace("+00:00", "Z")
-        current = routefile.load()
-        paused = dict(current.paused_meta) if current.status == "ok" else {}
-        drained = dict(current.soft_drained_meta) if current.status == "ok" else {}
-        for agent in args.pause:
-            paused[agent] = _build_hold(agent, reason=args.reason, ttl_seconds=ttl_seconds, until=until)
-            drained.pop(agent, None)
-        for agent in args.drain:
-            drained[agent] = _build_hold(agent, reason=args.reason, ttl_seconds=ttl_seconds, until=until)
-            paused.pop(agent, None)
-        for agent in args.unpause:
-            paused.pop(agent, None)
-            drained.pop(agent, None)
-        changes["paused_agents"] = paused
-        changes["soft_drained_agents"] = drained
+        reason = " ".join((args.reason or "").split()) or None
+        changes["pool_holds"] = {
+            **dict.fromkeys(args.unpause),
+            **{agent: (key, routefile.AgentHold(agent, reason=reason, until=until, ttl=ttl_seconds, owner=args.owner))
+               for key, agents in (("paused_agents", args.pause), ("soft_drained_agents", args.drain))
+               for agent in agents},
+        }
     if args.profile or args.delete_profile:
         parsed_profiles: dict[str, str | None] = {}
         for item in args.profile:
@@ -260,10 +249,13 @@ def _edit(args) -> None:
 def main(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
     try:
-        if (args.hold_role or args.release_role or args.owner is not None) and (args.action or args.plain or args.all):
+        if (args.hold_role or args.release_role) and (args.action or args.plain or args.all):
             used = [item for item, given in ((args.action, args.action), ("--plain", args.plain), ("--all", args.all)) if given]
             raise PodError("role_hold_invalid", f"A role hold change is made on its own, not with {', '.join(used)}.",
                            fix="run --hold-role or --release-role with only --owner, an optional --reason and --json")
+        if args.owner is not None and args.action:
+            raise PodError("pool_hold_invalid", "A hold edit cannot be combined with status or refresh.",
+                           fix="run the hold edit without the view action")
         if args.action == "refresh":
             return _refresh(args)
         if args.action == "status":

@@ -18,8 +18,7 @@ from ..errors import PodError
 from . import registry
 
 KEEP = object()
-_VALUE = re.compile(r"^(?P<head>\s*(?:\"[^\"]*\"|'[^']*'|[^:#]+?)\s*:)"
-                    r"(?P<gap>\s*)(?P<value>[^#]*?)(?P<tail>\s*(?:#.*)?)$")
+_KEY_PREFIX = re.compile(r"^\s*(?:\"[^\"]*\"|'[^']*'|[^:#]+?)\s*:")
 
 
 @contextmanager
@@ -158,31 +157,15 @@ def _refuse_invalid(preferences: routefile.Preferences) -> None:
                        fix="correct it with `pod config edit`; Pod never repairs or replaces it")
 
 
-def _set_line(line: str, value: str) -> str:
+def _set_line(line: str, value: str | None) -> str:
     """Replace the value of one `key: value` line, keeping indentation, comment and line ending."""
-    ending = "\r" if line.endswith("\r") else ""
-    match = _VALUE.match(line[:len(line) - len(ending)])
-    return f"{match['head']} {value}{match['tail']}{ending}"
+    head = _KEY_PREFIX.match(line).group()
+    tail = line[len(yamlsubset.strip_comment(line)):]
+    return head + (f" {value}" if value is not None else "") + tail
 
 
-def _header_line(line: str, value: str | None) -> str:
-    """Rewrite a mapping header `key: [value]`, preserving indentation, any `# comment` and line ending."""
-    ending = "\r" if line.endswith("\r") else ""
-    raw = line[:len(line) - len(ending)]
-    match = _VALUE.match(raw)
-    tail = match["tail"].strip()
-    comment = ""
-    if tail:
-        idx = raw.rfind(tail)
-        before = raw[:idx]
-        ws = before[len(before.rstrip(" \t")):] or " "
-        comment = f"{ws}{tail}"
-    if value is None:
-        return f"{match['head']}{comment}{ending}"
-    return f"{match['head']} {value}{comment}{ending}"
-
-
-def _rewrite_mapping(lines: list[str], key: str, updates: dict[str, str | None], ending: str) -> list[str]:
+def _rewrite_mapping(lines: list[str], key: str, updates: dict[str, str | None], ending: str,
+                     *, keep_removed_comments: bool = False) -> list[str]:
     if not updates:
         return lines
     blocks = yamlsubset.parse("\n".join(lines))
@@ -207,24 +190,30 @@ def _rewrite_mapping(lines: list[str], key: str, updates: dict[str, str | None],
     for name, value in updates.items():
         if value is None:
             if name in present:
-                removed_indices.add(present[name])
+                index = present[name]
+                comment = lines[index][len(yamlsubset.strip_comment(lines[index])):].strip()
+                if keep_removed_comments and comment:
+                    lines[index] = f"{indent}{comment}{ending}"
+                else:
+                    removed_indices.add(index)
         elif name in present:
             lines[present[name]] = _set_line(lines[present[name]], value)
         else:
             added.append(f"{indent}{name}: {value}{ending}")
     if block.value is not None:            # `<key>: {}` written inline
         if added:
-            lines[block.start] = _header_line(lines[block.start], None)
+            lines[block.start] = _set_line(lines[block.start], None)
             lines[block.start + 1:block.start + 1] = added
         return lines
     if added:
         lines[block.end:block.end] = added
     if removed_indices:
         lines = [line for idx, line in enumerate(lines) if idx not in removed_indices]
+    if any(value is None for value in updates.values()):
         re_blocks = yamlsubset.parse("\n".join(lines))
         re_block = re_blocks.get(key)
         if re_block is not None and re_block.value is None and not re_block.lines:
-            lines[re_block.start] = _header_line(lines[re_block.start], "{}")
+            lines[re_block.start] = _set_line(lines[re_block.start], "{}")
     return lines
 
 
@@ -237,25 +226,21 @@ def _rewrite_holds(lines: list[str], key: str, holds: dict[str, routefile.AgentH
         updates.update({role: routefile.format_role_hold(hold) for role, hold in holds.items()
                         if before.get(role) != hold})
         return _rewrite_mapping(lines, key, updates, ending)
-    use_map = any(hold.has_metadata for hold in holds.values())
-    if not use_map:
+    before = ({agent: routefile.parse_agent_hold(agent, spec) for agent, spec in yamlsubset.mapping(block).items()}
+              if block is not None and block.value is None else {})
+    updates = {agent: None for agent in before if agent not in holds}
+    if not any(hold.has_metadata for hold in holds.values()) and not (before.keys() & holds.keys()):
         written = "[" + ", ".join(holds) + "]"
         if block is None:
             if lines and lines[-1] == "":
                 lines.pop()
             return lines + [f"{key}: {written}{ending}", ""]
-        if not block.lines:
-            lines[block.start] = _set_line(lines[block.start], written)
-            return lines
-        lines[block.start:block.end] = [f"{key}: {written}{ending}"]
+        lines = _rewrite_mapping(lines, key, updates, ending, keep_removed_comments=True)
+        lines[block.start] = _set_line(lines[block.start], written)
         return lines
-    entries = [f"  {agent}: {routefile.format_agent_hold(hold)}{ending}" for agent, hold in holds.items()]
-    if block is None:
-        if lines and lines[-1] == "":
-            lines.pop()
-        return lines + [f"{key}:{ending}", *entries, ""]
-    lines[block.start:block.end] = [f"{key}:{ending}", *entries]
-    return lines
+    updates.update({agent: routefile.format_agent_hold(hold) for agent, hold in holds.items()
+                    if before.get(agent) != hold})
+    return _rewrite_mapping(lines, key, updates, ending, keep_removed_comments=True)
 
 
 def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = None,
@@ -305,19 +290,17 @@ def _validate_holds(value: object, field_name: str) -> dict[str, routefile.Agent
             if not isinstance(agent, str) or not routefile.AGENT.fullmatch(agent):
                 raise PodError("agent_invalid", f"{agent!r} is not a valid agent name for {field_name}.",
                                fix="use plain lowercase agent names such as codex, claude or antigravity")
-            if isinstance(spec, routefile.AgentHold):
-                try:
-                    normalized = routefile.parse_agent_hold(agent, routefile.format_agent_hold(spec) if spec.has_metadata else None)
-                except ValueError as exc:
-                    raise PodError("agent_invalid", str(exc),
-                                   fix="supply valid reason text, positive ttl and ISO-8601 UTC until timestamp") from exc
-                result[agent] = normalized
-            else:
-                try:
-                    result[agent] = routefile.parse_agent_hold(agent, spec)
-                except ValueError as exc:
-                    raise PodError("agent_invalid", str(exc),
-                                   fix="supply valid reason text, positive ttl and ISO-8601 UTC until timestamp") from exc
+            try:
+                meta = spec
+                if isinstance(spec, routefile.AgentHold):
+                    meta = routefile.format_agent_hold(spec) if spec.has_metadata else None
+                hold = routefile.parse_agent_hold(agent, meta)
+                if isinstance(spec, routefile.AgentHold) and hold.owner != spec.owner:
+                    raise ValueError("Use --owner to name a pool hold's owner.")
+            except ValueError as exc:
+                raise PodError("agent_invalid", str(exc),
+                               fix="supply valid reason text, a valid owner, positive ttl and ISO-8601 UTC until timestamp") from exc
+            result[agent] = hold
         return result
     raise PodError("agent_invalid", f"{field_name} must be a list of agent names or a mapping of agent metadata.",
                    fix="pass plain agent names such as codex, claude or antigravity")
@@ -332,13 +315,15 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
           profiles: dict[str, str | None] | None = None,
           default_profiles: dict[str, str | None] | None = None,
           paused_agents=KEEP, soft_drained_agents=KEEP, review_agents=KEEP,
+          pool_holds: dict[str, tuple[str, routefile.AgentHold] | None] | None = None,
           role_holds: dict[str, routefile.RoleHold | None] | None = None, owner: str | None = None,
           expected: bytes | None = None, path: Path | None = None, models=None) -> routefile.Preferences:
     """Apply one explicit change. `expected` is the file content the person was looking at.
 
     Enabling needs a route in the shipped registry; a stored key the registry does not list can
     only be disabled. Preferred and Pin name an enabled route or None. `role_holds` sets (a hold) or
-    clears (None) a role's hold for `owner`; a role held by another owner is refused.
+    clears (None) a role's hold. `pool_holds` moves a pool to the named hold map or clears it
+    from both maps (None). A hold owned by another name is refused.
     """
     path = paths.route_file() if path is None else path
     routes = dict(routes or {})
@@ -428,17 +413,32 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
             if value != held:
                 scalars[name] = value
 
-        hold_updates: dict[str, dict[str, routefile.AgentHold]] = {}
-        wanted_paused_meta = dict(current.paused_meta)
-        if paused_agents is not KEEP:
-            wanted_paused_meta = _validate_holds(paused_agents, "paused_agents")
-            if wanted_paused_meta != current.paused_meta or list(wanted_paused_meta) != current.paused_agents:
-                hold_updates["paused_agents"] = wanted_paused_meta
-        wanted_drained_meta = dict(current.soft_drained_meta)
-        if soft_drained_agents is not KEEP:
-            wanted_drained_meta = _validate_holds(soft_drained_agents, "soft_drained_agents")
-            if wanted_drained_meta != current.soft_drained_meta or list(wanted_drained_meta) != current.soft_drained_agents:
-                hold_updates["soft_drained_agents"] = wanted_drained_meta
+        if pool_holds and owner is not None and not routefile.OWNER.fullmatch(owner):
+            raise PodError("pool_hold_invalid", f"Invalid pool hold owner {owner!r}.",
+                           fix="pass --owner NAME (lowercase letters, digits, . _ -)")
+        hold_updates = {}
+        wanted_holds = {}
+        for key, before, agents, replacement in (
+            ("paused_agents", current.paused_meta, current.paused_agents, paused_agents),
+            ("soft_drained_agents", current.soft_drained_meta, current.soft_drained_agents, soft_drained_agents),
+        ):
+            wanted = dict(before) if replacement is KEEP else _validate_holds(replacement, key)
+            for agent, change in (pool_holds or {}).items():
+                if change is not None and change[0] == key:
+                    wanted.update(_validate_holds({agent: change[1]}, key))
+                else:
+                    wanted.pop(agent, None)
+            if wanted != before or list(wanted) != agents:
+                for agent, existing in routefile.active_holds(before).items():
+                    new_hold = wanted.get(agent)
+                    if (existing.owner is not None and new_hold != existing
+                            and (owner != existing.owner or (new_hold is not None and new_hold.owner != owner))):
+                        raise PodError("pool_hold_owned", f"The {agent} hold in {key} is owned by {existing.owner}.",
+                                       fix=f"ask {existing.owner} to change or release the hold")
+                hold_updates[key] = wanted
+            wanted_holds[key] = wanted
+        wanted_paused_meta = wanted_holds["paused_agents"]
+        wanted_drained_meta = wanted_holds["soft_drained_agents"]
 
         wanted_role_holds = dict(current.role_holds)
         if role_holds:

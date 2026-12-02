@@ -300,7 +300,7 @@ in which a closed or dropped objective holds nothing.
       "build-fast": {"role": "implement", "mcp": false, "routes": ["..."], "spec": "implement ..."}
     },
     "pauses": {
-      "paused_agents": [{"agent": "agy-gemini", "reason": "...", "until": null, "ttl": null, "active": true}],
+      "paused_agents": [{"agent": "agy-gemini", "owner": "quota-monitor", "reason": "...", "until": null, "ttl": null, "active": true}],
       "soft_drained_agents": [{"agent": "agy-claude", "reason": "...", "until": null, "ttl": null, "active": true}]
     }
   }
@@ -332,8 +332,8 @@ No file means no rule. A file this version cannot read requires review and says 
 `<config home>/config.yaml` (`schema: pod/v2`) is the only authority for enabled routes,
 Preferred, Pin, `profiles`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
 `role_holds`, `merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20, default 2)
-and the verifier command. Only the person changes it, through `pod models` or an editor; a role
-hold is set and released by the owner the person names for it (for example a quota monitor).
+and the verifier command. The person changes it through `pod models` or an editor and can name an
+owner to manage a pool or role hold, for example a quota monitor.
 Coordination reads it with `skills/pod/routefile.py` and loads nothing else about models.
 
 - **Review rounds.** `review_cap` is how many failed review rounds a piece of work may have
@@ -408,6 +408,18 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   holds (by quota pool id such as `agy-gemini`, `agy-claude`, `codex`, `claude-max`, or by agent
   name, with optional reason and TTL/`until` expiry). For fresh dispatches it also respects
   `--exclude-agent` and a fail-closed Pin.
+- **Pool holds.** `pod models --pause POOL` and `pod models --drain POOL` can take
+  `--owner NAME`, `--reason TEXT` and `--ttl DURATION`. An owned entry starts with `owner=NAME`
+  in the existing pool metadata value, followed by its optional reason, `ttl=` and `until=`.
+  As with role holds, the name starts with a lowercase letter followed by up to 63 lowercase
+  letters, digits, dots, underscores or hyphens. A malformed owner makes the preference file invalid.
+  While a hold is active, Pod requires its owner on `--unpause` or another `--pause` or `--drain`
+  for the same pool or agent. A conflicting owner or a missing owner refuses the entire edit
+  (`pool_hold_owned`). The same owner can change the reason, expiry or hold kind. An unowned hold
+  can acquire an owner. At expiry, the hold stops blocking dispatch and another owner may take over.
+  `pod config --json` and `pod models status --json` include the owner in `paused_meta` and
+  `soft_drained_meta` for owned entries. What-If and the dispatch trace show the owner alongside
+  the reason. The name is a CLI fence, with the same trust model as role holds.
 - **Role holds.** `role_holds` maps `implement` or `review` to `owner=NAME [reason]`. Once
   `resolve_dispatch()` knows the effective role (from `--role`, a profile or a default profile),
   and before it walks any route, a hold on that role refuses with `role_held`. That puts
@@ -492,8 +504,8 @@ only that command imports. The view, adapters and TUI are scoped strictly to Ant
 OpenAI. Every route, profile, `default_profiles`, `paused_agents` and `soft_drained_agents` edit
 has a CLI flag twin (`--enable`, `--disable`, `--preferred`, `--pin`, `--pause`, `--drain`,
 `--unpause`, `--reason`, `--ttl`, `--profile`, `--delete-profile`, `--default-profile`,
-`--clear-default`, `--review-agents`). `--hold-role`, `--release-role` and `--owner` edit
-`role_holds` only.
+`--clear-default`, `--review-agents`). Use `--owner` with `--pause`, `--drain` or `--unpause`
+for an owned pool hold. `--hold-role` and `--release-role` require `--owner` and edit `role_holds`.
 
 | State | Source |
 | --- | --- |
