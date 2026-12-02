@@ -851,7 +851,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
             writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "start failed",
                            "task": started["task"], "dispatch": started.get("dispatch")})
             if started.get("dispatch"):
-                capacity.wake()
+                capacity.wake(settled=(started["dispatch"],))
             raise PodError("start_failed", f"Orca started no worker for {ident}: {reason or 'it gave no reason'}",
                            fix="correct what Orca reported, then dispatch the work again as a new assignment")
         if role == "review" and started.get("dispatch") in state.implement_dispatches():
@@ -1179,7 +1179,7 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict, *, counts=Non
         writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "follow_up_not_started",
                        **({"task": got["task"]} if got.get("task") else {})})
         if failed and got.get("dispatch"):
-            capacity.wake()
+            capacity.wake(settled=(got["dispatch"],))
         why = ("Orca reports it failed" if failed else "Orca delivered it as mail, not as a follow-up Task")
         raise PodError("follow_up_not_started", f"No follow-up Task started for {ident}: {why}.", fix=FRESH)
     started = {"task": got["task"], "dispatch": got["dispatch"], "state": got.get("state"),
@@ -1302,7 +1302,8 @@ def _discard_unbound_start(writer, ident: str, candidates: dict, workers: list[d
     writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "start_discarded",
                    **({"why": why} if why else {})})
     if candidates:
-        capacity.wake()
+        capacity.wake(settled=[worker["dispatch"] for worker in workers
+                               if worker["task"] in candidates and worker["dispatch"]])
     return {"assignment": ident, "void": True, "decision": "discarded"}
 
 
@@ -1353,7 +1354,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
         writer.append({"kind": "assignment", "id": ident, "void": True, "task": found,
                        "refused": "start failed" if failed else "start_not_recorded"})
         if failed and dispatch_:
-            capacity.wake()
+            capacity.wake(settled=(dispatch_,))
         return {"assignment": ident, "void": True,
                 "next": "Orca started no worker for it; dispatch the work again as a new assignment"}
     if found and (not dispatch_ or receipt.get("state") == "outcome_unknown"):
@@ -1563,7 +1564,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             output["summary"] = fact["summary"]
         output["facts"] = [entry["n"] for entry in writer.append(*facts)]
         if report or worker_stopped:
-            capacity.wake()
+            capacity.wake(settled=(row["dispatch"],) if row.get("dispatch") else ())
         return output
 
 

@@ -1,10 +1,12 @@
 """Run mail from host cap refusals through the fake Orca."""
 
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from unittest.mock import patch
 
-from pod import capacity, commands, paths
+from pod import capacity, commands, orca, paths
 from tests.core.support import CoreCase, ROUTES
 
 
@@ -18,7 +20,7 @@ class WorkerCapWakeTests(CoreCase):
         return commands.dispatch(self.repo, objective, role=role, title="Worker", spec="Do the work.", **options)
 
     def waiting(self):
-        return json.loads(self.queue.read_text()) if self.queue.exists() else {}
+        return json.loads(self.queue.read_text())["waiting"] if self.queue.exists() else {}
 
     def objective_run(self, objective):
         return next(row["run"] for row in reversed(self.entries(objective)) if row.get("run"))
@@ -67,6 +69,44 @@ class WorkerCapWakeTests(CoreCase):
         commands.accept(self.repo, "widget", worker["assignment"], discarded=True)
         self.assertEqual(len(self.mail()), 1)
 
+    def nested_coordinator(self):
+        commands.open_(self.repo, objective="parent", text="Parent Run")
+        parent = self.start("parent", "investigate")
+        return self.orca()["workers"][parent["dispatch"]]["agentTerminalHandle"]
+
+    def test_dispatched_coordinator_wakes_the_waiting_run_after_its_handle_changes(self):
+        sender = self.nested_coordinator()
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=sender):
+            worker = self.start()
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        waiting = self.wait("waiter")
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_reminted"):
+            orca.run_use(waiting)
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=sender):
+            self.refused("dispatch_run_mismatch", orca.call, "orchestration", "send",
+                         "--environment", "local", "--to", f"run:{waiting}", "--type", "handoff",
+                         "--retry-request", "explicit-run", "--subject", "Capacity", "--body", "Test")
+            self.finish_and_accept(worker)
+        self.assertEqual([row["to"] for row in self.mail()], [f"run:{waiting}"])
+        self.assertEqual(self.waiting(), {})
+
+    def test_dispatched_coordinator_reports_an_unreachable_waiter_and_can_wake_the_next(self):
+        sender = self.nested_coordinator()
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=sender):
+            worker = self.start()
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        unreachable = self.wait("unreachable")
+        waiting = self.wait("waiter")
+        runs = self.orca()["runs"]
+        runs[unreachable]["coordinator_handle"] = None
+        self.set_orca(runs=runs)
+        diagnostic = io.StringIO()
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=sender), redirect_stderr(diagnostic):
+            self.finish_and_accept(worker)
+        self.assertIn("dispatch_run_mismatch", diagnostic.getvalue())
+        self.assertEqual([row["to"] for row in self.mail()], [f"run:{waiting}"])
+        self.assertEqual(list(self.waiting()), [unreachable])
+
     def test_a_full_role_is_skipped_for_the_oldest_eligible_role(self):
         self.start()
         scout = self.start(role="investigate")
@@ -111,6 +151,39 @@ class WorkerCapWakeTests(CoreCase):
         self.assertEqual(self.orca()["wake_attempts"], 1)
         self.assertEqual(self.waiting(), {})
 
+    def test_pending_send_is_replayed_under_the_same_request_and_clears_its_waiter(self):
+        first_worker = self.start()
+        second_worker = self.start(role="investigate")
+        self.write_routes(ROUTES + "max_active_workers: 2\nmax_active_workers_by_role:\n  investigate: 2\n")
+        waiting = self.wait("waiter")
+        self.set_orca(lose_pending_wake_reply=True)
+        with redirect_stderr(io.StringIO()):
+            self.finish_and_accept(first_worker)
+        request = self.waiting()[waiting]["request"]
+        self.assertEqual(orca.call("orchestration", "request-show", "--request", request)["state"], "pending")
+        self.assertEqual(self.mail(), [])
+        self.finish_and_accept(second_worker)
+        self.assertEqual(self.orca()["wake_requests"], [request, request])
+        self.assertEqual([row["to"] for row in self.mail()], [f"run:{waiting}"])
+        self.assertEqual(self.waiting(), {})
+
+    def test_orca_refusing_a_pending_replay_leaves_its_waiter_and_wakes_the_next(self):
+        first_worker = self.start()
+        second_worker = self.start(role="investigate")
+        self.write_routes(ROUTES + "max_active_workers: 2\nmax_active_workers_by_role:\n  investigate: 2\n")
+        waiting = self.wait("waiter")
+        later = self.wait("later")
+        self.set_orca(lose_pending_wake_reply=True, wake_pending_stays=True)
+        diagnostic = io.StringIO()
+        with redirect_stderr(diagnostic):
+            self.finish_and_accept(first_worker)
+            request = self.waiting()[waiting]["request"]
+            self.finish_and_accept(second_worker)
+        self.assertIn("operation_unknown", diagnostic.getvalue())
+        self.assertEqual([row["to"] for row in self.mail()], [f"run:{later}"])
+        self.assertEqual(list(self.waiting()), [waiting])
+        self.assertEqual(self.waiting()[waiting]["request"], request)
+
     def test_success_clears_own_wait_and_accounts_for_its_new_worker(self):
         worker = self.start()
         self.write_routes(ROUTES + "max_active_workers: 1\n")
@@ -154,7 +227,7 @@ class WorkerCapWakeTests(CoreCase):
             self.set_orca(runs=runs)
             self.finish_and_accept(worker)
         self.assertEqual([row["to"] for row in self.mail()], [f"run:{eligible}"])
-        self.assertEqual(self.orca()["wake_attempts"], 2)
+        self.assertEqual(self.orca()["wake_attempts"], 1)
         self.assertEqual(self.waiting(), {})
 
     def test_drop_cleanup_observes_a_settlement_without_an_accept(self):
@@ -168,6 +241,25 @@ class WorkerCapWakeTests(CoreCase):
         commands.drop(self.repo, "widget", why="Stopped")
         self.assertEqual(list(self.waiting()), [later])
         self.assertEqual(len(self.mail()), 1)
+
+    def test_cleanup_retries_and_later_accept_observe_a_retained_dispatch_once(self):
+        worker = self.start()
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        first = self.wait("first")
+        second = self.wait("second")
+        third = self.wait("third")
+        self.finish(worker["task"], {"outcome": "succeeded"})
+        state = self.orca()
+        state["workers"][worker["dispatch"]].update(terminalState="retained",
+                                                     projection={"liveness": {"verdict": "exited"}})
+        self.set_orca(workers=state["workers"])
+        commands.drop(self.repo, "widget", why="Stopped")
+        self.assertEqual([row["to"] for row in self.mail()], [f"run:{first}"])
+        commands.drop(self.repo, "widget", why="Stopped")
+        self.assertEqual([row["to"] for row in self.mail()], [f"run:{first}"])
+        commands.accept(self.repo, "widget", worker["assignment"], discarded=True)
+        self.assertEqual([row["to"] for row in self.mail()], [f"run:{first}"])
+        self.assertEqual(list(self.waiting()), [second, third])
 
     def test_retry_observes_a_failed_start_receipt_with_a_dispatch(self):
         self.set_orca(start_fails="Launch failed", lose_reply=True)

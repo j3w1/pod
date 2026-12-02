@@ -1,9 +1,11 @@
 """Host cap admission and the Runs that asked for a retry wake."""
 
 from collections import Counter
+from collections.abc import Iterable
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
 from time import time
 from uuid import uuid4
@@ -13,6 +15,7 @@ from .errors import PodError
 from .state import ROLES, State, fold
 
 WAIT_SECONDS = 24 * 60 * 60
+MAX_OBSERVED = 2 * orca.WORKER_PAGE_SIZE * orca.WORKER_PAGE_BUDGET
 
 
 def _limits(preferences: routefile.Preferences, role: str) -> tuple[int | None, int | None]:
@@ -73,15 +76,19 @@ def _file() -> Path:
     return paths.state_home() / "worker-cap-waiting.json"
 
 
-def _read(path: Path, now: float) -> dict:
+def _read(path: Path, now: float) -> tuple[dict, dict]:
     try:
         previous = json.loads(path.read_text())
     except FileNotFoundError:
-        return {}
+        return {}, {}
     if not isinstance(previous, dict):
         raise ValueError("invalid worker cap waiting list")
+    rows = previous.get("waiting", previous)
+    history = previous.get("observed", {})
+    if not isinstance(rows, dict) or not isinstance(history, dict):
+        raise ValueError("invalid worker cap waiting list")
     waiting = {}
-    for run, row in previous.items():
+    for run, row in rows.items():
         if (not isinstance(row, dict) or type(row.get("at")) not in (int, float) or row["at"] <= now - WAIT_SECONDS
                 or row.get("role") not in ROLES or not isinstance(row.get("repository"), str)
                 or not isinstance(row.get("objective"), str)):
@@ -94,16 +101,18 @@ def _read(path: Path, now: float) -> dict:
             continue
         if state.objective.get("run") == run and not state.closed:
             waiting[run] = row
-    if waiting != previous:
-        _save(path, waiting)
-    return waiting
+    observed = {dispatch: at for dispatch, at in history.items()
+                if type(at) in (int, float) and at > now - WAIT_SECONDS}
+    if waiting != rows or observed != history:
+        _save(path, waiting, observed)
+    return waiting, observed
 
 
-def _save(path: Path, waiting: dict) -> None:
+def _save(path: Path, waiting: dict, observed: dict) -> None:
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".worker-cap-waiting-", delete=False) as out:
         temporary = Path(out.name)
         try:
-            json.dump(waiting, out)
+            json.dump({"waiting": waiting, "observed": observed}, out)
             out.flush()
             os.fsync(out.fileno())
             os.replace(temporary, path)
@@ -122,17 +131,18 @@ def enqueue(run: str, role: str, target: Path) -> bool:
     try:
         with log.locked(path.with_suffix(".lock")):
             now = time()
-            waiting = _read(path, now)
+            waiting, observed = _read(path, now)
             previous = waiting.get(run, {"at": now})
             waiting[run] = {**previous, "role": role, "repository": target.parent.name, "objective": target.stem}
             if waiting[run] != previous:
-                _save(path, waiting)
+                _save(path, waiting, observed)
     except (OSError, PodError, ValueError):
         return False
     return True
 
 
-def wake(*, started: str | None = None, role: str | None = None, counts: Counter | None = None,
+def wake(*, settled: Iterable[str] = (), started: str | None = None, role: str | None = None,
+         counts: Counter | None = None,
          preferences: routefile.Preferences | None = None) -> None:
     """Use one observation to wake one eligible Run. A dispatch clears its own wait first."""
     path = _file()
@@ -140,14 +150,21 @@ def wake(*, started: str | None = None, role: str | None = None, counts: Counter
         return
     try:
         with log.locked(path.with_suffix(".lock")):
-            waiting = _read(path, time())
+            now = time()
+            waiting, observed = _read(path, now)
             if waiting.pop(started, None) is not None:
-                _save(path, waiting)
+                _save(path, waiting, observed)
             if not waiting:
                 return
             preferences = preferences or routefile.load()
             if not (preferences.max_active_workers or preferences.max_active_workers_by_role):
                 return
+            if settled:
+                new = sorted(set(settled).difference(observed))
+                if not new or len(observed) + len(new) > MAX_OBSERVED:
+                    return           # never evict a live observation to count it again
+                observed.update(dict.fromkeys(new, now))
+                _save(path, waiting, observed)
             if counts is None:
                 counts = _census(preferences)
             elif role != "investigate" or "investigate" in preferences.max_active_workers_by_role:
@@ -157,20 +174,33 @@ def wake(*, started: str | None = None, role: str | None = None, counts: Counter
                 if _full(preferences, counts, row["role"]):
                     continue
                 recovering = "request" in row
-                if not recovering:
-                    row["request"] = str(uuid4())
-                    _save(path, waiting)   # persist the request before allowing the external effect
                 try:
-                    if not orca.wake_for_capacity(run, row["request"], recover=recovering):
-                        return
+                    if not recovering:
+                        row["recipient"] = orca.capacity_recipient(run)
+                        row["request"] = str(uuid4())
+                        _save(path, waiting, observed)   # persist the exact recipient and request before sending
+                    recipient = row.get("recipient", f"run:{run}")   # older requests used the Run address
+                    if not orca.wake_for_capacity(run, recipient, row["request"], recover=recovering):
+                        raise PodError("orca_unknown", "Orca did not confirm delivery.")
                 except PodError as exc:
-                    if exc.code != "run_not_found":
-                        return
-                    del waiting[run]
-                    _save(path, waiting)
-                    continue
+                    if exc.code == "run_not_found":
+                        del waiting[run]
+                        _save(path, waiting, observed)
+                        continue
+                    print(f"pod: capacity wake for {run} unconfirmed ({exc.code}): {exc}", file=sys.stderr)
+                    if exc.code in ("dispatch_run_mismatch", "terminal_not_found", "recipient_ambiguous",
+                                    "wake_misdirected"):
+                        row.pop("request", None)
+                        row.pop("recipient", None)
+                        _save(path, waiting, observed)
+                        if exc.code == "wake_misdirected":
+                            return   # Orca sent a message using this observation
+                        continue
+                    if recovering and exc.code in ("operation_unknown", "request_mismatch"):
+                        continue    # Orca refused the replay before sending; retain the original request
+                    return
                 del waiting[run]
-                _save(path, waiting)
+                _save(path, waiting, observed)
                 return
     except (OSError, PodError, ValueError):
         pass                          # a wake failure cannot undo a dispatch or an accepted result

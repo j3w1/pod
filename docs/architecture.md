@@ -568,7 +568,10 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   - The host's waiting list is `<state home>/worker-cap-waiting.json`, serialized under
     `worker-cap-waiting.lock`. Each Run waits once, retaining its original time and using
     its latest refused role. Reads prune entries at 24 hours and entries whose Pod objective
-    is closed or gone. Orca's `run_not_found` response also removes a vanished Run.
+    is closed or gone. Orca's `run_not_found` response also removes a vanished Run. The same
+    file records settled Dispatch IDs for 24 hours so cleanup retries and a later accept
+    share one observation. Its history holds up to 4,000 IDs. At the limit, new settlements
+    wait for history to expire before they can count.
   - Pod checks for a wake after accepting a report or confirmed stop (including a discard
     that proves all possible starts settled), observing a failed start or follow-up that
     names a Dispatch (including on `--retry`), observing settlement of workers still present
@@ -578,12 +581,22 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     started worker counted. With nobody waiting or no configured cap, there is no wake
     census.
   - Each observation can send one Orca message to the oldest waiting Run whose role has room
-    under the current caps. The Run mailbox receives the wake even if the coordinator has
-    changed terminals. A confirmed send removes the entry. A failed send leaves it waiting.
-    Pod saves the request id before sending and reads Orca's receipt on a later observation
-    to recover an uncertain outcome. Pod takes only the waiting-list lock to select and
-    message another Run. No worker slot is reserved. The active and retained inventories
-    are read separately, and simultaneous dispatches can see the same available capacity.
+    under the current caps. Pod reads the coordinator handle with `orchestration run-show`
+    when it prepares a new send. In Orca 1.4.286, the send handler's `Ri` checks an explicit
+    Run against the sender's active Dispatch. Passing the terminal handle lets
+    `recipient-routing`'s `J` and `E` resolve the receiver's pane binding or Run mailbox
+    handle history after that check. The send handler's `aa` records the message in the
+    resolved Run mailbox and calls `notifyMessageArrived` there. This path works for local
+    plain and dispatched coordinators. For a Run with no handle, Pod tries the Run address
+    and reports an Orca refusal on stderr.
+  - Pod saves the exact recipient and request ID before sending. A later observation reads
+    the `orchestration request-show` receipt and replays an absent or pending request with the
+    original `--retry-request` and recipient. A receipt for the intended Run removes its
+    waiter. Orca can refuse to replay a pending handoff after restart with `operation_unknown`.
+    Pod reports the refusal, keeps the request and can use the observation for another
+    eligible waiter. Pod takes only the waiting-list lock to select and message another Run.
+    No worker slot is reserved. The active and retained inventories are read separately, and
+    simultaneous dispatches can see the same available capacity.
   - A worker can settle without any Pod command seeing it, or before a concurrent refusal
     finishes enrolling its Run. Those waits can catch up on the next observed settlement or
     a later successful dispatch. Pod has no watcher or background job.
