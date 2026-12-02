@@ -173,9 +173,9 @@ def capacity_recipient(run: str) -> str:
     """Use Orca's current coordinator handle when it exposes one."""
     result = call("orchestration", "run-show", "--environment", "local", "--id", run, timeout=15)
     binding = _run_binding(result, expected=run)
-    # Orca 1.4.286 checks an explicit Run against the sender's Dispatch in Ri.
-    # A terminal recipient reaches recipient-routing's J/E after that check,
-    # which resolves the coordinator's pane or historical handle to its Run mailbox.
+    # Orca refuses a Run-addressed send when the sender's active Dispatch belongs
+    # to a different Run. A terminal-addressed send uses the coordinator's pane
+    # or an earlier handle for it to resolve the destination Run's mailbox.
     return binding["coordinator_handle"] or f"run:{run}"
 
 
