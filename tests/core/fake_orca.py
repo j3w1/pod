@@ -121,7 +121,6 @@ def main():
             state["workers"][dispatch].update(workerState="failed", dispatchStatus="failed", lastFailure=state["start_fails"])
             state["tasks"][task]["status"] = "failed"
             receipt["state"] = "failed"
-            reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
         if state.get("start_task_only"):
             del state["workers"][dispatch], titles[handle]
             state["tasks"][task]["status"] = "pending"
@@ -133,6 +132,52 @@ def main():
                 json.dump(state, stream)
             raise SystemExit(1)
         reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
+    if command == "send" and (option(args, "--to") or "").startswith(("run:", "term_")):
+        recipient = option(args, "--to")
+        request = option(args, "--retry-request")
+        if option(args, "--environment") != "local" or option(args, "--type") != "handoff" or not request:
+            reply(False, {"code": "invalid_argument", "message": "expected a local handoff with a request id"})
+        state["wake_attempts"] = state.get("wake_attempts", 0) + 1
+        state.setdefault("wake_requests", []).append(request)
+        if request in state["requests"]:
+            reply(True, state["requests"][request]["receipt"], state)
+        active = next((row for row in state["workers"].values()
+                       if row.get("agentTerminalHandle") == ME and row.get("dispatchStatus") == "dispatched"), None)
+        if recipient.startswith("run:"):
+            run = recipient[len("run:"):]
+            if run not in state["runs"]:
+                reply(False, {"code": "run_not_found", "message": "no such Run"}, state)
+            if active and active["runId"] != run:
+                reply(False, {"code": "dispatch_run_mismatch", "message": "sender works in a different Run"}, state)
+        else:
+            # Orca infers the sender's Dispatch Run first, then resolves the terminal's bound Run mailbox.
+            run = next((row["id"] for row in state["runs"].values() if row["coordinator_handle"] == recipient), None)
+            if run is None:
+                reply(False, {"code": "terminal_not_found", "message": "no such coordinator terminal"}, state)
+        if state.get("wake_refuses"):
+            reply(False, {"code": "send_refused", "message": "mail unavailable"}, state)
+        pending = state.setdefault("pending_wakes", {})
+        inputs = {"to": recipient, "from": ME}
+        if request in pending:
+            if inputs != pending[request]:
+                reply(False, {"code": "request_mismatch", "message": "pending request has different input"}, state)
+            if state.get("wake_pending_stays"):
+                reply(False, {"code": "operation_unknown", "message": "original send has no outcome"}, state)
+            del pending[request]
+        if state.get("lose_pending_wake_reply"):
+            state["lose_pending_wake_reply"] = False
+            pending[request] = inputs
+            reply(False, {"code": "runtime_timeout", "message": "lost response before the send completed"}, state)
+        sent = state.setdefault("run_mail", [])
+        sent.append({"to": f"run:{run}", "subject": option(args, "--subject"), "body": option(args, "--body")})
+        receipt = {"message": {"id": f"msg_{len(sent)}", "to_handle": f"run:{run}"}}
+        state["requests"][request] = {"receipt": receipt}
+        if state.get("lose_wake_reply"):
+            state["lose_wake_reply"] = False
+            with open(STATE, "w") as stream:
+                json.dump(state, stream)
+            raise SystemExit(1)
+        reply(True, receipt, state)
     if command == "send" and (option(args, "--to") or "").startswith("dispatch:"):
         # Mail to a working worker joins its turn; to a finished one Orca starts a follow-up Task with its own
         # Dispatch in the same terminal, and the receipt names both. A repeated request replays its receipt.
@@ -251,6 +296,8 @@ def main():
     if command == "request-show":
         request = option(args, "--request")
         known = state["requests"].get(request)
+        if request in state.get("pending_wakes", {}):
+            reply(True, {"requestId": request, "state": "pending"})
         reply(True, {"requestId": request, "state": "completed" if known else "absent",
                      **({"receipt": known["receipt"]} if known else {})})
     if command == "worker-list":

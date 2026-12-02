@@ -1,14 +1,13 @@
 # Pod architecture
 
-Pod keeps five things and derives the rest. This document is the whole design; command help
-and the tests are the contract for behaviour, and
+This document describes Pod's design. Command help and the tests are the contract for behaviour, and
 [Pod's Enduring Design Principles](design-principles.md) constrain every change.
 
 ## Who owns what
 
 | Owner | Owns | Pod's relation |
 | --- | --- | --- |
-| Pod | Objective, criteria, facts, the gate, route preferences | Authoritative |
+| Pod | Objective, criteria, facts, the gate, route preferences, worker-cap retry requests | Authoritative |
 | Orca | Runs and who coordinates them, Tasks, Dispatches, workers, messages, worktrees, request deduplication | Stores ids, reads at use, starts workers only through Orca |
 | Git | Commits, trees, blobs, changed paths, ancestry | Reads, never copies |
 | GitHub | Pull requests, required checks, merge state, issue text | Reads; performs one merge and one issue update |
@@ -561,11 +560,54 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     Live workers with uncertain host identity count toward this machine's limits. Pod matches Run
     and Dispatch IDs to roles in its objective logs. Unmatched running workers count toward the total only.
   - Fresh dispatches and `--follow-up` check ownership and route admission, then refuse with
-    `worker_cap` at or above either applicable cap, before logging an assignment or
-    asking Orca to start it. `--dry-run` uses the same cap check. `--retry` settles an
-    existing assignment and skips the cap. The two terminal-state inventories are read
-    separately, so a concurrent state change can race the census. Simultaneous dispatches
-    can also see the same available capacity.
+    `worker_cap` at or above either applicable cap, before logging an assignment or asking
+    Orca to start it. A real refusal enrolls the objective's Run for a retry wake. If
+    the objective has yet to bind a Run, Pod binds one so Orca can wake its coordinator.
+    End the turn and retry on the wake. `--dry-run` previews the same cap check without
+    enrolling a Run. `--retry` settles an existing assignment and skips admission.
+  - The host's waiting list is `<state home>/worker-cap-waiting.json`, serialized under
+    `worker-cap-waiting.lock`. Each Run waits once, retaining its original time and using
+    its latest refused role. Reads prune entries at 24 hours and entries whose Pod objective
+    is closed or gone. Orca's `run_not_found` response also removes a vanished Run. The same
+    file records settled Dispatch IDs for 24 hours so cleanup retries and a later accept
+    share one observation. Its history holds up to 4,000 IDs. At the limit, new settlements
+    wait for history to expire before they can count.
+  - Pod checks for a wake after accepting a report or confirmed stop (including a discard
+    that proves all possible starts settled), observing a failed start or follow-up that
+    names a Dispatch (including on `--retry`), observing settlement of workers still present
+    during cleanup (`drop`, `record` and `deliver`), and confirming a successful dispatch, follow-up or
+    recovered start. A confirmed start clears its own Run's wait and can catch up for others.
+    Pod uses a fresh host census or reuses the dispatch's admission census with the newly
+    started worker counted. With nobody waiting or no configured cap, there is no wake
+    census.
+  - Each newly settled Dispatch can wake one waiting Run, in queue order, while the census
+    leaves room under the host and role caps. A successful start can wake one Run. Pod
+    records a settlement after Orca confirms the wake or when no eligible Run has room.
+    A failed census or unconfirmed send leaves the settlement available for a later accept
+    or cleanup. Pod reads the coordinator handle with `orchestration run-show`
+    when it prepares a new send. In Orca 1.4.286, the send handler's `Ri` checks an explicit
+    Run against the sender's active Dispatch. Passing the terminal handle lets
+    `recipient-routing`'s `J` and `E` resolve the receiver's pane binding or Run mailbox
+    handle history after that check. The send handler's `aa` records the message in the
+    resolved Run mailbox and calls `notifyMessageArrived` there. This path works for local
+    plain and dispatched coordinators. For a Run with no handle, Pod tries the Run address
+    and reports an Orca refusal on stderr.
+  - Pod saves the exact recipient and request ID before sending. A later observation reads
+    the `orchestration request-show` receipt and replays an absent or pending request with the
+    original `--retry-request` and recipient. A receipt for the intended Run removes its
+    waiter. Rarely, a coordinator takeover can move the saved handle to a different Run
+    before Orca routes the handoff, and the wrong coordinator can get one harmless
+    "slot free" note. If the receipt names a different Run, Pod clears the saved recipient
+    and request, keeps the intended Run queued and leaves the Dispatch available for another
+    wake. The next observation resolves the Run's coordinator again. Orca can refuse to replay
+    a pending handoff after restart with `operation_unknown`. Pod reports the refusal, keeps the
+    request and can use the observation for another eligible waiter. Pod takes only the
+    waiting-list lock to select and message another Run.
+    No worker slot is reserved. The active and retained inventories are read separately, and
+    simultaneous dispatches can see the same available capacity.
+  - A worker can settle without any Pod command seeing it, or before a concurrent refusal
+    finishes enrolling its Run. Those waits can catch up on the next observed settlement or
+    a later successful dispatch. Pod has no watcher or background job.
 
 ## Models
 

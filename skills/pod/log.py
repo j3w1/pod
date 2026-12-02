@@ -89,7 +89,8 @@ class Writer:
 
 
 @contextmanager
-def _locked(target: Path, *, shared: bool = False):
+def locked(target: Path, *, shared: bool = False):
+    """Hold a local file lock for the lifetime of this context."""
     target.parent.mkdir(parents=True, exist_ok=True)
     handle = os.open(target, os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -106,14 +107,14 @@ def run_lock(run: str | None):
         yield
         return
     key = hashlib.sha256(run.encode()).hexdigest()
-    with _locked(paths.state_home() / "run-locks" / f"{key}.lock"):
+    with locked(paths.state_home() / "run-locks" / f"{key}.lock"):
         yield
 
 
 @contextmanager
 def rebind_lock(*, shared: bool = False):
     """Exclude Run writers during rebinding. Acquire after the objective lock and before Run locks."""
-    with _locked(paths.state_home() / "run-locks" / "rebind.lock", shared=shared):
+    with locked(paths.state_home() / "run-locks" / "rebind.lock", shared=shared):
         yield
 
 
@@ -122,7 +123,7 @@ def writer(target: Path, *, create: bool = False):
     """Hold the objective's lock. Without `create`, a missing log is a refusal."""
     if not create and not target.exists():
         raise PodError("objective_unknown", f"No objective log at {target}.", fix="run `pod status --all` to list objectives")
-    with _locked(target) as handle:
+    with locked(target) as handle:
         entries, _ = _entries(os.pread(handle, os.fstat(handle).st_size, 0))
         if not entries and not create:
             raise PodError("objective_unknown", f"No objective log at {target}.", fix="run `pod status --all` to list objectives")

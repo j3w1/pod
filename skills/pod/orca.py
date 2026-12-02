@@ -169,6 +169,40 @@ def run_show(run: str) -> dict:
     return call("orchestration", "run-show", "--id", run)["run"]
 
 
+def capacity_recipient(run: str) -> str:
+    """Use Orca's current coordinator handle when it exposes one."""
+    result = call("orchestration", "run-show", "--environment", "local", "--id", run, timeout=15)
+    binding = _run_binding(result, expected=run)
+    # Orca refuses a Run-addressed send when the sender's active Dispatch belongs
+    # to a different Run. A terminal-addressed send uses the coordinator's pane
+    # or an earlier handle for it to resolve the destination Run's mailbox.
+    return binding["coordinator_handle"] or f"run:{run}"
+
+
+def wake_for_capacity(run: str, recipient: str, request: str, *, recover: bool) -> bool:
+    """Confirm one mail delivery, reading Orca's receipt if an earlier attempt might have sent it."""
+    result = None
+    if recover:
+        answer = call("orchestration", "request-show", "--environment", "local", "--request", request, timeout=15)
+        if not isinstance(answer, dict):
+            return False
+        if answer.get("state") == "completed":
+            result = answer.get("receipt") or {}
+        elif answer.get("state") not in ("absent", "pending"):
+            return False
+    if result is None:
+        result = call("orchestration", "send", "--environment", "local", "--to", recipient,
+                      "--type", "handoff", "--subject", "Worker slot available",
+                      "--body", "a worker slot is free; retry your dispatch", "--retry-request", request, timeout=15)
+    message = result.get("message") if isinstance(result, dict) else None
+    if not isinstance(message, dict) or not isinstance(message.get("id"), str) or not message["id"]:
+        return False
+    destination = message.get("to_handle")
+    if destination and destination != f"run:{run}":
+        raise PodError("wake_misdirected", "Orca routed the handoff to a different mailbox.")
+    return destination == f"run:{run}"
+
+
 def start(*, run: str, spec: str, title: str, worktree: str, route: tuple[str, str, str | None], request: str,
           name: str | None = None, worktree_name: str | None = None,
           new_from: tuple[str, str] | None = None) -> dict:
