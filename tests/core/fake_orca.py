@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 STATE = os.environ["FAKE_ORCA_STATE"]
-ME = os.environ.get("FAKE_ORCA_CALLER", "term_one")
+ME = os.environ.get("ORCA_TERMINAL_HANDLE")
 
 
 def load():
@@ -46,7 +46,10 @@ def main():
         print("not json")
         raise SystemExit(1)
     if command == "run-current":
-        reply(True, {"run": {"id": state["bound"][ME]} if ME in state["bound"] else None})
+        if "run_current_reply" in state:
+            reply(True, state["run_current_reply"])
+        run = next((run for run in reversed(state["runs"].values()) if run["coordinator_handle"] == ME), None)
+        reply(True, {"run": run})
     if command == "run-create":
         run = f"run_{len(state['runs']) + 1}"
         state["runs"][run] = {"id": run, "coordinator_handle": ME, "consumer_generation": 1}
@@ -56,8 +59,12 @@ def main():
         run = state["runs"].get(option(args, "--id"))
         if not run:
             reply(False, {"code": "run_not_found", "message": "no such Run"})
-        if command == "run-use" and run["coordinator_handle"] != ME:
-            run.update(coordinator_handle=ME, consumer_generation=run["consumer_generation"] + 1)
+        if command == "run-use":
+            for other in state["runs"].values():
+                if other is not run and other["coordinator_handle"] == ME:
+                    other.update(coordinator_handle=None, consumer_generation=other["consumer_generation"] + 1)
+            if run["coordinator_handle"] != ME:
+                run.update(coordinator_handle=ME, consumer_generation=run["consumer_generation"] + 1)
             state["bound"][ME] = run["id"]
         reply(True, {"run": run}, state)
     if command == "worker-start":
@@ -129,6 +136,9 @@ def main():
             if first["spec"] != body:
                 reply(False, {"code": "request_mismatch", "message": "already used with different input"})
             reply(True, {**first["receipt"], "mutation": {"requestId": request, "replayed": True}})
+        run = state["runs"].get(option(args, "--run"))
+        if not run or run["coordinator_handle"] != ME:
+            reply(False, {"code": "consumer_fenced", "message": "send needs the coordinator bound to the Run"})
         if state.get("send_empty"):                 # an answer that says nothing about what happened
             reply(True, {})
         if state.get("send_reply") is not None:     # a partial answer, exactly as given

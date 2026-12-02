@@ -347,6 +347,14 @@ class FolderWorkspaceTests(CoreCase):
 
     def test_an_objective_whose_workspace_orca_no_longer_lists_is_dropped_by_id_from_anywhere(self):
         self.opened()
+        worker = commands.dispatch(self.folder, "layout", profile="scout", title="look", spec="Look.")
+        self.finish(worker["task"], {"outcome": "succeeded"})
+        self.set_orca(terminals={**self.orca()["terminals"], "term_twin": self.address})
+        self.terminal("term_twin")
+        before = self.folder_entries()
+        self.refused("not_current_owner", commands.drop, self.folder, "layout", why="x")
+        self.assertEqual(self.folder_entries(), before)
+        self.assertEqual(self.orca().get("releases", 0), 0)
         self.terminal("term_b")                                     # a sibling workspace of the same project
         self.refused("folder_binding_mismatch", commands.drop, self.folder, "layout", why="x")
         stray = self.tmp / "stray"

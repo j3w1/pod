@@ -89,7 +89,7 @@ class OpenTests(CoreCase):
         commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
         commands.record(self.repo, None, note="waiting for a1; then write the parser")
         import os
-        os.environ["FAKE_ORCA_CALLER"] = "term_two"
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
         view = commands.resume(self.repo, None)
         self.assertEqual(view["note"], "waiting for a1; then write the parser")
         self.assertEqual(self.orca()["runs"]["run_1"]["coordinator_handle"], "term_two")

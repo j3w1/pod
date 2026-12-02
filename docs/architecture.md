@@ -99,11 +99,29 @@ target branch reopens only files whose content changed in the candidate.
 
 ## The writer
 
-Identity is never a terminal handle. Orca binds one coordinator to a Run and refuses
-`worker-start` from any other (`consumer_fenced`), and it replays a start that carries a
-request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps no lease:
+Orca owns the coordinator binding. Under the objective lock, `open` on an existing objective,
+`dispatch` (including retries and follow-ups), `accept`, `record`, `deliver` and `drop` check
+the binding before appending or acting. For ownership Pod makes one `orca orchestration
+run-current --json --full` read from the calling conversation. Orca 1.4.286 looks up the
+Run using the caller's coordinator identity. A conversation that lost its binding receives
+`run: null` or the Run it now coordinates. Pod requires the objective's Run id, compares a
+reported `coordinator_handle` to `ORCA_TERMINAL_HANDLE` and requires the returned generation
+to be at least the latest numeric takeover generation recorded for that Run, if any.
+A mismatch returns `not_current_owner` with `pod resume` as the fix. If Orca cannot answer
+the ownership check, `orca_unknown` stops the command before it changes anything.
 
-- `pod resume` rebinds the Run to the current conversation and logs the takeover.
+Read-only commands, including `deliver --check` and `dispatch --dry-run`, skip this check.
+An objective with no Run can still do direct work. Its first dispatch creates and binds a
+Run. Folder objectives also require their bound workspace, and once they have a Run they use
+the same ownership check. A folder objective can still be dropped from elsewhere when Orca
+positively proves its bound workspace instance is gone. That proof, recorded with the drop,
+lets the objective be stopped and safely tidied when its workspace can no longer host a
+coordinator.
+
+- `pod resume` explicitly rebinds the Run to the current conversation under the same lock and
+  logs the takeover with Orca's consumer generation. This also works on ended objectives that
+  still need reporting or cleanup. Orca fences the earlier conversation and replays worker
+  starts carrying a request id it has already seen.
 - `pod dispatch` derives its request id from the repository, objective and assignment, records the
   assignment before calling Orca, and after a lost reply `--retry` reads Orca instead of
   starting again. It returns a logged void as-is and checks Orca's request receipt for unsettled

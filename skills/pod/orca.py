@@ -127,9 +127,14 @@ def request_id(repository: str, objective: str, assignment: str, attempt: int) -
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:{repository}:{objective}:{assignment}:{attempt}"))
 
 
-def run_current() -> str | None:
+def run_current() -> dict | None:
+    """The full Run record Orca binds to the calling conversation, or explicit absence."""
     result = call("orchestration", "run-current")
-    return (result.get("run") or {}).get("id") or result.get("runId")
+    if isinstance(result, dict) and "run" in result:
+        run = result["run"]
+        if run is None or (isinstance(run, dict) and isinstance(run.get("id"), str) and run["id"]):
+            return run
+    raise PodError("orca_unknown", "Orca did not report this conversation's Run binding.", fix=REPEAT)
 
 
 def run_create(objective: str) -> str:

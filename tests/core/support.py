@@ -20,7 +20,7 @@ class CoreCase(PodCase):
         for name in ("orca", "gh"):
             self.script(name, f"#!/bin/sh\nexec {sys.executable} -B {HERE / ('fake_' + name + '.py')} \"$@\"\n")
         self.orca_file, self.gh_file = self.tmp / "orca.json", self.tmp / "gh.json"
-        os.environ.update(FAKE_ORCA_STATE=str(self.orca_file), FAKE_GH_STATE=str(self.gh_file), FAKE_ORCA_CALLER="term_one",
+        os.environ.update(FAKE_ORCA_STATE=str(self.orca_file), FAKE_GH_STATE=str(self.gh_file), ORCA_TERMINAL_HANDLE="term_one",
                           GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
                           GIT_COMMITTER_EMAIL="t@example.invalid")
         self.gh_file.write_text(json.dumps({"issues": {}, "prs": {}, "checks": []}))

@@ -136,8 +136,12 @@ review by a worker that changed nothing.
 
 - Before your context runs short, `pod record --note "…"` with what a fresh conversation needs:
   the plan, what is waiting, what to do next. Keep it current; it replaces the previous note.
-- A new conversation runs `pod resume` in the objective's worktree. It takes the Orca Run over
-  and prints the status. No proof that the earlier conversation ended is needed.
+- A new conversation runs `pod resume` in the objective's worktree or folder workspace to
+  take over its Orca Run and see its status. Only the current Run coordinator can change a
+  Run-bound objective, including when retrying cleanup. If Pod returns `not_current_owner`, run
+  `pod resume` in the conversation that should coordinate it. If Orca cannot report the binding,
+  retry the command when Orca answers. An objective without a Run can do direct work until
+  its first dispatch binds one.
 - After a lost reply from `pod dispatch`, run `pod dispatch --retry aN`. It reads Orca and
   never starts a second worker. After a lost reply from `pod deliver`, run it again; it reads
   GitHub first and never merges twice.

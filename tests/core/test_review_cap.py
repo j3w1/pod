@@ -287,6 +287,7 @@ class LineageTests(CoreCase):
         self.reviewed("item-b", "fail", "c\n")
         self.assertEqual(self.rounds("item-a")["failed"], 2)
         self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1})
+        commands.resume(self.repo, "item-a")
         commands.record(self.repo, "item-a", scope="Cut it.")                 # item-a's own re-scope
         self.assertEqual(self.rounds("item-a"), {"failed": 0, "cap": 2, "rescope_left": 0})
         self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1})
@@ -325,8 +326,10 @@ class LineageTests(CoreCase):
         commands.open_(self.repo, source="8", objective="child", continues="parent")   # the parent stays open
         self.reviewed("child", "fail", "b\n")
         self.assertEqual((self.rounds("parent")["failed"], self.rounds("child")["failed"]), (2, 2))
+        commands.resume(self.repo, "parent")
         self.refused("review_cap", commands.dispatch, self.repo, "parent", role="review", title="r", spec="Review.",
                      route="codex/sol/high", reason="r")
+        commands.resume(self.repo, "child")
         commands.record(self.repo, "child", decision="Go on.", words=WORDS)       # j3w1's words downstream
         self.assertEqual((self.rounds("parent")["failed"], self.rounds("child")["failed"]), (0, 0))
         commands.open_(self.repo, source="8", objective="sibling", continues="parent")  # continuing it joins the line
