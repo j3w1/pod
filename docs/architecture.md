@@ -153,7 +153,7 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   `review_verdict`, `at` is epoch seconds or null, `detail`, in log order; `dispatched` needs a
   recorded Orca dispatch and `effective_route` is null where no launch was observed; both list
   keys are always present, possibly empty; a follow-up's record also has `follows`), plus a
-  top-level `events` list of `merged` events (only on `pod status --json`). All come from the objective log; Pod records no separate "reported" event.
+  top-level `events` list of `merged` events. All come from the objective log; Pod records no separate "reported" event.
   `pod config edit` edits a copy and saves under the same `.config.lock` as `pod models`: it
   refuses a symlinked or non-regular file, a failed or missing editor and an editor output that is
   not a regular file; under the lock it first checks the live file is the same file with the same
@@ -280,9 +280,11 @@ in which a closed or dropped objective holds nothing.
 
 ## Interfaces other tools may use
 
-- **The list read.** `pod status --all --json` returns `pod-objectives/v1`: each open
-  objective with its repository, worktree, branch, Run, pull request and the assignments whose
-  results are not yet accepted. It reads only Pod's own files.
+- **The list read.** `pod status --all --json` returns `pod-objectives/v1`. Each open
+  objective includes its repository, worktree, branch, Run, pull request and the assignments whose
+  results are not yet accepted. Each readable row also includes the same typed `assignment_records`
+  and objective-level `events` lists as `pod status --json`. Rows with a `problem` omit both lists.
+  The lists are JSON-only. The list read uses only Pod's own files, with or without `--local`.
 - **The check-only verdict**, above.
 - **The routing authority export.** `pod models --json` includes a stable `routing` block
   (`schema: "pod-routing/v1"`) that downstream tools such as CE Dev can render directly into

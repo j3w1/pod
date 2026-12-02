@@ -2,8 +2,9 @@ import contextlib
 import io
 import json
 import os
+from unittest.mock import patch
 
-from pod import cli, commands
+from pod import cli, commands, log
 from tests.core.support import CoreCase
 from tests.support import ROOT
 
@@ -70,9 +71,49 @@ class CliTests(CoreCase):
         self.assertEqual((code, json.loads(out)["pass"]), (1, False))
 
     def test_the_list_read_for_other_tools(self):
+        objective = self.opened()
+        accepted = commands.dispatch(self.repo, objective, role="investigate", title="check", spec="Check.")
+        self.finish(accepted["task"], {"outcome": "succeeded"})
+        commands.accept(self.repo, objective, accepted["assignment"])
+        started = commands.dispatch(self.repo, objective, role="investigate", title="look", spec="Look.")
+        # A recorded merge with an open criterion keeps the objective in the batch.
+        with log.writer(log.path("acme--widgets", objective)) as writer:
+            merge = {"kind": "effect", "effect": "merge", "id": "m1"}
+            writer.append({**merge, "phase": "intent", "head": self.git(self.repo, "rev-parse", "HEAD")},
+                          {**merge, "phase": "outcome", "merged": True, "observed": "merged"})
+        code, out, _ = self.run_pod("status", "--objective", objective, "--json")
+        self.assertEqual(code, 0)
+        status = json.loads(out)
+        self.assertEqual([row["assignment"] for row in status["assignment_records"]],
+                         [accepted["assignment"], started["assignment"]])
+        self.assertEqual([event["kind"] for event in status["events"]], ["merged"])
+
+        row = {"objective": objective, "repository": "acme/widgets", "worktree": str(self.repo),
+               "branch": "work", "run": "run_1", "pr": None, "target": "main", "opened": self.entries(objective)[0]["at"],
+               "unaccepted": [{"assignment": started["assignment"], "task": started["task"], "dispatch": started["dispatch"],
+                               "browser_scope": "none"}]}
+        plain = {"schema": "pod-objectives/v1", "objectives": [row]}
+        typed = {**plain, "objectives": [{**row, "assignment_records": status["assignment_records"], "events": status["events"]}]}
+        with patch("subprocess.run", side_effect=AssertionError("the list read only uses local log files")):
+            for flags in ((), ("--local",)):
+                with self.subTest(flags=flags):
+                    code, out, err = self.run_pod("status", "--all", *flags, "--json")
+                    self.assertEqual((code, json.loads(out), err), (0, typed, ""))
+            self.assertEqual(self.run_pod("status", "--all"), (0, cli.render(plain) + "\n", ""))
+
+    def test_the_list_read_omits_closed_objectives_and_keeps_problem_rows_bare(self):
         self.opened()
+        commands.open_(self.repo, text="Find out why", objective="closed", delivery=False)
+        commands.record(self.repo, "closed", met=["c1"], why="found")
+        log.path("acme--widgets", "broken").write_text("malformed JSON\n")
+
         code, out, _ = self.run_pod("status", "--all", "--json")
-        self.assertEqual((code, [row["objective"] for row in json.loads(out)["objectives"]]), (0, ["widget"]))
+        self.assertEqual(code, 0)
+        rows = json.loads(out)["objectives"]
+        self.assertEqual([row["objective"] for row in rows], ["broken", "widget"])
+        broken, widget = rows
+        self.assertEqual(broken, {"objective": "broken", "repository": "acme--widgets", "problem": "log_damaged"})
+        self.assertEqual((widget["assignment_records"], widget["events"]), ([], []))
 
     def test_config_shows_the_preferences_and_changes_nothing(self):
         from pod import paths
