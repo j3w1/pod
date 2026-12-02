@@ -149,7 +149,7 @@ def execute(args: argparse.Namespace, cwd: Path) -> dict:
         return maintenance.doctor()
     from . import commands, gate
     if name == "status" and args.all:
-        return commands.listing()
+        return commands.listing(typed=bool(args.json))
     if name == "open":
         return commands.open_(cwd, source=args.issue, text=args.text, objective=args.objective, target=args.target,
                               branch=args.branch, pr=args.pr, run=args.run, continues=args.continues, criteria=args.criterion,

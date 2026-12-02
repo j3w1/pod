@@ -1743,7 +1743,7 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
     return result
 
 
-def listing() -> dict:
+def listing(*, typed: bool = False) -> dict:
     """The one read Pod offers other tools: open objectives and what they name. No provider is asked."""
     rows = []
     for target in log.every():
@@ -1755,13 +1755,16 @@ def listing() -> dict:
         if not state.entries or state.closed:
             continue
         info = state.objective
-        rows.append({"objective": state.id, "repository": info.get("repository") or target.parent.name,
+        objective = {"objective": state.id, "repository": info.get("repository") or target.parent.name,
                      "worktree": info.get("worktree"), "branch": info.get("branch"), "run": info.get("run"),
                      "pr": info.get("pr"), "target": "none" if folder(state) else info.get("target"), "opened": info.get("opened"),
                      "unaccepted": [{"assignment": row["id"], "task": row.get("task"), "dispatch": row.get("dispatch"),
                                      "browser_scope": row.get("browser_scope") if row.get("browser_scope") in
                                      routefile.BROWSER_SCOPES else "none"}
-                                    for row in state.assignments.values() if not row.get("void") and not state.result(row["id"])]})
+                                    for row in state.assignments.values() if not row.get("void") and not state.result(row["id"])]}
+        if typed:
+            objective["assignment_records"], objective["events"] = _assignment_records(state)
+        rows.append(objective)
     return {"schema": "pod-objectives/v1", "objectives": rows}
 
 
