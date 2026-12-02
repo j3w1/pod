@@ -29,6 +29,18 @@ tool_permissions:
 
 
 class RouteFileTests(PodCase):
+    def test_worker_caps_are_positive_integers_with_known_roles(self):
+        for bad in ("max_active_workers: 0", "max_active_workers: true", "max_active_workers: null",
+                    'max_active_workers: "4"', "max_active_workers_by_role: review",
+                    "max_active_workers_by_role:\n  build: 2", "max_active_workers_by_role:\n  review: -1",
+                    "max_active_workers_by_role:\n  investigate: true"):
+            with self.subTest(setting=bad):
+                prefs = routefile.load(self.write_routes(FULL + bad + "\n"))
+                self.assertEqual(prefs.status, "invalid")
+                self.assertIn("max_active_workers", prefs.problem)
+        prefs = routefile.load(self.write_routes(FULL + "max_active_workers: 2\nmax_active_workers_by_role: {}\n"))
+        self.assertEqual((prefs.status, prefs.max_active_workers, prefs.max_active_workers_by_role), ("ok", 2, {}))
+
     def test_owned_pool_hold_expires_at_its_until_timestamp(self):
         prefs = routefile.load(self.write_routes(FULL + "paused_agents:\n"
                                                   "  codex: owner=alice quota ttl=60 until=2026-01-01T00:01:00Z\n"))

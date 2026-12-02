@@ -160,8 +160,8 @@ review by a worker that changed nothing.
 Workers run only on routes the person enabled; the Pin, when set, is the only route used.
 `pod dispatch` accepts `--profile NAME` (which sets role, ordered fallback routes and optional
 `+mcp`, or `+mcp:none|readonly|full` to also give the worker that browser scope; nothing else gives one), `--route` (which requires `--reason TEXT` whenever the route is outside every configured
-profile), `--exclude-agent AGENT`, and `--dry-run` (pure read-only route preview with a
-plain-English skip trace). Without `--profile` or `--route`, it uses the Pin, else the role's
+profile), `--exclude-agent AGENT`, and `--dry-run` (read-only routing and worker-cap preview).
+Without `--profile` or `--route`, it uses the Pin, else the role's
 default profile (`default_profiles`, defaulting to `build-fast`, `review-fast` and `scout` when
 present), else `preferred` on pre-profile configs. Host-wide `paused_agents` and
 `soft_drained_agents` (by quota pool or agent, with optional reason and TTL) skip unavailable or
@@ -170,6 +170,9 @@ draining pools automatically. `pod models --pause` and `--drain` can set a pool 
 --owner NAME`. What-If and the routing trace show the owner. An owned `role_holds` entry for
 `implement` or `review` refuses that role's new dispatches with `role_held` before any route is tried.
 `investigate` stays available. Wait for the role hold owner to release it with `pod models --release-role`.
+When a host or role worker cap is configured, new dispatches and follow-ups can refuse with
+`worker_cap`. Wait for a worker to finish before dispatching again. Scouts are exempt unless
+the person sets an investigate cap. `pod models status` shows the caps.
 Choose by the task: its difficulty, risk and size. `pod models` is the person's TUI (and CLI flag twins `--pause`, `--drain`, `--unpause`,
 `--profile`, `--default-profile`, `--clear-default`) for comparing and configuring routes,
 profiles and pool holds; do not change their preferences without their direction.

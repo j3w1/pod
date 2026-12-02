@@ -254,8 +254,28 @@ def main():
         reply(True, {"requestId": request, "state": "completed" if known else "absent",
                      **({"receipt": known["receipt"]} if known else {})})
     if command == "worker-list":
-        rows = [row for row in state["workers"].values() if row["runId"] == option(args, "--run")]
-        reply(True, {"workers": rows, "page": {"hasMore": False, "nextCursor": None}})
+        explicit = option(args, "--run")
+        bound = state["bound"].get(os.environ.get("ORCA_TERMINAL_HANDLE"))
+        run = explicit or bound
+        terminal_state = option(args, "--terminal-state")
+        rows = [row for row in state["workers"].values()
+                if (not run or row["runId"] == run) and (not terminal_state or row["terminalState"] == terminal_state)]
+        limit = int(option(args, "--limit", "100"))
+        offset = int(option(args, "--cursor", "0"))
+        end = offset + limit
+        more = len(rows) > end
+        cursor = str(end) if more else None
+        if terminal_state:
+            state["capacity_reads"] = state.get("capacity_reads", 0) + 1
+            rows = [{"projection": {"liveness": {"verdict": "live"}}, **row} for row in rows]
+            if offset and state.get("capacity_page_failure"):
+                reply(False, {"code": "invalid_cursor", "message": "could not continue the worker inventory"}, state)
+            if more and offset and state.get("capacity_repeat_cursor"):
+                cursor = str(offset)
+        scope = state.get("capacity_scope") if terminal_state else None
+        reply(True, {"workers": rows[offset:end], "scope": {"source": scope or ("flag" if explicit else "bound" if bound else "all")},
+                     "page": {"total": len(rows), "hasMore": more, "nextCursor": cursor}},
+              state if terminal_state else None)
     if command == "task-list":
         hidden = ("base_branch", "repo") if "--full" in sys.argv else ("spec", "base_branch", "repo")
         rows = [{key: value for key, value in row.items() if key not in hidden} for row in state["tasks"].values()

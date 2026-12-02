@@ -1666,6 +1666,228 @@ class DispatchTests(CoreCase):
         self.assertNotIn("review_fallback_reason", fact5)
 
 
+class WorkerCapTests(CoreCase):
+    def setUp(self):
+        super().setUp()
+        self.opened()
+        self.commit({"README.md": "candidate\n"})
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_one"
+
+    def start(self, role="implement", *, objective="widget", **options):
+        return commands.dispatch(self.repo, objective, role=role, title="work", spec="Do it.", **options)
+
+    def row(self, ident, *, verdict="live", terminal="active", status="dispatched"):
+        return {"dispatchId": ident, "runId": "another-run", "terminalState": terminal, "dispatchStatus": status,
+                "resource": {"worktreeId": "repo::/another-workspace"},
+                "projection": {"liveness": {"verdict": verdict}}}
+
+    def test_host_cap_counts_unclassified_live_workers_and_leaves_scouts_out(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        self.set_orca(workers={"exited": self.row("exited", verdict="exited"),
+                               "idle": self.row("idle", terminal="retained", status="completed"),
+                               "finished": self.row("finished", status="completed"),
+                               "released": self.row("released", terminal="released")})
+        with unittest.mock.patch.object(orca, "call", wraps=orca.call) as native_call:
+            self.assertTrue(self.start("investigate", dry_run=True)["pass"])
+            native_call.assert_not_called()
+        scout = self.start("investigate")
+        self.assertNotIn("capacity_reads", self.orca())
+        self.assertTrue(self.start("review", dry_run=True)["pass"])
+
+        native = self.orca()
+        native["workers"]["foreign"] = self.row("foreign", terminal="retained")
+        self.set_orca(workers=native["workers"])
+        entries = self.entries("widget")
+        dry = self.start("review", dry_run=True)
+        error = self.refused("worker_cap", self.start, "review")
+        self.assertEqual(dry["refused"], error.as_dict())
+        self.assertEqual(str(error), "1 running (cap 1), retry later")
+        self.assertIn("wait for a worker to finish", error.fix)
+        self.assertEqual(self.entries("widget"), entries)
+        self.assertEqual(self.orca()["starts"], 1)
+        self.assertEqual(self.orca()["capacity_reads"], 6)
+        self.assertNotEqual(self.start("investigate")["dispatch"], scout["dispatch"])
+        self.assertEqual(self.orca()["capacity_reads"], 6)
+        self.write_routes(ROUTES + "max_active_workers: 1\nmax_active_workers_by_role:\n  investigate: 4\n")
+        error = self.refused("worker_cap", self.start, "implement")
+        self.assertEqual(str(error), "3 running (cap 1), retry later")
+        self.assertEqual(self.orca()["capacity_reads"], 8)
+
+    def test_role_caps_join_active_dispatches_from_other_runs(self):
+        self.write_routes(ROUTES + "max_active_workers_by_role:\n  implement: 1\n  review: 1\n")
+        self.start("implement")
+        commands.open_(self.repo, objective="second", text="Separate work")
+        second = self.start("review", objective="second")
+        native = self.orca()
+        review = native["workers"][second["dispatch"]]
+        self.assertEqual(native["bound"]["term_one"], review["runId"])
+        review["terminalState"] = "retained"
+        review["projection"] = {"liveness": {"verdict": "stale"}}
+        self.set_orca(workers=native["workers"])
+        before = self.entries("second")
+        for role in ("implement", "review"):
+            with self.subTest(role=role):
+                error = self.refused("worker_cap", self.start, role, objective="second")
+                detail = {"scope": role}
+                if role == "review":
+                    detail["unverifiable_dispatches"] = [second["dispatch"]]
+                self.assertEqual(error.detail, detail)
+                self.assertEqual(str(error), "1 running (cap 1), retry later")
+        self.assertEqual(self.entries("second"), before)
+        self.assertEqual(self.orca()["starts"], 2)
+        self.assertEqual(self.orca()["capacity_reads"], 8)
+
+    def test_unknown_worker_count_refuses_before_creating_a_run_or_logging(self):
+        self.write_routes(ROUTES + "max_active_workers: 3\n")
+        entries = self.entries("widget")
+        for changes in ({"fail": "worker-list"}, {"capacity_scope": "bound"}):
+            with self.subTest(case=next(iter(changes))):
+                self.set_orca(fail=None, capacity_scope=None, workers={})
+                self.set_orca(**changes)
+                self.refused("orca_unknown", self.start)
+                self.assertEqual(self.entries("widget"), entries)
+                self.assertEqual(self.orca()["runs"], {})
+                self.assertEqual(self.orca()["starts"], 0)
+
+    def test_stale_unsettled_worker_counts_toward_host_cap(self):
+        self.set_orca(workers={"stale": self.row("stale", terminal="retained", verdict="stale")})
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        entries = self.entries("widget")
+        error = self.refused("worker_cap", self.start)
+        self.assertEqual(str(error), "1 running (cap 1), retry later")
+        self.assertEqual(error.detail, {"scope": "host", "unverifiable_dispatches": ["stale"]})
+        self.assertEqual(self.entries("widget"), entries)
+        self.assertEqual(self.orca()["runs"], {})
+        self.assertEqual(self.orca()["starts"], 0)
+
+        self.write_routes(ROUTES + "max_active_workers: 2\n")
+        self.assertEqual(self.start()["assignment"], "a1")
+        self.assertEqual(self.orca()["starts"], 1)
+
+    def test_fenced_workers_with_retained_processes_count_by_liveness(self):
+        workers = {}
+        for ident, worker_state, status, verdict in (
+            ("abandoned-live", "abandoned", "failed", "live"),
+            ("abandoned-unknown", "abandoned", "failed", "unverifiable"),
+            ("abandoned-exited", "abandoned", "failed", "exited"),
+            ("externally-completed", "abandoned", "completed", "live"),
+            ("context-only-fenced", "unsupervised", "failed", "unverifiable"),
+            ("context-only-breaker", "unsupervised", "circuit_broken", "live"),
+            ("worker-reported", "succeeded", "completed", "live"),
+        ):
+            workers[ident] = {**self.row(ident, terminal="retained", status=status, verdict=verdict),
+                              "workerState": worker_state}
+        self.set_orca(workers=workers)
+        self.write_routes(ROUTES + "max_active_workers: 5\n")
+        error = self.refused("worker_cap", self.start)
+        self.assertEqual(str(error), "5 running (cap 5), retry later")
+        self.assertEqual(error.detail, {
+            "scope": "host", "unverifiable_dispatches": ["abandoned-unknown", "context-only-fenced"],
+        })
+
+    def test_census_omits_only_workers_with_an_identified_remote_host(self):
+        workers = {}
+        for ident, host in (
+            ("local", {"kind": "local", "id": "local"}),
+            ("paired", {"kind": "remote", "id": "paired-server"}),
+            ("unknown", {"kind": "remote", "id": "unknown"}),
+            ("no-host-id", {"kind": "remote"}),
+        ):
+            workers[ident] = self.row(ident)
+            workers[ident]["projection"]["host"] = host
+        workers["no-host"] = self.row("no-host", terminal="retained")
+        self.set_orca(workers=workers)
+        expected = {("another-run", ident) for ident in workers if ident != "paired"}
+        with unittest.mock.patch.object(orca, "call", wraps=orca.call) as native_call:
+            self.assertEqual(orca.active_workers(), (expected, set()))
+        self.assertEqual(native_call.call_args_list, [
+            unittest.mock.call("orchestration", "worker-list", "--environment", "local",
+                               "--terminal-state", terminal, "--limit", "100", timeout=15, all_runs=True)
+            for terminal in ("active", "retained")
+        ])
+
+    def test_dispatch_that_becomes_retained_counts_once_across_lists(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        self.set_orca(workers={"before": self.row("moving", verdict="unverifiable"),
+                               "after": self.row("moving", terminal="retained")})
+        error = self.refused("worker_cap", self.start)
+        self.assertEqual(str(error), "1 running (cap 1), retry later")
+        self.assertEqual(error.detail, {"scope": "host"})
+        self.assertEqual(self.orca()["capacity_reads"], 2)
+
+    def test_census_refuses_a_repeated_dispatch_within_one_list(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        workers = {str(index): self.row(str(index), terminal="retained", status="completed") for index in range(100)}
+        workers["repeat"] = self.row("0", terminal="retained", status="completed")
+        self.set_orca(workers=workers)
+        self.refused("orca_unknown", self.start)
+        self.assertEqual(self.orca()["capacity_reads"], 3)
+
+    def test_paginates_to_a_live_retained_worker_after_finished_rows(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        workers = {str(index): self.row(str(index), terminal="retained", status="completed") for index in range(200)}
+        workers["live"] = self.row("live", terminal="retained")
+        self.set_orca(workers=workers)
+        entries = self.entries("widget")
+        error = self.refused("worker_cap", self.start)
+        self.assertEqual(str(error), "1 running (cap 1), retry later")
+        self.assertEqual(self.entries("widget"), entries)
+        self.assertEqual(self.orca()["capacity_reads"], 4)
+
+    def test_retained_pagination_refuses_a_later_page_failure_or_repeated_cursor(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        self.set_orca(workers={str(index): self.row(str(index), terminal="retained", status="completed")
+                               for index in range(201)})
+        entries = self.entries("widget")
+        for failure, reads in (("capacity_page_failure", 3), ("capacity_repeat_cursor", 3)):
+            with self.subTest(failure=failure):
+                self.set_orca(capacity_page_failure=False, capacity_repeat_cursor=False, capacity_reads=0)
+                self.set_orca(**{failure: True})
+                self.refused("orca_unknown", self.start)
+                self.assertEqual(self.entries("widget"), entries)
+                self.assertEqual(self.orca()["capacity_reads"], reads)
+                self.assertEqual(self.orca()["runs"], {})
+
+    def test_worker_census_refuses_at_the_shared_page_bound(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        self.set_orca(workers={str(index): self.row(str(index), terminal="retained", status="completed")
+                               for index in range(101)})
+        with unittest.mock.patch.object(orca, "WORKER_PAGE_BUDGET", 2):
+            error = self.refused("orca_unknown", self.start)
+        self.assertIn("exceeded the 2-page limit", str(error))
+        self.assertEqual(self.orca()["capacity_reads"], 2)
+        self.assertEqual(self.orca()["runs"], {})
+
+    def test_retry_settles_a_start_even_when_it_fills_the_cap(self):
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", self.start)
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        self.assertEqual(commands.dispatch(self.repo, "widget", retry="a1")["dispatch"], "ctx_1")
+        self.assertEqual(self.orca()["starts"], 1)
+        self.assertNotIn("capacity_reads", self.orca())
+
+    def test_follow_up_and_preview_apply_the_investigate_cap_before_sending(self):
+        parent = self.start("investigate")
+        self.finish(parent["task"], {"outcome": "succeeded"})
+        active = self.start("investigate")
+        self.write_routes(ROUTES + "max_active_workers_by_role:\n  investigate: 1\n")
+        follow = {"follow_up": parent["assignment"], "spec": "Next step."}
+        before = self.entries("widget")
+        dry = commands.dispatch(self.repo, "widget", dry_run=True, **follow)
+        error = self.refused("worker_cap", commands.dispatch, self.repo, "widget", **follow)
+        self.assertEqual(dry["refused"], error.as_dict())
+        self.assertEqual(error.detail["scope"], "investigate")
+        self.assertEqual(self.entries("widget"), before)
+        self.assertNotIn("sends", self.orca())
+        self.assertEqual(self.orca()["capacity_reads"], 4)
+        self.finish(active["task"], {"outcome": "succeeded"})
+        self.assertTrue(commands.dispatch(self.repo, "widget", dry_run=True, **follow)["pass"])
+        self.assertEqual(self.entries("widget"), before)
+        self.assertNotIn("sends", self.orca())
+        self.assertEqual(commands.dispatch(self.repo, "widget", **follow)["follows"], parent["assignment"])
+        self.assertEqual(self.orca()["capacity_reads"], 8)
+
+
 class BrowserScopeTests(CoreCase):
     """A worker's browser scope is only what its profile declares; everything else is none."""
 

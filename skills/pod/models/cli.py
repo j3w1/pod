@@ -6,7 +6,7 @@ import json
 import shutil
 import sys
 
-from .. import routefile
+from .. import routefile, yamlsubset
 from ..errors import PodError
 from . import adapters, edit, registry, snapshot, table, view
 
@@ -50,6 +50,9 @@ def _parser() -> argparse.ArgumentParser:
                         help="clear default_profiles for a role: implement|review|investigate (repeatable)")
     parser.add_argument("--review-agents", metavar="A,B|none",
                         help="set review_agents priority list (comma-separated, or none)")
+    parser.add_argument("--max-workers", metavar="N|none", help="set or clear the host worker cap")
+    parser.add_argument("--max-workers-role", action="append", default=[], metavar="ROLE=N|none",
+                        help="set or clear the worker cap for a role (repeatable)")
     return parser
 
 
@@ -106,6 +109,7 @@ def _status(args) -> int:
                         "soft_drained_agents": list(preferences.soft_drained_agents),
                         "soft_drained_meta": {k: routefile.hold_as_dict(v) for k, v in preferences.soft_drained_meta.items()},
                         "role_holds": routefile.role_holds_view(preferences),
+                        **routefile.worker_caps_view(preferences),
                         "review_agents": list(preferences.review_agents),
                         "default_profiles": routefile.effective_default_profiles(preferences),
                         "profiles": len(preferences.profiles)},
@@ -130,6 +134,8 @@ def _status(args) -> int:
           f"Paused {paused}; Drained {drained}; "
           f"Held {', '.join(routefile.role_hold_summary(v) for v in preferences.role_holds.values()) or 'none'}; "
           f"Profiles {len(preferences.profiles)}")
+    role_caps = ", ".join(f"{role} {cap}" for role, cap in sorted(preferences.max_active_workers_by_role.items()))
+    print(f"Worker caps: host {preferences.max_active_workers or 'none'}, by role {role_caps or 'none'}")
     print("Rows by state: " + ", ".join(f"{state} {count}" for state, count in sorted(counts.items())))
     return 0
 
@@ -148,7 +154,8 @@ def _edit(args) -> None:
             ("--pin", args.pin is not None), ("--pause", args.pause), ("--drain", args.drain),
             ("--unpause", args.unpause), ("--ttl", args.ttl is not None), ("--profile", args.profile),
             ("--delete-profile", args.delete_profile), ("--default-profile", args.default_profile),
-            ("--clear-default", args.clear_default), ("--review-agents", args.review_agents is not None)) if value]
+            ("--clear-default", args.clear_default), ("--review-agents", args.review_agents is not None),
+            ("--max-workers", args.max_workers is not None), ("--max-workers-role", args.max_workers_role)) if value]
         if others:
             raise PodError("role_hold_invalid", f"A role hold change is made on its own, not with {', '.join(others)}.",
                            fix="run --hold-role or --release-role with only --owner and an optional --reason")
@@ -236,6 +243,25 @@ def _edit(args) -> None:
         raw = args.review_agents.strip()
         changes["review_agents"] = ([] if raw.lower() in ("", "none", "null")
                                     else [item.strip() for item in raw.split(",") if item.strip()])
+    if args.max_workers is not None or args.max_workers_role:
+        def cap(raw: str, role: str | None = None) -> int | None:
+            if raw.lower() == "none":
+                return None
+            return routefile.worker_cap_value(yamlsubset.scalar(raw), role)
+
+        try:
+            if args.max_workers is not None:
+                changes["max_workers"] = cap(args.max_workers)
+            role_caps = {}
+            for item in args.max_workers_role:
+                role, equals, value = item.partition("=")
+                if not equals or role not in routefile.ROLES or role in role_caps:
+                    raise ValueError(f"{item!r} must name a role once in ROLE=N|none format")
+                role_caps[role] = cap(value, role)
+            changes["role_caps"] = role_caps
+        except ValueError as exc:
+            raise PodError("worker_cap_invalid", str(exc),
+                           fix="use --max-workers N|none or --max-workers-role ROLE=N|none") from exc
     result = edit.apply(**changes)
     if not args.json:
         paused = ", ".join(routefile.hold_summary(v) for v in result.paused_meta.values()) or "none"
@@ -249,6 +275,9 @@ def _edit(args) -> None:
 def main(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.action and (args.max_workers is not None or args.max_workers_role):
+            raise PodError("worker_cap_invalid", "Worker cap edits cannot be combined with status or refresh.",
+                           fix="run the cap edit without status or refresh")
         if (args.hold_role or args.release_role) and (args.action or args.plain or args.all):
             used = [item for item, given in ((args.action, args.action), ("--plain", args.plain), ("--all", args.all)) if given]
             raise PodError("role_hold_invalid", f"A role hold change is made on its own, not with {', '.join(used)}.",
@@ -265,7 +294,8 @@ def main(argv: list[str]) -> int:
                         or args.hold_role or args.release_role or args.owner is not None
                         or args.reason is not None or args.ttl is not None
                         or args.profile or args.delete_profile or args.default_profile
-                        or args.clear_default or args.review_agents is not None)
+                        or args.clear_default or args.review_agents is not None
+                        or args.max_workers is not None or args.max_workers_role)
         if has_edit:
             _edit(args)
             if not args.json:

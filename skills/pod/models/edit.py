@@ -245,19 +245,26 @@ def _rewrite_holds(lines: list[str], key: str, holds: dict[str, routefile.AgentH
 
 def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = None,
              holds: dict[str, dict[str, routefile.AgentHold]] | None = None,
-             default_profiles: dict[str, str | None] | None = None) -> str:
+             default_profiles: dict[str, str | None] | None = None,
+             role_caps: dict[str, str | None] | None = None) -> str:
     lines = text.split("\n")
     ending = "\r" if lines and lines[0].endswith("\r") else ""
     lines = _rewrite_mapping(lines, "routes", routes, ending)
     lines = _rewrite_mapping(lines, "default_profiles", default_profiles or {}, ending)
     lines = _rewrite_mapping(lines, "profiles", profiles or {}, ending)
+    lines = _rewrite_mapping(lines, "max_active_workers_by_role", role_caps or {}, ending, keep_removed_comments=True)
     for key, mapping in (holds or {}).items():
         lines = _rewrite_holds(lines, key, mapping, ending)
     if scalars:
         blocks = yamlsubset.parse("\n".join(lines))
         for name, value in scalars.items():
-            written = "null" if value is None else value
             block = blocks.get(name)
+            if name == "max_active_workers" and value is None:
+                if block is not None:
+                    line = lines[block.start]
+                    lines[block.start] = line[len(yamlsubset.strip_comment(line)):].lstrip(" \t")
+                continue
+            written = "null" if value is None else value
             if block is None:
                 if lines and lines[-1] == "":
                     lines.pop()
@@ -317,6 +324,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
           paused_agents=KEEP, soft_drained_agents=KEEP, review_agents=KEEP,
           pool_holds: dict[str, tuple[str, routefile.AgentHold] | None] | None = None,
           role_holds: dict[str, routefile.RoleHold | None] | None = None, owner: str | None = None,
+          max_workers=KEEP, role_caps: dict[str, int | None] | None = None,
           expected: bytes | None = None, path: Path | None = None, models=None) -> routefile.Preferences:
     """Apply one explicit change. `expected` is the file content the person was looking at.
 
@@ -413,6 +421,30 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
             if value != held:
                 scalars[name] = value
 
+        wanted_max_workers = current.max_active_workers
+        wanted_role_caps = dict(current.max_active_workers_by_role)
+        cap_updates: dict[str, str | None] = {}
+        try:
+            if max_workers is not KEEP:
+                wanted_max_workers = None if max_workers is None else routefile.worker_cap_value(max_workers)
+                if wanted_max_workers != current.max_active_workers:
+                    scalars["max_active_workers"] = wanted_max_workers
+            for role, value in (role_caps or {}).items():
+                if role not in routefile.ROLES:
+                    raise ValueError(f"worker cap role must be one of {', '.join(routefile.ROLES)}")
+                if value is not None:
+                    routefile.worker_cap_value(value, role)
+                if value == wanted_role_caps.get(role):
+                    continue
+                if value is None:
+                    wanted_role_caps.pop(role)
+                else:
+                    wanted_role_caps[role] = value
+                cap_updates[role] = str(value) if value is not None else None
+        except ValueError as exc:
+            raise PodError("worker_cap_invalid", str(exc),
+                           fix="use --max-workers N|none or --max-workers-role ROLE=N|none") from exc
+
         if pool_holds and owner is not None and not routefile.OWNER.fullmatch(owner):
             raise PodError("pool_hold_invalid", f"Invalid pool hold owner {owner!r}.",
                            fix="pass --owner NAME (lowercase letters, digits, . _ -)")
@@ -488,13 +520,14 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 formatted_defaults[role_key] = installer.yaml_string(pname)
 
         creating = current.status == "absent" and bool(
-            routes or scalars or parsed_profiles or default_updates or hold_updates
+            routes or scalars or parsed_profiles or default_updates or hold_updates or cap_updates
         )
-        if not creating and not routes and not scalars and not formatted_profiles and not formatted_defaults and not hold_updates:
+        if not (creating or routes or scalars or formatted_profiles or formatted_defaults or hold_updates or cap_updates):
             return current
         base_text = raw.decode("utf-8") if current.status == "ok" else _initial_text()
         base_prefs = current if current.status == "ok" else None
-        text = _rewrite(base_text, routes, scalars, formatted_profiles, hold_updates, formatted_defaults)
+        text = _rewrite(base_text, routes, scalars, formatted_profiles, hold_updates, formatted_defaults,
+                        role_caps=cap_updates)
         handle, temporary = tempfile.mkstemp(prefix=".config.", dir=path.parent)
         try:
             with os.fdopen(handle, "wb") as stream:
@@ -525,6 +558,8 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                     or result.soft_drained_agents != list(wanted_drained_meta)
                     or result.soft_drained_meta != wanted_drained_meta
                     or result.role_holds != wanted_role_holds
+                    or result.max_active_workers != wanted_max_workers
+                    or result.max_active_workers_by_role != wanted_role_caps
                     or result.review_agents != expected_review
                     or result.profiles != expected_profiles
                     or result.default_profiles != expected_defaults):
