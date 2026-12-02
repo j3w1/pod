@@ -146,9 +146,13 @@ def wake(*, settled: Iterable[str] = (), started: str | None = None, role: str |
          preferences: routefile.Preferences | None = None) -> None:
     """Wake one eligible Run per new settlement, or one after a successful start."""
     path = _file()
-    if not path.is_file():
-        return
     try:
+        if not path.is_file():
+            if not settled:
+                return
+            preferences = preferences or routefile.load()
+            if not (preferences.max_active_workers or preferences.max_active_workers_by_role):
+                return
         with log.locked(path.with_suffix(".lock")):
             now = time()
             waiting, observed = _read(path, now)

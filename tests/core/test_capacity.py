@@ -69,6 +69,28 @@ class WorkerCapWakeTests(CoreCase):
         commands.accept(self.repo, "widget", worker["assignment"], discarded=True)
         self.assertEqual(len(self.mail()), 1)
 
+    def test_accept_before_any_waiter_does_not_wake_a_later_waiter_on_repeat(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        worker = self.start()
+        self.assertFalse(self.queue.exists())
+        reads = self.orca()["capacity_reads"]
+        self.finish_and_accept(worker)
+        self.assertEqual(self.orca()["capacity_reads"], reads)
+
+        replacement = self.start()
+        waiting = self.wait("waiter")
+        self.finish(replacement["task"], {"outcome": "succeeded"})
+        commands.accept(self.repo, "widget", worker["assignment"], discarded=True)
+        self.assertEqual(self.mail(), [])
+        self.assertEqual(list(self.waiting()), [waiting])
+
+    def test_accept_without_caps_leaves_the_waiting_list_absent(self):
+        worker = self.start()
+        self.finish_and_accept(worker)
+        self.assertEqual(self.orca().get("capacity_reads", 0), 0)
+        self.assertFalse(self.queue.exists())
+        self.assertFalse(self.queue.with_suffix(".lock").exists())
+
     def nested_coordinator(self):
         commands.open_(self.repo, objective="parent", text="Parent Run")
         parent = self.start("parent", "investigate")
