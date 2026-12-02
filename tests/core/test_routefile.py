@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 from pod import routefile
 from pod.errors import PodError
@@ -28,6 +29,31 @@ tool_permissions:
 
 
 class RouteFileTests(PodCase):
+    def test_owned_pool_hold_expires_at_its_until_timestamp(self):
+        prefs = routefile.load(self.write_routes(FULL + "paused_agents:\n"
+                                                  "  codex: owner=alice quota ttl=60 until=2026-01-01T00:01:00Z\n"))
+        before = datetime(2026, 1, 1, 0, 0, 59, tzinfo=timezone.utc)
+        until = datetime(2026, 1, 1, 0, 1, tzinfo=timezone.utc)
+        held = routefile.resolve_dispatch(prefs, role="implement", now=before)
+        self.assertFalse(held.ok)
+        self.assertIn("--owner NAME", held.error_fix)
+        prefs.pinned = prefs.preferred
+        pinned = routefile.resolve_dispatch(prefs, role="implement", now=before)
+        self.assertIn("--unpause codex --owner alice", pinned.error_fix)
+        self.assertTrue(routefile.resolve_dispatch(prefs, role="implement", now=until).ok)
+        for now, active in ((before, True), (until, False)):
+            self.assertEqual(routefile.routing_policy(prefs, now=now)["pauses"]["paused_agents"],
+                             [{"agent": "codex", "owner": "alice", "reason": "quota", "ttl": 60,
+                               "until": "2026-01-01T00:01:00Z", "active": active}])
+
+    def test_pool_hold_with_malformed_owner_makes_the_file_invalid(self):
+        for key in ("paused_agents", "soft_drained_agents"):
+            for owner in ("", "Upper", "-name", "alice!", "x" * 65):
+                with self.subTest(key=key, owner=owner):
+                    prefs = routefile.load(self.write_routes(FULL + f"{key}:\n  codex: owner={owner} quota\n"))
+                    self.assertEqual(prefs.status, "invalid")
+                    self.assertIn("invalid owner name", prefs.problem)
+
     def test_it_reads_routes_preferred_pin_and_the_verifier_and_ignores_keys_it_does_not_use(self):
         found = routefile.load(self.write_routes(FULL))
         self.assertEqual((found.status, found.problem), ("ok", None))

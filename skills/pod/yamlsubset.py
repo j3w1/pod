@@ -22,7 +22,8 @@ class Block:
     lines: list[tuple[int, str]] = field(default_factory=list)  # (index, text) of owned lines
 
 
-def _strip_comment(text: str) -> str:
+def strip_comment(text: str) -> str:
+    """Return the line content before trailing whitespace or an unquoted comment."""
     quote = None
     for position, char in enumerate(text):
         if quote:
@@ -69,7 +70,7 @@ def parse(text: str) -> dict[str, Block]:
     for index, raw in enumerate(lines):
         if "\t" in raw[:len(raw) - len(raw.lstrip())]:
             raise ValueError(f"line {index + 1}: tabs cannot indent")
-        content = _strip_comment(raw)
+        content = strip_comment(raw)
         if not content.strip():
             continue
         if index == 0 and content.strip() == "---":

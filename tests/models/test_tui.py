@@ -270,6 +270,21 @@ class DrawTests(WorkspaceCase):
         self.keys("d")
         self.assertEqual(routefile.load().soft_drained_agents, [])
 
+    def test_what_if_renders_owned_pool_hold_and_toggles_cannot_clear_it(self):
+        self.write_routes(ROUTES + "paused_agents:\n  codex: owner=alice quota\n"
+                          "profiles:\n  build: implement codex/gpt-6.1-sol/high claude/claude-opus-5-5/high\n")
+        self.space.reload()
+        self.keys("\t")
+        screen = " ".join("\n".join(text(self.space.lines(120, 30))).split())
+        self.assertIn("Decision trace", screen)
+        trace = screen.split("Decision trace", 1)[1].replace("│ ", "")
+        self.assertIn("agent codex is paused in paused_agents (owner alice, quota)", trace)
+        before = self.target.read_bytes()
+        for key in ("x", "d"):
+            self.keys(key)
+            self.assertIn("owned by alice", self.space.message)
+            self.assertEqual(self.target.read_bytes(), before)
+
     def test_tui_profiles_tab_renders_review_quota_fallback_and_recovers_when_hold_clears(self):
         cfg = (
             "schema: pod/v2\nroutes:\n"
