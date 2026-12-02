@@ -21,15 +21,24 @@ FIXES = {"consumer_fenced": "this conversation does not coordinate the objective
          "request_mismatch": "this assignment was already started with a different packet; dispatch a new assignment"}
 UNKNOWN = ("runtime_timeout", "runtime_unavailable", "invalid_runtime_response")   # Orca itself does not know
 SETTLED = ("completed", "failed", "succeeded", "stopped", "abandoned", "cancelled", "released")
+WORKER_PAGE_SIZE = 100
+WORKER_PAGE_BUDGET = 20
 
 
-def call(*args: str, stdin: str | None = None, timeout: int = 90) -> dict:
+def call(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> dict:
     """One Orca command. Returns its result, or raises the refusal Orca gave."""
     what = " ".join(args[:2])
+    options = {}
+    if all_runs:
+        # worker-list defaults to every Run from outside a coordinator's terminal and workspace.
+        caller = {"ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID", "ORCA_WORKTREE_ID", "ORCA_WORKSPACE_ID",
+                  "ORCA_PANE_KEY", "ORCA_TAB_ID", "ORCA_AGENT_LAUNCH_TOKEN"}
+        options = {"cwd": "/", "start_new_session": True,
+                   "env": {key: value for key, value in os.environ.items() if key not in caller}}
     try:
         flags = ["--json", "--full"] if args[0] == "orchestration" else ["--json"]     # only orchestration has a short view
         done = subprocess.run(["orca", *args, *flags], capture_output=True, timeout=timeout,
-                              input=None if stdin is None else stdin.encode())
+                              input=None if stdin is None else stdin.encode(), **options)
     except FileNotFoundError as exc:
         raise PodError("orca_unavailable", "The `orca` command is not on PATH.", fix="install Orca or run Pod inside it") from exc
     except subprocess.TimeoutExpired as exc:
@@ -427,6 +436,65 @@ def workers(run: str, timeout: int = 90, until: str | None = None) -> list[dict]
             return rows
         if not cursor:
             raise PodError("orca_unknown", "Orca did not return the next page of the Run's workers.", fix=REPEAT)
+
+
+def active_workers() -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    """Census of workers that may be running, and the subset with unverifiable liveness."""
+    fix = "retry the dispatch when Orca can report all live workers"
+    unknown = PodError("orca_unknown", "Orca did not prove a complete all-Runs count of live workers.", fix=fix)
+    budget, seen, active, unverifiable = WORKER_PAGE_BUDGET, set(), set(), set()
+    # Retain can leave an unsettled worker running. Reclaim and release are for settled workers.
+    for terminal_state in ("active", "retained"):
+        cursors, cursor, listed, total = set(), None, 0, None
+        while budget:
+            budget -= 1
+            args = ["orchestration", "worker-list", "--terminal-state", terminal_state, "--limit", str(WORKER_PAGE_SIZE)]
+            if cursor is not None:
+                args.extend(("--cursor", cursor))
+            try:
+                result = call(*args, timeout=15, all_runs=True)
+            except PodError as exc:
+                raise PodError("orca_unknown", f"Orca could not read the {terminal_state} worker list ({exc.code}).",
+                               fix=fix) from exc
+            if not isinstance(result, dict):
+                raise unknown
+            rows, scope, page = (result.get(key) for key in ("workers", "scope", "page"))
+            if (not isinstance(scope, dict) or scope.get("source") != "all"
+                    or not isinstance(rows, list) or not isinstance(page, dict)
+                    or len(rows) > WORKER_PAGE_SIZE or result.get("partialHostErrors") or result.get("truncated")
+                    or type(page.get("total")) is not int or total not in (None, page["total"])):
+                raise unknown
+            total, listed = page["total"], listed + len(rows)
+            more, cursor = page.get("hasMore"), page.get("nextCursor")
+            if (listed > total or more is not (listed < total) or "nextCursor" not in page
+                    or (more and (len(rows) != WORKER_PAGE_SIZE or not isinstance(cursor, str)
+                                  or not cursor or cursor in cursors))
+                    or (not more and cursor is not None)):
+                raise unknown
+            for row in rows:
+                if not isinstance(row, dict) or row.get("terminalState") != terminal_state:
+                    raise unknown
+                run, dispatch = row.get("runId"), row.get("dispatchId")
+                if not isinstance(run, str) or not run or not isinstance(dispatch, str) or not dispatch or dispatch in seen:
+                    raise unknown
+                seen.add(dispatch)
+                status = row.get("dispatchStatus")
+                if status == "circuit_broken" or not live({"status": status, "state": row.get("workerState")}):
+                    continue
+                projection = row.get("projection")
+                liveness = projection.get("liveness") if isinstance(projection, dict) else None
+                verdict = liveness.get("verdict") if isinstance(liveness, dict) else None
+                if verdict == "exited":
+                    continue
+                active.add((run, dispatch))
+                if verdict != "live":
+                    unverifiable.add((run, dispatch))
+            if not more:
+                break
+            cursors.add(cursor)
+        else:
+            raise PodError("orca_unknown", f"Orca's worker list exceeded the {WORKER_PAGE_BUDGET}-page limit.", fix=fix)
+    return active, unverifiable
 
 
 def live(row: dict) -> bool:

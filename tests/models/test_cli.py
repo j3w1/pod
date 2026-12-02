@@ -459,6 +459,56 @@ class IsolationTests(CliCase):
 
 
 
+class WorkerCapCliTests(CliCase):
+    def test_sets_and_clears_caps_preserving_comments_and_reports_both_views(self):
+        from pod import cli as pod_cli
+
+        path = self.write_routes(ROUTES + "max_active_workers: 6  # headroom\n"
+                                 "max_active_workers_by_role:  # per role\n  review: 3  # review ceiling\n")
+        self.assertEqual(self.run_cli("--max-workers", "8", "--max-workers-role", "review=2",
+                                      "--max-workers-role", "implement=3")[0], 0)
+        expected = {"max_active_workers": 8, "max_active_workers_by_role": {"review": 2, "implement": 3}}
+        status = json.loads(self.run_cli("status", "--json")[1])["status"]["preferences"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(pod_cli.main(["config", "--json"]), 0)
+        config = json.loads(out.getvalue())
+        for view in (status, config):
+            self.assertEqual({key: view[key] for key in expected}, expected)
+        self.assertIn("Worker caps: host 8, by role implement 3, review 2", self.run_cli("status")[1])
+        self.assertIn("max_active_workers: 8  # headroom", path.read_text())
+        self.assertIn("review: 2  # review ceiling", path.read_text())
+        self.assertEqual(self.run_cli("--max-workers", "none", "--max-workers-role", "review=none")[0], 0)
+        prefs = routefile.load()
+        self.assertEqual((prefs.status, prefs.max_active_workers, prefs.max_active_workers_by_role),
+                         ("ok", None, {"implement": 3}))
+        for comment in ("# headroom", "# per role", "# review ceiling"):
+            self.assertIn(comment, path.read_text())
+        self.assertNotIn("max_active_workers:", path.read_text())
+
+    def test_invalid_edits_and_wrong_staging_leave_preferences_untouched(self):
+        from pod.models import edit
+
+        path = self.write_routes(ROUTES)
+        before = path.read_bytes()
+        for args in (("--max-workers", "0"), ("--max-workers-role", "review=0"),
+                     ("--max-workers-role", "build=none"), ("--max-workers-role", "review"),
+                     ("status", "--max-workers", "2")):
+            with self.subTest(args=args):
+                code, out, _ = self.run_cli(*args, "--json")
+                self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "worker_cap_invalid"))
+                self.assertEqual(path.read_bytes(), before)
+
+        rewrite = edit._rewrite
+        with patch.object(edit, "_rewrite", side_effect=lambda *args, **kwargs: rewrite(*args, **kwargs)
+                          .replace("review: 2", "review: 3").replace("max_active_workers: 5", "max_active_workers: 6")):
+            for args in (("--max-workers", "5"), ("--max-workers-role", "review=2")):
+                with self.subTest(args=args):
+                    code, out, _ = self.run_cli(*args, "--json")
+                    self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "preferences_edit_unsafe"))
+                    self.assertEqual(path.read_bytes(), before)
+
+
 class RoleHoldCliTests(CliCase):
     def test_owned_role_hold_is_set_shown_and_released_only_by_its_owner(self):
         self.write_routes(ROUTES)

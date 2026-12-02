@@ -371,8 +371,9 @@ No file means no rule. A file this version cannot read requires review and says 
 
 `<config home>/config.yaml` (`schema: pod/v2`) is the only authority for enabled routes,
 Preferred, Pin, `profiles`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
-`role_holds`, `merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20, default 2)
-and the verifier command. The person changes it through `pod models` or an editor and can name an
+`role_holds`, `merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20,
+default 2), `max_active_workers`, `max_active_workers_by_role` and the verifier command. The
+person changes it through `pod models` or an editor and can name an
 owner to manage a pool or role hold, for example a quota monitor.
 Coordination reads it with `skills/pod/routefile.py` and loads nothing else about models.
 
@@ -536,6 +537,33 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   (`worktree_busy`); a second concurrent implementer requires `--worktree new-child`, which Orca
   creates from the objective's branch in the repository's main checkout (the one Orca registers),
   even when Pod runs in a linked worktree. Scouts and reviewers may run concurrently.
+- **Host worker caps.** Optional `max_active_workers` sets the total cap. The optional
+  `max_active_workers_by_role` map sets caps for `implement`, `review` and `investigate`.
+  Each cap is a positive integer. Omitted caps are unlimited. The total covers implementers,
+  reviewers and workers of unknown role. Setting an investigate cap also includes scouts in
+  the total and makes new scouts subject to both configured caps.
+  - To set caps, use `pod models --max-workers N --max-workers-role ROLE=N` or edit the
+    preference file. The flag for role caps can be repeated. Use `none` with either flag to clear
+    that cap. `pod config --json` and `pod models status --json` (under `status.preferences`)
+    expose `max_active_workers` as an integer or null and `max_active_workers_by_role` as a map.
+  - For an applicable cap, Pod pages through the `active` and `retained` terminal states with
+    `orca orchestration worker-list --terminal-state STATE --limit 100`. Each read runs from a
+    neutral directory without the caller's terminal or workspace identity. Pod requires
+    `scope.source: all` on every page and refuses with `orca_unknown` on an incomplete inventory,
+    a repeated cursor, a read failure or a census requiring more than 20 pages.
+  - A worker can still be running after its terminal is kept open and becomes `retained`.
+    Reclaim and release apply to settled assignments. Pod counts unsettled workers with live
+    or unverifiable liveness. It skips exited workers and settled assignments, including
+    those whose retained terminal is still open. Pod matches Run and Dispatch IDs to roles
+    in its objective logs. Unmatched running workers count toward the total only.
+    When unverifiable workers bring the count to a cap, the refusal lists their IDs in
+    `detail.unverifiable_dispatches`.
+  - Fresh dispatches and `--follow-up` check ownership and route admission, then refuse with
+    `worker_cap` at or above either applicable cap, before logging an assignment or
+    asking Orca to start it. `--dry-run` uses the same count. `--retry` settles an
+    existing assignment and skips the cap. The two terminal-state inventories are read
+    separately, so a concurrent state change can race the census. Simultaneous dispatches
+    can also see the same available capacity.
 
 ## Models
 
@@ -546,6 +574,7 @@ has a CLI flag twin (`--enable`, `--disable`, `--preferred`, `--pin`, `--pause`,
 `--unpause`, `--reason`, `--ttl`, `--profile`, `--delete-profile`, `--default-profile`,
 `--clear-default`, `--review-agents`). Use `--owner` with `--pause`, `--drain` or `--unpause`
 for an owned pool hold. `--hold-role` and `--release-role` require `--owner` and edit `role_holds`.
+`--max-workers` and `--max-workers-role` edit worker caps.
 
 | State | Source |
 | --- | --- |

@@ -129,6 +129,8 @@ class Preferences:
     pinned: str | None = None
     merge_authorization: str = "person"
     review_cap: int = 2                    # failed review rounds before a re-scope or the person's decision
+    max_active_workers: int | None = None
+    max_active_workers_by_role: dict[str, int] = field(default_factory=dict)
     authorization_verifier: list | None = None
     review_agents: list[str] = field(default_factory=list)
     paused_agents: list[str] = field(default_factory=list)
@@ -419,6 +421,20 @@ def format_role_hold(hold: RoleHold) -> str:
 def role_holds_view(preferences: "Preferences") -> list[dict]:
     return [{"role": hold.role, "owner": hold.owner, "reason": hold.reason}
             for hold in preferences.role_holds.values()]
+
+
+def worker_cap_value(value: object, role: str | None = None) -> int:
+    key = "max_active_workers" if role is None else f"max_active_workers_by_role.{role}"
+    if role is not None and role not in ROLES:
+        raise ValueError(f"{key} must name one of {', '.join(ROLES)}")
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{key} must be a positive integer")
+    return value
+
+
+def worker_caps_view(preferences: Preferences) -> dict:
+    return {"max_active_workers": preferences.max_active_workers,
+            "max_active_workers_by_role": dict(preferences.max_active_workers_by_role)}
 
 
 def role_hold_summary(hold: RoleHold) -> str:
@@ -1227,6 +1243,14 @@ def load(path: Path | None = None) -> Preferences:
             if isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= 20:
                 raise ValueError("review_cap must be a whole number from 1 to 20")
             result.review_cap = cap
+        if "max_active_workers" in blocks:
+            result.max_active_workers = worker_cap_value(yamlsubset.scalar(blocks["max_active_workers"].value))
+        if "max_active_workers_by_role" in blocks:
+            block = blocks["max_active_workers_by_role"]
+            if block.value not in (None, "{}"):
+                raise ValueError("max_active_workers_by_role must be a map of role to positive integer")
+            result.max_active_workers_by_role = {role: worker_cap_value(value, role)
+                                                 for role, value in yamlsubset.mapping(block).items()}
         if "authorization_verifier" in blocks:
             command = yamlsubset.sequence(blocks["authorization_verifier"])
             if command and (len(command) > 16 or any(not isinstance(part, str) or not part for part in command)
@@ -1272,4 +1296,5 @@ def load(path: Path | None = None) -> Preferences:
         result.review_agents, result.paused_agents, result.paused_meta = [], [], {}
         result.soft_drained_agents, result.soft_drained_meta, result.profiles = [], {}, {}
         result.default_profiles, result.role_holds = {}, {}
+        result.max_active_workers, result.max_active_workers_by_role = None, {}
     return result

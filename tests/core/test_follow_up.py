@@ -275,7 +275,7 @@ class FollowUpTests(CoreCase):
         first = self.started()
         self.finish(first["task"], {"outcome": "succeeded"})
         for flag in ({"role": "implement"}, {"profile": "x"}, {"route": "codex/sol/high"}, {"worktree": "new-child"},
-                     {"paths_": ["src"]}, {"dry_run": True}):
+                     {"paths_": ["src"]}):
             self.refused("follow_up_flags", self.follow, first["assignment"], **flag)
         self.refused("assignment_unknown", self.follow, "a9")
         self.assertNotIn("sends", self.orca())

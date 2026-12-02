@@ -52,7 +52,7 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--exclude-agent", action="append", metavar="AGENT",
                      help="exclude an agent from route selection (repeatable)")
     one.add_argument("--dry-run", action="store_true",
-                     help="resolve the route and print the decision trace without starting a worker")
+                     help="preview routing and worker cap admission without starting a worker")
     one.add_argument("--paths", type=_list, metavar="A,B", help="implement: the only paths it may change; review: limit the review")
     one.add_argument("--commit", help="review: the commit to review (default: HEAD)")
     one.add_argument("--context", type=_list, metavar="A,B", help="review: paths whose later change lapses this review")
@@ -135,6 +135,7 @@ def _config(edit: bool) -> dict:
             **({"soft_drained_meta": {k: routefile.hold_as_dict(v) for k, v in found.soft_drained_meta.items() if v.has_metadata}}
                if any(v.has_metadata for v in found.soft_drained_meta.values()) else {}),
             "role_holds": routefile.role_holds_view(found),
+            **routefile.worker_caps_view(found),
             "default_profiles": routefile.effective_default_profiles(found),
             "profiles": {name: routefile.format_profile(prof) for name, prof in found.profiles.items()},
             "authorization_verifier": "configured" if found.authorization_verifier else None}

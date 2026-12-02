@@ -550,12 +550,13 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                       route: str | None = None, reason: str | None = None, exclude_agents: list[str] | None = None,
                       commit: str | None = None, words: str | None = None, after: str | None = None,
                       why: str | None = None, worktree: str = "current") -> dict:
-    """Read-only route resolution. Folder workspace binding may require an Orca read."""
+    """Read-only route resolution and worker-cap admission."""
     authors: set[str] = set()
     counts: dict[str, int] = {}
     frozen: str | None = None
     notes: list[str] = []
     folded: State | None = None
+    target: Path | None = None
     root: Path | None = None
     if objective:
         target, root, _, here = locate(cwd, objective)
@@ -621,6 +622,11 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                                 "fix": ("pass the person's own --words, or use --after with --why for a failed or void review "
                                         "by an allowed agent on the same commit without a review result"),
                             }
+    if res.ok and refused_override is None:
+        try:
+            _check_worker_cap(preferences, res.role, target, folded)
+        except PodError as exc:
+            refused_override = exc.as_dict()
     ok = res.ok and refused_override is None
     active_paused = routefile.active_holds(preferences.paused_meta, agents=preferences.paused_agents)
     active_drained = routefile.active_holds(preferences.soft_drained_meta, agents=preferences.soft_drained_agents)
@@ -653,6 +659,49 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
     return output
 
 
+def _check_worker_cap(preferences: routefile.Preferences, role: str, target: Path | None, state: State | None) -> None:
+    by_role = preferences.max_active_workers_by_role
+    role_cap = by_role.get(role)
+    total_cap = preferences.max_active_workers if role != "investigate" or role_cap is not None else None
+    if role_cap is None and total_cap is None:
+        return
+    running, unverifiable = orca.active_workers()
+    if not running:
+        return
+
+    def match(candidate: State) -> None:
+        run = candidate.objective.get("run")
+        for assignment in candidate.assignments.values():
+            key = (run, assignment.get("dispatch"))
+            found_role = assignment.get("role")
+            if key in running and found_role in ROLES:
+                roles[key] = found_role
+
+    roles = {}
+    if state is not None:
+        match(state)
+    for path in log.every():
+        if running == roles.keys():
+            break
+        if path != target:
+            try:
+                match(fold(log.read(path)))
+            except (OSError, PodError):
+                continue               # an unclassified assignment can still count toward the total
+
+    host_workers = {key for key in running if roles.get(key) != "investigate" or "investigate" in by_role}
+    role_workers = {key for key, found_role in roles.items() if found_role == role}
+    for workers, cap, scope in ((host_workers, total_cap, "host"), (role_workers, role_cap, role)):
+        count = len(workers)
+        if cap is not None and count >= cap:
+            detail = {"scope": scope}
+            uncertain = workers & unverifiable
+            if count - len(uncertain) < cap:
+                detail["unverifiable_dispatches"] = sorted(dispatch for _, dispatch in uncertain)
+            raise PodError("worker_cap", f"{count} running (cap {cap}), retry later",
+                           detail, fix="wait for a worker to finish, then dispatch again")
+
+
 def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profile: str | None = None,
              title: str | None = None, spec: str | None = None, route: str | None = None,
              reason: str | None = None, exclude_agents: list[str] | None = None, dry_run: bool = False,
@@ -662,7 +711,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
              follow_up: str | None = None) -> dict:
     if follow_up:
         others = {"--role": role, "--profile": profile, "--route": route, "--reason": reason, "--exclude-agent": exclude_agents,
-                  "--dry-run": dry_run, "--paths": paths_, "--context": context, "--retry": retry, "--name": name,
+                  "--paths": paths_, "--context": context, "--retry": retry, "--name": name,
                   "--words": words, "--after": after, "--why": why, "--worktree": worktree}
         given = [flag for flag, value in others.items() if value is not None and value is not False]
         if given:
@@ -674,6 +723,17 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                        fix="omit --worktree for this worktree, or name a selector such as new-child or path:<dir>")
     worktree = "current" if worktree is None else worktree
     if dry_run:
+        if follow_up:
+            target, root, _, here = locate(cwd, objective)
+            state = guard(fold(log.read(target)), here)
+            if not state.entries:
+                raise PodError("objective_unknown", f"There is no objective {target.stem}.", fix="run `pod status --all`")
+            if state.closed:
+                raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
+            try:
+                return _follow_up(None, target, root, state, follow_up, title=title, spec=spec, commit=commit)
+            except PodError as exc:
+                return {"dry_run": True, "pass": False, "ok": False, "follows": follow_up, "refused": exc.as_dict()}
         return _dry_run_dispatch(cwd, objective, role=role, profile=profile, route=route, reason=reason,
                                  exclude_agents=exclude_agents, commit=commit, words=words, after=after, why=why,
                                  worktree=worktree)
@@ -733,6 +793,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                            fix=res.error_fix)
         role = res.role
         route = res.route
+        _check_worker_cap(preferences, role, target, state)
         if role == "review":
             _refuse_at_cap(state, target, preferences.review_cap)
         if role == "review" and in_folder:
@@ -1083,7 +1144,9 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
             effective = observed
             break
         ancestor = state.assignments.get(ancestor.get("follows"))
-    routefile.check_follow_up(routefile.load(), effective)
+    preferences = routefile.load()
+    routefile.check_follow_up(preferences, effective)
+    _check_worker_cap(preferences, role, target, state)
     route = effective if routefile.ROUTE.fullmatch(effective) else parent["route"]
     run = state.objective["run"]
     task = orca.tasks(run).get(parent["task"]) or {}
@@ -1093,6 +1156,9 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
                        f"{', with no report' if task.get('status') in ('completed', 'failed') else ''}).",
                        fix=f"wait for Orca to wake you with {parent_id}'s report, then follow up")
     base = None if folder(state) else gitio.commit(root, commit or "HEAD")
+    if writer is None:
+        return {"dry_run": True, "pass": True, "ok": True, "follows": parent_id,
+                "role": role, "profile": parent.get("profile"), "route": route}
     worktree, paths_ = parent.get("worktree") or "current", parent.get("paths") or []
     ident = state.next_id("a", state.assignments)
     title = (title or "").strip() or parent["title"]
