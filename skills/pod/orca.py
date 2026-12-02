@@ -438,13 +438,12 @@ def workers(run: str, timeout: int = 90, until: str | None = None) -> list[dict]
             raise PodError("orca_unknown", "Orca did not return the next page of the Run's workers.", fix=REPEAT)
 
 
-def active_workers() -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
-    """Census of workers that may be running, and the subset with unverifiable liveness."""
+def active_workers() -> set[tuple[str, str]]:
+    """Census of local workers Orca verifies as live."""
     fix = "retry the dispatch when Orca can report all live workers"
     unknown = PodError("orca_unknown", "Orca did not prove a complete all-Runs count of live workers.", fix=fix)
     budget = WORKER_PAGE_BUDGET
     active: dict[str, tuple[str, str]] = {}
-    confirmed_live: set[str] = set()
     # Retain can leave an unsettled worker running. Reclaim and release are for settled workers.
     for terminal_state in ("active", "retained"):
         seen, cursors, cursor, listed, total = set(), set(), None, 0, None
@@ -481,12 +480,6 @@ def active_workers() -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
                 if not isinstance(run, str) or not run or not isinstance(dispatch, str) or not dispatch or dispatch in seen:
                     raise unknown
                 seen.add(dispatch)
-                status, worker_state = row.get("dispatchStatus"), row.get("workerState")
-                # Abandon and assignment settlement can fence a worker without stopping it.
-                # For context-only dispatches, Orca reports that same fence as unsupervised.
-                if worker_state not in ("abandoned", "unsupervised") and (
-                        status == "circuit_broken" or not live({"status": status, "state": worker_state})):
-                    continue
                 projection = row.get("projection")
                 if not isinstance(projection, dict):
                     projection = {}
@@ -497,18 +490,16 @@ def active_workers() -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
                         continue
                 liveness = projection.get("liveness")
                 verdict = liveness.get("verdict") if isinstance(liveness, dict) else None
-                if verdict == "exited":
+                if verdict != "live":
                     continue
                 # A Dispatch can appear in both inventories as its terminal becomes retained.
                 active.setdefault(dispatch, (run, dispatch))
-                if verdict == "live":
-                    confirmed_live.add(dispatch)
             if not more:
                 break
             cursors.add(cursor)
         else:
             raise PodError("orca_unknown", f"Orca's worker list exceeded the {WORKER_PAGE_BUDGET}-page limit.", fix=fix)
-    return set(active.values()), {active[dispatch] for dispatch in active.keys() - confirmed_live}
+    return set(active.values())
 
 
 def live(row: dict) -> bool:

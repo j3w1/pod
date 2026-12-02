@@ -666,7 +666,7 @@ def _check_worker_cap(preferences: routefile.Preferences, role: str, target: Pat
     total_cap = preferences.max_active_workers if role != "investigate" or role_cap is not None else None
     if role_cap is None and total_cap is None:
         return
-    running, unverifiable = orca.active_workers()
+    running = orca.active_workers()
     if not running:
         return
 
@@ -695,12 +695,8 @@ def _check_worker_cap(preferences: routefile.Preferences, role: str, target: Pat
     for workers, cap, scope in ((host_workers, total_cap, "host"), (role_workers, role_cap, role)):
         count = len(workers)
         if cap is not None and count >= cap:
-            detail = {"scope": scope}
-            uncertain = workers & unverifiable
-            if count - len(uncertain) < cap:
-                detail["unverifiable_dispatches"] = sorted(dispatch for _, dispatch in uncertain)
             raise PodError("worker_cap", f"{count} running (cap {cap}), retry later",
-                           detail, fix="wait for a worker to finish, then dispatch again")
+                           {"scope": scope}, fix="wait for a worker to finish, then dispatch again")
 
 
 def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profile: str | None = None,

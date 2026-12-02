@@ -1676,16 +1676,19 @@ class WorkerCapTests(CoreCase):
     def start(self, role="implement", *, objective="widget", **options):
         return commands.dispatch(self.repo, objective, role=role, title="work", spec="Do it.", **options)
 
-    def row(self, ident, *, verdict="live", terminal="active", status="dispatched"):
+    def row(self, ident, *, verdict="live", terminal="active", status="dispatched", reason=None):
+        liveness = {"verdict": verdict}
+        if reason is not None:
+            liveness["reason"] = reason
         return {"dispatchId": ident, "runId": "another-run", "terminalState": terminal, "dispatchStatus": status,
                 "resource": {"worktreeId": "repo::/another-workspace"},
-                "projection": {"liveness": {"verdict": verdict}}}
+                "projection": {"liveness": liveness}}
 
     def test_host_cap_counts_unclassified_live_workers_and_leaves_scouts_out(self):
         self.write_routes(ROUTES + "max_active_workers: 1\n")
         self.set_orca(workers={"exited": self.row("exited", verdict="exited"),
-                               "idle": self.row("idle", terminal="retained", status="completed"),
-                               "finished": self.row("finished", status="completed"),
+                               "idle": self.row("idle", terminal="retained", status="completed", verdict="exited"),
+                               "finished": self.row("finished", status="completed", verdict="exited"),
                                "released": self.row("released", terminal="released")})
         with unittest.mock.patch.object(orca, "call", wraps=orca.call) as native_call:
             self.assertTrue(self.start("investigate", dry_run=True)["pass"])
@@ -1722,16 +1725,13 @@ class WorkerCapTests(CoreCase):
         review = native["workers"][second["dispatch"]]
         self.assertEqual(native["bound"]["term_one"], review["runId"])
         review["terminalState"] = "retained"
-        review["projection"] = {"liveness": {"verdict": "stale"}}
+        review["projection"] = {"liveness": {"verdict": "live"}}
         self.set_orca(workers=native["workers"])
         before = self.entries("second")
         for role in ("implement", "review"):
             with self.subTest(role=role):
                 error = self.refused("worker_cap", self.start, role, objective="second")
-                detail = {"scope": role}
-                if role == "review":
-                    detail["unverifiable_dispatches"] = [second["dispatch"]]
-                self.assertEqual(error.detail, detail)
+                self.assertEqual(error.detail, {"scope": role})
                 self.assertEqual(str(error), "1 running (cap 1), retry later")
         self.assertEqual(self.entries("second"), before)
         self.assertEqual(self.orca()["starts"], 2)
@@ -1749,18 +1749,15 @@ class WorkerCapTests(CoreCase):
                 self.assertEqual(self.orca()["runs"], {})
                 self.assertEqual(self.orca()["starts"], 0)
 
-    def test_stale_unsettled_worker_counts_toward_host_cap(self):
-        self.set_orca(workers={"stale": self.row("stale", terminal="retained", verdict="stale")})
+    def test_unverifiable_workers_do_not_fill_host_cap(self):
         self.write_routes(ROUTES + "max_active_workers: 1\n")
-        entries = self.entries("widget")
-        error = self.refused("worker_cap", self.start)
-        self.assertEqual(str(error), "1 running (cap 1), retry later")
-        self.assertEqual(error.detail, {"scope": "host", "unverifiable_dispatches": ["stale"]})
-        self.assertEqual(self.entries("widget"), entries)
-        self.assertEqual(self.orca()["runs"], {})
-        self.assertEqual(self.orca()["starts"], 0)
-
-        self.write_routes(ROUTES + "max_active_workers: 2\n")
+        for terminal in ("active", "retained"):
+            for state, status, reason in (("abandoned", "failed", "missing_status"),
+                                          ("ready", "dispatched", "stale_status")):
+                with self.subTest(terminal=terminal, reason=reason):
+                    row = self.row(reason, terminal=terminal, status=status, verdict="unverifiable", reason=reason)
+                    self.set_orca(workers={reason: {**row, "workerState": state}})
+                    self.assertTrue(self.start(dry_run=True)["pass"])
         self.assertEqual(self.start()["assignment"], "a1")
         self.assertEqual(self.orca()["starts"], 1)
 
@@ -1778,12 +1775,10 @@ class WorkerCapTests(CoreCase):
             workers[ident] = {**self.row(ident, terminal="retained", status=status, verdict=verdict),
                               "workerState": worker_state}
         self.set_orca(workers=workers)
-        self.write_routes(ROUTES + "max_active_workers: 5\n")
+        self.write_routes(ROUTES + "max_active_workers: 4\n")
         error = self.refused("worker_cap", self.start)
-        self.assertEqual(str(error), "5 running (cap 5), retry later")
-        self.assertEqual(error.detail, {
-            "scope": "host", "unverifiable_dispatches": ["abandoned-unknown", "context-only-fenced"],
-        })
+        self.assertEqual(str(error), "4 running (cap 4), retry later")
+        self.assertEqual(error.detail, {"scope": "host"})
 
     def test_census_omits_only_workers_with_an_identified_remote_host(self):
         workers = {}
@@ -1799,7 +1794,7 @@ class WorkerCapTests(CoreCase):
         self.set_orca(workers=workers)
         expected = {("another-run", ident) for ident in workers if ident != "paired"}
         with unittest.mock.patch.object(orca, "call", wraps=orca.call) as native_call:
-            self.assertEqual(orca.active_workers(), (expected, set()))
+            self.assertEqual(orca.active_workers(), expected)
         self.assertEqual(native_call.call_args_list, [
             unittest.mock.call("orchestration", "worker-list", "--environment", "local",
                                "--terminal-state", terminal, "--limit", "100", timeout=15, all_runs=True)
@@ -1808,7 +1803,7 @@ class WorkerCapTests(CoreCase):
 
     def test_dispatch_that_becomes_retained_counts_once_across_lists(self):
         self.write_routes(ROUTES + "max_active_workers: 1\n")
-        self.set_orca(workers={"before": self.row("moving", verdict="unverifiable"),
+        self.set_orca(workers={"before": self.row("moving"),
                                "after": self.row("moving", terminal="retained")})
         error = self.refused("worker_cap", self.start)
         self.assertEqual(str(error), "1 running (cap 1), retry later")
@@ -1825,7 +1820,8 @@ class WorkerCapTests(CoreCase):
 
     def test_paginates_to_a_live_retained_worker_after_finished_rows(self):
         self.write_routes(ROUTES + "max_active_workers: 1\n")
-        workers = {str(index): self.row(str(index), terminal="retained", status="completed") for index in range(200)}
+        workers = {str(index): self.row(str(index), terminal="retained", status="completed", verdict="exited")
+                   for index in range(200)}
         workers["live"] = self.row("live", terminal="retained")
         self.set_orca(workers=workers)
         entries = self.entries("widget")
