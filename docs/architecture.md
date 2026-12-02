@@ -555,13 +555,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     a repeated cursor or Dispatch within a list, a read failure or a census requiring more than
     20 pages. A Dispatch observed in both lists counts once.
   - A worker can still be running after its terminal is kept open and becomes `retained`, or
-    after Orca fences its assignment without stopping the process. Pod counts workers with live
-    or unverifiable liveness when their assignment is unsettled, abandoned or unsupervised.
-    Pod skips exited workers and workers that Orca places on an identified remote execution host.
-    Workers with uncertain host identity count toward this machine's limits. Pod matches Run and
-    Dispatch IDs to roles in its objective logs. Unmatched running workers count toward the total only.
-    When unverifiable workers bring the count to a cap, the refusal lists their IDs in
-    `detail.unverifiable_dispatches`.
+    after Orca fences its assignment without stopping the process. In either terminal state,
+    Pod counts only workers whose `projection.liveness.verdict` is `live`, regardless of
+    assignment state. Pod skips workers that Orca places on an identified remote execution host.
+    Live workers with uncertain host identity count toward this machine's limits. Pod matches Run
+    and Dispatch IDs to roles in its objective logs. Unmatched running workers count toward the total only.
   - Fresh dispatches and `--follow-up` check ownership and route admission, then refuse with
     `worker_cap` at or above either applicable cap, before logging an assignment or
     asking Orca to start it. `--dry-run` uses the same cap check. `--retry` settles an
