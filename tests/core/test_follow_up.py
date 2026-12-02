@@ -47,6 +47,53 @@ class FollowUpTests(CoreCase):
         self.write_routes(ROUTES + "soft_drained_agents:\n  agy-gemini: quota_low\n")
         self.assert_held("follow_up_held", "pool agy-gemini is soft-drained in soft_drained_agents (quota_low)")
 
+    def check_follow_up_without_observed_effort(self, agent, model, effective, holds):
+        self.set_orca(effective={"agent": agent, "model": model, "effort": None})
+        first = self.started()
+        self.assertEqual(self.entries_row("a1")["effective"], effective)
+        self.finish(first["task"], {"outcome": "succeeded"})
+        for kind, key in holds:
+            with self.subTest(held=key):
+                self.write_routes(ROUTES + f"soft_drained_agents:\n  {key}: quota_low\n")
+                self.assert_held("follow_up_held", f"{kind} {key} is soft-drained in soft_drained_agents (quota_low)")
+        self.set_orca(fail=None)
+        self.write_routes(ROUTES)
+        then = self.follow("a1")
+        self.assertEqual(then["route"], first["route"])
+        self.assertEqual(self.entries_row("a2")["route"], "claude/opus/high")
+        self.assertEqual(self.orca()["sends"][0]["subject"], "[widget:a2] investigate · opus/high · look")
+
+    def test_a_follow_up_checks_a_codex_launch_without_observed_effort(self):
+        self.check_follow_up_without_observed_effort(
+            "codex", "gpt-6.2-sol", "codex/gpt-6.2-sol/None", [("agent", "codex")])
+
+    def test_a_follow_up_checks_an_antigravity_launch_without_observed_effort(self):
+        self.check_follow_up_without_observed_effort(
+            "antigravity", "gemini-4-neon", "antigravity/gemini-4-neon",
+            [("agent", "antigravity"), ("pool", "agy-gemini")])
+
+    def check_unavailable_preferences(self, contents, problem):
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        target = self.write_routes(contents or "")
+        if contents is None:
+            target.unlink()
+        self.set_orca(fail="task-list")
+        before = self.orca()
+        entries = self.entries("widget")
+        fresh = self.refused("routes_unavailable", self.started)
+        refusal = self.refused("routes_unavailable", self.follow, "a1")
+        self.assertIn(problem, str(refusal))
+        self.assertEqual(refusal.as_dict(), fresh.as_dict())
+        self.assertEqual(self.entries("widget"), entries)
+        self.assertEqual(self.orca(), before)
+
+    def test_a_follow_up_refuses_invalid_preferences_like_fresh_dispatch(self):
+        self.check_unavailable_preferences("schema: invalid\n", "expected pod/v2")
+
+    def test_a_follow_up_refuses_absent_preferences_like_fresh_dispatch(self):
+        self.check_unavailable_preferences(None, "no preference file")
+
     def test_a_follow_up_refuses_a_paused_agent_including_on_its_pinned_route(self):
         first = self.started()
         self.finish(first["task"], {"outcome": "succeeded"})

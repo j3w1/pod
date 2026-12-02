@@ -5,7 +5,6 @@ coordinator only for what software cannot know: the plan, a decision, a person's
 Everything else is read from Orca, Git and GitHub at the moment it is needed.
 """
 
-from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
@@ -1031,20 +1030,9 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
         raise PodError("follow_up_superseded", f"{newest} is a later step of {parent_id}'s job.",
                        fix=f"follow up the newest step of this job: `pod dispatch --follow-up {newest}`")
     role = parent["role"]
-    route = parent.get("effective") or parent["route"]
-    preferences = routefile.load()
-    if preferences.pinned and preferences.pinned != route:
-        # A Pin on another route must not hide holds on the route Orca will use.
-        preferences = replace(preferences, pinned=None)
-    admission = routefile.resolve_dispatch(preferences, role=role, route=route, reason="continue the parent dispatch")
-    if admission.error_code == "role_held":
-        raise PodError(admission.error_code, admission.error_message, fix=admission.error_fix)
-    wait_for_hold = "wait for the hold to clear or its TTL to expire, then follow up again"
-    if admission.error_code == "pinned_agent_excluded":
-        raise PodError(admission.error_code, admission.error_message, fix=wait_for_hold)
-    for step in admission.trace:
-        if step.code in ("paused_agent", "soft_drained_agent"):
-            raise PodError("follow_up_held", step.reason, fix=wait_for_hold)
+    effective = parent.get("effective") or parent["route"]
+    routefile.check_follow_up(routefile.load(), effective)
+    route = effective if routefile.ROUTE.fullmatch(effective) else parent["route"]
     run = state.objective["run"]
     task = orca.tasks(run).get(parent["task"]) or {}
     if task.get("status") not in ("completed", "failed") or not task.get("report"):
@@ -1062,11 +1050,11 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
                   **({"profile": parent["profile"], "mcp": parent.get("mcp")} if parent.get("profile") else {}),
                   "browser_scope": parent.get("browser_scope") or "none"}
     text = packet(state, assignment, spec)
+    subject = _task_title(parent.get("profile"), role, route, state.id, ident, title)
     assignment["packet"] = hashlib.sha256(text.encode()).hexdigest()
     writer.append(assignment)
     try:
-        got = orca.follow_up(run=run, dispatch=parent["dispatch"], spec=text,
-                             subject=_task_title(parent.get("profile"), role, route, state.id, ident, title),
+        got = orca.follow_up(run=run, dispatch=parent["dispatch"], spec=text, subject=subject,
                              request=assignment["request"])
     except PodError as exc:
         if exc.code == "orca_unknown":

@@ -141,11 +141,16 @@ class Preferences:
     def enabled(self) -> list[str]:
         return [key for key, state in self.routes.items() if state == "enabled"]
 
+    def unavailable(self) -> PodError | None:
+        if self.status != "ok":
+            return PodError("routes_unavailable", f"No route is eligible: {self.problem or 'no preference file'}.",
+                            fix=EDIT)
+        return None
+
     def check(self, route: str) -> None:
         """Refuse a route the person has not enabled, or any route but the Pin while one is set."""
-        if self.status != "ok":
-            raise PodError("routes_unavailable", f"No route is eligible: {self.problem or 'no preference file'}.",
-                           fix=EDIT)
+        if error := self.unavailable():
+            raise error
         if not ROUTE.fullmatch(route or ""):
             raise PodError("route_invalid", f"{route!r} is not an agent/model/effort route.",
                            fix="name one enabled route, for example " + (self.enabled() or ["agent/model/effort"])[0])
@@ -671,7 +676,7 @@ def _is_quota_hold(hold: AgentHold) -> bool:
 def _matched_holds(route: str, holds: dict[str, AgentHold]) -> list[tuple[str, str, AgentHold]]:
     """Return every hold covering a route (by agent name and/or quota pool id)."""
     matches: list[tuple[str, str, AgentHold]] = []
-    agent = split(route)[0]
+    agent, _ = _route_parts(route)
     if agent in holds:
         matches.append(("agent", agent, holds[agent]))
     pool = route_pool(route)
@@ -684,6 +689,25 @@ def _matched_hold(route: str, holds: dict[str, AgentHold]) -> tuple[str, str, Ag
     """Match a route against holds keyed by agent name or quota pool id."""
     matches = _matched_holds(route, holds)
     return matches[0] if matches else None
+
+
+def check_follow_up(preferences: Preferences, effective: str) -> None:
+    """Check preferences and holds for Orca's inherited agent and model, even without an observed effort."""
+    if error := preferences.unavailable():
+        raise error
+    now = datetime.now(timezone.utc)
+    for field, label, agents, meta in (
+        ("paused_agents", "paused", preferences.paused_agents, preferences.paused_meta),
+        ("soft_drained_agents", "soft-drained", preferences.soft_drained_agents, preferences.soft_drained_meta),
+    ):
+        hit = _matched_hold(effective, active_holds(meta, agents=agents, now=now))
+        if hit:
+            kind, key, hold = hit
+            why = f"{kind} {key} is {label} in {field}{_hold_clause(hold)}"
+            fix = "wait for the hold to clear or its TTL to expire, then follow up again"
+            if preferences.pinned == effective:
+                raise PodError("pinned_agent_excluded", f"The Pin {effective} cannot run because {why}.", fix=fix)
+            raise PodError("follow_up_held", f"Skipped {effective}: {why}.", fix=fix)
 
 
 def _matched_exclude(route: str, excluded: set[str]) -> tuple[str, str] | None:
@@ -773,10 +797,9 @@ def resolve_dispatch(
     sorted_authors = tuple(sorted(normalized_authors))
     kept_notes = tuple(str(note) for note in reviewer_notes if str(note).strip())
     cleaned_reason = " ".join(reason.split())[:500] if isinstance(reason, str) and reason.strip() else None
-    if preferences.status != "ok":
+    if error := preferences.unavailable():
         return Resolution(False, role, None, None, profile, False, None, [],
-                          "routes_unavailable",
-                          f"No route is eligible: {preferences.problem or 'no preference file'}.", EDIT,
+                          error.code, str(error), error.fix,
                           author_families=sorted_authors, reviewer_notes=kept_notes)
     prof: Profile | None = None
     mcp = False
