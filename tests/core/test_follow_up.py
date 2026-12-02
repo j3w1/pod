@@ -21,11 +21,11 @@ class FollowUpTests(CoreCase):
         from pod import commands
         return commands.dispatch(self.repo, None, follow_up=parent, spec=options.pop("spec", "Now the next step."), **options)
 
-    def assert_held(self, code, hold):
+    def assert_held(self, code, hold, *, parent="a1"):
         self.set_orca(fail="task-list")
         before = self.orca()
         entries = self.entries("widget")
-        refusal = self.refused(code, self.follow, "a1")
+        refusal = self.refused(code, self.follow, parent)
         self.assertIn(hold, str(refusal))
         self.assertIn("wait for the hold to clear or its TTL to expire", refusal.fix)
         self.assertEqual(self.entries("widget"), entries)
@@ -71,6 +71,57 @@ class FollowUpTests(CoreCase):
         self.check_follow_up_without_observed_effort(
             "antigravity", "gemini-4-neon", "antigravity/gemini-4-neon",
             [("agent", "antigravity"), ("pool", "agy-gemini")])
+
+    def test_a_follow_up_checks_the_antigravity_claude_pool_without_observed_effort(self):
+        self.check_follow_up_without_observed_effort(
+            "antigravity", "claude-opus-5-5", "antigravity/claude-opus-5-5", [("pool", "agy-claude")])
+
+    def check_chained_follow_up_without_observed_effort(self, agent, model, holds):
+        self.set_orca(effective={"agent": agent, "model": model, "effort": None})
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        second = self.follow("a1")
+        self.assertEqual(second["delivery"], "follow_up")
+        self.assertEqual(second["route"], "claude/opus/high")
+        self.assertNotIn("effective", self.entries_row("a2"))
+        self.assertNotIn("effective_seen", self.entries_row("a2"))
+        self.finish(second["task"], {"outcome": "succeeded"})
+        for kind, key in holds:
+            with self.subTest(held=key):
+                self.write_routes(ROUTES + f"soft_drained_agents:\n  {key}: quota_low\n")
+                self.assert_held("follow_up_held", f"{kind} {key} is soft-drained in soft_drained_agents (quota_low)",
+                                 parent="a2")
+        self.set_orca(fail=None)
+        self.write_routes(ROUTES + "soft_drained_agents:\n  claude: maintenance\n")
+        third = self.follow("a2")
+        self.assertEqual((third["assignment"], third["follows"], third["route"]), ("a3", "a2", "claude/opus/high"))
+        self.assertEqual(self.orca()["sends"][1]["subject"], "[widget:a3] investigate · opus/high · look")
+        self.assertNotIn("effective", self.entries_row("a3"))
+        self.assertNotIn("effective_seen", self.entries_row("a3"))
+
+    def test_a_chained_follow_up_checks_the_inherited_codex_agent(self):
+        self.check_chained_follow_up_without_observed_effort("codex", "gpt-6.2-sol", [("agent", "codex")])
+
+    def test_a_chained_follow_up_checks_the_inherited_antigravity_gemini_pool(self):
+        self.check_chained_follow_up_without_observed_effort(
+            "antigravity", "gemini-4-neon", [("agent", "antigravity"), ("pool", "agy-gemini")])
+
+    def test_a_chained_follow_up_checks_the_inherited_antigravity_claude_pool(self):
+        self.check_chained_follow_up_without_observed_effort(
+            "antigravity", "claude-opus-5-5", [("agent", "antigravity"), ("pool", "agy-claude")])
+
+    def test_a_chained_follow_up_prefers_the_newest_observed_route(self):
+        self.set_orca(effective={"agent": "codex", "model": "gpt-6.2-sol", "effort": None})
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        self.set_orca(delivery="started_fresh", follow_launch={"agent": "claude", "model": "opus", "effort": "high"})
+        second = self.follow("a1")
+        self.assertNotIn("effective", self.entries_row("a2"))
+        self.assertTrue(self.entries_row("a2")["effective_seen"])
+        self.finish(second["task"], {"outcome": "succeeded"})
+        self.write_routes(ROUTES + "soft_drained_agents:\n  claude: maintenance\n")
+        self.assert_held("follow_up_held", "agent claude is soft-drained in soft_drained_agents (maintenance)",
+                         parent="a2")
 
     def check_unavailable_preferences(self, contents, problem):
         first = self.started()

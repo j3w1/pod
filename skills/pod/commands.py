@@ -1030,7 +1030,14 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
         raise PodError("follow_up_superseded", f"{newest} is a later step of {parent_id}'s job.",
                        fix=f"follow up the newest step of this job: `pod dispatch --follow-up {newest}`")
     role = parent["role"]
-    effective = parent.get("effective") or parent["route"]
+    effective = parent["route"]
+    ancestor = parent
+    while ancestor:
+        observed = ancestor.get("effective") or (ancestor["route"] if ancestor.get("effective_seen") else None)
+        if observed:
+            effective = observed
+            break
+        ancestor = state.assignments.get(ancestor.get("follows"))
     routefile.check_follow_up(routefile.load(), effective)
     route = effective if routefile.ROUTE.fullmatch(effective) else parent["route"]
     run = state.objective["run"]
