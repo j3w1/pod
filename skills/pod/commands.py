@@ -5,6 +5,7 @@ coordinator only for what software cannot know: the plan, a decision, a person's
 Everything else is read from Orca, Git and GitHub at the moment it is needed.
 """
 
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
@@ -1029,6 +1030,21 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
         # Orca sends mail for an earlier Dispatch of a chain to its newest one, so only the newest step is followed.
         raise PodError("follow_up_superseded", f"{newest} is a later step of {parent_id}'s job.",
                        fix=f"follow up the newest step of this job: `pod dispatch --follow-up {newest}`")
+    role = parent["role"]
+    route = parent.get("effective") or parent["route"]
+    preferences = routefile.load()
+    if preferences.pinned and preferences.pinned != route:
+        # A Pin on another route must not hide holds on the route Orca will use.
+        preferences = replace(preferences, pinned=None)
+    admission = routefile.resolve_dispatch(preferences, role=role, route=route, reason="continue the parent dispatch")
+    if admission.error_code == "role_held":
+        raise PodError(admission.error_code, admission.error_message, fix=admission.error_fix)
+    wait_for_hold = "wait for the hold to clear or its TTL to expire, then follow up again"
+    if admission.error_code == "pinned_agent_excluded":
+        raise PodError(admission.error_code, admission.error_message, fix=wait_for_hold)
+    for step in admission.trace:
+        if step.code in ("paused_agent", "soft_drained_agent"):
+            raise PodError("follow_up_held", step.reason, fix=wait_for_hold)
     run = state.objective["run"]
     task = orca.tasks(run).get(parent["task"]) or {}
     if task.get("status") not in ("completed", "failed") or not task.get("report"):
@@ -1036,11 +1052,9 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
         raise PodError("follow_up_busy", f"{parent_id} has not reported yet (Orca says {task.get('status')}"
                        f"{', with no report' if task.get('status') in ('completed', 'failed') else ''}).",
                        fix=f"wait for Orca to wake you with {parent_id}'s report, then follow up")
-    role = parent["role"]
     base = None if folder(state) else gitio.commit(root, commit or "HEAD")
     worktree, paths_ = parent.get("worktree") or "current", parent.get("paths") or []
     ident = state.next_id("a", state.assignments)
-    route = parent.get("effective") or parent["route"]
     title = (title or "").strip() or parent["title"]
     assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                   "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
