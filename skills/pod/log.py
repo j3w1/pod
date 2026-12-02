@@ -89,11 +89,11 @@ class Writer:
 
 
 @contextmanager
-def _exclusive(target: Path):
+def _locked(target: Path, *, shared: bool = False):
     target.parent.mkdir(parents=True, exist_ok=True)
     handle = os.open(target, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        fcntl.flock(handle, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield handle
     finally:
         os.close(handle)
@@ -106,7 +106,14 @@ def run_lock(run: str | None):
         yield
         return
     key = hashlib.sha256(run.encode()).hexdigest()
-    with _exclusive(paths.state_home() / "run-locks" / f"{key}.lock"):
+    with _locked(paths.state_home() / "run-locks" / f"{key}.lock"):
+        yield
+
+
+@contextmanager
+def rebind_lock(*, shared: bool = False):
+    """Exclude Run writers during rebinding. Acquire after the objective lock and before Run locks."""
+    with _locked(paths.state_home() / "run-locks" / "rebind.lock", shared=shared):
         yield
 
 
@@ -115,7 +122,7 @@ def writer(target: Path, *, create: bool = False):
     """Hold the objective's lock. Without `create`, a missing log is a refusal."""
     if not create and not target.exists():
         raise PodError("objective_unknown", f"No objective log at {target}.", fix="run `pod status --all` to list objectives")
-    with _exclusive(target) as handle:
+    with _locked(target) as handle:
         entries, _ = _entries(os.pread(handle, os.fstat(handle).st_size, 0))
         if not entries and not create:
             raise PodError("objective_unknown", f"No objective log at {target}.", fix="run `pod status --all` to list objectives")

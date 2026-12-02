@@ -120,10 +120,13 @@ def guard(state: State, workspace: dict | None) -> State:
 @contextmanager
 def _write_objective(target: Path, *, create: bool = False, run: str | None = None):
     """Acquire the objective lock first so its Run cannot change while acquiring the Run lock."""
-    with log.writer(target, create=create) as writer:
+    with log.writer(target, create=create) as writer, ExitStack() as run_locks:
         state = fold(writer.entries)
-        with log.run_lock(state.objective.get("run") if writer.entries else run):
-            yield writer, state
+        run = state.objective.get("run") if writer.entries else run
+        if run:
+            run_locks.enter_context(log.rebind_lock(shared=True))
+            run_locks.enter_context(log.run_lock(run))
+        yield writer, state
 
 
 def _require_owner(state: State, *, run: str | None = None) -> None:
@@ -137,8 +140,13 @@ def _require_owner(state: State, *, run: str | None = None) -> None:
         if exc.code not in ("consumer_fenced", "stable_pane_required", "no_active_sender_terminal"):
             raise
         current = None
-    refusal = PodError("not_current_owner", f"This conversation does not coordinate objective {state.id}'s Run {run}.",
-                       fix=f"run `pod resume --objective {state.id}` in the conversation that should coordinate it")
+    if state.entries:
+        refusal = PodError("not_current_owner", f"This conversation does not coordinate objective {state.id}'s Run {run}.",
+                           fix=f"run `pod resume --objective {state.id}` in the conversation that should coordinate it")
+    else:
+        refusal = PodError("not_current_owner", f"This conversation does not coordinate Run {run}.",
+                           fix=f"bind it first with `pod resume` on its existing objective or "
+                               f"`orca orchestration run-use --id {run}`")
     if current is None or current["id"] != run:
         raise refusal
     last_generation = next((fact["generation"] for fact in reversed(state.facts) if fact["fact"] == "takeover"
@@ -206,6 +214,7 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
                                fix="choose another --objective id, or continue it with `pod resume`")
             return view(root, state, where, remote=False, gate=False)
         if run:
+            _require_owner(state, run=run)
             busy = [row["dispatch"] for row in orca.workers(run) if orca.live(row)]
             if busy:
                 raise PodError("run_busy", f"Run {run} has workers this objective did not start: {', '.join(busy)}.",
@@ -762,6 +771,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                    fix=f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
         run = state.objective.get("run")
         if not run:
+            new_run_lock.enter_context(log.rebind_lock(shared=True))
             run = orca.run_create(f"{state.id}: {state.objective['source'].get('title') or state.objective['source'].get('text', '')}")
             new_run_lock.enter_context(log.run_lock(run))
             _require_owner(state, run=run)
@@ -1808,13 +1818,22 @@ def listing(*, typed: bool = False) -> dict:
 def resume(cwd: Path, objective: str | None) -> dict:
     """Continue an objective from a new conversation. Orca moves the Run to it and fences the earlier one."""
     target, root, _, here = locate(cwd, objective)
-    with _write_objective(target) as (writer, state):
-        guard(state, here)
+    with log.writer(target) as writer:
+        state = guard(fold(writer.entries), here)
         run = state.objective.get("run")
         if run:                      # a closed objective may still need delivery reporting or cleanup
-            bound = orca.run_use(run)
-            writer.append({"kind": "fact", "fact": "takeover", "run": run, "generation": bound["consumer_generation"]})
-            state = fold(writer.entries)
+            with log.rebind_lock(), ExitStack() as run_locks:
+                # Orca can release retained bindings that run-current does not show.
+                # The exclusive rebind lock also covers writes to those Runs.
+                current = orca.run_current()
+                runs = {run}
+                if current:
+                    runs.add(current["id"])
+                for run_id in sorted(runs):
+                    run_locks.enter_context(log.run_lock(run_id))
+                bound = orca.run_use(run)
+                writer.append({"kind": "fact", "fact": "takeover", "run": run, "generation": bound["consumer_generation"]})
+                state = fold(writer.entries)
     return view(root, state, target)
 
 

@@ -1,6 +1,6 @@
 import fcntl
 import os
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from pod import commands, gate, log, orca
 from tests.core.support import CoreCase, ROUTES
@@ -169,6 +169,48 @@ class OwnerTests(CoreCase):
         self.assertEqual(log.read(resume_target)[-1]["fact"], "takeover")
         committed = self.entries("widget")
         self.refused("not_current_owner", commands.record, self.repo, "widget", note="after takeover")
+        self.assertEqual(self.entries("widget"), committed)
+
+    def test_resume_to_another_run_waits_for_the_checked_writer(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+            destination = orca.run_create("Other work")
+            commands.open_(self.repo, text="Other work", objective="other", run=destination)
+        source = orca.run_create("Widget")
+        self.opened(run=source)
+        before = self.entries("other")
+        flock, append, current = fcntl.flock, log.Writer.append, orca.run_current
+        note = "committed before leaving the Run"
+
+        def nonblocking(fd, operation):
+            flock(fd, operation | fcntl.LOCK_NB)
+
+        def check_before_append(writer, *entries):
+            if entries[0].get("note") == note:
+                # Orca can retain the checked Run when the same caller creates a newer one.
+                retained = orca.run_create("Newer binding")
+                self.assertEqual(current()["id"], retained)
+                self.assertEqual(self.orca()["runs"][source]["coordinator_handle"], "term_one")
+                with (patch.object(fcntl, "flock", side_effect=nonblocking), self.assertRaises(BlockingIOError)):
+                    commands.resume(self.repo, "other")
+                self.assertEqual(current()["id"], retained)
+                self.assertEqual(self.orca()["runs"][source]["coordinator_handle"], "term_one")
+                self.assertEqual(self.entries("other"), before)
+            return append(writer, *entries)
+
+        with patch.object(log.Writer, "append", autospec=True, side_effect=check_before_append):
+            commands.record(self.repo, "widget", note=note)
+        retained = current()["id"]
+        with (patch.object(orca, "run_current", wraps=current) as owner_read,
+              patch.object(log, "run_lock", wraps=log.run_lock) as lock_run):
+            commands.resume(self.repo, "other")
+            owner_read.assert_called_once_with()
+            self.assertEqual(lock_run.call_args_list, [call(destination), call(retained)])
+        self.assertEqual(current()["id"], destination)
+        self.assertIsNone(self.orca()["runs"][source]["coordinator_handle"])
+        self.assertEqual(self.entries("other")[-1]["fact"], "takeover")
+        committed = self.entries("widget")
+        self.assertEqual(commands.status(self.repo, "widget", remote=False)["note"], note)
+        self.refused("not_current_owner", commands.record, self.repo, "widget", note="after leaving the Run")
         self.assertEqual(self.entries("widget"), committed)
 
     def test_direct_work_without_a_run_and_read_only_commands_do_not_check_ownership(self):

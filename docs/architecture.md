@@ -99,12 +99,14 @@ target branch reopens only files whose content changed in the candidate.
 
 ## The writer
 
-Orca owns the coordinator binding. Writers take the objective lock first, then a local file
-lock keyed by the Run id under `<state home>/run-locks/`. Pod holds both through the ownership
-check and mutation, including across objectives in different repositories that share a Run.
-`open` on an existing objective, `dispatch` (including retries and follow-ups), `accept`,
+Orca owns the coordinator binding. Run-bound writers take the objective lock first, then the
+shared rebinding lock, then a local file lock keyed by the Run id under `<state home>/run-locks/`.
+Pod holds these through the ownership check and mutation, including across objectives in
+different repositories that share a Run.
+`open`, `dispatch` (including retries and follow-ups), `accept`,
 `record`, `deliver` and `drop` make one `orca orchestration run-current --json --full`
-ownership read when the objective has a Run.
+ownership read when the objective has a Run. `open --run` on a new objective requires that
+binding before writing the objective and its criteria.
 
 In Orca 1.4.286, `run-current` and `run-use` call `resolveCoordinatorTerminalHandle`.
 `resolveOrchestrationTerminalHandle` first delegates to the injected session identity when
@@ -133,10 +135,13 @@ positively proves its bound workspace instance is gone. That proof, recorded wit
 lets the objective be stopped and safely tidied when its workspace can no longer host a
 coordinator.
 
-- `pod resume` explicitly rebinds the Run to the current conversation under both locks and
-  logs the takeover only after a complete `run-use` receipt. This also works on ended objectives
-  that still need reporting or cleanup. Orca fences the earlier conversation and replays worker
-  starts carrying a request id it has already seen.
+- `pod resume` takes the destination objective lock first, then the rebinding lock exclusively.
+  `run-use` can unbind retained Runs beyond the one visible through `run-current`. The exclusive
+  lock covers writes to every Run while Pod discovers the current Run and rebinds. Pod takes
+  the visible current and destination Run locks in Run id order and logs the takeover only
+  after a complete `run-use` receipt. This also works on ended objectives that still need
+  reporting or cleanup. Orca fences the earlier conversation and replays worker starts carrying
+  a request id it has already seen.
 - `pod dispatch` derives its request id from the repository, objective and assignment, records the
   assignment before calling Orca, and after a lost reply `--retry` reads Orca instead of
   starting again. It returns a logged void as-is and checks Orca's request receipt for unsettled
