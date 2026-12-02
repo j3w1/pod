@@ -48,7 +48,12 @@ def main():
     if command == "run-current":
         if "run_current_reply" in state:
             reply(True, state["run_current_reply"])
-        run = next((run for run in reversed(state["runs"].values()) if run["coordinator_handle"] == ME), None)
+        session = os.environ.get("ORCA_AGENT_SESSION_ID")
+        if session and "session_runs" in state:
+            reply(True, {"run": state["runs"].get(state["session_runs"].get(session))})
+        panes = state.get("pane_handles", {})
+        caller = ME if ME in panes.values() else panes.get(os.environ.get("ORCA_PANE_KEY"), ME)
+        run = next((run for run in reversed(state["runs"].values()) if caller and run["coordinator_handle"] == caller), None)
         reply(True, {"run": run})
     if command == "run-create":
         run = f"run_{len(state['runs']) + 1}"
@@ -60,6 +65,8 @@ def main():
         if not run:
             reply(False, {"code": "run_not_found", "message": "no such Run"})
         if command == "run-use":
+            if "run_use_reply" in state:
+                reply(True, state["run_use_reply"])
             for other in state["runs"].values():
                 if other is not run and other["coordinator_handle"] == ME:
                     other.update(coordinator_handle=None, consumer_generation=other["consumer_generation"] + 1)

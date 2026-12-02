@@ -68,7 +68,7 @@ class OwnerTests(CoreCase):
         self.assertEqual(commands.drop(self.repo, "widget", why="done")["state"], "dropped")
         self.assertEqual(self.gh()["merges"], 1)
 
-    def test_binding_must_name_this_run_and_agree_with_reported_handle_and_latest_takeover(self):
+    def test_binding_must_name_this_run_and_agree_with_latest_takeover(self):
         self.opened()
         self.scout()
         commands.resume(self.repo, "widget")
@@ -79,7 +79,6 @@ class OwnerTests(CoreCase):
         run = self.orca()["runs"]["run_1"]
         entries = self.entries("widget")
         for change, code in (({"id": "run_another"}, "not_current_owner"),
-                             ({"coordinator_handle": "term_one"}, "not_current_owner"),
                              ({"consumer_generation": run["consumer_generation"] - 1}, "not_current_owner"),
                              ({"consumer_generation": None}, "orca_unknown")):
             with self.subTest(change=change):
@@ -93,6 +92,85 @@ class OwnerTests(CoreCase):
         commands.record(self.repo, "widget", note="newer generation")
         self.assertEqual(commands.status(self.repo, "widget", remote=False)["note"], "newer generation")
 
+    def test_structured_owner_needs_no_terminal_handle(self):
+        run = orca.run_create("Widget")
+        self.opened(run=run)
+        native = self.orca()["runs"]
+        native[run]["coordinator_handle"] = None
+        self.set_orca(runs=native, session_runs={"session_owner": run})
+        del os.environ["ORCA_TERMINAL_HANDLE"]
+        os.environ["ORCA_AGENT_SESSION_ID"] = "session_owner"
+
+        commands.record(self.repo, "widget", note="from a structured session")
+        self.assertEqual(commands.status(self.repo, "widget", remote=False)["note"], "from a structured session")
+        os.environ["ORCA_AGENT_SESSION_ID"] = "session_other"
+        self.refused("not_current_owner", commands.record, self.repo, "widget", note="other session")
+
+    def test_terminal_owner_keeps_its_binding_after_a_remint(self):
+        run = orca.run_create("Widget")
+        self.opened(run=run)
+        native = self.orca()["runs"]
+        old_handle = os.environ["ORCA_TERMINAL_HANDLE"]
+        native[run]["coordinator_handle"] = "term_reminted"
+        os.environ["ORCA_PANE_KEY"] = "pane_widget"
+        self.set_orca(runs=native, pane_handles={"pane_widget": "term_reminted"})
+
+        commands.record(self.repo, "widget", note="from the same pane")
+        self.assertEqual(commands.status(self.repo, "widget", remote=False)["note"], "from the same pane")
+        self.assertEqual(os.environ["ORCA_TERMINAL_HANDLE"], old_handle)
+
+    def test_partial_binding_cannot_mutate_or_log_a_takeover(self):
+        run = orca.run_create("Widget")
+        self.opened(run=run)
+        before = self.entries("widget")
+        native = self.orca()["runs"][run]
+        for missing in ("coordinator_handle", "consumer_generation"):
+            with self.subTest(field=missing):
+                partial = {"run": {key: value for key, value in native.items() if key != missing}}
+                self.set_orca(run_current_reply=partial, run_use_reply=partial)
+                self.refused("orca_unknown", commands.record, self.repo, "widget", note="invalid binding")
+                self.assertEqual(self.entries("widget"), before)
+                self.refused("orca_unknown", commands.resume, self.repo, "widget")
+                self.assertEqual(self.entries("widget"), before)
+
+    def test_resume_on_another_objective_waits_for_the_checked_writer(self):
+        run = orca.run_create("Shared work")
+        self.opened(run=run)
+        other = self.tmp / "other"
+        self.git(self.tmp, "clone", "-q", str(self.repo), str(other))
+        self.git(other, "remote", "set-url", "origin", "https://github.com/fork-owner/widgets.git")
+        commands.open_(other, text="Other work", objective="other", run=run)
+        resume_target = log.path("fork-owner--widgets", "other")
+        before = log.read(resume_target)
+        flock, append = fcntl.flock, log.Writer.append
+
+        def nonblocking(fd, operation):
+            flock(fd, operation | fcntl.LOCK_NB)
+
+        def check_before_append(writer, *entries):
+            with patch.object(fcntl, "flock", side_effect=nonblocking):
+                if entries[0].get("fact") == "takeover":
+                    with self.assertRaises(BlockingIOError), log.run_lock(run):
+                        pass
+                else:
+                    with (patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"),
+                          patch.object(orca, "run_use", wraps=orca.run_use) as take_over):
+                        with self.assertRaises(BlockingIOError):
+                            commands.resume(other, "other")
+                        take_over.assert_not_called()
+                    self.assertEqual(log.read(resume_target), before)
+            return append(writer, *entries)
+
+        with patch.object(log.Writer, "append", autospec=True, side_effect=check_before_append):
+            commands.record(self.repo, "widget", note="committed before takeover")
+            with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+                commands.resume(other, "other")
+        self.assertEqual(commands.status(self.repo, "widget", remote=False)["note"], "committed before takeover")
+        self.assertEqual(log.read(resume_target)[-1]["fact"], "takeover")
+        committed = self.entries("widget")
+        self.refused("not_current_owner", commands.record, self.repo, "widget", note="after takeover")
+        self.assertEqual(self.entries("widget"), committed)
+
     def test_direct_work_without_a_run_and_read_only_commands_do_not_check_ownership(self):
         self.opened()
         self.set_orca(fail="run-current")
@@ -100,6 +178,7 @@ class OwnerTests(CoreCase):
             commands.record(self.repo, "widget", note="direct work")
             self.opened()
             native_call.assert_not_called()
+        self.set_orca(fail=None)
         self.scout()             # first dispatch creates and binds the objective's Run
         os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
         with patch.object(orca, "run_current", wraps=orca.run_current) as owner_read:
