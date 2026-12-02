@@ -1,6 +1,6 @@
 """`pod dispatch --follow-up`: the next step of the same job goes to the same worker and is its own assignment."""
 
-from tests.core.support import CoreCase
+from tests.core.support import CoreCase, ROUTES
 
 
 class FollowUpTests(CoreCase):
@@ -20,6 +20,165 @@ class FollowUpTests(CoreCase):
     def follow(self, parent: str, **options):
         from pod import commands
         return commands.dispatch(self.repo, None, follow_up=parent, spec=options.pop("spec", "Now the next step."), **options)
+
+    def assert_held(self, code, hold, *, parent="a1"):
+        self.set_orca(fail="task-list")
+        before = self.orca()
+        entries = self.entries("widget")
+        refusal = self.refused(code, self.follow, parent)
+        self.assertIn(hold, str(refusal))
+        self.assertIn("wait for the hold to clear or its TTL to expire", refusal.fix)
+        self.assertEqual(self.entries("widget"), entries)
+        self.assertEqual(self.orca(), before)
+
+    def test_a_follow_up_refuses_a_drained_agent_even_with_a_different_pin(self):
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        for pinned in ("null", "codex/sol/high"):
+            with self.subTest(pinned=pinned):
+                self.write_routes(ROUTES.replace("pinned: null", f"pinned: {pinned}")
+                                  + "soft_drained_agents:\n  claude: maintenance\n")
+                self.assert_held("follow_up_held", "agent claude is soft-drained in soft_drained_agents (maintenance)")
+
+    def test_a_follow_up_checks_the_effective_routes_quota_pool(self):
+        self.set_orca(effective={"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"})
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        self.write_routes(ROUTES + "soft_drained_agents:\n  agy-gemini: quota_low\n")
+        self.assert_held("follow_up_held", "pool agy-gemini is soft-drained in soft_drained_agents (quota_low)")
+
+    def check_follow_up_without_observed_effort(self, agent, model, effective, holds):
+        self.set_orca(effective={"agent": agent, "model": model, "effort": None})
+        first = self.started()
+        self.assertEqual(self.entries_row("a1")["effective"], effective)
+        self.finish(first["task"], {"outcome": "succeeded"})
+        for kind, key in holds:
+            with self.subTest(held=key):
+                self.write_routes(ROUTES + f"soft_drained_agents:\n  {key}: quota_low\n")
+                self.assert_held("follow_up_held", f"{kind} {key} is soft-drained in soft_drained_agents (quota_low)")
+        self.set_orca(fail=None)
+        self.write_routes(ROUTES)
+        then = self.follow("a1")
+        self.assertEqual(then["route"], first["route"])
+        self.assertEqual(self.entries_row("a2")["route"], "claude/opus/high")
+        self.assertEqual(self.orca()["sends"][0]["subject"], "[widget:a2] investigate · opus/high · look")
+
+    def test_a_follow_up_checks_a_codex_launch_without_observed_effort(self):
+        self.check_follow_up_without_observed_effort(
+            "codex", "gpt-6.2-sol", "codex/gpt-6.2-sol/None", [("agent", "codex")])
+
+    def test_a_follow_up_checks_an_antigravity_launch_without_observed_effort(self):
+        self.check_follow_up_without_observed_effort(
+            "antigravity", "gemini-4-neon", "antigravity/gemini-4-neon",
+            [("agent", "antigravity"), ("pool", "agy-gemini")])
+
+    def test_a_follow_up_checks_the_antigravity_claude_pool_without_observed_effort(self):
+        self.check_follow_up_without_observed_effort(
+            "antigravity", "claude-opus-5-5", "antigravity/claude-opus-5-5", [("pool", "agy-claude")])
+
+    def check_chained_follow_up_without_observed_effort(self, agent, model, holds):
+        self.set_orca(effective={"agent": agent, "model": model, "effort": None})
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        second = self.follow("a1")
+        self.assertEqual(second["delivery"], "follow_up")
+        self.assertEqual(second["route"], "claude/opus/high")
+        self.assertNotIn("effective", self.entries_row("a2"))
+        self.assertNotIn("effective_seen", self.entries_row("a2"))
+        self.finish(second["task"], {"outcome": "succeeded"})
+        for kind, key in holds:
+            with self.subTest(held=key):
+                self.write_routes(ROUTES + f"soft_drained_agents:\n  {key}: quota_low\n")
+                self.assert_held("follow_up_held", f"{kind} {key} is soft-drained in soft_drained_agents (quota_low)",
+                                 parent="a2")
+        self.set_orca(fail=None)
+        self.write_routes(ROUTES + "soft_drained_agents:\n  claude: maintenance\n")
+        third = self.follow("a2")
+        self.assertEqual((third["assignment"], third["follows"], third["route"]), ("a3", "a2", "claude/opus/high"))
+        self.assertEqual(self.orca()["sends"][1]["subject"], "[widget:a3] investigate · opus/high · look")
+        self.assertNotIn("effective", self.entries_row("a3"))
+        self.assertNotIn("effective_seen", self.entries_row("a3"))
+
+    def test_a_chained_follow_up_checks_the_inherited_codex_agent(self):
+        self.check_chained_follow_up_without_observed_effort("codex", "gpt-6.2-sol", [("agent", "codex")])
+
+    def test_a_chained_follow_up_checks_the_inherited_antigravity_gemini_pool(self):
+        self.check_chained_follow_up_without_observed_effort(
+            "antigravity", "gemini-4-neon", [("agent", "antigravity"), ("pool", "agy-gemini")])
+
+    def test_a_chained_follow_up_checks_the_inherited_antigravity_claude_pool(self):
+        self.check_chained_follow_up_without_observed_effort(
+            "antigravity", "claude-opus-5-5", [("agent", "antigravity"), ("pool", "agy-claude")])
+
+    def test_a_chained_follow_up_prefers_the_newest_observed_route(self):
+        self.set_orca(effective={"agent": "codex", "model": "gpt-6.2-sol", "effort": None})
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        self.set_orca(delivery="started_fresh", follow_launch={"agent": "claude", "model": "opus", "effort": "high"})
+        second = self.follow("a1")
+        self.assertNotIn("effective", self.entries_row("a2"))
+        self.assertTrue(self.entries_row("a2")["effective_seen"])
+        self.finish(second["task"], {"outcome": "succeeded"})
+        self.write_routes(ROUTES + "soft_drained_agents:\n  claude: maintenance\n")
+        self.assert_held("follow_up_held", "agent claude is soft-drained in soft_drained_agents (maintenance)",
+                         parent="a2")
+
+    def check_unavailable_preferences(self, contents, problem):
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        target = self.write_routes(contents or "")
+        if contents is None:
+            target.unlink()
+        self.set_orca(fail="task-list")
+        before = self.orca()
+        entries = self.entries("widget")
+        fresh = self.refused("routes_unavailable", self.started)
+        refusal = self.refused("routes_unavailable", self.follow, "a1")
+        self.assertIn(problem, str(refusal))
+        self.assertEqual(refusal.as_dict(), fresh.as_dict())
+        self.assertEqual(self.entries("widget"), entries)
+        self.assertEqual(self.orca(), before)
+
+    def test_a_follow_up_refuses_invalid_preferences_like_fresh_dispatch(self):
+        self.check_unavailable_preferences("schema: invalid\n", "expected pod/v2")
+
+    def test_a_follow_up_refuses_absent_preferences_like_fresh_dispatch(self):
+        self.check_unavailable_preferences(None, "no preference file")
+
+    def test_a_follow_up_refuses_a_paused_agent_including_on_its_pinned_route(self):
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        for pinned, code in (("null", "follow_up_held"), ("claude/opus/high", "pinned_agent_excluded")):
+            with self.subTest(pinned=pinned):
+                self.write_routes(ROUTES.replace("pinned: null", f"pinned: {pinned}")
+                                  + "paused_agents:\n  claude: maintenance\n")
+                self.assert_held(code, "agent claude is paused in paused_agents (maintenance)")
+
+    def test_a_follow_up_is_admitted_once_the_hold_expires(self):
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        hold = ROUTES + "soft_drained_agents:\n  claude: maintenance ttl=1800 until="
+        self.write_routes(hold + "2099-01-01T00:00:00Z\n")
+        self.assert_held("follow_up_held", "maintenance")
+        self.set_orca(fail=None)
+        self.write_routes(hold + "2000-01-01T00:00:00Z\n")
+        self.assertEqual(self.follow("a1")["follows"], "a1")
+        self.assertEqual(self.orca()["sends"][0]["to"], first["dispatch"])
+
+    def test_an_investigate_follow_up_ignores_role_holds_for_implement_and_review(self):
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        self.write_routes(ROUTES + "role_holds:\n  implement: owner=quota\n  review: owner=quota\n")
+        self.assertEqual(self.follow("a1")["follows"], "a1")
+        self.assertEqual(self.orca()["sends"][0]["to"], first["dispatch"])
+
+    def test_a_follow_up_can_keep_a_route_disabled_since_the_start(self):
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        self.write_routes(ROUTES.replace("claude/opus/high: enabled", "claude/opus/high: disabled")
+                          .replace("preferred: claude/opus/high", "preferred: codex/sol/high"))
+        self.assertEqual(self.follow("a1")["route"], "claude/opus/high")
+        self.assertEqual(self.orca()["sends"][0]["to"], first["dispatch"])
 
     def test_a_follow_up_goes_to_the_same_dispatch_and_is_accepted_as_its_own_assignment(self):
         from pod import commands
@@ -146,6 +305,7 @@ class FollowUpTests(CoreCase):
         self.finish(first["task"], {"outcome": "succeeded"})
         self.set_orca(lose_reply=True)
         self.refused("orca_unknown", self.follow, first["assignment"])
+        self.write_routes(ROUTES + "paused_agents:\n  claude: maintenance\n")
         settled = commands.dispatch(self.repo, None, retry="a2")
         self.assertEqual(len(self.orca()["sends"]), 1)
         self.assertEqual(settled["task"], [key for key, row in self.orca()["tasks"].items()

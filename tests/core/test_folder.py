@@ -108,6 +108,19 @@ class FolderWorkspaceTests(CoreCase):
         self.finish(scout["task"], {"outcome": "succeeded", "commit": None, "summary": "read"})
         self.assertEqual(commands.accept(self.folder, None, scout["assignment"])["decision"], "read")
 
+    def test_a_folder_follow_up_refuses_an_active_drain(self):
+        self.opened()
+        scout = commands.dispatch(self.folder, "layout", profile="scout", title="read the map", spec="Read it.")
+        self.finish(scout["task"], {"outcome": "succeeded"})
+        self.write_routes(ROUTES + PROFILES + "soft_drained_agents:\n  codex: maintenance\n")
+        self.set_orca(fail="task-list")
+        entries = self.folder_entries()
+        self.refused("follow_up_held", commands.dispatch, self.folder, "layout",
+                     follow_up=scout["assignment"], spec="Read the next part.")
+        self.assertEqual(self.folder_entries(), entries)
+        self.assertEqual(self.orca()["fail"], "task-list")
+        self.assertNotIn("sends", self.orca())
+
     def test_a_plan_review_needs_no_commit_and_the_last_criterion_closes_the_objective(self):
         self.opened()
         review = commands.dispatch(self.folder, "layout", profile="review-deep", title="challenge the plan",

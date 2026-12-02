@@ -114,7 +114,9 @@ review by a worker that changed nothing.
   The review must cover applicable corrected content and the reviewer must have changed nothing.
 - Same investigation (same goal, profile and worker): `pod dispatch --follow-up aN --spec "…"`. Dispatch
   fresh when the job or profile changes, the worker's context is spent, or you need an
-  independent read. Reviews and implement steps never follow up.
+  independent read. Reviews and implement steps never follow up. A follow-up keeps the parent's
+  effective route. If its agent or quota pool is paused or soft-drained, wait for the hold to clear
+  or expire before following up. Use `--retry aN` to settle a start already attempted, even during a hold.
 - A native Orca follow-up sent outside Pod is a different Task/Dispatch that Pod never reads.
   For a review, use the correction-review path above; recording a native follow-up's PASS with
   `pod record --carried` cannot close required findings, even when it names the same reviewer

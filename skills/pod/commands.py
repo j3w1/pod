@@ -1029,6 +1029,17 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
         # Orca sends mail for an earlier Dispatch of a chain to its newest one, so only the newest step is followed.
         raise PodError("follow_up_superseded", f"{newest} is a later step of {parent_id}'s job.",
                        fix=f"follow up the newest step of this job: `pod dispatch --follow-up {newest}`")
+    role = parent["role"]
+    effective = parent["route"]
+    ancestor = parent
+    while ancestor:
+        observed = ancestor.get("effective") or (ancestor["route"] if ancestor.get("effective_seen") else None)
+        if observed:
+            effective = observed
+            break
+        ancestor = state.assignments.get(ancestor.get("follows"))
+    routefile.check_follow_up(routefile.load(), effective)
+    route = effective if routefile.ROUTE.fullmatch(effective) else parent["route"]
     run = state.objective["run"]
     task = orca.tasks(run).get(parent["task"]) or {}
     if task.get("status") not in ("completed", "failed") or not task.get("report"):
@@ -1036,11 +1047,9 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
         raise PodError("follow_up_busy", f"{parent_id} has not reported yet (Orca says {task.get('status')}"
                        f"{', with no report' if task.get('status') in ('completed', 'failed') else ''}).",
                        fix=f"wait for Orca to wake you with {parent_id}'s report, then follow up")
-    role = parent["role"]
     base = None if folder(state) else gitio.commit(root, commit or "HEAD")
     worktree, paths_ = parent.get("worktree") or "current", parent.get("paths") or []
     ident = state.next_id("a", state.assignments)
-    route = parent.get("effective") or parent["route"]
     title = (title or "").strip() or parent["title"]
     assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                   "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
@@ -1048,11 +1057,11 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
                   **({"profile": parent["profile"], "mcp": parent.get("mcp")} if parent.get("profile") else {}),
                   "browser_scope": parent.get("browser_scope") or "none"}
     text = packet(state, assignment, spec)
+    subject = _task_title(parent.get("profile"), role, route, state.id, ident, title)
     assignment["packet"] = hashlib.sha256(text.encode()).hexdigest()
     writer.append(assignment)
     try:
-        got = orca.follow_up(run=run, dispatch=parent["dispatch"], spec=text,
-                             subject=_task_title(parent.get("profile"), role, route, state.id, ident, title),
+        got = orca.follow_up(run=run, dispatch=parent["dispatch"], spec=text, subject=subject,
                              request=assignment["request"])
     except PodError as exc:
         if exc.code == "orca_unknown":

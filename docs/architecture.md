@@ -182,7 +182,16 @@ request id it has seen. Both were verified on Orca 1.4.251. Pod therefore keeps 
   receipt, such as a delivery without both ids or an empty message, keeps it unknown. `--retry` settles the same way from
   `request-show`, and only from Orca's receipt: no title match, and a missing or
   `outcome_unknown` receipt keeps the follow-up unknown. The follow-up is a new
-  assignment with `follows: aN` and aN's role, profile, route, worktree and browser scope.
+  assignment with `follows: aN` and aN's role, profile, worktree and browser scope. The assignment
+  and Task title use aN's effective route when it is a valid `agent/model/effort` route, with
+  aN's requested route as the fallback. Before reading the parent's Task or logging an
+  assignment, Pod refuses missing or invalid preferences with `routes_unavailable` and checks
+  holds against aN's effective agent and quota pool, including when Orca did not report an
+  effort. An active agent or quota-pool pause or soft drain refuses the follow-up with
+  `follow_up_held`, or `pinned_agent_excluded` on the pinned route.
+  Follow-ups keep their inherited route even if it has since been disabled or the Pin points
+  elsewhere. `--retry` reads the receipt for a start already attempted and needs no new
+  admission check.
   Only investigate work follows up: a review's second look by the same reviewer is not an
   independent read (`follow_up_review`), and a writer's next step needs a base, a worktree and
   attribution that a fresh dispatch proves (`follow_up_role`). Pod also refuses a parent a later
@@ -394,10 +403,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   refuses with `route_required` when `preferred` is `null`); users can opt into role-based
   routing while preserving their file by adding profiles (`pod models --profile NAME=SPEC`) and
   defaults (`pod models --default-profile ROLE=NAME`), or by passing `--profile` on `pod dispatch`.
-  `pod dispatch`, `pod dispatch --dry-run` and `pod models` What-If share the same pure
-  `resolve_dispatch()` function, respecting active `paused_agents` and `soft_drained_agents`
+  Fresh dispatches, `pod dispatch --dry-run` and `pod models` What-If share the pure
+  `resolve_dispatch()` function. It and follow-up admission respect active `paused_agents` and `soft_drained_agents`
   holds (by quota pool id such as `agy-gemini`, `agy-claude`, `codex`, `claude-max`, or by agent
-  name, with optional reason and TTL/`until` expiry), `--exclude-agent` and fail-closed `Pin`.
+  name, with optional reason and TTL/`until` expiry). For fresh dispatches it also respects
+  `--exclude-agent` and a fail-closed Pin.
 - **Role holds.** `role_holds` maps `implement` or `review` to `owner=NAME [reason]`. Once
   `resolve_dispatch()` knows the effective role (from `--role`, a profile or a default profile),
   and before it walks any route, a hold on that role refuses with `role_held`. That puts
