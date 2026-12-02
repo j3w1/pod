@@ -1424,8 +1424,19 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
         row = state.assignments.get(ident)
         if not row or row.get("void"):
             raise PodError("assignment_unknown", f"There is no started assignment {ident}.", fix="run `pod status` for the ids")
-        if state.result(ident):
-            return {"assignment": ident, "already": True, "decision": state.result(ident)["decision"]}
+        if result := state.result(ident):
+            if dispatch_ := row.get("dispatch"):
+                settled = result["outcome"] in ("succeeded", "failed")
+                if not settled:
+                    try:
+                        workers = orca.workers(state.objective["run"], until=dispatch_)
+                        settled = any(worker["dispatch"] == dispatch_ and orca.start_attempt_settled(worker)
+                                      for worker in workers)
+                    except PodError:
+                        pass  # keep the recorded decision available if Orca cannot confirm settlement
+                if settled:
+                    capacity.wake(settled=(dispatch_,))
+            return {"assignment": ident, "already": True, "decision": result["decision"]}
         if not row.get("task"):
             if discarded and not integrated and not folder(state) and not row.get("follows"):
                 return _settle_start(writer, state, ident, discarded=True, why=why)

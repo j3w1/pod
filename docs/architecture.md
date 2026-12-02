@@ -580,8 +580,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     Pod uses a fresh host census or reuses the dispatch's admission census with the newly
     started worker counted. With nobody waiting or no configured cap, there is no wake
     census.
-  - Each observation can send one Orca message to the oldest waiting Run whose role has room
-    under the current caps. Pod reads the coordinator handle with `orchestration run-show`
+  - Each newly settled Dispatch can wake one waiting Run, in queue order, while the census
+    leaves room under the host and role caps. A successful start can wake one Run. Pod
+    records a settlement after Orca confirms the wake or when no eligible Run has room.
+    A failed census or unconfirmed send leaves the settlement available for a later accept
+    or cleanup. Pod reads the coordinator handle with `orchestration run-show`
     when it prepares a new send. In Orca 1.4.286, the send handler's `Ri` checks an explicit
     Run against the sender's active Dispatch. Passing the terminal handle lets
     `recipient-routing`'s `J` and `E` resolve the receiver's pane binding or Run mailbox
@@ -592,9 +595,14 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   - Pod saves the exact recipient and request ID before sending. A later observation reads
     the `orchestration request-show` receipt and replays an absent or pending request with the
     original `--retry-request` and recipient. A receipt for the intended Run removes its
-    waiter. Orca can refuse to replay a pending handoff after restart with `operation_unknown`.
-    Pod reports the refusal, keeps the request and can use the observation for another
-    eligible waiter. Pod takes only the waiting-list lock to select and message another Run.
+    waiter. Rarely, a coordinator takeover can move the saved handle to a different Run
+    before Orca routes the handoff, and the wrong coordinator can get one harmless
+    "slot free" note. If the receipt names a different Run, Pod clears the saved recipient
+    and request, keeps the intended Run queued and leaves the Dispatch available for another
+    wake. The next observation resolves the Run's coordinator again. Orca can refuse to replay
+    a pending handoff after restart with `operation_unknown`. Pod reports the refusal, keeps the
+    request and can use the observation for another eligible waiter. Pod takes only the
+    waiting-list lock to select and message another Run.
     No worker slot is reserved. The active and retained inventories are read separately, and
     simultaneous dispatches can see the same available capacity.
   - A worker can settle without any Pod command seeing it, or before a concurrent refusal

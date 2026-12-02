@@ -1,6 +1,6 @@
 """Host cap admission and the Runs that asked for a retry wake."""
 
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterable
 import json
 import os
@@ -144,7 +144,7 @@ def enqueue(run: str, role: str, target: Path) -> bool:
 def wake(*, settled: Iterable[str] = (), started: str | None = None, role: str | None = None,
          counts: Counter | None = None,
          preferences: routefile.Preferences | None = None) -> None:
-    """Use one observation to wake one eligible Run. A dispatch clears its own wait first."""
+    """Wake one eligible Run per new settlement, or one after a successful start."""
     path = _file()
     if not path.is_file():
         return
@@ -154,19 +154,18 @@ def wake(*, settled: Iterable[str] = (), started: str | None = None, role: str |
             waiting, observed = _read(path, now)
             if waiting.pop(started, None) is not None:
                 _save(path, waiting, observed)
-            if not waiting:
+            if not (waiting or settled):
                 return
             preferences = preferences or routefile.load()
             if not (preferences.max_active_workers or preferences.max_active_workers_by_role):
                 return
+            new = deque()
             if settled:
-                new = sorted(set(settled).difference(observed))
+                new = deque(sorted(set(settled).difference(observed)))
                 if not new or len(observed) + len(new) > MAX_OBSERVED:
                     return           # never evict a live observation to count it again
-                observed.update(dict.fromkeys(new, now))
-                _save(path, waiting, observed)
             if counts is None:
-                counts = _census(preferences)
+                counts = _census(preferences) if waiting else Counter()
             elif role != "investigate" or "investigate" in preferences.max_active_workers_by_role:
                 counts = counts.copy()
                 counts[role] += 1     # the successful start was not in the admission census
@@ -194,13 +193,22 @@ def wake(*, settled: Iterable[str] = (), started: str | None = None, role: str |
                         row.pop("recipient", None)
                         _save(path, waiting, observed)
                         if exc.code == "wake_misdirected":
-                            return   # Orca sent a message using this observation
+                            return   # retry this settlement with a fresh recipient on the next observation
                         continue
                     if recovering and exc.code in ("operation_unknown", "request_mismatch"):
                         continue    # Orca refused the replay before sending; retain the original request
                     return
                 del waiting[run]
+                if new:
+                    observed[new.popleft()] = now
                 _save(path, waiting, observed)
-                return
+                if not new:
+                    return
+                if row["role"] != "investigate" or "investigate" in preferences.max_active_workers_by_role:
+                    counts[row["role"]] += 1   # allow for this waiter retrying before the next wake
+            # A waiter skipped after an Orca refusal can still have room.
+            if new and all(_full(preferences, counts, row["role"]) for row in waiting.values()):
+                observed.update(dict.fromkeys(new, now))
+                _save(path, waiting, observed)
     except (OSError, PodError, ValueError):
         pass                          # a wake failure cannot undo a dispatch or an accepted result
