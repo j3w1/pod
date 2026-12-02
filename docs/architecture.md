@@ -1,14 +1,13 @@
 # Pod architecture
 
-Pod keeps five things and derives the rest. This document is the whole design; command help
-and the tests are the contract for behaviour, and
+This document describes Pod's design. Command help and the tests are the contract for behaviour, and
 [Pod's Enduring Design Principles](design-principles.md) constrain every change.
 
 ## Who owns what
 
 | Owner | Owns | Pod's relation |
 | --- | --- | --- |
-| Pod | Objective, criteria, facts, the gate, route preferences | Authoritative |
+| Pod | Objective, criteria, facts, the gate, route preferences, worker-cap retry requests | Authoritative |
 | Orca | Runs and who coordinates them, Tasks, Dispatches, workers, messages, worktrees, request deduplication | Stores ids, reads at use, starts workers only through Orca |
 | Git | Commits, trees, blobs, changed paths, ancestry | Reads, never copies |
 | GitHub | Pull requests, required checks, merge state, issue text | Reads; performs one merge and one issue update |
@@ -561,11 +560,33 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     Live workers with uncertain host identity count toward this machine's limits. Pod matches Run
     and Dispatch IDs to roles in its objective logs. Unmatched running workers count toward the total only.
   - Fresh dispatches and `--follow-up` check ownership and route admission, then refuse with
-    `worker_cap` at or above either applicable cap, before logging an assignment or
-    asking Orca to start it. `--dry-run` uses the same cap check. `--retry` settles an
-    existing assignment and skips the cap. The two terminal-state inventories are read
-    separately, so a concurrent state change can race the census. Simultaneous dispatches
-    can also see the same available capacity.
+    `worker_cap` at or above either applicable cap, before logging an assignment or asking
+    Orca to start it. A real refusal enrolls the objective's Run for a retry wake. If
+    the objective has yet to bind a Run, Pod binds one so Orca can wake its coordinator.
+    End the turn and retry on the wake. `--dry-run` previews the same cap check without
+    enrolling a Run. `--retry` settles an existing assignment and skips admission.
+  - The host's waiting list is `<state home>/worker-cap-waiting.json`, serialized under
+    `worker-cap-waiting.lock`. Each Run waits once, retaining its original time and using
+    its latest refused role. Reads prune entries at 24 hours and entries whose Pod objective
+    is closed or gone. Orca's `run_not_found` response also removes a vanished Run.
+  - Pod checks for a wake after accepting a report or confirmed stop (including a discard
+    that proves all possible starts settled), observing a failed start or follow-up that
+    names a Dispatch (including on `--retry`), observing settlement of workers still present
+    during cleanup (`drop`, `record` and `deliver`), and confirming a successful dispatch, follow-up or
+    recovered start. A confirmed start clears its own Run's wait and can catch up for others.
+    Pod uses a fresh host census or reuses the dispatch's admission census with the newly
+    started worker counted. With nobody waiting or no configured cap, there is no wake
+    census.
+  - Each observation can send one Orca message to the oldest waiting Run whose role has room
+    under the current caps. The Run mailbox receives the wake even if the coordinator has
+    changed terminals. A confirmed send removes the entry. A failed send leaves it waiting.
+    Pod saves the request id before sending and reads Orca's receipt on a later observation
+    to recover an uncertain outcome. Pod takes only the waiting-list lock to select and
+    message another Run. No worker slot is reserved. The active and retained inventories
+    are read separately, and simultaneous dispatches can see the same available capacity.
+  - A worker can settle without any Pod command seeing it, or before a concurrent refusal
+    finishes enrolling its Run. Those waits can catch up on the next observed settlement or
+    a later successful dispatch. Pod has no watcher or background job.
 
 ## Models
 

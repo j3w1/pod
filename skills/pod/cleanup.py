@@ -16,7 +16,7 @@ after Orca confirms the release. In any other worktree a kept terminal is never 
 
 from pathlib import Path
 
-from . import gitio, log, orca
+from . import capacity, gitio, log, orca
 from .errors import PodError
 from .state import State, fold
 
@@ -34,10 +34,13 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
         return {"cleanup": {"kept": [f"everything: Orca could not be read ({exc.code})"]}, "next": retry}
     delivered = [effect["intent"]["head"] for effect in state.merges() if state.merged(effect)]
     safe = delivered + ([target_head] if target_head else [])
+    settled = False
     release, remove, kept = [], {}, []
     for row in rows:
         worker = workers.get(row["dispatch"])
         name = f"{row['id']} ({row['title'][:40]})"
+        if worker and worker["terminal"] != "released" and orca.start_attempt_settled(worker):
+            settled = True
         if worker is None or not _finished(worker):
             kept.append(f"{name}: " + ("Orca does not list it" if worker is None else "still running" if orca.live(worker)
                                        else f"Orca does not show that it finished ({worker['status']}, {worker['state']})"))
@@ -63,6 +66,8 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
             kept.append(f"{name}: its terminal is {worker['terminal'] or 'in an unknown state'}"
                         + (f" ({worker['retained']})" if worker.get("retained") else ""))
     if not release and not remove:
+        if settled:
+            capacity.wake()
         return {"cleanup": {"kept": kept}} if kept else {}
     ident = state.next_id("k", state.effects)
     writer.append({"kind": "effect", "effect": "cleanup", "phase": "intent", "id": ident,
@@ -90,6 +95,8 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
             gitio.git(root, "branch", "-D", branch, check=False)
     writer.append({"kind": "effect", "effect": "cleanup", "phase": "outcome", "id": ident, "released": released,
                    "removed": removed, "kept": kept})
+    if settled:
+        capacity.wake()
     result = {"cleanup": {key: value for key, value in (("released", released), ("removed", removed), ("kept", kept)) if value}}
     return {**result, "next": retry} if failed else result
 

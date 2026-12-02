@@ -121,7 +121,6 @@ def main():
             state["workers"][dispatch].update(workerState="failed", dispatchStatus="failed", lastFailure=state["start_fails"])
             state["tasks"][task]["status"] = "failed"
             receipt["state"] = "failed"
-            reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
         if state.get("start_task_only"):
             del state["workers"][dispatch], titles[handle]
             state["tasks"][task]["status"] = "pending"
@@ -133,6 +132,28 @@ def main():
                 json.dump(state, stream)
             raise SystemExit(1)
         reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
+    if command == "send" and (option(args, "--to") or "").startswith("run:"):
+        recipient = option(args, "--to")
+        request = option(args, "--retry-request")
+        if option(args, "--environment") != "local" or option(args, "--type") != "handoff" or not request:
+            reply(False, {"code": "invalid_argument", "message": "expected a local Run handoff with a request id"})
+        state["wake_attempts"] = state.get("wake_attempts", 0) + 1
+        if request in state["requests"]:
+            reply(True, state["requests"][request]["receipt"], state)
+        if recipient[len("run:"):] not in state["runs"]:
+            reply(False, {"code": "run_not_found", "message": "no such Run"}, state)
+        if state.get("wake_refuses"):
+            reply(False, {"code": "send_refused", "message": "mail unavailable"}, state)
+        sent = state.setdefault("run_mail", [])
+        sent.append({"to": recipient, "subject": option(args, "--subject"), "body": option(args, "--body")})
+        receipt = {"message": {"id": f"msg_{len(sent)}"}}
+        state["requests"][request] = {"receipt": receipt}
+        if state.get("lose_wake_reply"):
+            state["lose_wake_reply"] = False
+            with open(STATE, "w") as stream:
+                json.dump(state, stream)
+            raise SystemExit(1)
+        reply(True, receipt, state)
     if command == "send" and (option(args, "--to") or "").startswith("dispatch:"):
         # Mail to a working worker joins its turn; to a finished one Orca starts a follow-up Task with its own
         # Dispatch in the same terminal, and the receipt names both. A repeated request replays its receipt.

@@ -169,6 +169,25 @@ def run_show(run: str) -> dict:
     return call("orchestration", "run-show", "--id", run)["run"]
 
 
+def wake_for_capacity(run: str, request: str, *, recover: bool) -> bool:
+    """Confirm one mail delivery, reading Orca's receipt if an earlier attempt might have sent it."""
+    result = None
+    if recover:
+        answer = call("orchestration", "request-show", "--environment", "local", "--request", request, timeout=15)
+        if not isinstance(answer, dict):
+            return False
+        if answer.get("state") == "completed":
+            result = answer.get("receipt") or {}
+        elif answer.get("state") != "absent":
+            return False
+    if result is None:
+        result = call("orchestration", "send", "--environment", "local", "--to", f"run:{run}",
+                      "--type", "handoff", "--subject", "Worker slot available",
+                      "--body", "a worker slot is free; retry your dispatch", "--retry-request", request, timeout=15)
+    message = result.get("message") if isinstance(result, dict) else None
+    return isinstance(message, dict) and isinstance(message.get("id"), str) and bool(message["id"])
+
+
 def start(*, run: str, spec: str, title: str, worktree: str, route: tuple[str, str, str | None], request: str,
           name: str | None = None, worktree_name: str | None = None,
           new_from: tuple[str, str] | None = None) -> dict:

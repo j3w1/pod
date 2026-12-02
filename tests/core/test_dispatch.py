@@ -1827,7 +1827,11 @@ class WorkerCapTests(CoreCase):
         entries = self.entries("widget")
         error = self.refused("worker_cap", self.start)
         self.assertEqual(str(error), "1 running (cap 1), retry later")
-        self.assertEqual(self.entries("widget"), entries)
+        logged = self.entries("widget")
+        self.assertEqual(logged[:-1], entries)
+        self.assertEqual(logged[-1]["kind"], "objective")
+        self.assertEqual(logged[-1]["run"], self.orca()["bound"]["term_one"])
+        self.assertEqual(self.orca()["starts"], 0)
         self.assertEqual(self.orca()["capacity_reads"], 4)
 
     def test_retained_pagination_refuses_a_later_page_failure_or_repeated_cursor(self):

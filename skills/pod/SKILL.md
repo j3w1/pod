@@ -171,7 +171,8 @@ draining pools automatically. `pod models --pause` and `--drain` can set a pool 
 `implement` or `review` refuses that role's new dispatches with `role_held` before any route is tried.
 `investigate` stays available. Wait for the role hold owner to release it with `pod models --release-role`.
 When a host or role worker cap is configured, new dispatches and follow-ups can refuse with
-`worker_cap`. Wait for a worker to finish before dispatching again. Scouts are exempt unless
+`worker_cap`. End your turn and retry when Orca wakes your Run with “a worker slot is free”.
+Pod sends the wake when a later command observes available capacity. Scouts are exempt unless
 the person sets an investigate cap. `pod models status` shows the caps.
 Choose by the task: its difficulty, risk and size. `pod models` is the person's TUI (and CLI flag twins `--pause`, `--drain`, `--unpause`,
 `--profile`, `--default-profile`, `--clear-default`) for comparing and configuring routes,

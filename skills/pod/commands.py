@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from . import cleanup, github, gitio, issue, log, orca, proof, routefile
+from . import capacity, cleanup, github, gitio, issue, log, orca, proof, routefile
 from .errors import PodError
 from .state import ROLES, State, apply, fold
 
@@ -660,43 +660,28 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
     return output
 
 
-def _check_worker_cap(preferences: routefile.Preferences, role: str, target: Path | None, state: State | None) -> None:
-    by_role = preferences.max_active_workers_by_role
-    role_cap = by_role.get(role)
-    total_cap = preferences.max_active_workers if role != "investigate" or role_cap is not None else None
-    if role_cap is None and total_cap is None:
-        return
-    running = orca.active_workers()
-    if not running:
-        return
+def _dispatch_run(writer, state: State, locks: ExitStack) -> str:
+    run = state.objective.get("run")
+    if not run:
+        source = state.objective["source"]
+        locks.enter_context(log.rebind_lock(shared=True))
+        run = orca.run_create(f"{state.id}: {source.get('title') or source.get('text', '')}")
+        locks.enter_context(log.run_lock(run))
+        _require_owner(state, run=run)
+        writer.append({"kind": "objective", "run": run})
+    return run
 
-    def match(candidate: State) -> None:
-        run = candidate.objective.get("run")
-        for assignment in candidate.assignments.values():
-            key = (run, assignment.get("dispatch"))
-            found_role = assignment.get("role")
-            if key in running and found_role in ROLES:
-                roles[key] = found_role
 
-    roles = {}
-    if state is not None:
-        match(state)
-    for path in log.every():
-        if running == roles.keys():
-            break
-        if path != target:
-            try:
-                match(fold(log.read(path)))
-            except (OSError, PodError):
-                continue               # an unclassified assignment can still count toward the total
-
-    host_workers = {key for key in running if roles.get(key) != "investigate" or "investigate" in by_role}
-    role_workers = {key for key, found_role in roles.items() if found_role == role}
-    for workers, cap, scope in ((host_workers, total_cap, "host"), (role_workers, role_cap, role)):
-        count = len(workers)
-        if cap is not None and count >= cap:
-            raise PodError("worker_cap", f"{count} running (cap {cap}), retry later",
-                           {"scope": scope}, fix="wait for a worker to finish, then dispatch again")
+def _check_worker_cap(preferences: routefile.Preferences, role: str, target: Path | None, state: State | None,
+                      *, writer=None, new_run_lock: ExitStack | None = None):
+    try:
+        return capacity.check(preferences, role, target, state)
+    except PodError as exc:
+        if exc.code == "worker_cap" and writer is not None:
+            run = state.objective.get("run") or _dispatch_run(writer, state, new_run_lock)
+            if not capacity.enqueue(run, role, target):
+                exc.fix = "Pod could not record the wake request. Retry the dispatch when a worker finishes."
+        raise
 
 
 def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profile: str | None = None,
@@ -791,7 +776,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                            fix=res.error_fix)
         role = res.role
         route = res.route
-        _check_worker_cap(preferences, role, target, state)
+        counts = _check_worker_cap(preferences, role, target, state, writer=writer, new_run_lock=new_run_lock)
         if role == "review":
             _refuse_at_cap(state, target, preferences.review_cap)
         if role == "review" and in_folder:
@@ -828,13 +813,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                 if target_wt is not None and other_wt == target_wt:
                     raise PodError("worktree_busy", f"Assignment {other['id']} is already implementing in this worktree.",
                                    fix=f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
-        run = state.objective.get("run")
-        if not run:
-            new_run_lock.enter_context(log.rebind_lock(shared=True))
-            run = orca.run_create(f"{state.id}: {state.objective['source'].get('title') or state.objective['source'].get('text', '')}")
-            new_run_lock.enter_context(log.run_lock(run))
-            _require_owner(state, run=run)
-            writer.append({"kind": "objective", "run": run})
+        run = _dispatch_run(writer, state, new_run_lock)
         ident = state.next_id("a", state.assignments)
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
@@ -871,6 +850,8 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
             reason = " ".join(orca.failure(started["dispatch"]).split())[:300] if started.get("dispatch") else ""
             writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "start failed",
                            "task": started["task"], "dispatch": started.get("dispatch")})
+            if started.get("dispatch"):
+                capacity.wake()
             raise PodError("start_failed", f"Orca started no worker for {ident}: {reason or 'it gave no reason'}",
                            fix="correct what Orca reported, then dispatch the work again as a new assignment")
         if role == "review" and started.get("dispatch") in state.implement_dispatches():
@@ -881,6 +862,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                            fix="dispatch the review in a fresh worker session")
         result = _started(writer, ident, started, route, resolution=res, authors=authors,
                           primary_agent=preferences.review_agents[0] if preferences.review_agents else None)
+        capacity.wake(started=run, role=role, counts=counts, preferences=preferences)
         note = _rename_worker_tab(run, state, ident, started, profile=res.profile, role=role,
                                   requested_route=route,
                                   effective_route=routefile.canonical_effective(started.get("effective")) or route,
@@ -1144,7 +1126,7 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
         ancestor = state.assignments.get(ancestor.get("follows"))
     preferences = routefile.load()
     routefile.check_follow_up(preferences, effective)
-    _check_worker_cap(preferences, role, target, state)
+    counts = _check_worker_cap(preferences, role, target, state, writer=writer)
     route = effective if routefile.ROUTE.fullmatch(effective) else parent["route"]
     run = state.objective["run"]
     task = orca.tasks(run).get(parent["task"]) or {}
@@ -1179,10 +1161,11 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
             writer.append({"kind": "assignment", "id": ident, "void": True, "refused": exc.code})
             exc.fix = f"{exc.fix}; or {FRESH}"
         raise
-    return _settle_follow_up(writer, fold(writer.entries), ident, got)
+    return _settle_follow_up(writer, fold(writer.entries), ident, got, counts=counts, preferences=preferences)
 
 
-def _settle_follow_up(writer, state: State, ident: str, got: dict) -> dict:
+def _settle_follow_up(writer, state: State, ident: str, got: dict, *, counts=None,
+                      preferences: routefile.Preferences | None = None) -> dict:
     """Record what Orca's follow-up receipt says, the same way for the first reply and for `--retry`."""
     row = state.assignments[ident]
     parent = state.assignments[row["follows"]]
@@ -1195,11 +1178,14 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict) -> dict:
     if failed or not task_started:
         writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "follow_up_not_started",
                        **({"task": got["task"]} if got.get("task") else {})})
+        if failed and got.get("dispatch"):
+            capacity.wake()
         why = ("Orca reports it failed" if failed else "Orca delivered it as mail, not as a follow-up Task")
         raise PodError("follow_up_not_started", f"No follow-up Task started for {ident}: {why}.", fix=FRESH)
     started = {"task": got["task"], "dispatch": got["dispatch"], "state": got.get("state"),
                **({"effective": got["effective"]} if got.get("effective") else {})}
     result = _started(writer, ident, started, row["route"], role=row["role"])
+    capacity.wake(started=state.objective["run"], role=row["role"], counts=counts, preferences=preferences)
     result.update(follows=row["follows"], delivery=got["delivery"])
     notes = []
     if got.get("follow_up_of") and got["follow_up_of"] != parent["dispatch"]:
@@ -1315,6 +1301,8 @@ def _discard_unbound_start(writer, ident: str, candidates: dict, workers: list[d
                                "every possible worker has reported or Orca has confirmed it stopped")
     writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "start_discarded",
                    **({"why": why} if why else {})})
+    if candidates:
+        capacity.wake()
     return {"assignment": ident, "void": True, "decision": "discarded"}
 
 
@@ -1364,6 +1352,8 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
     if not discarded and (failed or no_start):
         writer.append({"kind": "assignment", "id": ident, "void": True, "task": found,
                        "refused": "start failed" if failed else "start_not_recorded"})
+        if failed and dispatch_:
+            capacity.wake()
         return {"assignment": ident, "void": True,
                 "next": "Orca started no worker for it; dispatch the work again as a new assignment"}
     if found and (not dispatch_ or receipt.get("state") == "outcome_unknown"):
@@ -1396,6 +1386,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
         primary_agent=primary_agent,
         fallback_reason=row.get("requested_review_fallback_reason"),
     )
+    capacity.wake(started=run, preferences=prefs)
     effective_canon = routefile.canonical_effective(effective_raw)
     if effective_canon and row.get("title"):
         rename_note = _rename_worker_tab(
@@ -1440,12 +1431,14 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             raise PodError("start_unknown", f"Whether {ident} started is not known yet.", fix=f"run `pod dispatch --retry {ident}`")
         run = state.objective["run"]
         task = orca.tasks(run).get(row["task"])
+        worker_stopped = False
         if not task or task["status"] not in ("completed", "failed"):
             # Orca blocks the Task of a worker it is stopping; only its stopped worker proves the work can no longer
             # change, and then only to be discarded. A hold, a stop in progress or an unproven stop is not that.
             asked = bool(task and discarded and row.get("dispatch"))
             worker = next((item for item in orca.workers(run) if item["dispatch"] == row.get("dispatch")), {}) if asked else {}
-            if worker.get("state") != "stopped":
+            worker_stopped = worker.get("state") == "stopped"
+            if not worker_stopped:
                 fix = ("wait for Orca to wake you, or stop the worker through Orca and, once Orca shows it "
                        "stopped, accept with --discarded")
                 if worker.get("state") == "abandoned":
@@ -1569,6 +1562,8 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
         if fact["summary"]:
             output["summary"] = fact["summary"]
         output["facts"] = [entry["n"] for entry in writer.append(*facts)]
+        if report or worker_stopped:
+            capacity.wake()
         return output
 
 
