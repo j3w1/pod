@@ -493,11 +493,27 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
             if any(ov.active and ov.name == overlay_add.name for ov in wanted_overlays):
                 raise PodError("overlay_exists", f"Active overlay {overlay_add.name!r} already exists.",
                                fix=f"end it first with `pod models overlay end {overlay_add.name} --words '...'`, or choose another name")
-            if overlay_add.kind == "profile" and isinstance(overlay_add.change, dict):
+            try:
+                routefile.validate_overlay_kind(overlay_add.kind)
+                routefile.validate_overlay_scope(overlay_add.scope)
+                routefile.validate_overlay_until(overlay_add.until)
+            except ValueError as exc:
+                raise PodError("overlay_invalid", str(exc),
+                               fix="use kind 'profile' or 'review-family', scope 'host' and until 'manual'") from exc
+            if overlay_add.kind == "profile":
+                if not isinstance(overlay_add.change, dict) or not overlay_add.change:
+                    raise PodError("overlay_invalid", f"Profile overlay {overlay_add.name!r} must define at least one profile.",
+                                   fix="pass --profile 'NAME=<route> [...]'")
                 for pname in overlay_add.change:
                     if pname not in after_profiles:
                         raise PodError("profile_unknown", f"There is no base profile {pname!r} to overlay.",
                                        fix="choose one of: " + (", ".join(after_profiles) or "define a profile first"))
+            elif overlay_add.kind == "review-family":
+                try:
+                    routefile.parse_overlay_agents(overlay_add.name, overlay_add.change)
+                except ValueError as exc:
+                    raise PodError("agent_invalid", str(exc),
+                                   fix="pass plain lowercase agent names such as codex or codex,antigravity") from exc
             wanted_overlays.append(overlay_add)
             overlay_append.append(overlay_add)
             overlays_changed = True

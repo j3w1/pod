@@ -458,31 +458,46 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
 - **Temporary route overlays.** An optional `overlays` list in `config.yaml` holds active named
   temporary routing rules without rewriting base `profiles`, and a separate bounded
   `ended_overlays` list keeps the most recent 20 ended entries for audit. Each entry records
-  `name`, `kind` (`profile` supported now; `review-family` reserved), `change` (`NAME=<route> ...`
-  routes-only map for `profile`; the base profile controls role, MCP and browser scope), `scope`
+  `name`, `kind` (`profile` and `review-family` supported now), `change` (`NAME=<route> ...`
+  routes-only map for `profile`, where the base profile controls role, MCP and browser scope; or
+  a non-empty list of unique lowercase agent names for `review-family`), `scope`
   (`host` supported now; `objective:ID` reserved), `until` (`manual` supported now; `time:ISO`,
   `closed:objective:ID` and `reset:POOL` reserved), `words` (required verbatim single-line text up
   to 2000 characters; only the person changes preferences), optional `reason` and `source` (also
   bounded to 2000 characters), `set_by` (derived from the user environment, never caller-supplied)
-  and `set_at`. Unsupported kinds, scopes and end conditions are refused clearly.
-  - `pod models overlay set NAME --profile NAME='<route> [...]' --words '…' [--reason …] [--source …]`
+  and `set_at`. Unsupported scopes and end conditions are refused clearly.
+  - `pod models overlay set NAME (--profile NAME='<route> [...]' … | --allow-same-family AGENT[,AGENT...]) --words '…' [--reason …] [--source …]`
     appends an active overlay under the preference lock with staged verification and headroom
     sufficient to end it within the 256 KiB config limit; `pod models overlay end NAME --words '…'`
     or `pod models overlay end --all --words '…'` removes active overlay(s) from `overlays` and
     records the ended audit entry (`ended_by`, `ended_at`, `ended_words`, and optional
     `ended_reason`, `ended_source`) in `ended_overlays` (keeping the 20 most recent and preserving
     untouched lines and comments). Editing a base profile with `--profile` (including a role
-    change) under an active overlay updates the base only and prints that the overlay still masks
-    its routes.
+    change) under an active profile overlay updates the base only and prints that the overlay still
+    masks its routes.
   - Routing uses one substitution step at the top of `resolve_dispatch()` (`effective_profiles()`):
     active profile overlays substitute covered profiles' route lists in set order (last set wins per
     profile within host scope), keeping each base profile's role, MCP flag and browser scope, before
     Pin, Preferred, pauses, drains, role holds, worker caps, `--disable`, `--exclude-agent`, review
     independence and content-gate fallback act as usual.
+  - A `review-family` overlay lifts ONLY the `reviewer_same_family` refusal for its named agents
+    (last set wins per agent within host scope). It never changes `review_agents` enforcement, the
+    review cap, finding waivers, merge authorization, the one-re-scope rule or security-review
+    routing. It is evaluated at the single review-exception check point (`resolve_dispatch()` /
+    `_resolve_review_dispatch()`): only when the base same-family rule refuses with
+    `reviewer_same_family` and no per-dispatch `--words`/`--after`/`--why` was supplied, an active
+    `review-family` overlay supplies the person's words for its named agents, so it agrees
+    automatically with any change to the same-family author basis (pod#348). Reviews dispatched under
+    it pass without per-dispatch `--words`, record `review_exception` with `kind: "words"`, the
+    overlay's `words` and `review_family_overlay: NAME`, carry `review_family_overlay: NAME` on the
+    assignment, dispatch/accept/status JSON outputs and recorded `review` fact, and get `⚑ ` on
+    their tab title. Per-dispatch `--words` still works as before; ending the overlay restores the
+    refusal immediately for new dispatches.
   - `pod models overlay list` and the additive `temporary` block at the top level of `pod models --json`
-    show every active overlay together with Pod's other temporary settings (active pauses and drains
-    with reason, owner, TTL and derived `since` when both `until` and `ttl` exist, role holds with
-    owner, and worker caps), each with `what`, `scope`, `why`, `who`, `since` and `until`.
+    show every active overlay (profile route overrides and `review-family` allowed agents) together
+    with Pod's other temporary settings (active pauses and drains with reason, owner, TTL and
+    derived `since` when both `until` and `ttl` exist, role holds with owner, and worker caps), each
+    with `what`, `scope`, `why`, `who`, `since` and `until`.
 - **Pool holds.** `pod models --pause POOL` and `pod models --drain POOL` can take
   `--owner NAME`, `--reason TEXT` and `--ttl DURATION`. An owned entry starts with `owner=NAME`
   in the existing pool metadata value, followed by its optional reason, `ttl=` and `until=`.
@@ -556,7 +571,9 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   partial findings on an interrupted review) are persisted in the objective log and passed into
   successor dispatches. Omit `review_agents` or use `[]` to allow any enabled agent. To use an
   agent outside `review_agents`, or to override a `reviewer_same_family` refusal on automatic or
-  role-only review selection, give the person's own `--words` or use `--after aN --why "…"` after
+  role-only review selection, give the person's own `--words`, set a `review-family` overlay for the
+  agent (which lifts only `reviewer_same_family` without per-dispatch `--words`), or use
+  `--after aN --why "…"` after
   an allowed review of the same commit failed or was voided without a review result, or was
   accepted as `--discarded` after its worker sent no report at all (such as a provider
   content-gate refusal Orca stopped). An explicit

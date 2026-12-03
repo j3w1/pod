@@ -91,7 +91,7 @@ class RoleHold:
 
 OVERLAY_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 OVERLAY_KINDS = ("profile", "review-family")
-SUPPORTED_OVERLAY_KINDS = ("profile",)
+SUPPORTED_OVERLAY_KINDS = ("profile", "review-family")
 MAX_OVERLAY_TEXT = 2000
 MAX_OVERLAY_ACTOR = 128
 MAX_ENDED_OVERLAYS = 20
@@ -108,7 +108,7 @@ _ENDED_OVERLAY_FIELDS = _ACTIVE_OVERLAY_FIELDS | _ENDED_ONLY_FIELDS
 class Overlay:
     """One named temporary routing overlay in `config.yaml` (active in `overlays`, ended in `ended_overlays`)."""
     name: str
-    kind: str                                          # "profile" (later: "review-family")
+    kind: str                                          # "profile" or "review-family"
     change: dict[str, tuple[str, ...]] | tuple[str, ...]  # profile: {name: (route, ...)}; review-family: (agent, ...)
     scope: str = "host"                                # "host" (later: "objective:ID")
     until: str = "manual"                              # "manual" (later: "time:ISO", "closed:objective:ID", "reset:POOL")
@@ -153,6 +153,8 @@ class Resolution:
     reviewer_notes: tuple[str, ...] = ()
     reason: str | None = None
     review_fallback_reason: str | None = None
+    review_family_overlay: str | None = None
+    review_family_overlay_words: str | None = None
 
 
 MIXED_PREFIX = "mixed authors: "
@@ -633,6 +635,20 @@ def format_overlay_routes(routes: tuple[str, ...]) -> str:
     return " ".join(routes)
 
 
+def parse_overlay_agents(name: str, raw: object) -> tuple[str, ...]:
+    """Parse one review-family overlay agent list: non-empty sequence of unique valid agent names."""
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError(f"overlay {name!r} must list at least one agent in change")
+    agents: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not AGENT.fullmatch(item):
+            raise ValueError(f"overlay {name!r} agent {item!r} must be a valid lowercase agent name")
+        if item in agents:
+            raise ValueError(f"overlay {name!r} lists agent {item!r} more than once")
+        agents.append(item)
+    return tuple(agents)
+
+
 def clean_overlay_text(value: object, field_name: str, *, required: bool = False,
                        max_length: int = MAX_OVERLAY_TEXT) -> str | None:
     """Validate one verbatim single-line overlay text field that round-trips through Pod's YAML subset."""
@@ -658,10 +674,8 @@ def clean_overlay_text(value: object, field_name: str, *, required: bool = False
 
 
 def validate_overlay_kind(kind: object) -> str:
-    if kind == "profile":
-        return "profile"
-    if kind == "review-family":
-        raise ValueError("overlay kind 'review-family' is not yet supported")
+    if kind in SUPPORTED_OVERLAY_KINDS:
+        return kind
     raise ValueError(f"overlay kind {kind!r} must be one of {', '.join(OVERLAY_KINDS)}")
 
 
@@ -719,14 +733,18 @@ def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None, en
     else:
         ended_at = ended_by = ended_words = ended_reason = ended_source = None
     raw_change = raw.get("change")
-    if not isinstance(raw_change, dict) or not raw_change:
-        raise ValueError(f"overlay {name!r} must define at least one profile in change")
-    parsed_change: dict[str, tuple[str, ...]] = {}
-    for pname, spec in raw_change.items():
-        routes = parse_overlay_routes(pname, spec)
-        if not ended and profiles is not None and pname not in profiles:
-            raise ValueError(f"overlay {name!r} references unknown profile {pname!r}")
-        parsed_change[pname] = routes
+    parsed_change: dict[str, tuple[str, ...]] | tuple[str, ...]
+    if kind == "profile":
+        if not isinstance(raw_change, dict) or not raw_change:
+            raise ValueError(f"overlay {name!r} must define at least one profile in change")
+        parsed_change = {}
+        for pname, spec in raw_change.items():
+            routes = parse_overlay_routes(pname, spec)
+            if not ended and profiles is not None and pname not in profiles:
+                raise ValueError(f"overlay {name!r} references unknown profile {pname!r}")
+            parsed_change[pname] = routes
+    else:
+        parsed_change = parse_overlay_agents(name, raw_change)
     return Overlay(
         name=name, kind=kind, change=parsed_change, scope=scope, until=until,
         words=words, reason=reason, source=source, set_by=set_by, set_at=set_at,
@@ -819,6 +837,17 @@ def covering_overlays(preferences: Preferences, profile_name: str, *, scope: str
     ]
 
 
+def review_family_overlays(preferences: Preferences, *, scope: str | None = None) -> dict[str, Overlay]:
+    """Active review-family overlays indexed by allowed agent name (last set wins per agent)."""
+    allowed: dict[str, Overlay] = {}
+    for ov in active_overlays(preferences, scope=scope):
+        if ov.kind != "review-family" or not isinstance(ov.change, tuple):
+            continue
+        for agent in ov.change:
+            allowed[agent] = ov
+    return allowed
+
+
 def overlay_as_dict(overlay: Overlay, *, include_ended: bool = False) -> dict:
     change = (
         {pname: format_overlay_routes(routes) for pname, routes in overlay.change.items()}
@@ -865,13 +894,15 @@ def temporary_view(preferences: Preferences, *, now: datetime | None = None) -> 
     for ov in active_overlays(preferences):
         if ov.kind == "profile" and isinstance(ov.change, dict):
             summary = "; ".join(f"{pname}={format_overlay_routes(routes)}" for pname, routes in ov.change.items())
+            what = f"overlay {ov.name}: {summary}"
         else:
             summary = ", ".join(str(item) for item in ov.change)
+            what = f"overlay {ov.name} (review-family): allow same-family {summary}"
         why = f"{ov.reason} ({ov.words})" if ov.reason else ov.words
         items.append({
             "kind": "overlay",
             "name": ov.name,
-            "what": f"overlay {ov.name}: {summary}",
+            "what": what,
             "scope": ov.scope,
             "why": why,
             "who": ov.set_by,
@@ -1196,7 +1227,7 @@ def routing_policy(preferences: Preferences, *, now: datetime | None = None) -> 
     }
 
 
-def resolve_dispatch(
+def _resolve_dispatch_once(
     preferences: Preferences,
     *,
     role: str | None = None,
@@ -1207,10 +1238,12 @@ def resolve_dispatch(
     author_families: set[str] | frozenset[str] = frozenset(),
     reviewer_notes: list[str] | tuple[str, ...] = (),
     allow_review_exception: bool = False,
+    allow_same_family_agents: frozenset[str] = frozenset(),
+    review_family_overlay_by_agent: dict[str, Overlay] | None = None,
     author_counts: dict[str, int] | None = None,
     now: datetime | None = None,
 ) -> Resolution:
-    """Single pure dispatch resolver used by `pod dispatch`, `--dry-run`, and `pod models` What-If."""
+    """Single pure dispatch pass; `allow_same_family_agents` lifts only `reviewer_same_family` for those agents."""
     normalized_authors = frozenset(route_family(item) for item in author_families if item)
     sorted_authors = tuple(sorted(normalized_authors))
     kept_notes = tuple(str(note) for note in reviewer_notes if str(note).strip())
@@ -1339,8 +1372,9 @@ def resolve_dispatch(
                                                      author_families=normalized_authors,
                                                      author_counts=author_counts, now=now),
                               author_families=sorted_authors, reviewer_notes=kept_notes)
-        if (role == "review" and route is None and normalized_authors
-                and route_family(preferences.pinned) in normalized_authors and not allow_review_exception):
+        same_family_pin = (role == "review" and route is None and bool(normalized_authors)
+                           and route_family(preferences.pinned) in normalized_authors)
+        if same_family_pin and not allow_review_exception and pin_agent not in allow_same_family_agents:
             family = route_family(preferences.pinned)
             trace.append(TraceStep(preferences.pinned, "blocked", "author_family",
                                    f"Blocked Pin {preferences.pinned}: model family {family} authored this diff."))
@@ -1351,14 +1385,26 @@ def resolve_dispatch(
                               author_families=sorted_authors, reviewer_notes=kept_notes)
         if route is not None and chosen not in profile_routes and not cleaned_reason:
             return _refuse_outside_profiles(chosen)
+        rf_overlay = (
+            (review_family_overlay_by_agent or {}).get(pin_agent)
+            if same_family_pin and not allow_review_exception and pin_agent in allow_same_family_agents
+            else None
+        )
         primary_agent = preferences.review_agents[0] if preferences.review_agents else None
         tag = review_tag(chosen, normalized_authors, primary_agent) if role == "review" else None
         extra = ""
         if tag:
-            extra = f" ({tag}" + (f"; authors: {', '.join(sorted_authors)}" if sorted_authors else "") + ")"
+            details = [tag]
+            if rf_overlay is not None:
+                details.append(f"review-family overlay: {rf_overlay.name}")
+            if sorted_authors:
+                details.append(f"authors: {', '.join(sorted_authors)}")
+            extra = f" ({'; '.join(details)})"
         trace.append(TraceStep(chosen, "selected", "selected", f"Selected Pin {chosen}{extra}."))
         return Resolution(True, role, chosen, wired, profile, mcp, tag, trace,
-                          author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason)
+                          author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
+                          review_family_overlay=rf_overlay.name if rf_overlay is not None else None,
+                          review_family_overlay_words=rf_overlay.words if rf_overlay is not None else None)
 
     # Ordered candidate list: explicit --route, else --profile / default_profiles, else Preferred.
     if route is not None:
@@ -1478,7 +1524,8 @@ def resolve_dispatch(
                                    f"Skipped {cand}: agent {agent} is outside review_agents "
                                    f"({', '.join(preferences.review_agents)})."))
             continue
-        if auto_review_family_check and route_family(cand) in normalized_authors:
+        if (auto_review_family_check and route_family(cand) in normalized_authors
+                and agent not in allow_same_family_agents):
             if not _is_claude_route(cand):
                 same_family_eligible.append(cand)
             trace.append(TraceStep(cand, "skipped", "author_family",
@@ -1530,6 +1577,13 @@ def resolve_dispatch(
             return _refuse_outside_profiles(chosen)
         if review_fallback_reason:
             trace = [step for step in trace if not (step.route == chosen and step.code == "author_family")]
+        chosen_agent = split(chosen)[0]
+        rf_overlay = (
+            (review_family_overlay_by_agent or {}).get(chosen_agent)
+            if (auto_review_family_check and route_family(chosen) in normalized_authors
+                and chosen_agent in allow_same_family_agents and not review_fallback_reason)
+            else None
+        )
         primary_agent = preferences.review_agents[0] if preferences.review_agents else None
         tag = review_tag(chosen, normalized_authors, primary_agent,
                          fallback=bool(review_fallback_reason),
@@ -1540,13 +1594,17 @@ def resolve_dispatch(
             details = [tag]
             if review_fallback_reason:
                 details.append(review_fallback_reason)
+            if rf_overlay is not None:
+                details.append(f"review-family overlay: {rf_overlay.name}")
             if sorted_authors:
                 details.append(f"authors: {', '.join(sorted_authors)}")
             extra = f" ({'; '.join(details)})"
         trace.append(TraceStep(chosen, "selected", "selected", f"Selected {chosen}{extra}."))
         return Resolution(True, role, chosen, wire_route(chosen), profile, mcp, tag, trace,
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
-                          review_fallback_reason=review_fallback_reason)
+                          review_fallback_reason=review_fallback_reason,
+                          review_family_overlay=rf_overlay.name if rf_overlay is not None else None,
+                          review_family_overlay_words=rf_overlay.words if rf_overlay is not None else None)
 
     # Zero candidates remain: preserve exact refusal codes for single-route mode and review-family blocks.
     if prof is None and len(trace) == 1:
@@ -1602,6 +1660,49 @@ def resolve_dispatch(
                       f"Paused: no eligible route remains for {subject}. {reasons}",
                       "; or ".join(hints) or EDIT,
                       author_families=sorted_authors, reviewer_notes=kept_notes)
+
+
+def resolve_dispatch(
+    preferences: Preferences,
+    *,
+    role: str | None = None,
+    profile: str | None = None,
+    route: str | None = None,
+    reason: str | None = None,
+    exclude_agents: list[str] | tuple[str, ...] | set[str] = (),
+    author_families: set[str] | frozenset[str] = frozenset(),
+    reviewer_notes: list[str] | tuple[str, ...] = (),
+    allow_review_exception: bool = False,
+    apply_review_family_overlays: bool = True,
+    author_counts: dict[str, int] | None = None,
+    now: datetime | None = None,
+) -> Resolution:
+    """Single pure dispatch resolver used by `pod dispatch`, `--dry-run`, and `pod models` What-If.
+
+    An active `review-family` overlay supplies the person's `--words` only when the base same-family
+    rule refuses with `reviewer_same_family`, lifting that refusal for the overlay's named agents alone.
+    """
+    res = _resolve_dispatch_once(
+        preferences, role=role, profile=profile, route=route, reason=reason,
+        exclude_agents=exclude_agents, author_families=author_families,
+        reviewer_notes=reviewer_notes, allow_review_exception=allow_review_exception,
+        author_counts=author_counts, now=now,
+    )
+    if (not res.ok and res.error_code == "reviewer_same_family"
+            and not allow_review_exception and apply_review_family_overlays):
+        rf_overlays = review_family_overlays(preferences)
+        if rf_overlays:
+            overlaid = _resolve_dispatch_once(
+                preferences, role=role, profile=profile, route=route, reason=reason,
+                exclude_agents=exclude_agents, author_families=author_families,
+                reviewer_notes=reviewer_notes, allow_review_exception=False,
+                allow_same_family_agents=frozenset(rf_overlays),
+                review_family_overlay_by_agent=rf_overlays,
+                author_counts=author_counts, now=now,
+            )
+            if overlaid.ok:
+                return overlaid
+    return res
 
 
 def load(path: Path | None = None) -> Preferences:

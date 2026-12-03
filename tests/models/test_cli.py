@@ -658,10 +658,9 @@ class OverlayCliTests(CliCase):
         target = self.write_routes(self.BASE)
         before = target.read_bytes()
         cases = (
-            ("overlay", "set", "rev", "--allow-same-family", "codex", "--words", "allow codex", "--json"),
-            ("overlay", "set", "rev", "--kind", "review-family", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
-             "--words", "allow codex", "--json"),
             ("overlay", "set", "scoped", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+             "--scope", "objective:issue-42", "--words", "only this issue", "--json"),
+            ("overlay", "set", "scoped-rf", "--allow-same-family", "codex",
              "--scope", "objective:issue-42", "--words", "only this issue", "--json"),
             ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
              "--until", "time:2026-12-03T00:00:00Z", "--words", "until midnight", "--json"),
@@ -832,6 +831,89 @@ class OverlayCliTests(CliCase):
         # Pause and drain with both until and ttl derive non-null `since`.
         self.assertIsNotNone(listed["temporary"][1]["since"])
         self.assertIsNotNone(listed["temporary"][2]["since"])
+
+    def test_review_family_overlay_cli_set_list_end_and_validation(self):
+        target = self.write_routes(self.BASE)
+        before = target.read_bytes()
+        # Refuses invalid flag combinations and malformed agent lists without touching config.
+        invalid_cases = (
+            ("overlay_invalid", ("overlay", "set", "bad", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                 "--allow-same-family", "codex", "--words", "both", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad", "--kind", "review-family",
+                                 "--profile", "build-fast=codex/gpt-6.2-sol/medium", "--words", "mismatch", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad", "--kind", "profile",
+                                 "--allow-same-family", "codex", "--words", "mismatch", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad", "--kind", "review-family", "--words", "missing", "--json")),
+            ("overlay_words_required", ("overlay", "set", "bad", "--allow-same-family", "codex", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "", "--words", "empty", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "codex,", "--words", "trailing", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "codex,codex", "--words", "dup", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "Codex", "--words", "caps", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "codex/gpt-6.2-sol/high", "--words", "route", "--json")),
+        )
+        for expected_code, argv in invalid_cases:
+            with self.subTest(argv=argv):
+                code, out, _ = self.run_cli(*argv)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(json.loads(out)["error"]["code"], expected_code)
+        self.assertEqual(target.read_bytes(), before)
+
+        # Set a profile overlay AND a review-family overlay (comma-separated agents).
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "codex-first",
+            "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+            "--words", "Codex first",
+        )[0], 0)
+        code, out, err = self.run_cli(
+            "overlay", "set", "rf-both",
+            "--allow-same-family", "codex,antigravity",
+            "--words", "allow codex and agy reviews",
+            "--reason", "same-family window",
+            "--source", "card-55",
+            "--json",
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        set_doc = json.loads(out)
+        self.assertEqual((set_doc["overlay"]["name"], set_doc["overlay"]["kind"], set_doc["overlay"]["change"],
+                          set_doc["overlay"]["reason"], set_doc["overlay"]["source"]),
+                         ("rf-both", "review-family", ["codex", "antigravity"], "same-family window", "card-55"))
+
+        # overlay list (text + JSON) and models --json show review-family overlay with what, why, who, since, until.
+        code, list_text, err = self.run_cli("overlay", "list")
+        self.assertEqual((code, err), (0, ""), list_text)
+        self.assertIn("overlay rf-both (review-family): allow same-family codex, antigravity", list_text)
+        self.assertIn("same-family window (allow codex and agy reviews)", list_text)
+        listed = json.loads(self.run_cli("overlay", "list", "--json")[1])
+        models_doc = json.loads(self.run_cli("--json")[1])
+        self.assertEqual(listed["overlays"], models_doc["overlays"])
+        self.assertEqual(listed["temporary"], models_doc["temporary"])
+        rf_item = next(item for item in listed["temporary"] if item["name"] == "rf-both")
+        self.assertEqual(rf_item["what"], "overlay rf-both (review-family): allow same-family codex, antigravity")
+        self.assertEqual(rf_item["why"], "same-family window (allow codex and agy reviews)")
+        self.assertTrue(rf_item["who"] and rf_item["since"] and rf_item["until"] == "manual")
+
+        # Add a second review-family overlay covering codex, then end it -> reports rf-both still allows codex.
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "rf-codex", "--allow-same-family", "codex", "--words", "codex extra"
+        )[0], 0)
+        code, out, err = self.run_cli("overlay", "end", "rf-codex", "--words", "drop extra")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Overlay rf-both still allows same-family reviews for codex", out)
+
+        # End rf-both while codex-first (profile) stays active -> clean message (no empty `for  `).
+        code, out, err = self.run_cli("overlay", "end", "rf-both", "--words", "restore review rules")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Same-family review refusal restored for codex, antigravity", out)
+        self.assertIn("codex-first", out)
+        self.assertNotIn("for  (", out)
+
+        # End --all with both a profile and a review-family overlay active -> clean combined message.
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "rf-solo", "--allow-same-family", "codex", "--words", "codex only"
+        )[0], 0)
+        code, out, err = self.run_cli("overlay", "end", "--all", "--words", "back to normal")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Base routes apply; same-family review refusal restored for codex.", out)
 
 
 if __name__ == "__main__":

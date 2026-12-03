@@ -546,6 +546,83 @@ def _validate_dry_run_review_exception(folded: State | None, root: Path | None, 
     return False, None
 
 
+def _resolve_review_dispatch(
+    preferences: routefile.Preferences,
+    *,
+    role: str | None,
+    profile: str | None,
+    route: str | None,
+    reason: str | None,
+    exclude_agents: list[str],
+    author_families: set[str],
+    author_counts: dict[str, int],
+    reviewer_notes: list[str],
+    words: str | None,
+    after: str | None,
+    why: str | None,
+    state: State | None,
+    root: Path | None,
+    commit: str | None,
+    dry_run: bool,
+) -> tuple[routefile.Resolution, dict | None, dict | None, str | None]:
+    """Single review-exception check point shared by `dispatch` and `--dry-run`.
+
+    Returns `(resolution, exception_dict, refused_override, preview_note)`.
+    Per-dispatch `--words`/`--after`/`--why` behave as before; otherwise an active `review-family`
+    overlay supplies the person's `--words` for its named agents only when the base same-family rule
+    refuses with `reviewer_same_family`.
+    """
+    has_exception_flags = not (words is after is why is None)
+    res = routefile.resolve_dispatch(
+        preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
+        author_families=author_families, author_counts=author_counts, reviewer_notes=reviewer_notes,
+        allow_review_exception=False,
+        apply_review_family_overlays=not has_exception_flags,
+    )
+    if not has_exception_flags:
+        if res.ok and res.review_family_overlay:
+            exception = {
+                "kind": "words",
+                "words": res.review_family_overlay_words,
+                "review_family_overlay": res.review_family_overlay,
+            }
+            return res, exception, None, None
+        return res, None, None, None
+
+    if res.ok and not res.review_fallback_reason:
+        return res, None, {
+            "code": "review_exception_invalid",
+            "message": "This dispatch needs no reviewer exception.",
+            "fix": "omit --words, --after and --why",
+        }, None
+    disallowed_seen = (bool(res.review_fallback_reason)
+                       or res.error_code in ("reviewer_agent_not_allowed", "reviewer_same_family")
+                       or any(step.code in ("reviewer_agent_not_allowed", "author_family") for step in res.trace))
+    if not disallowed_seen:
+        return res, None, None, None
+    res = routefile.resolve_dispatch(
+        preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
+        author_families=author_families, author_counts=author_counts, reviewer_notes=reviewer_notes,
+        allow_review_exception=True,
+    )
+    if not res.ok:
+        return res, None, None, None
+    if dry_run:
+        valid_exc, preview_note = _validate_dry_run_review_exception(
+            state, root, preferences.review_agents, commit=commit, words=words, after=after, why=why)
+        if not valid_exc:
+            return res, None, {
+                "code": "review_exception_invalid",
+                "message": "The review exception is incomplete or the prior review is ineligible.",
+                "fix": ("pass the person's own --words, or use --after with --why for a failed or void review "
+                        "by an allowed agent on the same commit without a review result"),
+            }, None
+        return res, None, None, preview_note
+    exception = _validate_review_exception(state, preferences.review_agents, commit,
+                                           words=words, after=after, why=why)
+    return res, exception, None, None
+
+
 def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profile: str | None = None,
                       route: str | None = None, reason: str | None = None, exclude_agents: list[str] | None = None,
                       commit: str | None = None, words: str | None = None, after: str | None = None,
@@ -594,35 +671,11 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
             else:
                 frozen = gitio.commit(root, commit or "HEAD")
                 counts = folded.author_counts(root, frozen)
-        has_exception_flags = not (words is after is why is None)
-        res = routefile.resolve_dispatch(
+        res, _exception, refused_override, preview_note = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
-            author_families=authors, author_counts=counts, reviewer_notes=notes, allow_review_exception=False)
-        if has_exception_flags:
-            if res.ok and not res.review_fallback_reason:
-                refused_override = {
-                    "code": "review_exception_invalid",
-                    "message": "This dispatch needs no reviewer exception.",
-                    "fix": "omit --words, --after and --why",
-                }
-            else:
-                disallowed_seen = (bool(res.review_fallback_reason)
-                                   or res.error_code in ("reviewer_agent_not_allowed", "reviewer_same_family")
-                                   or any(step.code in ("reviewer_agent_not_allowed", "author_family") for step in res.trace))
-                if disallowed_seen:
-                    res = routefile.resolve_dispatch(
-                        preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
-                        author_families=authors, author_counts=counts, reviewer_notes=notes, allow_review_exception=True)
-                    if res.ok:
-                        valid_exc, preview_note = _validate_dry_run_review_exception(
-                            folded, root, preferences.review_agents, commit=frozen, words=words, after=after, why=why)
-                        if not valid_exc:
-                            refused_override = {
-                                "code": "review_exception_invalid",
-                                "message": "The review exception is incomplete or the prior review is ineligible.",
-                                "fix": ("pass the person's own --words, or use --after with --why for a failed or void review "
-                                        "by an allowed agent on the same commit without a review result"),
-                            }
+            author_families=authors, author_counts=counts, reviewer_notes=notes,
+            words=words, after=after, why=why, state=folded, root=root, commit=frozen, dry_run=True,
+        )
     if res.ok and refused_override is None:
         try:
             _check_worker_cap(preferences, res.role, target, folded)
@@ -643,6 +696,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         "author_families": list(res.author_families),
         "review_independence": res.review_independence if ok else None,
         **({"review_fallback_reason": res.review_fallback_reason} if ok and res.review_fallback_reason else {}),
+        **({"review_family_overlay": res.review_family_overlay} if ok and res.review_family_overlay else {}),
         "paused_agents": list(active_paused),
         "soft_drained_agents": list(active_drained),
         "role_holds": sorted(preferences.role_holds),
@@ -746,32 +800,16 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         counts = {} if in_folder else state.author_counts(root, base)
         notes = _reviewer_note_lines(state)
         excluded = list(exclude_agents or ())
-        has_exception_flags = not (words is after is why is None)
-        res = routefile.resolve_dispatch(
-            preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
-            author_families=authors, author_counts=counts, reviewer_notes=notes, allow_review_exception=False)
-        exception = None
         paths_ = gitio.declared(paths_)
         context = gitio.declared(context, keep_root=True)
-        if has_exception_flags:
-            if res.ok and not res.review_fallback_reason:
-                raise PodError("review_exception_invalid", "This dispatch needs no reviewer exception.",
-                               fix="omit --words, --after and --why")
-            disallowed_seen = (bool(res.review_fallback_reason)
-                               or res.error_code in ("reviewer_agent_not_allowed", "reviewer_same_family")
-                               or any(step.code in ("reviewer_agent_not_allowed", "author_family") for step in res.trace))
-            if not disallowed_seen:
-                raise PodError(res.error_code or "no_eligible_route", res.error_message or "No route is eligible.",
-                               fix=res.error_fix)
-            res = routefile.resolve_dispatch(
-                preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
-                author_families=authors, author_counts=counts, reviewer_notes=notes, allow_review_exception=True)
-            if not res.ok:
-                raise PodError(res.error_code or "no_eligible_route", res.error_message or "No route is eligible.",
-                               fix=res.error_fix)
-            exception = _validate_review_exception(state, preferences.review_agents, base,
-                                                   words=words, after=after, why=why)
-        elif not res.ok:
+        res, exception, refused_override, _preview_note = _resolve_review_dispatch(
+            preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
+            author_families=authors, author_counts=counts, reviewer_notes=notes,
+            words=words, after=after, why=why, state=state, root=root, commit=base, dry_run=False,
+        )
+        if refused_override is not None:
+            raise PodError(refused_override["code"], refused_override["message"], fix=refused_override.get("fix"))
+        if not res.ok:
             raise PodError(res.error_code or "no_eligible_route", res.error_message or "No route is eligible.",
                            fix=res.error_fix)
         role = res.role
@@ -823,6 +861,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                       **({"context": context} if context else {}),
                       **({"plan": hashlib.sha256(spec.strip().encode()).hexdigest()} if role == "review" and in_folder else {}),
                       **({"review_exception": exception} if exception else {}),
+                      **({"review_family_overlay": res.review_family_overlay} if res.review_family_overlay else {}),
                       **({"requested_review_fallback_reason": res.review_fallback_reason}
                          if res.review_fallback_reason else {})}
         text = packet(state, assignment, spec)
@@ -1238,10 +1277,11 @@ def _effective_review_proof(
 
 def _started(writer, ident: str, started: dict, route: str, *, resolution: routefile.Resolution | None = None,
              role: str | None = None, authors: set[str] | None = None, primary_agent: str | None = None,
-             fallback_reason: str | None = None) -> dict:
+             fallback_reason: str | None = None, review_family_overlay: str | None = None) -> dict:
     effective = routefile.canonical_effective(started.get("effective"))
     actual_role = resolution.role if resolution else role
     req_fallback = resolution.review_fallback_reason if resolution else fallback_reason
+    rf_overlay = resolution.review_family_overlay if resolution else review_family_overlay
     update = {"kind": "assignment", "id": ident, "task": started["task"], "dispatch": started["dispatch"],
               **({"effective": effective} if effective and effective != route else {}),
               **({"effective_seen": True} if effective else {})}
@@ -1265,6 +1305,8 @@ def _started(writer, ident: str, started: dict, route: str, *, resolution: route
         if applied_reason is not None:
             update["review_fallback_reason"] = applied_reason
             result["review_fallback_reason"] = applied_reason
+        if rf_overlay:
+            result["review_family_overlay"] = rf_overlay
         if authors:
             result["author_families"] = sorted(authors)
     writer.append(update)
@@ -1386,6 +1428,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
         authors=state.author_families() if row.get("role") == "review" else None,
         primary_agent=primary_agent,
         fallback_reason=row.get("requested_review_fallback_reason"),
+        review_family_overlay=row.get("review_family_overlay"),
     )
     capacity.wake(started=run, preferences=prefs)
     effective_canon = routefile.canonical_effective(effective_raw)
@@ -1539,12 +1582,14 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                     row.get("requested_review_fallback_reason") or row.get("review_fallback_reason"),
                     observed_effective=not row.get("effective_unknown"),
                 )
+                rf_overlay = row.get("review_family_overlay")
                 facts.append({"kind": "fact", "fact": "review", "commit": row["base"],
                               "tree": None if in_folder else gitio.tree(root, row["base"]),
                               "paths": row["paths"], "context": row.get("context") or [], "verdict": verdict,
                               "reviewer": ident, "wrote": bool(changed), "completed": outcome == "succeeded",
                               **({"review_independence": tag} if tag is not None else {}),
                               **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
+                              **({"review_family_overlay": rf_overlay} if rf_overlay else {}),
                               **({"author_families": authors} if authors else {}),
                               **({"notes": reviewer_notes} if reviewer_notes else {}),
                               **({"same_session": True} if same_session else {}),
@@ -1552,6 +1597,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 output.update(verdict=verdict,
                               **({"review_independence": tag} if tag is not None else {}),
                               **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
+                              **({"review_family_overlay": rf_overlay} if rf_overlay else {}),
                               **({"author_families": authors} if authors else {}),
                               **({"notes": reviewer_notes} if reviewer_notes else {}),
                               findings=[_format_finding(item) for item in found])
@@ -1783,6 +1829,7 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
         effective = None if (not confirmed or row.get("effective_unknown")) else seen
         records.append({"assignment": row["id"], "role": row.get("role"), "profile": row.get("profile"),
                         **({"follows": row["follows"]} if row.get("follows") else {}),
+                        **({"review_family_overlay": row["review_family_overlay"]} if row.get("review_family_overlay") else {}),
                         "title": row.get("title"), "void": bool(row.get("void")),
                         "requested_route": _route_record(row.get("route"), None, row.get("requested_review_fallback_reason")),
                         "effective_route": _route_record(effective, row.get("review_independence"),

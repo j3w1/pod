@@ -1,11 +1,11 @@
-"""End-to-end replay tests for temporary route overlays (Slice a) through the fake Orca."""
+"""End-to-end replay tests for temporary route overlays (Slices a & b) through the fake Orca."""
 
 import contextlib
 import io
 import json
 import unittest
 
-from pod import cli, commands, routefile
+from pod import cli, commands, routefile, state
 from pod.models import cli as models_cli
 from tests.core.support import CoreCase
 
@@ -320,6 +320,184 @@ class OverlayReplayTests(CoreCase):
                    and "review_exception" in e)
         self.assertEqual(row["review_exception"], {"kind": "after", "after": prior["assignment"],
                                                    "why": "provider_content_gate"})
+
+    def test_slice_b_review_family_overlay_replay_through_fake_orca(self):
+        # 1. Put builders and reviews on Codex (item 10's "builders and reviews should also be on codex" step).
+        self.assertEqual(self.run_models(
+            "overlay", "set", "codex-only",
+            "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+            "--profile", "review-fast=codex/gpt-6.1-terra/high codex/gpt-6.2-sol/high",
+            "--words", "builders and reviews should also be on codex",
+        )[0], 0)
+        # Author the diff with Codex (OpenAI).
+        self.dispatch_implement("build-fast", "codex change", "src/rf1.py", "codex/gpt-6.2-sol/medium")
+
+        # Without review-family overlay, review is refused with reviewer_same_family.
+        dry_refused = commands.dispatch(self.repo, None, role="review", dry_run=True)
+        self.assertEqual((dry_refused["ok"], dry_refused["refused"]["code"]), (False, "reviewer_same_family"))
+        self.refused("reviewer_same_family", commands.dispatch, self.repo, None,
+                     role="review", title="blocked before overlay", spec="Review it.")
+
+        # 2. Set review-family overlay for codex (the author's agent).
+        ov_words = "builders and reviews should also be on codex"
+        code, out, err = self.run_models(
+            "overlay", "set", "codex-reviews",
+            "--allow-same-family", "codex",
+            "--words", ov_words,
+            "--reason", "codex same-family window",
+            "--source", "card-202",
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("review-family", out)
+        self.assertIn("codex", out)
+
+        # Verify list, temporary block and --json show the review-family overlay with what, why, who, since, until.
+        code, list_text, err = self.run_models("overlay", "list")
+        self.assertEqual((code, err), (0, ""), list_text)
+        self.assertIn("codex-reviews (review-family): allow same-family codex", list_text)
+        self.assertIn(f"codex same-family window ({ov_words})", list_text)
+        listed = self.overlay_list_json()
+        rf_ov = next(ov for ov in listed["overlays"] if ov["name"] == "codex-reviews")
+        self.assertEqual((rf_ov["kind"], rf_ov["change"], rf_ov["words"], rf_ov["reason"], rf_ov["source"],
+                          rf_ov["scope"], rf_ov["until"]),
+                         ("review-family", ["codex"], ov_words, "codex same-family window", "card-202", "host", "manual"))
+        rf_temp = next(item for item in listed["temporary"] if item.get("name") == "codex-reviews")
+        self.assertEqual(rf_temp["what"], "overlay codex-reviews (review-family): allow same-family codex")
+        self.assertEqual(rf_temp["why"], f"codex same-family window ({ov_words})")
+        self.assertTrue(rf_temp["who"])
+        self.assertTrue(rf_temp["since"])
+        self.assertEqual(rf_temp["until"], "manual")
+        self.assertEqual(self.models_json()["temporary"], listed["temporary"])
+
+        # 3. Review dispatches with NO per-dispatch --words; dry-run and real dispatch both pass and tag it.
+        dry_ok = commands.dispatch(self.repo, None, role="review", dry_run=True)
+        self.assertEqual((dry_ok["ok"], dry_ok["route"], dry_ok["review_independence"], dry_ok["review_family_overlay"]),
+                         (True, "codex/gpt-6.1-terra/high", "same_provider", "codex-reviews"))
+
+        rev = commands.dispatch(self.repo, None, role="review", title="review under overlay", spec="Review it.")
+        self.assertEqual((rev["route"], rev["review_independence"], rev["review_family_overlay"]),
+                         ("codex/gpt-6.1-terra/high", "same_provider", "codex-reviews"))
+        self.assert_orca_received(rev["dispatch"], "codex/gpt-6.1-terra/high")
+        # Tab title carries the exception flag `⚑ `, just like a --words exception.
+        handle = self.orca()["workers"][rev["dispatch"]]["agentTerminalHandle"]
+        title = self.orca()["titles"][handle]
+        self.assertTrue(title.startswith("⚑ Reviewer (fast) │ "), title)
+
+        # Recorded assignment carries review_family_overlay and review_exception shaped like --words.
+        folded = state.fold(self.entries("widget"))
+        row = folded.assignments[rev["assignment"]]
+        self.assertEqual(row["review_family_overlay"], "codex-reviews")
+        self.assertEqual(row["review_exception"], {
+            "kind": "words",
+            "words": ov_words,
+            "review_family_overlay": "codex-reviews",
+        })
+        # pod status --json exposes review_family_overlay additively on assignment_records.
+        st_doc = commands.status(self.repo, None, remote=False, typed=True)
+        rec = next(item for item in st_doc["assignment_records"] if item["assignment"] == rev["assignment"])
+        self.assertEqual(rec["review_family_overlay"], "codex-reviews")
+
+        # End the review-family overlay BEFORE accept: accepted review fact STILL preserves review_family_overlay,
+        # while any new review dispatch is refused again immediately.
+        code, out, err = self.run_models("overlay", "end", "codex-reviews", "--words", "back to independent reviews")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Same-family review refusal restored for codex", out)
+
+        self.finish(rev["task"], {
+            "outcome": "succeeded",
+            "verdict": "fail",
+            "findings": [{"path": "src/rf1.py", "required": True, "text": "needs fix"}],
+            "summary": "found one issue",
+        })
+        accepted = commands.accept(self.repo, None, rev["assignment"])
+        self.assertEqual((accepted["verdict"], accepted["review_independence"], accepted["review_family_overlay"]),
+                         ("fail", "same_provider", "codex-reviews"))
+        review_fact = [e for e in self.entries("widget") if e.get("fact") == "review"][-1]
+        self.assertEqual(review_fact["review_family_overlay"], "codex-reviews")
+        self.assertEqual(review_fact["review_independence"], "same_provider")
+
+        # 4. After ending the overlay, the exact same review dispatch is refused again immediately.
+        dry_after_end = commands.dispatch(self.repo, None, role="review", dry_run=True)
+        self.assertEqual((dry_after_end["ok"], dry_after_end["refused"]["code"]), (False, "reviewer_same_family"))
+        self.refused("reviewer_same_family", commands.dispatch, self.repo, None,
+                     role="review", title="refused after end", spec="Review it.")
+
+        # 5. Per-dispatch --words still works with NO review-family overlay (and records no review_family_overlay).
+        manual_words = "Run this one review on Codex."
+        manual_rev = commands.dispatch(self.repo, None, role="review", title="manual words review",
+                                       spec="Review it.", words=manual_words)
+        self.assertEqual((manual_rev["route"], manual_rev["review_independence"]),
+                         ("codex/gpt-6.1-terra/high", "same_provider"))
+        self.assertNotIn("review_family_overlay", manual_rev)
+        self.assert_orca_received(manual_rev["dispatch"], "codex/gpt-6.1-terra/high")
+        manual_row = state.fold(self.entries("widget")).assignments[manual_rev["assignment"]]
+        self.assertEqual(manual_row["review_exception"], {"kind": "words", "words": manual_words})
+        self.assertNotIn("review_family_overlay", manual_row)
+        self.finish(manual_rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": [], "summary": "ok"})
+        manual_acc = commands.accept(self.repo, None, manual_rev["assignment"])
+        self.assertNotIn("review_family_overlay", manual_acc)
+        manual_fact = [e for e in self.entries("widget") if e.get("fact") == "review"][-1]
+        self.assertNotIn("review_family_overlay", manual_fact)
+
+        # 6. Re-enable review-family overlay and verify review_cap, waivers and merge authorization are unaffected.
+        self.assertEqual(self.run_models(
+            "overlay", "set", "codex-reviews", "--allow-same-family", "codex", "--words", ov_words
+        )[0], 0)
+        # Waivers still require the person's --words (person_decides) even with review-family overlay active.
+        self.refused("person_decides", commands.record, self.repo, None,
+                     waive=f"{rev['assignment']}.1", why="tried to waive under overlay")
+        # Merge authorization still requires the person's --words (person_decides) even with review-family overlay active.
+        self.refused("person_decides", commands.record, self.repo, None, authorize=True)
+        # Review cap (default 2) is unaffected: round 1 failed on first commit; fail round 2 on a second commit -> 3rd refuses with review_cap.
+        self.dispatch_implement("build-fast", "second commit", "src/rf2.py", "codex/gpt-6.2-sol/medium")
+        rev2 = commands.dispatch(self.repo, None, role="review", title="round 2 under overlay", spec="Review round 2.")
+        self.assertEqual(rev2["review_family_overlay"], "codex-reviews")
+        self.finish(rev2["task"], {
+            "outcome": "succeeded",
+            "verdict": "fail",
+            "findings": [{"path": "src/rf2.py", "required": True, "text": "still wrong"}],
+            "summary": "round 2 fail",
+        })
+        commands.accept(self.repo, None, rev2["assignment"])
+        self.refused("review_cap", commands.dispatch, self.repo, None,
+                     role="review", title="round 3 blocked by cap", spec="Review round 3.")
+
+    def test_review_family_overlay_lost_reply_retry_and_per_dispatch_words_coexistence(self):
+        self.assertEqual(self.run_models(
+            "overlay", "set", "codex-only",
+            "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+            "--profile", "review-fast=codex/gpt-6.1-terra/high",
+            "--words", "codex only",
+        )[0], 0)
+        self.dispatch_implement("build-fast", "codex change", "src/retry_rf.py", "codex/gpt-6.2-sol/medium")
+        self.assertEqual(self.run_models(
+            "overlay", "set", "codex-reviews",
+            "--allow-same-family", "codex",
+            "--words", "codex may review codex",
+        )[0], 0)
+
+        # Per-dispatch --words still works even while a review-family overlay is active (records per-dispatch words).
+        explicit = commands.dispatch(self.repo, None, role="review", title="explicit words",
+                                     spec="Review.", words="Explicit override words.")
+        self.assertNotIn("review_family_overlay", explicit)
+        explicit_row = state.fold(self.entries("widget")).assignments[explicit["assignment"]]
+        self.assertEqual(explicit_row["review_exception"], {"kind": "words", "words": "Explicit override words."})
+        self.assertNotIn("review_family_overlay", explicit_row)
+
+        # Lost start reply + --retry preserves review_family_overlay and `⚑ ` tab flag even after overlay ends.
+        self.set_orca(lose_reply=True)
+        err = self.refused("orca_unknown", commands.dispatch, self.repo, None,
+                           role="review", title="lost reply review", spec="Review.")
+        self.assertIn("--retry ", err.fix)
+        ident = err.fix.split("--retry ", 1)[1].split(";")[0].strip().strip("`")
+        self.set_orca(lose_reply=False)
+        self.assertEqual(self.run_models("overlay", "end", "codex-reviews", "--words", "end before retry")[0], 0)
+        recovered = commands.dispatch(self.repo, None, retry=ident)
+        self.assertEqual(recovered["review_family_overlay"], "codex-reviews")
+        self.assertEqual(recovered["review_independence"], "same_provider")
+        handle = self.orca()["workers"][recovered["dispatch"]]["agentTerminalHandle"]
+        title = self.orca()["titles"][handle]
+        self.assertTrue(title.startswith("⚑ Reviewer (fast) │ "), title)
 
 
 if __name__ == "__main__":

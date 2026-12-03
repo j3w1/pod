@@ -313,6 +313,34 @@ class DrawTests(WorkspaceCase):
         self.assertIn("Selected: antigravity/gemini-4-neon/high", clear_screen)
         self.assertNotIn("Fallback:", clear_screen)
 
+    def test_tui_profiles_tab_renders_review_family_overlay_preview(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.1-terra/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex]\n"
+            "profiles:\n"
+            "  review-fast: review codex/gpt-6.1-terra/high\n"
+            "overlays:\n"
+            "  - name: codex-reviews\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "codex may review codex"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      - codex\n"
+        )
+        self.write_routes(cfg)
+        self.space.reload()
+        self.keys("\t", "a", "a")  # Profiles tab, author OpenAI
+        screen = "\n".join(text(self.space.lines(120, 30)))
+        self.assertIn("Active overlays: codex-reviews", screen)
+        self.assertIn("Selected: codex/gpt-6.1-terra/high", screen)
+        self.assertIn("Review tag: same_provider", screen)
+        self.assertIn("Review-family overlay: codex-reviews", screen)
+
     def test_tui_profiles_inspector_shows_effective_and_base_routes_separately_under_overlay(self):
         cfg = (
             "schema: pod/v2\nroutes:\n"

@@ -1102,22 +1102,67 @@ class RouteFileTests(PodCase):
         self.assertEqual((pe.status, len(pe.overlays), len(pe.ended_overlays)), ("ok", 0, 1))
         self.assertEqual((pe.ended_overlays[0].name, pe.ended_overlays[0].ended_by), ("old-ov", "bob"))
 
-        # Unsupported slice (b)-(d) values fail closed with "not yet supported".
+        # Unsupported slice (c)-(d) values fail closed with "not yet supported".
         for field_line in (
-            "kind: review-family",
             "scope: objective:issue-42",
             "until: time:2026-12-03T00:00:00Z",
             "until: closed:objective:issue-42",
             "until: reset:codex",
         ):
             with self.subTest(field=field_line):
-                entry = valid.replace("kind: profile", field_line) if field_line.startswith("kind:") else (
+                entry = (
                     valid.replace("scope: host", field_line) if field_line.startswith("scope:") else
                     valid.replace("until: manual", field_line)
                 )
                 bad = routefile.load(self.write_routes(entry))
                 self.assertEqual(bad.status, "invalid")
                 self.assertIn("not yet supported", bad.problem)
+
+        # Valid review-family overlay (active and ended) parses cleanly; malformed change fails closed.
+        valid_rf = base + (
+            "overlays:\n"
+            "  - name: codex-reviews\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    reason: "same family"\n'
+            '    words: "builders and reviews should also be on codex"\n'
+            "    source: card-99\n"
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      - codex\n"
+            "      - antigravity\n"
+            "ended_overlays:\n"
+            "  - name: old-rf\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "done"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T20:00:00Z\n"
+            "    ended_by: bob\n"
+            "    ended_at: 2026-12-02T20:30:00Z\n"
+            '    ended_words: "revert"\n'
+            "    change:\n"
+            "      - codex\n"
+        )
+        prf = routefile.load(self.write_routes(valid_rf))
+        self.assertEqual((prf.status, prf.problem), ("ok", None))
+        self.assertEqual(len(prf.overlays), 1)
+        self.assertEqual((prf.overlays[0].kind, prf.overlays[0].change), ("review-family", ("codex", "antigravity")))
+        self.assertEqual((prf.ended_overlays[0].kind, prf.ended_overlays[0].change), ("review-family", ("codex",)))
+        for label, bad_rf in (
+            ("mapping change on review-family", valid.replace("kind: profile", "kind: review-family")),
+            ("list change on profile", valid_rf.replace("kind: review-family", "kind: profile")),
+            ("empty list change", valid_rf.replace("      - codex\n      - antigravity\n", "").replace("    change:\n", "    change: []\n")),
+            ("invalid agent name", valid_rf.replace("      - antigravity\n", "      - Codex\n")),
+            ("route instead of agent", valid_rf.replace("      - antigravity\n", "      - codex/gpt-6.2-sol/high\n")),
+            ("duplicate agent", valid_rf.replace("      - antigravity\n", "      - codex\n")),
+        ):
+            with self.subTest(bad_rf=label):
+                bad = routefile.load(self.write_routes(bad_rf))
+                self.assertEqual((bad.status, bad.overlays), ("invalid", []))
 
         # Overlay specs take routes only; role, +mcp and browser options are refused.
         for bad_spec in (
@@ -1270,3 +1315,133 @@ class RouteFileTests(PodCase):
         self.assertEqual((temp[6]["what"], temp[6]["who"], temp[6]["why"]), ("role hold review", "alice", "maintenance"))
         self.assertEqual((temp[7]["what"], temp[7]["scope"]), ("worker cap 4", "host"))
         self.assertEqual((temp[8]["what"], temp[8]["scope"]), ("worker cap implement=2", "role:implement"))
+
+    def test_review_family_overlay_lifts_only_reviewer_same_family_for_named_agents(self):
+        base = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.1-terra/high: enabled\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/claude-sonnet-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  review-codex: review codex/gpt-6.1-terra/high codex/gpt-6.2-sol/high\n"
+            "  review-mixed: review codex/gpt-6.1-terra/high claude/claude-sonnet-5-5/high\n"
+            "  review-both: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high\n"
+            "  review-sec: review claude/claude-sonnet-5-5/high\n"
+        )
+        rf_codex = (
+            "overlays:\n"
+            "  - name: codex-ok\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    reason: "codex reviews"\n'
+            '    words: "codex may review codex"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      - codex\n"
+        )
+        rf_claude = rf_codex.replace("codex-ok", "claude-ok").replace("- codex", "- claude")
+
+        # Without overlay: same-family review on review-codex is refused.
+        prefs_base = routefile.load(self.write_routes(base))
+        refused = routefile.resolve_dispatch(prefs_base, profile="review-codex", author_families={"OpenAI"})
+        self.assertEqual((refused.ok, refused.error_code, refused.review_family_overlay),
+                         (False, "reviewer_same_family", None))
+
+        # With review-family overlay for codex: lifts reviewer_same_family for codex and tags the overlay.
+        prefs_rf = routefile.load(self.write_routes(base + rf_codex))
+        ok = routefile.resolve_dispatch(prefs_rf, profile="review-codex", author_families={"OpenAI"})
+        self.assertEqual((ok.ok, ok.route, ok.review_independence, ok.review_family_overlay, ok.review_family_overlay_words),
+                         (True, "codex/gpt-6.1-terra/high", "same_provider", "codex-ok", "codex may review codex"))
+        self.assertIsNone(ok.review_fallback_reason)
+
+        # Does NOT override cross-family selection when an independent reviewer is available.
+        cross = routefile.resolve_dispatch(prefs_rf, profile="review-both", author_families={"OpenAI"})
+        self.assertEqual((cross.ok, cross.route, cross.review_independence, cross.review_family_overlay),
+                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", None))
+
+        # Does NOT override quota fallback when quota fallback already succeeds.
+        quota = routefile.load(self.write_routes(base + "paused_agents:\n  antigravity: quota\n" + rf_codex))
+        qres = routefile.resolve_dispatch(quota, profile="review-both", author_families={"OpenAI"})
+        self.assertEqual((qres.ok, qres.route, qres.review_independence, qres.review_family_overlay),
+                         (True, "codex/gpt-6.1-terra/high", "same_provider_fallback", None))
+        self.assertIsNotNone(qres.review_fallback_reason)
+
+        # Non-quota hold on other family hits reviewer_same_family -> overlay lifts it for codex.
+        maint = routefile.load(self.write_routes(base + "paused_agents:\n  antigravity: maintenance\n" + rf_codex))
+        mres = routefile.resolve_dispatch(maint, profile="review-both", author_families={"OpenAI"})
+        self.assertEqual((mres.ok, mres.route, mres.review_independence, mres.review_family_overlay),
+                         (True, "codex/gpt-6.1-terra/high", "same_provider", "codex-ok"))
+
+        # NEVER lifts reviewer_agent_not_allowed (claude is outside review_agents):
+        # 1) profile with codex + disallowed claude under codex overlay selects codex (never claude).
+        mixed_ok = routefile.resolve_dispatch(prefs_rf, profile="review-mixed", author_families={"OpenAI"})
+        self.assertEqual((mixed_ok.ok, mixed_ok.route, mixed_ok.review_family_overlay),
+                         (True, "codex/gpt-6.1-terra/high", "codex-ok"))
+        # 2) overlay naming claude (outside review_agents) cannot lift reviewer_agent_not_allowed or codex's refusal.
+        prefs_cl = routefile.load(self.write_routes(base + rf_claude))
+        sec_res = routefile.resolve_dispatch(prefs_cl, profile="review-sec", author_families={"Anthropic"})
+        self.assertEqual((sec_res.ok, sec_res.error_code, sec_res.trace[0].code),
+                         (False, "no_eligible_route", "reviewer_agent_not_allowed"))
+        self.assertEqual(routefile.resolve_dispatch(prefs_cl, role="review", route="claude/claude-sonnet-5-5/high",
+                                                    author_families={"Anthropic"}).error_code,
+                         "reviewer_agent_not_allowed")
+        self.assertEqual(routefile.resolve_dispatch(prefs_cl, profile="review-mixed", author_families={"OpenAI"}).error_code,
+                         "reviewer_same_family")
+
+        # Unnamed agent stays refused (antigravity not named in codex-ok).
+        self.assertEqual(
+            routefile.resolve_dispatch(prefs_rf, profile="review-both", author_families={"Google"},
+                                       exclude_agents=["codex"]).error_code,
+            "reviewer_same_family",
+        )
+
+        # Pin path: lifts reviewer_same_family for named agent only; never lifts review_agents or pause.
+        pin_codex = routefile.load(self.write_routes(base.replace("pinned: null", "pinned: codex/gpt-6.1-terra/high") + rf_codex))
+        pres = routefile.resolve_dispatch(pin_codex, role="review", author_families={"OpenAI"})
+        self.assertEqual((pres.ok, pres.route, pres.review_independence, pres.review_family_overlay),
+                         (True, "codex/gpt-6.1-terra/high", "same_provider", "codex-ok"))
+        pin_other = routefile.load(self.write_routes(base.replace("pinned: null", "pinned: antigravity/gemini-4-neon/high") + rf_codex))
+        self.assertEqual(routefile.resolve_dispatch(pin_other, role="review", author_families={"Google"}).error_code,
+                         "reviewer_same_family")
+        pin_disallowed = routefile.load(self.write_routes(base.replace("pinned: null", "pinned: claude/claude-sonnet-5-5/high") + rf_claude))
+        self.assertEqual(routefile.resolve_dispatch(pin_disallowed, role="review", author_families={"Anthropic"}).error_code,
+                         "reviewer_agent_not_allowed")
+
+        # Role hold, pause, exclude and disable still refuse even with overlay active.
+        held_role = routefile.load(self.write_routes(base + "role_holds:\n  review: owner=alice stop\n" + rf_codex))
+        self.assertEqual(routefile.resolve_dispatch(held_role, profile="review-codex", author_families={"OpenAI"}).error_code,
+                         "role_held")
+        self.assertEqual(routefile.resolve_dispatch(prefs_rf, profile="review-codex", author_families={"OpenAI"},
+                                                    exclude_agents=["codex"]).error_code,
+                         "no_eligible_route")
+
+        # Last set wins per agent across multiple active review-family overlays.
+        two_rf = base + rf_codex + (
+            "  - name: codex-newer\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "newer codex words"\n'
+            "    set_by: bob\n"
+            "    set_at: 2026-12-02T22:05:00Z\n"
+            "    change:\n"
+            "      - codex\n"
+        )
+        prefs_two = routefile.load(self.write_routes(two_rf))
+        res_two = routefile.resolve_dispatch(prefs_two, profile="review-codex", author_families={"OpenAI"})
+        self.assertEqual((res_two.ok, res_two.review_family_overlay, res_two.review_family_overlay_words),
+                         (True, "codex-newer", "newer codex words"))
+
+        # temporary_view renders review-family overlay clearly with allowed agents, why, who, since, until.
+        temp = routefile.temporary_view(prefs_rf)
+        self.assertEqual(len(temp), 1)
+        self.assertEqual(temp[0]["kind"], "overlay")
+        self.assertEqual(temp[0]["what"], "overlay codex-ok (review-family): allow same-family codex")
+        self.assertEqual(temp[0]["why"], "codex reviews (codex may review codex)")
+        self.assertEqual((temp[0]["who"], temp[0]["since"], temp[0]["until"]),
+                         ("alice", "2026-12-02T22:00:00Z", "manual"))
