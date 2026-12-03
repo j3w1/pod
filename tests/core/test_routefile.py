@@ -1017,6 +1017,32 @@ class RouteFileTests(PodCase):
         self.assertIn("Pin", res_pin.error_fix)
         self.assertIn("wait for a pool", res_pin.error_fix)
 
+    def test_legacy_yamlsubset_scalar_contract_unchanged(self):
+        # Pre-existing configs with literal backslash sequences and doubled single quotes parse identically to legacy yamlsubset.
+        from pod import yamlsubset
+        cfg = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/medium: enabled\n"
+            "preferred: null\n"
+            "pinned: null\n"
+            "authorization_verifier:\n"
+            "  - /usr/local/bin/verify\n"
+            '  - "--fmt=a\\nb\\\\c"\n'
+            "  - 'don''t'\n"
+            "role_holds:\n"
+            '  implement: "owner=alice see \\n literal"\n'
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        self.assertEqual((prefs.status, prefs.problem), ("ok", None))
+        self.assertEqual(prefs.authorization_verifier, ["/usr/local/bin/verify", r"--fmt=a\nb\\c", "don''t"])
+        self.assertEqual(prefs.role_holds["implement"].reason, r"see \n literal")
+        self.assertEqual(yamlsubset.scalar(r'"a\nb"'), r"a\nb")
+        self.assertEqual(yamlsubset.scalar("'a''b'"), "a''b")
+        self.assertEqual(yamlsubset._unquote(r'"k\nv"'), r"k\nv")
+        # Legacy strip_comment does not treat `\"` as an escape.
+        self.assertEqual(yamlsubset.strip_comment('key: "foo\\" # trailing'), 'key: "foo\\"')
+
     def test_overlay_parsing_validation_and_not_yet_supported_refusals(self):
         base = (
             "schema: pod/v2\nroutes:\n"
@@ -1033,26 +1059,48 @@ class RouteFileTests(PodCase):
             "    scope: host\n"
             "    until: manual\n"
             '    reason: "quota # switch"\n'
-            '    words: "Codex first until \'normal standards\' or \\"reset\\""\n'
+            '    words: "Codex  first until \'normal standards\'"\n'
             "    source: card-42\n"
             "    set_by: alice\n"
             "    set_at: 2026-12-02T22:00:00Z\n"
             "    change:\n"
-            "      build-fast: implement codex/gpt-6.2-sol/medium antigravity/gemini-4-neon/medium\n"
+            "      build-fast: codex/gpt-6.2-sol/medium antigravity/gemini-4-neon/medium\n"
         )
         prefs = routefile.load(self.write_routes(valid))
         self.assertEqual((prefs.status, prefs.problem), ("ok", None))
         self.assertEqual(len(prefs.overlays), 1)
         ov = prefs.overlays[0]
         self.assertTrue(ov.active)
-        self.assertEqual(ov.words, "Codex first until 'normal standards' or \"reset\"")
+        # Verbatim preservation: repeated spaces and single quotes stay exact.
+        self.assertEqual(ov.words, "Codex  first until 'normal standards'")
         self.assertEqual(ov.reason, "quota # switch")
         self.assertEqual(ov.source, "card-42")
+        self.assertEqual(ov.change, {"build-fast": ("codex/gpt-6.2-sol/medium", "antigravity/gemini-4-neon/medium")})
 
-        # Empty inline overlays: [] and null are valid.
-        for empty in ("overlays: []\n", "overlays: null\n"):
+        # Empty inline overlays: [] and ended_overlays: [] are valid.
+        for empty in ("overlays: []\nended_overlays: []\n", "overlays: null\nended_overlays: null\n"):
             p = routefile.load(self.write_routes(base + empty))
-            self.assertEqual((p.status, p.overlays), ("ok", []))
+            self.assertEqual((p.status, p.overlays, p.ended_overlays), ("ok", [], []))
+
+        # Ended overlays live in ended_overlays (profiles need not still exist).
+        with_ended = base + (
+            "ended_overlays:\n"
+            "  - name: old-ov\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "old"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T20:00:00Z\n"
+            "    ended_by: bob\n"
+            "    ended_at: 2026-12-02T20:30:00Z\n"
+            '    ended_words: "done"\n'
+            "    change:\n"
+            "      removed-profile: codex/gpt-6.2-sol/medium\n"
+        )
+        pe = routefile.load(self.write_routes(with_ended))
+        self.assertEqual((pe.status, len(pe.overlays), len(pe.ended_overlays)), ("ok", 0, 1))
+        self.assertEqual((pe.ended_overlays[0].name, pe.ended_overlays[0].ended_by), ("old-ov", "bob"))
 
         # Unsupported slice (b)-(d) values fail closed with "not yet supported".
         for field_line in (
@@ -1071,20 +1119,41 @@ class RouteFileTests(PodCase):
                 self.assertEqual(bad.status, "invalid")
                 self.assertIn("not yet supported", bad.problem)
 
+        # Overlay specs take routes only; role, +mcp and browser options are refused.
+        for bad_spec in (
+            "implement codex/gpt-6.2-sol/medium",
+            "implement+mcp codex/gpt-6.2-sol/medium",
+            "implement+mcp:full codex/gpt-6.2-sol/medium",
+            "+mcp:readonly codex/gpt-6.2-sol/medium",
+            "full codex/gpt-6.2-sol/medium",
+            "browser:full codex/gpt-6.2-sol/medium",
+        ):
+            with self.subTest(spec=bad_spec):
+                mutated = valid.replace("build-fast: codex/gpt-6.2-sol/medium antigravity/gemini-4-neon/medium",
+                                        f"build-fast: {bad_spec}")
+                bad = routefile.load(self.write_routes(mutated))
+                self.assertEqual(bad.status, "invalid")
+                self.assertIn("base profile controls", bad.problem)
+
         # Invalid records fail closed.
         for label, mutated in (
-            ("missing words", valid.replace('    words: "Codex first until \'normal standards\' or \\"reset\\""\n', "")),
-            ("empty words", valid.replace('    words: "Codex first until \'normal standards\' or \\"reset\\""\n', '    words: "   "\n')),
-            ("unknown profile", valid.replace("build-fast: implement codex", "missing-prof: implement codex")),
-            ("role mismatch", valid.replace("build-fast: implement codex", "build-fast: review codex")),
-            ("ended without ended_at", valid.replace("    set_at: 2026-12-02T22:00:00Z\n",
-                                                     "    set_at: 2026-12-02T22:00:00Z\n    ended_by: alice\n")),
-            ("ended_at without ended_by", valid.replace("    set_at: 2026-12-02T22:00:00Z\n",
-                                                        "    set_at: 2026-12-02T22:00:00Z\n    ended_at: 2026-12-02T23:00:00Z\n")),
+            ("missing words", valid.replace('    words: "Codex  first until \'normal standards\'"\n', "")),
+            ("empty words", valid.replace('    words: "Codex  first until \'normal standards\'"\n', '    words: "   "\n')),
+            ("too long words", valid.replace('    words: "Codex  first until \'normal standards\'"\n',
+                                             f'    words: "{"x" * 2001}"\n')),
+            ("unknown profile", valid.replace("build-fast: codex", "missing-prof: codex")),
+            ("ended field inside active overlays", valid.replace("    set_at: 2026-12-02T22:00:00Z\n",
+                                                                 "    set_at: 2026-12-02T22:00:00Z\n    ended_at: 2026-12-02T23:00:00Z\n    ended_by: alice\n")),
+            ("active entry inside ended_overlays", base + (
+                "ended_overlays:\n"
+                "  - name: no-end\n    kind: profile\n    scope: host\n    until: manual\n"
+                '    words: "x"\n    set_by: alice\n    set_at: 2026-12-02T22:00:00Z\n'
+                "    change:\n      build-fast: codex/gpt-6.2-sol/medium\n"
+            )),
             ("duplicate active name", valid + (
                 "  - name: codex-first\n    kind: profile\n    scope: host\n    until: manual\n"
                 '    words: "again"\n    set_by: alice\n    set_at: 2026-12-02T22:05:00Z\n'
-                "    change:\n      build-fast: implement codex/gpt-6.2-sol/medium\n"
+                "    change:\n      build-fast: codex/gpt-6.2-sol/medium\n"
             )),
             ("unknown field", valid.replace("    source: card-42\n", "    source: card-42\n    extra: nope\n")),
         ):
@@ -1107,15 +1176,38 @@ class RouteFileTests(PodCase):
             "  implement: 2\n"
             "paused_agents:\n"
             "  agy-gemini: owner=quota-mon quota_low ttl=600 until=2026-12-02T23:00:00Z\n"
+            "  codex: owner=quota-mon manual_hold\n"
             "  expired-pool: owner=quota-mon old ttl=60 until=2026-12-02T21:00:00Z\n"
             "soft_drained_agents:\n"
             "  agy-claude: owner=quota-mon keep_bonus_pool ttl=1800 until=2026-12-02T23:30:00Z\n"
+            "  other-pool: until=2026-12-02T23:45:00Z\n"
             "role_holds:\n"
             "  review: owner=alice maintenance\n"
             "profiles:\n"
             "  scout: investigate+mcp:full antigravity/gemini-4-neon/low codex/gpt-6.2-sol/medium\n"
             "  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.2-sol/medium\n"
             "overlays:\n"
+            "  - name: first-ov\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "first"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      build-fast: codex/gpt-6.2-sol/medium\n"
+            "      scout: codex/gpt-6.2-sol/medium\n"
+            "  - name: second-ov\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    reason: "prefer high"\n'
+            '    words: "second wins"\n'
+            "    set_by: bob\n"
+            "    set_at: 2026-12-02T22:10:00Z\n"
+            "    change:\n"
+            "      build-fast: codex/gpt-6.2-sol/high\n"
+            "ended_overlays:\n"
             "  - name: ended-old\n"
             "    kind: profile\n"
             "    scope: host\n"
@@ -1127,27 +1219,7 @@ class RouteFileTests(PodCase):
             "    ended_at: 2026-12-02T20:30:00Z\n"
             '    ended_words: "done"\n'
             "    change:\n"
-            "      build-fast: implement claude/claude-sonnet-5-5/high\n"
-            "  - name: first-ov\n"
-            "    kind: profile\n"
-            "    scope: host\n"
-            "    until: manual\n"
-            '    words: "first"\n'
-            "    set_by: alice\n"
-            "    set_at: 2026-12-02T22:00:00Z\n"
-            "    change:\n"
-            "      build-fast: implement codex/gpt-6.2-sol/medium\n"
-            "      scout: investigate codex/gpt-6.2-sol/medium\n"
-            "  - name: second-ov\n"
-            "    kind: profile\n"
-            "    scope: host\n"
-            "    until: manual\n"
-            '    reason: "prefer high"\n'
-            '    words: "second wins"\n'
-            "    set_by: bob\n"
-            "    set_at: 2026-12-02T22:10:00Z\n"
-            "    change:\n"
-            "      build-fast: implement codex/gpt-6.2-sol/high\n"
+            "      build-fast: claude/claude-sonnet-5-5/high\n"
         )
         prefs = routefile.load(self.write_routes(cfg))
         self.assertEqual(prefs.status, "ok", prefs.problem)
@@ -1161,35 +1233,40 @@ class RouteFileTests(PodCase):
         # Base profiles are untouched.
         self.assertEqual(prefs.profiles["build-fast"].routes,
                          ("antigravity/gemini-4-neon/medium", "codex/gpt-6.2-sol/medium"))
-        # resolve_dispatch picks the winning overlay route.
-        res = routefile.resolve_dispatch(prefs, profile="build-fast", now=now)
+        # resolve_dispatch picks the winning overlay route (unpause codex first for this check).
+        unpaused_cfg = cfg.replace("  codex: owner=quota-mon manual_hold\n", "")
+        unpaused_prefs = routefile.load(self.write_routes(unpaused_cfg))
+        res = routefile.resolve_dispatch(unpaused_prefs, profile="build-fast", now=now)
         self.assertTrue(res.ok)
         self.assertEqual(res.route, "codex/gpt-6.2-sol/high")
         # Existing mechanisms still apply on top: Pin beats overlay, role hold beats overlay, --exclude-agent skips.
-        pinned_prefs = routefile.load(self.write_routes(cfg.replace("pinned: null", "pinned: claude/claude-sonnet-5-5/high")))
+        pinned_prefs = routefile.load(self.write_routes(unpaused_cfg.replace("pinned: null", "pinned: claude/claude-sonnet-5-5/high")))
         self.assertEqual(routefile.resolve_dispatch(pinned_prefs, profile="build-fast", now=now).route,
                          "claude/claude-sonnet-5-5/high")
-        self.assertEqual(routefile.resolve_dispatch(prefs, role="review", now=now).error_code, "role_held")
-        self.assertEqual(routefile.resolve_dispatch(prefs, profile="build-fast", exclude_agents=["codex"], now=now).error_code,
+        self.assertEqual(routefile.resolve_dispatch(unpaused_prefs, role="review", now=now).error_code, "role_held")
+        self.assertEqual(routefile.resolve_dispatch(unpaused_prefs, profile="build-fast", exclude_agents=["codex"], now=now).error_code,
                          "no_eligible_route")
-        # routing_policy keeps profiles=effective, adds base_profiles, overlays (active only), temporary (active only).
+        # routing_policy keeps profiles=effective and does NOT repeat base_profiles, overlays or temporary.
         policy = routefile.routing_policy(prefs, now=now)
         self.assertEqual(policy["profiles"]["build-fast"]["routes"], ["codex/gpt-6.2-sol/high"])
-        self.assertEqual(policy["base_profiles"]["build-fast"]["routes"],
-                         ["antigravity/gemini-4-neon/medium", "codex/gpt-6.2-sol/medium"])
-        self.assertEqual([ov["name"] for ov in policy["overlays"]], ["first-ov", "second-ov"])
-        temp = policy["temporary"]
+        for forbidden in ("base_profiles", "overlays", "temporary"):
+            self.assertNotIn(forbidden, policy)
+        # temporary_view includes active overlays, pauses, drains, role holds, worker caps; derives `since` from until - ttl.
+        temp = routefile.temporary_view(prefs, now=now)
         self.assertEqual([item["kind"] for item in temp],
-                         ["overlay", "overlay", "pause", "drain", "role_hold", "worker_cap", "worker_cap"])
-        # Expired pause is excluded; every item carries what/scope/why/who/since/until.
+                         ["overlay", "overlay", "pause", "pause", "drain", "drain", "role_hold", "worker_cap", "worker_cap"])
         for item in temp:
             for key in ("what", "scope", "why", "who", "since", "until"):
                 self.assertIn(key, item)
         self.assertEqual(temp[1]["why"], "prefer high (second wins)")
         self.assertEqual(temp[2]["what"], "pause agy-gemini")
-        self.assertEqual((temp[2]["who"], temp[2]["ttl"]), ("quota-mon", 600))
-        self.assertEqual(temp[3]["what"], "drain agy-claude")
-        self.assertEqual((temp[3]["who"], temp[3]["ttl"]), ("quota-mon", 1800))
-        self.assertEqual((temp[4]["what"], temp[4]["who"], temp[4]["why"]), ("role hold review", "alice", "maintenance"))
-        self.assertEqual((temp[5]["what"], temp[5]["scope"]), ("worker cap 4", "host"))
-        self.assertEqual((temp[6]["what"], temp[6]["scope"]), ("worker cap implement=2", "role:implement"))
+        self.assertEqual((temp[2]["who"], temp[2]["ttl"], temp[2]["since"]),
+                         ("quota-mon", 600, "2026-12-02T22:50:00Z"))
+        self.assertEqual((temp[3]["what"], temp[3]["since"]), ("pause codex", None))
+        self.assertEqual(temp[4]["what"], "drain agy-claude")
+        self.assertEqual((temp[4]["who"], temp[4]["ttl"], temp[4]["since"]),
+                         ("quota-mon", 1800, "2026-12-02T23:00:00Z"))
+        self.assertEqual((temp[5]["what"], temp[5]["since"]), ("drain other-pool", None))
+        self.assertEqual((temp[6]["what"], temp[6]["who"], temp[6]["why"]), ("role hold review", "alice", "maintenance"))
+        self.assertEqual((temp[7]["what"], temp[7]["scope"]), ("worker cap 4", "host"))
+        self.assertEqual((temp[8]["what"], temp[8]["scope"]), ("worker cap implement=2", "role:implement"))

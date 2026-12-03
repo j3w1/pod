@@ -211,7 +211,7 @@ class EditTests(ModelCase):
         ov = routefile.Overlay(
             name="codex-first",
             kind="profile",
-            change={"build-fast": routefile.parse_profile("build-fast", "implement codex/gpt-6.1-sol/high")},
+            change={"build-fast": ("codex/gpt-6.1-sol/high",)},
             scope="host",
             until="manual",
             words="Codex first until the reset",
@@ -232,13 +232,19 @@ class EditTests(ModelCase):
         for code, kwargs in (
             ("overlay_exists", dict(overlay_add=ov)),
             ("profile_in_use", dict(profiles={"build-fast": None})),
-            ("profile_role_mismatch", dict(profiles={"build-fast": "review codex/gpt-6.1-sol/high"})),
         ):
             with self.subTest(code=code), self.assertRaises(PodError) as caught:
                 edit.apply(**kwargs)
             self.assertEqual(caught.exception.code, code)
             self.assertEqual(target.read_bytes(), before_refusal)
-        # Ending records who ended it and why while keeping every byte outside overlays identical.
+        # Base profile edit INCLUDING a role change is allowed under an active overlay (a2.7).
+        role_changed = edit.apply(profiles={"build-fast": "review codex/gpt-6.1-sol/high"})
+        self.assertEqual(role_changed.profiles["build-fast"].role, "review")
+        self.assertEqual(routefile.effective_profiles(role_changed)["build-fast"].role, "review")
+        self.assertEqual(routefile.effective_profiles(role_changed)["build-fast"].routes, ("codex/gpt-6.1-sol/high",))
+        # Restore base profile before ending.
+        edit.apply(profiles={"build-fast": "implement antigravity/gemini-4-neon/medium codex/gpt-6.1-sol/high"})
+        # Ending removes from `overlays` and records audit in `ended_overlays`.
         res_end, ended = edit.end_overlay(
             name="codex-first", by="bob", at="2026-12-02T22:30:00Z",
             words="back to normal", reason="reset done", source="card-2",
@@ -246,24 +252,138 @@ class EditTests(ModelCase):
         self.assertEqual(len(ended), 1)
         self.assertEqual((ended[0].ended_by, ended[0].ended_at, ended[0].ended_words, ended[0].ended_reason, ended[0].ended_source),
                          ("bob", "2026-12-02T22:30:00Z", "back to normal", "reset done", "card-2"))
-        self.assertEqual(routefile.active_overlays(res_end), [])
-        # Setting the same overlay name again succeeds and preserves the earlier ended entry.
+        self.assertEqual(res_end.overlays, [])
+        self.assertEqual(len(res_end.ended_overlays), 1)
+        self.assertIn("overlays: []  # keep overlay header comment\n", target.read_text())
+        # Setting the same overlay name again succeeds and keeps the earlier ended entry in ended_overlays.
         ov2 = routefile.Overlay(
             name="codex-first", kind="profile",
-            change={"build-fast": routefile.parse_profile("build-fast", "implement codex/gpt-6.1-sol/high")},
+            change={"build-fast": ("codex/gpt-6.1-sol/high",)},
             scope="host", until="manual", words="again", set_by="alice", set_at="2026-12-02T22:45:00Z",
         )
         res2 = edit.apply(overlay_add=ov2)
-        self.assertEqual(len(res2.overlays), 2)
-        self.assertEqual([item.active for item in res2.overlays], [False, True])
-        # Everything outside the overlays block is byte-identical to the original file.
-        after_lines = target.read_text().splitlines(keepends=True)
-        start = next(i for i, line in enumerate(after_lines) if line.startswith("overlays:"))
-        end = next(i for i, line in enumerate(after_lines) if line.startswith("extra_key:"))
-        base_lines = base.splitlines(keepends=True)
-        b_start = next(i for i, line in enumerate(base_lines) if line.startswith("overlays:"))
-        b_end = next(i for i, line in enumerate(base_lines) if line.startswith("extra_key:"))
-        self.assertEqual(after_lines[:start] + after_lines[end:], base_lines[:b_start] + base_lines[b_end:])
+        self.assertEqual(len(res2.overlays), 1)
+        self.assertEqual(len(res2.ended_overlays), 1)
+
+    def test_overlay_edits_preserve_inline_and_standalone_comments_inside_block(self):
+        # a2.1: inline comment on a record and standalone (indented + unindented) comments between two records survive ending either.
+        template = (
+            ROUTES
+            + "profiles:\n"
+            + "  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.1-sol/high\n"
+            + "  ui-light: implement antigravity/claude-sonnet-5-5/high codex/gpt-6.1-sol/high\n"
+            + "overlays:  # keep header\n"
+            + "  - name: first  # inline on first\n"
+            + "    kind: profile\n"
+            + "    scope: host\n"
+            + "    until: manual\n"
+            + '    words: "first words"  # inline note on first\n'
+            + "    set_by: alice\n"
+            + "    set_at: 2026-12-02T22:00:00Z\n"
+            + "    change:\n"
+            + "      build-fast: codex/gpt-6.1-sol/high\n"
+            + "  # indented standalone owner comment\n"
+            + "# unindented standalone owner comment\n"
+            + "  - name: second  # inline on second\n"
+            + "    kind: profile\n"
+            + "    scope: host\n"
+            + "    until: manual\n"
+            + '    words: "second words"  # inline note on second\n'
+            + "    set_by: alice\n"
+            + "    set_at: 2026-12-02T22:05:00Z\n"
+            + "    change:\n"
+            + "      ui-light: codex/gpt-6.1-sol/high\n"
+            + "extra_key: untouched\n"
+        )
+        # End first: second (with its inline comments) and both standalone comments stay intact.
+        target = self.write_routes(template)
+        res, _ = edit.end_overlay(name="first", by="bob", at="2026-12-02T22:10:00Z", words="end first")
+        self.assertEqual([ov.name for ov in res.overlays], ["second"])
+        text = target.read_text()
+        for kept in (
+            "overlays:  # keep header\n",
+            "  # indented standalone owner comment\n",
+            "# unindented standalone owner comment\n",
+            "  - name: second  # inline on second\n",
+            '    words: "second words"  # inline note on second\n',
+            "extra_key: untouched\n",
+        ):
+            self.assertIn(kept, text)
+        self.assertNotIn("first words", text.split("ended_overlays:", 1)[0])
+
+        # End second from the same template: first (with its inline comments) and both standalone comments stay intact.
+        target = self.write_routes(template)
+        res, _ = edit.end_overlay(name="second", by="bob", at="2026-12-02T22:10:00Z", words="end second")
+        self.assertEqual([ov.name for ov in res.overlays], ["first"])
+        text = target.read_text()
+        for kept in (
+            "overlays:  # keep header\n",
+            "  - name: first  # inline on first\n",
+            '    words: "first words"  # inline note on first\n',
+            "  # indented standalone owner comment\n",
+            "# unindented standalone owner comment\n",
+            "extra_key: untouched\n",
+        ):
+            self.assertIn(kept, text)
+        self.assertNotIn("second words", text.split("ended_overlays:", 1)[0])
+
+    def test_ended_overlays_bounded_to_20_and_near_256k_limit_always_endable(self):
+        # a2.2: ended_overlays holds at most the 20 most recent ended entries; older drop off.
+        target = self.write_routes(
+            ROUTES + "profiles:\n  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.1-sol/high\n"
+        )
+        for idx in range(23):
+            ov = routefile.Overlay(
+                name=f"ov-{idx:02d}", kind="profile",
+                change={"build-fast": ("codex/gpt-6.1-sol/high",)},
+                scope="host", until="manual", words=f"set {idx}", set_by="alice",
+                set_at=f"2026-12-02T22:{idx:02d}:00Z",
+            )
+            edit.apply(overlay_add=ov)
+            res, _ = edit.end_overlay(name=f"ov-{idx:02d}", by="alice", at=f"2026-12-02T22:{idx:02d}:30Z", words=f"end {idx}")
+        self.assertEqual(res.overlays, [])
+        self.assertEqual(len(res.ended_overlays), routefile.MAX_ENDED_OVERLAYS)
+        self.assertEqual([ov.name for ov in res.ended_overlays], [f"ov-{idx:02d}" for idx in range(3, 23)])
+
+        # Near the 256 KiB read limit: set that leaves too little headroom is refused without touching the file.
+        base = ROUTES + "profiles:\n  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.1-sol/high\n"
+        too_full = base + ("# " + ("a" * 98) + "\n") * ((routefile.MAX_BYTES - len(base) - 500) // 101)
+        target = self.write_routes(too_full)
+        before = target.read_bytes()
+        ov_big = routefile.Overlay(
+            name="big", kind="profile", change={"build-fast": ("codex/gpt-6.1-sol/high",)},
+            scope="host", until="manual", words="w" * 200, set_by="alice", set_at="2026-12-02T22:00:00Z",
+        )
+        with self.assertRaises(PodError) as caught:
+            edit.apply(overlay_add=ov_big)
+        self.assertEqual(caught.exception.code, "preferences_too_large")
+        self.assertEqual(target.read_bytes(), before)
+
+        # Any admitted set near the limit can ALWAYS be ended (even with max-length 2000-char ended_* fields).
+        admitted_pad_len = routefile.MAX_BYTES - len(base) - edit._OVERLAY_END_PER_ENTRY_RESERVE - 1000
+        near_limit = base + ("# " + ("b" * 98) + "\n") * (admitted_pad_len // 101)
+        target = self.write_routes(near_limit)
+        res_set = edit.apply(overlay_add=ov_big)
+        self.assertEqual([ov.name for ov in res_set.overlays], ["big"])
+        res_end, ended = edit.end_overlay(
+            name="big", by="alice", at="2026-12-02T22:05:00Z",
+            words="w" * routefile.MAX_OVERLAY_TEXT,
+            reason="r" * routefile.MAX_OVERLAY_TEXT,
+            source="s" * routefile.MAX_OVERLAY_TEXT,
+        )
+        self.assertEqual((res_end.status, res_end.overlays, len(ended), len(res_end.ended_overlays)), ("ok", [], 1, 1))
+        self.assertLessEqual(len(target.read_bytes()), routefile.MAX_BYTES)
+
+        # Even if a file with an active overlay is hand-padded to the exact 256 KiB limit, end still shrinks and succeeds.
+        res_set = edit.apply(overlay_add=ov_big)
+        current_bytes = target.read_bytes()
+        slack = routefile.MAX_BYTES - len(current_bytes)
+        if slack > 2:
+            target.write_bytes(current_bytes + b"#" + (b"x" * (slack - 2)) + b"\n")
+        self.assertEqual(len(target.read_bytes()), routefile.MAX_BYTES)
+        res_end2, ended2 = edit.end_overlay(name="big", by="alice", at="2026-12-02T22:10:00Z", words="revert now")
+        self.assertEqual((res_end2.status, res_end2.overlays, len(ended2)), ("ok", [], 1))
+        self.assertLess(len(target.read_bytes()), routefile.MAX_BYTES)
 
     def test_staged_write_dropping_overlays_is_refused(self):
         from unittest.mock import patch
@@ -272,10 +392,10 @@ class EditTests(ModelCase):
         before = target.read_bytes()
         ov = routefile.Overlay(
             name="codex-first", kind="profile",
-            change={"build-fast": routefile.parse_profile("build-fast", "implement codex/gpt-6.1-sol/high")},
+            change={"build-fast": ("codex/gpt-6.1-sol/high",)},
             scope="host", until="manual", words="test", set_by="alice", set_at="2026-12-02T22:00:00Z",
         )
-        with patch.object(edit, "_rewrite_overlays", lambda lines, overlays, ending: lines):
+        with patch.object(edit, "_rewrite_record_block", lambda lines, key, rem, app, ending: lines):
             with self.assertRaises(PodError) as caught:
                 edit.apply(overlay_add=ov)
         self.assertEqual(caught.exception.code, "preferences_edit_unsafe")

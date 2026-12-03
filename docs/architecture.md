@@ -223,10 +223,12 @@ coordinator.
   assignment with `follows: aN` and aN's role, profile, worktree and browser scope. The assignment
   and Task title use aN's effective route when it is a valid `agent/model/effort` route, with
   aN's requested route as the fallback. Before reading the parent's Task or logging an
-  assignment, Pod refuses missing or invalid preferences with `routes_unavailable` and checks
-  holds against aN's effective agent and quota pool, including when Orca did not report an
-  effort. An active agent or quota-pool pause or soft drain refuses the follow-up with
-  `follow_up_held`, or `pinned_agent_excluded` on the pinned route.
+  assignment, Pod refuses missing or invalid preferences with `routes_unavailable`, refuses a
+  follow-up whose inherited route is no longer in the effective route list of the parent's
+  profile under an active overlay (`overlay_route_changed`, directing the coordinator to a fresh
+  dispatch), and checks holds against aN's effective agent and quota pool, including when Orca
+  did not report an effort. An active agent or quota-pool pause or soft drain refuses the
+  follow-up with `follow_up_held`, or `pinned_agent_excluded` on the pinned route.
   Follow-ups keep their inherited route even if it has since been disabled or the Pin points
   elsewhere. `--retry` reads the receipt for a start already attempted and needs no new
   admission check.
@@ -339,20 +341,16 @@ in which a closed or dropped objective holds nothing.
     "profiles": {
       "build-fast": {"role": "implement", "mcp": false, "routes": ["..."], "spec": "implement ..."}
     },
-    "base_profiles": {
-      "build-fast": {"role": "implement", "mcp": false, "routes": ["..."], "spec": "implement ..."}
-    },
-    "overlays": [],
-    "temporary": [],
     "pauses": {
       "paused_agents": [{"agent": "agy-gemini", "owner": "quota-monitor", "reason": "...", "until": null, "ttl": null, "active": true}],
       "soft_drained_agents": [{"agent": "agy-claude", "reason": "...", "until": null, "ttl": null, "active": true}]
     }
   }
   ```
-  `profiles` stays the effective host-scope routes (with active profile overlays applied).
-  `base_profiles`, `overlays` and `temporary` are additive fields, emitted both inside `routing`
-  and at the top level of `pod models --json`.
+  `routing.profiles` stays the effective host-scope routes (with active profile overlays applied).
+  `base_profiles`, `overlays` and `temporary` (plus `notes` when a base edit is masked) are
+  additive top-level fields of `pod models --json` only; `pod config --json` `profiles` keeps
+  its stored base specs.
 - **The verifier hook.** When the preference file names an `authorization_verifier` command,
   Pod sends it one JSON request on standard input,
   `{"schema": "pod-authorization/v1", "action": "merge", "objective", "repository", "target",
@@ -378,7 +376,7 @@ No file means no rule. A file this version cannot read requires review and says 
 ## Preferences
 
 `<config home>/config.yaml` (`schema: pod/v2`) is the only authority for enabled routes,
-Preferred, Pin, `profiles`, `overlays`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
+Preferred, Pin, `profiles`, `overlays`, `ended_overlays`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
 `role_holds`, `merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20,
 default 2), `max_active_workers`, `max_active_workers_by_role` and the verifier command. The
 person changes it through `pod models` or an editor and can name an
@@ -457,29 +455,34 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   holds (by quota pool id such as `agy-gemini`, `agy-claude`, `codex`, `claude-max`, or by agent
   name, with optional reason and TTL/`until` expiry). For fresh dispatches it also respects
   `--exclude-agent` and a fail-closed Pin.
-- **Temporary route overlays.** An optional `overlays` list in `config.yaml` holds named temporary
-  routing rules without rewriting base `profiles`. Each entry records `name`, `kind` (`profile`
-  supported now; `review-family` reserved), `change` (`NAME=SPEC` map for `profile`), `scope`
+- **Temporary route overlays.** An optional `overlays` list in `config.yaml` holds active named
+  temporary routing rules without rewriting base `profiles`, and a separate bounded
+  `ended_overlays` list keeps the most recent 20 ended entries for audit. Each entry records
+  `name`, `kind` (`profile` supported now; `review-family` reserved), `change` (`NAME=<route> ...`
+  routes-only map for `profile`; the base profile controls role, MCP and browser scope), `scope`
   (`host` supported now; `objective:ID` reserved), `until` (`manual` supported now; `time:ISO`,
-  `closed:objective:ID` and `reset:POOL` reserved), `words` (required; only the person changes
-  preferences), optional `reason` and `source`, `set_by` and `set_at`. Unsupported kinds, scopes
-  and end conditions are refused clearly. Active status is derived on read (`ended_at` absent).
-  - `pod models overlay set NAME --profile NAME=SPEC [...] --words '…' [--reason …] [--source …]`
-    adds an active overlay under the preference lock with staged verification; `pod models overlay
-    end NAME --words '…'` or `pod models overlay end --all --words '…'` marks active overlay(s)
-    ended in place with `ended_by`, `ended_at`, `ended_words` (and optional `ended_reason` and
-    `ended_source`) so every byte outside `overlays` stays unchanged and base profiles apply again
-    immediately. Editing a base profile with `--profile` under an active overlay updates the base
-    only and prints that the overlay still masks it.
+  `closed:objective:ID` and `reset:POOL` reserved), `words` (required verbatim single-line text up
+  to 2000 characters; only the person changes preferences), optional `reason` and `source` (also
+  bounded to 2000 characters), `set_by` (derived from the user environment, never caller-supplied)
+  and `set_at`. Unsupported kinds, scopes and end conditions are refused clearly.
+  - `pod models overlay set NAME --profile NAME='<route> [...]' --words '…' [--reason …] [--source …]`
+    appends an active overlay under the preference lock with staged verification and headroom
+    sufficient to end it within the 256 KiB config limit; `pod models overlay end NAME --words '…'`
+    or `pod models overlay end --all --words '…'` removes active overlay(s) from `overlays` and
+    records the ended audit entry (`ended_by`, `ended_at`, `ended_words`, and optional
+    `ended_reason`, `ended_source`) in `ended_overlays` (keeping the 20 most recent and preserving
+    untouched lines and comments). Editing a base profile with `--profile` (including a role
+    change) under an active overlay updates the base only and prints that the overlay still masks
+    its routes.
   - Routing uses one substitution step at the top of `resolve_dispatch()` (`effective_profiles()`):
     active profile overlays substitute covered profiles' route lists in set order (last set wins per
     profile within host scope), keeping each base profile's role, MCP flag and browser scope, before
     Pin, Preferred, pauses, drains, role holds, worker caps, `--disable`, `--exclude-agent`, review
     independence and content-gate fallback act as usual.
-  - `pod models overlay list` and the additive `temporary` block in `pod models --json` show every
-    active overlay together with Pod's other temporary settings (active pauses and drains with
-    reason, owner and TTL, role holds with owner, and worker caps), each with `what`, `scope`,
-    `why`, `who`, `since` and `until`.
+  - `pod models overlay list` and the additive `temporary` block at the top level of `pod models --json`
+    show every active overlay together with Pod's other temporary settings (active pauses and drains
+    with reason, owner, TTL and derived `since` when both `until` and `ttl` exist, role holds with
+    owner, and worker caps), each with `what`, `scope`, `why`, `who`, `since` and `until`.
 - **Pool holds.** `pod models --pause POOL` and `pod models --drain POOL` can take
   `--owner NAME`, `--reason TEXT` and `--ttl DURATION`. An owned entry starts with `owner=NAME`
   in the existing pool metadata value, followed by its optional reason, `ttl=` and `until=`.

@@ -8,7 +8,6 @@ other byte alone.
 """
 
 from dataclasses import dataclass, field
-import json
 import re
 
 _KEY = re.compile(r"""^(?P<key>"[^"]*"|'[^']*'|[^\s#:'"\-\[\]{},&*!|>%@`][^:#]*?)\s*:(?:\s+(?P<value>.*))?$""")
@@ -27,44 +26,42 @@ class Block:
 def strip_comment(text: str) -> str:
     """Return the line content before trailing whitespace or an unquoted comment."""
     quote = None
-    position = 0
-    length = len(text)
-    while position < length:
-        char = text[position]
+    for position, char in enumerate(text):
         if quote:
-            if quote == '"' and char == "\\" and position + 1 < length:
-                position += 2
-                continue
             if char == quote:
                 quote = None
         elif char in "'\"":
             quote = char
         elif char == "#" and (position == 0 or text[position - 1] in " \t"):
             return text[:position].rstrip()
-        position += 1
     return text.rstrip()
 
 
 def _unquote(text: str) -> str:
-    if len(text) >= 2 and text[0] == text[-1] and text[0] == '"':
-        try:
-            decoded = json.loads(text)
-            if isinstance(decoded, str):
-                return decoded
-        except ValueError:
-            pass
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
         return text[1:-1]
-    if len(text) >= 2 and text[0] == text[-1] and text[0] == "'":
-        return text[1:-1].replace("''", "'")
     return text
 
 
 def format_scalar(value: str, *, always_quote: bool = False) -> str:
-    """Serialize one string so `scalar()` reads back the exact same `str`."""
-    if (always_quote or value in _PLAIN_UNSAFE_WORDS or re.fullmatch(r"-?\d+", value)
-            or value != value.strip() or value[0] in "[{&*!|>%@`'\"-?" or any(c in value for c in "#'\"\\\n\r\t")
-            or ": " in value or value.endswith(":")):
-        return json.dumps(value, ensure_ascii=False)
+    """Serialize one string so `strip_comment` + `scalar` reads back the exact same `str`."""
+    if "\n" in value or "\r" in value or not value.isprintable():
+        raise ValueError("value must be single-line printable text")
+    if "'" in value and '"' in value:
+        raise ValueError("value cannot contain both single and double quotes")
+    needs_quote = (
+        always_quote
+        or not value
+        or value in _PLAIN_UNSAFE_WORDS
+        or bool(re.fullmatch(r"-?\d+", value))
+        or value != value.strip()
+        or value[0] in "[{&*!|>%@`'\"-?"
+        or any(c in value for c in "#'\"")
+        or ": " in value
+        or value.endswith(":")
+    )
+    if needs_quote:
+        return f"'{value}'" if '"' in value else f'"{value}"'
     return value
 
 
@@ -76,7 +73,7 @@ def scalar(text: str | None):
     if text in ("", "null", "~", "Null", "NULL"):
         return None
     if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
-        return _unquote(text)
+        return text[1:-1]
     if text[0] in "[{&*!|>%@`":
         raise ValueError(f"unsupported value {text!r}")
     if text in ("true", "True"):
@@ -182,8 +179,8 @@ def _parse_nested(key: str, lines: list[tuple[int, str]]):
     return mapping_out
 
 
-def records(block: Block) -> list[dict]:
-    """The block's `- key: value` mapping records, each allowing one nested mapping or sequence field."""
+def _parse_records_with_lines(block: Block) -> list[tuple[list[int], dict]]:
+    """Parse `- key: value` mapping records together with the exact line indices owned by each record."""
     if block.value is not None:
         if block.value.strip() in ("[]", "null", "~"):
             return []
@@ -195,8 +192,9 @@ def records(block: Block) -> list[dict]:
     if not (first_content[item_indent:].startswith("- ") or first_content[item_indent:] == "-"):
         raise ValueError(f"line {first_index + 1}: expected `- ...` under {block.key}")
 
-    result: list[dict] = []
+    result: list[tuple[list[int], dict]] = []
     current: dict | None = None
+    current_lines: list[int] | None = None
     field_indent: int | None = None
     sub_key: str | None = None
     sub_lines: list[tuple[int, str]] = []
@@ -234,7 +232,8 @@ def records(block: Block) -> list[dict]:
         if indent == item_indent and (stripped.startswith("- ") or stripped == "-"):
             _close_sub()
             current = {}
-            result.append(current)
+            current_lines = [index]
+            result.append((current_lines, current))
             if stripped == "-":
                 field_indent = None
             else:
@@ -243,8 +242,9 @@ def records(block: Block) -> list[dict]:
                 field_indent = item_indent + 2 + lead
                 _assign_field(index, after_dash[lead:])
             continue
-        if current is None or indent <= item_indent:
+        if current is None or current_lines is None or indent <= item_indent:
             raise ValueError(f"line {index + 1}: unexpected indentation under {block.key}")
+        current_lines.append(index)
         if field_indent is None:
             field_indent = indent
         if indent == field_indent:
@@ -258,3 +258,13 @@ def records(block: Block) -> list[dict]:
             raise ValueError(f"line {index + 1}: unexpected indentation under {block.key}")
     _close_sub()
     return result
+
+
+def records(block: Block) -> list[dict]:
+    """The block's `- key: value` mapping records, each allowing one nested mapping or sequence field."""
+    return [record for _indices, record in _parse_records_with_lines(block)]
+
+
+def record_line_indices(block: Block) -> list[list[int]]:
+    """Return the exact `block.lines` line indices belonging to each record in `block`."""
+    return [indices for indices, _record in _parse_records_with_lines(block)]

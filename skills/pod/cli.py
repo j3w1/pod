@@ -124,7 +124,6 @@ def _config(edit: bool) -> dict:
         from .models import edit as models_edit
         models_edit.edit_in_editor(target, editor)
     found = routefile.load(target)
-    eff_profiles = routefile.effective_profiles(found)
     return {"path": str(target), "capabilities": {"folder_no_delivery": True}, "status": found.status, **({"problem": found.problem} if found.problem else {}),
             "enabled": found.enabled(), "preferred": found.preferred, "pinned": found.pinned,
             "merge_authorization": found.merge_authorization, "review_cap": found.review_cap,
@@ -138,10 +137,7 @@ def _config(edit: bool) -> dict:
             "role_holds": routefile.role_holds_view(found),
             **routefile.worker_caps_view(found),
             "default_profiles": routefile.effective_default_profiles(found),
-            "profiles": {name: routefile.format_profile(prof) for name, prof in eff_profiles.items()},
-            "base_profiles": {name: routefile.format_profile(prof) for name, prof in found.profiles.items()},
-            "overlays": [routefile.overlay_as_dict(ov) for ov in routefile.active_overlays(found)],
-            "temporary": routefile.temporary_view(found),
+            "profiles": {name: routefile.format_profile(prof) for name, prof in found.profiles.items()},
             "authorization_verifier": "configured" if found.authorization_verifier else None}
 
 

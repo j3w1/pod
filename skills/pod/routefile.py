@@ -8,7 +8,7 @@ or replaced.
 """
 
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import functools
 import json
 from pathlib import Path
@@ -92,20 +92,26 @@ class RoleHold:
 OVERLAY_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 OVERLAY_KINDS = ("profile", "review-family")
 SUPPORTED_OVERLAY_KINDS = ("profile",)
-_OVERLAY_FIELDS = frozenset({
-    "name", "kind", "change", "scope", "until", "reason", "words", "source",
-    "set_by", "set_at", "ended_by", "ended_at", "ended_words", "ended_reason", "ended_source",
+MAX_OVERLAY_TEXT = 2000
+MAX_OVERLAY_ACTOR = 128
+MAX_ENDED_OVERLAYS = 20
+_ACTIVE_OVERLAY_FIELDS = frozenset({
+    "name", "kind", "change", "scope", "until", "reason", "words", "source", "set_by", "set_at",
 })
+_ENDED_ONLY_FIELDS = frozenset({
+    "ended_by", "ended_at", "ended_words", "ended_reason", "ended_source",
+})
+_ENDED_OVERLAY_FIELDS = _ACTIVE_OVERLAY_FIELDS | _ENDED_ONLY_FIELDS
 
 
 @dataclass(frozen=True)
 class Overlay:
-    """One named temporary routing overlay in `config.yaml` (active while `ended_at` is None)."""
+    """One named temporary routing overlay in `config.yaml` (active in `overlays`, ended in `ended_overlays`)."""
     name: str
-    kind: str                                      # "profile" (later: "review-family")
-    change: dict[str, Profile] | tuple[str, ...]   # profile: {name: Profile}; review-family: (agent, ...)
-    scope: str = "host"                            # "host" (later: "objective:ID")
-    until: str = "manual"                          # "manual" (later: "time:ISO", "closed:objective:ID", "reset:POOL")
+    kind: str                                          # "profile" (later: "review-family")
+    change: dict[str, tuple[str, ...]] | tuple[str, ...]  # profile: {name: (route, ...)}; review-family: (agent, ...)
+    scope: str = "host"                                # "host" (later: "objective:ID")
+    until: str = "manual"                              # "manual" (later: "time:ISO", "closed:objective:ID", "reset:POOL")
     words: str = ""
     reason: str | None = None
     source: str | None = None
@@ -174,6 +180,7 @@ class Preferences:
     profiles: dict[str, Profile] = field(default_factory=dict)
     default_profiles: dict[str, str] = field(default_factory=dict)
     overlays: list[Overlay] = field(default_factory=list)
+    ended_overlays: list[Overlay] = field(default_factory=list)
 
     def enabled(self) -> list[str]:
         return [key for key, state in self.routes.items() if state == "enabled"]
@@ -599,22 +606,55 @@ def format_profile(profile: Profile) -> str:
     return " ".join((head, *profile.routes))
 
 
-def clean_overlay_text(value: object, field_name: str, *, required: bool = False) -> str | None:
-    """Normalize one single-line overlay text field."""
+def parse_overlay_routes(name: str, spec: object) -> tuple[str, ...]:
+    """Parse one profile overlay value: `<route1> [<route2> ...]` (routes only; base controls role, MCP and browser scope)."""
+    if not valid_profile_name(name):
+        raise ValueError(f"overlay profile {name!r} must be a lowercase profile name")
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"overlay profile {name!r} must list at least one route")
+    parts = spec.split()
+    for token in parts:
+        head = token.split("+mcp", 1)[0]
+        if ("+mcp" in token or token in ROLES or head in ROLES or token in BROWSER_SCOPES
+                or token.startswith(("browser:", "browser="))):
+            raise ValueError(
+                f"overlay profile {name!r} takes routes only; {token!r} is not allowed because "
+                "the base profile controls role, MCP and browser scope"
+            )
+        if not ROUTE.fullmatch(token):
+            raise ValueError(f"overlay profile {name!r} routes must be agent/model/effort values (got {token!r})")
+    routes = tuple(parts)
+    if len(set(routes)) != len(routes):
+        raise ValueError(f"overlay profile {name!r} lists the same route more than once")
+    return routes
+
+
+def format_overlay_routes(routes: tuple[str, ...]) -> str:
+    return " ".join(routes)
+
+
+def clean_overlay_text(value: object, field_name: str, *, required: bool = False,
+                       max_length: int = MAX_OVERLAY_TEXT) -> str | None:
+    """Validate one verbatim single-line overlay text field that round-trips through Pod's YAML subset."""
     if value is None:
         if required:
             raise ValueError(f"overlay {field_name} is required")
         return None
     if not isinstance(value, str):
         raise ValueError(f"overlay {field_name} must be text")
-    cleaned = " ".join(value.split())
-    if not cleaned:
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"overlay {field_name} cannot contain line breaks; single-line text is required to round-trip")
+    if not value.strip():
         if required:
             raise ValueError(f"overlay {field_name} must not be empty")
         return None
-    if not cleaned.isprintable():
+    if not value.isprintable():
         raise ValueError(f"overlay {field_name} must be printable text")
-    return cleaned
+    if "'" in value and '"' in value:
+        raise ValueError(f"overlay {field_name} cannot contain both single and double quotes")
+    if len(value) > max_length:
+        raise ValueError(f"overlay {field_name} is too long ({len(value)} characters; limit is {max_length})")
+    return value
 
 
 def validate_overlay_kind(kind: object) -> str:
@@ -647,11 +687,16 @@ def _normalize_iso_utc(stamp: object, field_name: str) -> str:
     return _parse_iso_utc(stamp).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None) -> Overlay:
+def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None, ended: bool = False) -> Overlay:
     """Validate and construct one Overlay record from parsed YAML data."""
     if not isinstance(raw, dict):
         raise ValueError("each overlay entry must be a mapping")
-    unknown = sorted(set(raw) - _OVERLAY_FIELDS)
+    if not ended:
+        ended_present = sorted(set(raw) & _ENDED_ONLY_FIELDS)
+        if ended_present:
+            raise ValueError(f"ended overlay fields ({', '.join(ended_present)}) belong in ended_overlays, not overlays")
+    allowed = _ENDED_OVERLAY_FIELDS if ended else _ACTIVE_OVERLAY_FIELDS
+    unknown = sorted(set(raw) - allowed)
     if unknown:
         raise ValueError(f"overlay contains unknown field(s): {', '.join(unknown)}")
     name = raw.get("name")
@@ -663,29 +708,25 @@ def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None) ->
     words = clean_overlay_text(raw.get("words"), "words", required=True)
     reason = clean_overlay_text(raw.get("reason"), "reason")
     source = clean_overlay_text(raw.get("source"), "source")
-    set_by = clean_overlay_text(raw.get("set_by"), "set_by", required=True)
+    set_by = clean_overlay_text(raw.get("set_by"), "set_by", required=True, max_length=MAX_OVERLAY_ACTOR)
     set_at = _normalize_iso_utc(raw.get("set_at"), "set_at")
-    raw_ended_at = raw.get("ended_at")
-    ended_at = _normalize_iso_utc(raw_ended_at, "ended_at") if raw_ended_at is not None else None
-    ended_by = clean_overlay_text(raw.get("ended_by"), "ended_by", required=ended_at is not None)
-    ended_words = clean_overlay_text(raw.get("ended_words"), "ended_words")
-    ended_reason = clean_overlay_text(raw.get("ended_reason"), "ended_reason")
-    ended_source = clean_overlay_text(raw.get("ended_source"), "ended_source")
-    if ended_at is None and any(val is not None for val in (ended_by, ended_words, ended_reason, ended_source)):
-        raise ValueError(f"overlay {name!r} has ended metadata without ended_at")
+    if ended:
+        ended_at = _normalize_iso_utc(raw.get("ended_at"), "ended_at")
+        ended_by = clean_overlay_text(raw.get("ended_by"), "ended_by", required=True, max_length=MAX_OVERLAY_ACTOR)
+        ended_words = clean_overlay_text(raw.get("ended_words"), "ended_words")
+        ended_reason = clean_overlay_text(raw.get("ended_reason"), "ended_reason")
+        ended_source = clean_overlay_text(raw.get("ended_source"), "ended_source")
+    else:
+        ended_at = ended_by = ended_words = ended_reason = ended_source = None
     raw_change = raw.get("change")
     if not isinstance(raw_change, dict) or not raw_change:
         raise ValueError(f"overlay {name!r} must define at least one profile in change")
-    parsed_change: dict[str, Profile] = {}
+    parsed_change: dict[str, tuple[str, ...]] = {}
     for pname, spec in raw_change.items():
-        parsed = parse_profile(pname, spec)
-        if profiles is not None and ended_at is None:
-            base = profiles.get(pname)
-            if base is None:
-                raise ValueError(f"overlay {name!r} references unknown profile {pname!r}")
-            if parsed.role != base.role:
-                raise ValueError(f"overlay {name!r} profile {pname!r} has role {parsed.role}, expected {base.role}")
-        parsed_change[pname] = parsed
+        routes = parse_overlay_routes(pname, spec)
+        if not ended and profiles is not None and pname not in profiles:
+            raise ValueError(f"overlay {name!r} references unknown profile {pname!r}")
+        parsed_change[pname] = routes
     return Overlay(
         name=name, kind=kind, change=parsed_change, scope=scope, until=until,
         words=words, reason=reason, source=source, set_by=set_by, set_at=set_at,
@@ -699,46 +740,52 @@ def load_overlays(block: yamlsubset.Block, *, profiles: dict[str, Profile]) -> l
     overlays: list[Overlay] = []
     active_names: set[str] = set()
     for entry in entries:
-        overlay = parse_overlay(entry, profiles=profiles)
-        if overlay.active:
-            if overlay.name in active_names:
-                raise ValueError(f"active overlay {overlay.name!r} appears more than once")
-            active_names.add(overlay.name)
+        overlay = parse_overlay(entry, profiles=profiles, ended=False)
+        if overlay.name in active_names:
+            raise ValueError(f"active overlay {overlay.name!r} appears more than once")
+        active_names.add(overlay.name)
         overlays.append(overlay)
     return overlays
 
 
-def format_overlay_lines(overlay: Overlay, ending: str = "") -> list[str]:
-    """Serialize one Overlay entry as indented YAML lines under `overlays:`."""
+def load_ended_overlays(block: yamlsubset.Block) -> list[Overlay]:
+    return [parse_overlay(entry, profiles=None, ended=True) for entry in yamlsubset.records(block)]
+
+
+def format_overlay_lines(overlay: Overlay, ending: str = "", *, indent: int = 2) -> list[str]:
+    """Serialize one Overlay entry as indented YAML lines under `overlays:` or `ended_overlays:`."""
+    pad = " " * indent
+    fpad = " " * (indent + 2)
+    cpad = " " * (indent + 4)
     lines = [
-        f"  - name: {yamlsubset.format_scalar(overlay.name)}{ending}",
-        f"    kind: {yamlsubset.format_scalar(overlay.kind)}{ending}",
-        f"    scope: {yamlsubset.format_scalar(overlay.scope)}{ending}",
-        f"    until: {yamlsubset.format_scalar(overlay.until)}{ending}",
+        f"{pad}- name: {yamlsubset.format_scalar(overlay.name)}{ending}",
+        f"{fpad}kind: {yamlsubset.format_scalar(overlay.kind)}{ending}",
+        f"{fpad}scope: {yamlsubset.format_scalar(overlay.scope)}{ending}",
+        f"{fpad}until: {yamlsubset.format_scalar(overlay.until)}{ending}",
     ]
     if overlay.reason is not None:
-        lines.append(f"    reason: {yamlsubset.format_scalar(overlay.reason)}{ending}")
-    lines.append(f"    words: {yamlsubset.format_scalar(overlay.words, always_quote=True)}{ending}")
+        lines.append(f"{fpad}reason: {yamlsubset.format_scalar(overlay.reason)}{ending}")
+    lines.append(f"{fpad}words: {yamlsubset.format_scalar(overlay.words, always_quote=True)}{ending}")
     if overlay.source is not None:
-        lines.append(f"    source: {yamlsubset.format_scalar(overlay.source)}{ending}")
-    lines.append(f"    set_by: {yamlsubset.format_scalar(overlay.set_by)}{ending}")
-    lines.append(f"    set_at: {yamlsubset.format_scalar(overlay.set_at)}{ending}")
+        lines.append(f"{fpad}source: {yamlsubset.format_scalar(overlay.source)}{ending}")
+    lines.append(f"{fpad}set_by: {yamlsubset.format_scalar(overlay.set_by)}{ending}")
+    lines.append(f"{fpad}set_at: {yamlsubset.format_scalar(overlay.set_at)}{ending}")
     if overlay.ended_at is not None:
-        lines.append(f"    ended_by: {yamlsubset.format_scalar(overlay.ended_by or '')}{ending}")
-        lines.append(f"    ended_at: {yamlsubset.format_scalar(overlay.ended_at)}{ending}")
+        lines.append(f"{fpad}ended_by: {yamlsubset.format_scalar(overlay.ended_by or '')}{ending}")
+        lines.append(f"{fpad}ended_at: {yamlsubset.format_scalar(overlay.ended_at)}{ending}")
         if overlay.ended_words is not None:
-            lines.append(f"    ended_words: {yamlsubset.format_scalar(overlay.ended_words, always_quote=True)}{ending}")
+            lines.append(f"{fpad}ended_words: {yamlsubset.format_scalar(overlay.ended_words, always_quote=True)}{ending}")
         if overlay.ended_reason is not None:
-            lines.append(f"    ended_reason: {yamlsubset.format_scalar(overlay.ended_reason)}{ending}")
+            lines.append(f"{fpad}ended_reason: {yamlsubset.format_scalar(overlay.ended_reason)}{ending}")
         if overlay.ended_source is not None:
-            lines.append(f"    ended_source: {yamlsubset.format_scalar(overlay.ended_source)}{ending}")
-    lines.append(f"    change:{ending}")
+            lines.append(f"{fpad}ended_source: {yamlsubset.format_scalar(overlay.ended_source)}{ending}")
+    lines.append(f"{fpad}change:{ending}")
     if overlay.kind == "profile" and isinstance(overlay.change, dict):
-        for pname, prof in overlay.change.items():
-            lines.append(f"      {pname}: {format_profile(prof)}{ending}")
+        for pname, routes in overlay.change.items():
+            lines.append(f"{cpad}{pname}: {format_overlay_routes(routes)}{ending}")
     else:
         for item in overlay.change:
-            lines.append(f"      - {yamlsubset.format_scalar(str(item))}{ending}")
+            lines.append(f"{cpad}- {yamlsubset.format_scalar(str(item))}{ending}")
     return lines
 
 
@@ -757,10 +804,10 @@ def effective_profiles(preferences: Preferences, *, scope: str | None = None) ->
     for ov in active_overlays(preferences, scope=scope):
         if ov.kind != "profile" or not isinstance(ov.change, dict):
             continue
-        for pname, override in ov.change.items():
+        for pname, routes in ov.change.items():
             base = resolved.get(pname)
             if base is not None:
-                resolved[pname] = replace(base, routes=override.routes)
+                resolved[pname] = replace(base, routes=routes)
     return resolved
 
 
@@ -774,7 +821,7 @@ def covering_overlays(preferences: Preferences, profile_name: str, *, scope: str
 
 def overlay_as_dict(overlay: Overlay, *, include_ended: bool = False) -> dict:
     change = (
-        {pname: format_profile(prof) for pname, prof in overlay.change.items()}
+        {pname: format_overlay_routes(routes) for pname, routes in overlay.change.items()}
         if overlay.kind == "profile" and isinstance(overlay.change, dict)
         else list(overlay.change)
     )
@@ -801,12 +848,23 @@ def overlay_as_dict(overlay: Overlay, *, include_ended: bool = False) -> dict:
     return data
 
 
+def _hold_since(hold: AgentHold) -> str | None:
+    """Derive a hold's start timestamp from `until - ttl` when both are present."""
+    if hold.until and hold.ttl is not None:
+        try:
+            started = _parse_iso_utc(hold.until) - timedelta(seconds=hold.ttl)
+            return started.isoformat(timespec="seconds").replace("+00:00", "Z")
+        except (ValueError, OverflowError):
+            return None
+    return None
+
+
 def temporary_view(preferences: Preferences, *, now: datetime | None = None) -> list[dict]:
     """Unified list of every active temporary setting Pod owns: overlays, pauses, drains, role holds and worker caps."""
     items: list[dict] = []
     for ov in active_overlays(preferences):
         if ov.kind == "profile" and isinstance(ov.change, dict):
-            summary = "; ".join(f"{pname}={format_profile(prof)}" for pname, prof in ov.change.items())
+            summary = "; ".join(f"{pname}={format_overlay_routes(routes)}" for pname, routes in ov.change.items())
         else:
             summary = ", ".join(str(item) for item in ov.change)
         why = f"{ov.reason} ({ov.words})" if ov.reason else ov.words
@@ -828,7 +886,7 @@ def temporary_view(preferences: Preferences, *, now: datetime | None = None) -> 
             "scope": "host",
             "why": hold.reason,
             "who": hold.owner,
-            "since": None,
+            "since": _hold_since(hold),
             "until": hold.until or "manual",
             "ttl": hold.ttl,
         })
@@ -840,7 +898,7 @@ def temporary_view(preferences: Preferences, *, now: datetime | None = None) -> 
             "scope": "host",
             "why": hold.reason,
             "who": hold.owner,
-            "since": None,
+            "since": _hold_since(hold),
             "until": hold.until or "manual",
             "ttl": hold.ttl,
         })
@@ -1025,10 +1083,32 @@ def _matched_hold(route: str, holds: dict[str, AgentHold]) -> tuple[str, str, Ag
     return matches[0] if matches else None
 
 
-def check_follow_up(preferences: Preferences, effective: str) -> None:
-    """Check preferences and holds for Orca's inherited agent and model, even without an observed effort."""
+def _route_in_effective(effective: str, routes: tuple[str, ...]) -> bool:
+    if ROUTE.fullmatch(effective):
+        return effective in routes
+    agent, model = _route_parts(effective)
+    if not model:
+        return any(_route_parts(item)[0] == agent for item in routes)
+    return any(_route_parts(item) == (agent, model) for item in routes)
+
+
+def check_follow_up(preferences: Preferences, effective: str, *, profile: str | None = None) -> None:
+    """Check preferences, active overlay parity and holds for Orca's inherited agent and model."""
     if error := preferences.unavailable():
         raise error
+    if profile:
+        covering = covering_overlays(preferences, profile)
+        if covering:
+            eff_prof = effective_profiles(preferences).get(profile)
+            if eff_prof is not None and not _route_in_effective(effective, eff_prof.routes):
+                names = ", ".join(ov.name for ov in covering)
+                noun = "overlay" if len(covering) == 1 else "overlays"
+                raise PodError(
+                    "overlay_route_changed",
+                    f"Cannot follow up {effective}: active {noun} {names} changed profile {profile!r} "
+                    f"to {', '.join(eff_prof.routes)}.",
+                    fix=f"start a fresh dispatch (`pod dispatch --profile {profile} ...`) or end {noun} {names}",
+                )
     now = datetime.now(timezone.utc)
     for field, label, agents, meta in (
         ("paused_agents", "paused", preferences.paused_agents, preferences.paused_meta),
@@ -1109,9 +1189,6 @@ def routing_policy(preferences: Preferences, *, now: datetime | None = None) -> 
         "default_profiles": effective_default_profiles(preferences),
         "review_agents": list(preferences.review_agents),
         "profiles": _profile_block(eff_profiles),
-        "base_profiles": _profile_block(preferences.profiles),
-        "overlays": [overlay_as_dict(ov) for ov in active_overlays(preferences)],
-        "temporary": temporary_view(preferences, now=now),
         "pauses": {
             "paused_agents": _hold_rows(preferences.paused_agents, preferences.paused_meta, active_paused),
             "soft_drained_agents": _hold_rows(preferences.soft_drained_agents, preferences.soft_drained_meta, active_drained),
@@ -1596,6 +1673,8 @@ def load(path: Path | None = None) -> Preferences:
             result.profiles = {name: parse_profile(name, spec) for name, spec in raw_profiles.items()}
         if "overlays" in blocks:
             result.overlays = load_overlays(blocks["overlays"], profiles=result.profiles)
+        if "ended_overlays" in blocks:
+            result.ended_overlays = load_ended_overlays(blocks["ended_overlays"])
         if "default_profiles" in blocks:
             raw_defaults = yamlsubset.mapping(blocks["default_profiles"])
             parsed_defaults: dict[str, str] = {}
@@ -1618,6 +1697,6 @@ def load(path: Path | None = None) -> Preferences:
         result.merge_authorization, result.authorization_verifier, result.review_cap = "person", None, 2
         result.review_agents, result.paused_agents, result.paused_meta = [], [], {}
         result.soft_drained_agents, result.soft_drained_meta, result.profiles = [], {}, {}
-        result.default_profiles, result.role_holds, result.overlays = {}, {}, []
+        result.default_profiles, result.role_holds, result.overlays, result.ended_overlays = {}, {}, [], []
         result.max_active_workers, result.max_active_workers_by_role = None, {}
     return result

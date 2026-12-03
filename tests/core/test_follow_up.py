@@ -580,6 +580,63 @@ class FollowUpTests(CoreCase):
         self.assertIn("conversation is gone", second["note"])
         self.assertIn("rename: terminal_not_found", second["note"])
 
+    def test_follow_up_refuses_when_active_overlay_drops_parent_route_and_dry_run_agrees(self):
+        from pod import commands
+        base_cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/low: enabled\n"
+            "  codex/gpt-6.2-sol/low: enabled\n"
+            "preferred: null\npinned: null\n"
+            "profiles:\n"
+            "  scout: investigate antigravity/gemini-4-neon/low codex/gpt-6.2-sol/low\n"
+        )
+        self.write_routes(base_cfg)
+        first = commands.dispatch(self.repo, None, profile="scout", title="look", spec="Look at it.")
+        self.assertEqual(first["route"], "antigravity/gemini-4-neon/low")
+        self.finish(first["task"], {"outcome": "succeeded"})
+
+        # Set a Codex-only overlay on scout: parent's Gemini route is no longer in effective list.
+        codex_only = base_cfg + (
+            "overlays:\n"
+            "  - name: codex-scout\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "codex only for scout"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      scout: codex/gpt-6.2-sol/low\n"
+        )
+        self.write_routes(codex_only)
+        before_entries = self.entries("widget")
+        before_orca = self.orca()
+        dry = commands.dispatch(self.repo, None, follow_up="a1", spec="Next step.", dry_run=True)
+        self.assertFalse(dry["ok"])
+        self.assertEqual(dry["refused"]["code"], "overlay_route_changed")
+        self.assertIn("fresh dispatch", dry["refused"]["fix"])
+        refusal = self.refused("overlay_route_changed", self.follow, "a1")
+        self.assertIn("fresh dispatch", refusal.fix)
+        self.assertEqual(self.entries("widget"), before_entries)
+        self.assertEqual(self.orca(), before_orca)
+
+        # When the overlay still includes the parent's route as a fallback, follow-up behaves as today.
+        with_fallback = codex_only.replace(
+            "      scout: codex/gpt-6.2-sol/low\n",
+            "      scout: codex/gpt-6.2-sol/low antigravity/gemini-4-neon/low\n",
+        )
+        self.write_routes(with_fallback)
+        dry_ok = commands.dispatch(self.repo, None, follow_up="a1", spec="Next step.", dry_run=True)
+        self.assertTrue(dry_ok["ok"], dry_ok)
+        self.assertEqual(dry_ok["route"], "antigravity/gemini-4-neon/low")
+        # Lose reply on follow-up, then switch to codex-only overlay: --retry stays receipt-only and settles cleanly.
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", self.follow, "a1")
+        self.write_routes(codex_only)
+        settled = commands.dispatch(self.repo, None, retry="a2")
+        self.assertEqual((settled["assignment"], settled["follows"]), ("a2", "a1"))
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

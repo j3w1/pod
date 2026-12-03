@@ -1125,7 +1125,7 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
             break
         ancestor = state.assignments.get(ancestor.get("follows"))
     preferences = routefile.load()
-    routefile.check_follow_up(preferences, effective)
+    routefile.check_follow_up(preferences, effective, profile=parent.get("profile"))
     counts = _check_worker_cap(preferences, role, target, state, writer=writer)
     route = effective if routefile.ROUTE.fullmatch(effective) else parent["route"]
     run = state.objective["run"]
