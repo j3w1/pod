@@ -640,6 +640,388 @@ class RoleHoldStrictnessTests(CliCase):
         self.assertEqual(sorted(routefile.load().role_holds), ["implement", "review"])
 
 
+class OverlayCliTests(CliCase):
+    BASE = (
+        "schema: pod/v2\nroutes:\n"
+        "  antigravity/gemini-4-neon/medium: enabled\n"
+        "  antigravity/claude-sonnet-5-5/high: enabled\n"
+        "  codex/gpt-6.2-sol/medium: enabled\n"
+        "  codex/gpt-6.2-sol/high: enabled\n"
+        "  claude/claude-sonnet-5-5/high: enabled\n"
+        "preferred: null\npinned: null\n"
+        "profiles:\n"
+        "  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.2-sol/medium\n"
+        "  ui-light: implement antigravity/claude-sonnet-5-5/high claude/claude-sonnet-5-5/high\n"
+    )
+
+    def test_unsupported_kinds_scopes_and_until_refuse_clearly(self):
+        target = self.write_routes(self.BASE)
+        before = target.read_bytes()
+        cases = (
+            ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+             "--until", "time:2026-12-03T00:00:00Z", "--words", "until midnight", "--json"),
+            ("overlay", "set", "reset", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+             "--until", "reset:codex", "--words", "until reset", "--json"),
+            ("overlay", "end", "--when", "reset:codex", "--source", "reading-1", "--words", "reset", "--json"),
+        )
+        for argv in cases:
+            with self.subTest(argv=argv):
+                code, out, _ = self.run_cli(*argv)
+                self.assertEqual(code, 2, out)
+                err = json.loads(out)["error"]
+                self.assertEqual(err["code"], "overlay_unsupported")
+                self.assertIn("not yet supported", err["message"])
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_words_is_required_and_validated_verbatim_with_length_bound(self):
+        target = self.write_routes(self.BASE)
+        before = target.read_bytes()
+        for argv in (
+            ("overlay", "set", "codex-first", "--profile", "build-fast=codex/gpt-6.2-sol/medium", "--json"),
+            ("overlay", "set", "codex-first", "--profile", "build-fast=codex/gpt-6.2-sol/medium", "--words", "   ", "--json"),
+            ("overlay", "end", "codex-first", "--json"),
+            ("overlay", "end", "--all", "--json"),
+            ("overlay", "end", "--all", "--words", " ", "--json"),
+        ):
+            with self.subTest(argv=argv):
+                code, out, _ = self.run_cli(*argv)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(json.loads(out)["error"]["code"], "overlay_words_required")
+        # Multi-line words, mixed quotes, and >2000 char words/reason/source are refused cleanly.
+        for label, extra in (
+            ("newline", ["--words", "line one\nline two"]),
+            ("both quotes", ["--words", "use 'codex' and \"sol\""]),
+            ("long words", ["--words", "w" * 2001]),
+            ("long reason", ["--words", "ok", "--reason", "r" * 2001]),
+            ("long source", ["--words", "ok", "--source", "s" * 2001]),
+        ):
+            with self.subTest(label=label):
+                code, out, _ = self.run_cli("overlay", "set", "bad", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                            *extra, "--json")
+                self.assertEqual(code, 2, out)
+                self.assertEqual(json.loads(out)["error"]["code"], "overlay_invalid")
+        self.assertEqual(target.read_bytes(), before)
+
+        # Verbatim words (including repeated spaces and quotes) round-trip unchanged; --by is rejected.
+        verbatim = "Codex   first until 'normal standards'"
+        code, out, err = self.run_cli("overlay", "set", "codex-first", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                      "--words", verbatim, "--json")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(json.loads(out)["overlay"]["words"], verbatim)
+        self.assertEqual(routefile.load().overlays[0].words, verbatim)
+        # Undocumented --by option is removed (argparse exits 2).
+        with self.assertRaises(SystemExit) as exited:
+            self.run_cli("overlay", "set", "other", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                         "--words", "ok", "--by", "spoofed")
+        self.assertEqual(exited.exception.code, 2)
+
+    def test_overlay_spec_refuses_role_mcp_and_browser_options(self):
+        target = self.write_routes(self.BASE)
+        before = target.read_bytes()
+        for spec in (
+            "build-fast=implement codex/gpt-6.2-sol/medium",
+            "build-fast=implement+mcp codex/gpt-6.2-sol/medium",
+            "build-fast=implement+mcp:full codex/gpt-6.2-sol/medium",
+            "build-fast=+mcp:readonly codex/gpt-6.2-sol/medium",
+            "build-fast=full codex/gpt-6.2-sol/medium",
+        ):
+            with self.subTest(spec=spec):
+                code, out, _ = self.run_cli("overlay", "set", "bad", "--profile", spec, "--words", "test", "--json")
+                self.assertEqual(code, 2, out)
+                err = json.loads(out)["error"]
+                self.assertEqual(err["code"], "profile_invalid")
+                self.assertIn("base profile controls", err["message"])
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_overlay_end_reports_what_actually_applies_now(self):
+        self.write_routes(self.BASE)
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "older", "--profile", "build-fast=codex/gpt-6.2-sol/medium", "--words", "old"
+        )[0], 0)
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "newer", "--profile", "build-fast=codex/gpt-6.2-sol/high", "--words", "new"
+        )[0], 0)
+        # Ending `newer` exposes `older`, NOT base.
+        code, out, err = self.run_cli("overlay", "end", "newer", "--words", "drop newer")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Overlay older now applies", out)
+        self.assertNotIn("Base routes apply", out)
+        # Add another overlay on a different profile, then end `ui-ov`: base applies for ui-light while `older` remains active.
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "ui-ov", "--profile", "ui-light=codex/gpt-6.2-sol/high", "--words", "ui codex"
+        )[0], 0)
+        code, out, err = self.run_cli("overlay", "end", "ui-ov", "--words", "ui back")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Base routes apply for ui-light", out)
+        self.assertIn("older", out)
+        # Ending the last active overlay reports base routes apply.
+        code, out, err = self.run_cli("overlay", "end", "older", "--words", "all base")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Base routes apply.", out)
+
+    def test_profile_edit_under_overlay_changes_base_only_and_prints_masking_notice(self):
+        self.write_routes(self.BASE)
+        code, out, err = self.run_cli(
+            "overlay", "set", "codex-first",
+            "--profile", "build-fast=codex/gpt-6.2-sol/medium antigravity/gemini-4-neon/medium",
+            "--words", "Codex first",
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        # Edit base build-fast (including role change on non-default ui-light) under active overlay.
+        code, out, err = self.run_cli(
+            "--profile", "build-fast=implement antigravity/gemini-4-neon/medium claude/claude-sonnet-5-5/high"
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Base profile build-fast updated", out)
+        self.assertIn("codex-first", out)
+        self.assertIn("masks", out)
+        # JSON shows effective profiles still masked, while base_profiles holds the new base.
+        doc = json.loads(self.run_cli("--json")[1])
+        self.assertEqual(doc["profiles"]["build-fast"],
+                         "implement codex/gpt-6.2-sol/medium antigravity/gemini-4-neon/medium")
+        self.assertEqual(doc["base_profiles"]["build-fast"],
+                         "implement antigravity/gemini-4-neon/medium claude/claude-sonnet-5-5/high")
+        self.assertEqual(doc["routing"]["profiles"]["build-fast"]["routes"],
+                         ["codex/gpt-6.2-sol/medium", "antigravity/gemini-4-neon/medium"])
+        # a2.13: routing does not duplicate base_profiles/overlays/temporary; status.preferences has no overlays.
+        for forbidden in ("base_profiles", "overlays", "temporary"):
+            self.assertNotIn(forbidden, doc["routing"])
+        status_doc = json.loads(self.run_cli("status", "--json")[1])
+        self.assertNotIn("overlays", status_doc["status"]["preferences"])
+        # Ending the overlay immediately reveals the updated base profile.
+        code, out, err = self.run_cli("overlay", "end", "codex-first", "--words", "normal")
+        self.assertEqual((code, err), (0, ""), out)
+        doc_after = json.loads(self.run_cli("--json")[1])
+        self.assertEqual(doc_after["profiles"]["build-fast"],
+                         "implement antigravity/gemini-4-neon/medium claude/claude-sonnet-5-5/high")
+        self.assertEqual(doc_after["overlays"], [])
+
+    def test_overlay_list_and_models_json_unify_all_temporary_settings(self):
+        self.write_routes(self.BASE)
+        self.assertEqual(self.run_cli("--pause", "agy-gemini", "--owner", "quota-mon", "--reason", "quota_low", "--ttl", "30m")[0], 0)
+        self.assertEqual(self.run_cli("--drain", "agy-claude", "--owner", "quota-mon", "--reason", "keep_bonus_pool", "--ttl", "1h")[0], 0)
+        self.assertEqual(self.run_cli("--hold-role", "review", "--owner", "alice", "--reason", "deploying")[0], 0)
+        self.assertEqual(self.run_cli("--max-workers", "3", "--max-workers-role", "implement=2")[0], 0)
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "codex-first",
+            "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+            "--words", "Codex first",
+            "--reason", "quota switch",
+        )[0], 0)
+
+        code, text, err = self.run_cli("overlay", "list")
+        self.assertEqual((code, err), (0, ""), text)
+        for expected in ("Active overlays:", "codex-first", "quota switch (Codex first)", "Other temporary settings:",
+                         "pause agy-gemini", "drain agy-claude", "ttl 1800s", "ttl 3600s",
+                         "role hold review", "deploying", "worker cap 3", "worker cap implement=2"):
+            self.assertIn(expected, text)
+
+        listed = json.loads(self.run_cli("overlay", "list", "--json")[1])
+        models_doc = json.loads(self.run_cli("--json")[1])
+        self.assertEqual(listed["overlays"], models_doc["overlays"])
+        self.assertEqual(listed["temporary"], models_doc["temporary"])
+        self.assertEqual([item["kind"] for item in listed["temporary"]],
+                         ["overlay", "pause", "drain", "role_hold", "worker_cap", "worker_cap"])
+        # Pause and drain with both until and ttl derive non-null `since`.
+        self.assertIsNotNone(listed["temporary"][1]["since"])
+        self.assertIsNotNone(listed["temporary"][2]["since"])
+
+    def test_review_family_overlay_cli_set_list_end_and_validation(self):
+        target = self.write_routes(self.BASE)
+        before = target.read_bytes()
+        # Refuses invalid flag combinations and malformed agent lists without touching config.
+        invalid_cases = (
+            ("overlay_invalid", ("overlay", "set", "bad", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                 "--allow-same-family", "codex", "--words", "both", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad", "--kind", "review-family",
+                                 "--profile", "build-fast=codex/gpt-6.2-sol/medium", "--words", "mismatch", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad", "--kind", "profile",
+                                 "--allow-same-family", "codex", "--words", "mismatch", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad", "--kind", "review-family", "--words", "missing", "--json")),
+            ("overlay_words_required", ("overlay", "set", "bad", "--allow-same-family", "codex", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "", "--words", "empty", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "codex,", "--words", "trailing", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "codex,codex", "--words", "dup", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "Codex", "--words", "caps", "--json")),
+            ("agent_invalid", ("overlay", "set", "bad", "--allow-same-family", "codex/gpt-6.2-sol/high", "--words", "route", "--json")),
+        )
+        for expected_code, argv in invalid_cases:
+            with self.subTest(argv=argv):
+                code, out, _ = self.run_cli(*argv)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(json.loads(out)["error"]["code"], expected_code)
+        self.assertEqual(target.read_bytes(), before)
+
+        # Set a profile overlay AND a review-family overlay (comma-separated agents).
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "codex-first",
+            "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+            "--words", "Codex first",
+        )[0], 0)
+        code, out, err = self.run_cli(
+            "overlay", "set", "rf-both",
+            "--allow-same-family", "codex,antigravity",
+            "--words", "allow codex and agy reviews",
+            "--reason", "same-family window",
+            "--source", "card-55",
+            "--json",
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        set_doc = json.loads(out)
+        self.assertEqual((set_doc["overlay"]["name"], set_doc["overlay"]["kind"], set_doc["overlay"]["change"],
+                          set_doc["overlay"]["reason"], set_doc["overlay"]["source"]),
+                         ("rf-both", "review-family", ["codex", "antigravity"], "same-family window", "card-55"))
+
+        # overlay list (text + JSON) and models --json show review-family overlay with what, why, who, since, until.
+        code, list_text, err = self.run_cli("overlay", "list")
+        self.assertEqual((code, err), (0, ""), list_text)
+        self.assertIn("overlay rf-both (review-family): allow same-family codex, antigravity", list_text)
+        self.assertIn("same-family window (allow codex and agy reviews)", list_text)
+        listed = json.loads(self.run_cli("overlay", "list", "--json")[1])
+        models_doc = json.loads(self.run_cli("--json")[1])
+        self.assertEqual(listed["overlays"], models_doc["overlays"])
+        self.assertEqual(listed["temporary"], models_doc["temporary"])
+        rf_item = next(item for item in listed["temporary"] if item["name"] == "rf-both")
+        self.assertEqual(rf_item["what"], "overlay rf-both (review-family): allow same-family codex, antigravity")
+        self.assertEqual(rf_item["why"], "same-family window (allow codex and agy reviews)")
+        self.assertTrue(rf_item["who"] and rf_item["since"] and rf_item["until"] == "manual")
+
+        # Add a second review-family overlay covering codex, then end it -> reports rf-both still allows codex.
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "rf-codex", "--allow-same-family", "codex", "--words", "codex extra"
+        )[0], 0)
+        code, out, err = self.run_cli("overlay", "end", "rf-codex", "--words", "drop extra")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Overlay rf-both still allows same-family reviews for codex", out)
+
+        # End rf-both while codex-first (profile) stays active -> clean message (no empty `for  `).
+        code, out, err = self.run_cli("overlay", "end", "rf-both", "--words", "restore review rules")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Same-family review refusal restored for codex, antigravity", out)
+        self.assertIn("codex-first", out)
+        self.assertNotIn("for  (", out)
+
+        # End --all with both a profile and a review-family overlay active -> clean combined message.
+        self.assertEqual(self.run_cli(
+            "overlay", "set", "rf-solo", "--allow-same-family", "codex", "--words", "codex only"
+        )[0], 0)
+        code, out, err = self.run_cli("overlay", "end", "--all", "--words", "back to normal")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Base routes apply; same-family review refusal restored for codex.", out)
+
+    def _write_objective_log(self, repo: str, obj_id: str, *, closed: bool = False) -> None:
+        from pod import log
+        target = log.path(repo, obj_id)
+        with log.writer(target, create=True) as writer:
+            writer.append(
+                {"kind": "objective", "id": obj_id, "source": {"kind": "text", "text": obj_id},
+                 "repository": repo, "target": "main", "worktree": "/tmp/wt", "branch": "work",
+                 "delivery": "none"},
+                {"kind": "criterion", "id": "c1", "text": "done", "state": "met" if closed else "open"},
+            )
+
+    def test_objective_scope_defaults_validation_and_host_effective_views(self):
+        target = self.write_routes(self.BASE)
+        self._write_objective_log("acme--widgets", "issue-42", closed=False)
+        self._write_objective_log("acme--widgets", "issue-closed", closed=True)
+
+        # Missing, closed and malformed objectives are refused cleanly without touching config.yaml.
+        before = target.read_bytes()
+        for expected_code, argv in (
+            ("objective_unknown", ("overlay", "set", "missing", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                   "--scope", "objective:issue-999", "--words", "missing", "--json")),
+            ("objective_closed", ("overlay", "set", "closed-obj", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                  "--scope", "objective:issue-closed", "--words", "closed", "--json")),
+            ("objective_closed", ("overlay", "set", "closed-until", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                  "--until", "closed:objective:issue-closed", "--words", "closed", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad-scope", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                 "--scope", "objective:BAD", "--words", "bad", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad-until", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                 "--until", "closed:issue-42", "--words", "bad", "--json")),
+        ):
+            with self.subTest(expected_code=expected_code, argv=argv):
+                code, out, _ = self.run_cli(*argv)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(json.loads(out)["error"]["code"], expected_code)
+        self.assertEqual(target.read_bytes(), before)
+
+        # Ambiguous open objective id across two repositories is refused clearly.
+        self._write_objective_log("other--repo", "issue-dup", closed=False)
+        self._write_objective_log("acme--widgets", "issue-dup", closed=False)
+        code, out, _ = self.run_cli("overlay", "set", "dup", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                    "--scope", "objective:issue-dup", "--words", "dup", "--json")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "objective_unclear"))
+
+        # --scope objective:issue-42 defaults --until to closed:objective:issue-42 (profile & review-family).
+        code, out, err = self.run_cli(
+            "overlay", "set", "fix-42",
+            "--profile", "build-fast=claude/claude-sonnet-5-5/high",
+            "--scope", "objective:issue-42",
+            "--words", "42 builders on sonnet",
+            "--json",
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        ov_doc = json.loads(out)["overlay"]
+        self.assertEqual((ov_doc["scope"], ov_doc["until"]), ("objective:issue-42", "closed:objective:issue-42"))
+
+        code, out, err = self.run_cli(
+            "overlay", "set", "rf-42",
+            "--allow-same-family", "codex",
+            "--scope", "objective:issue-42",
+            "--until", "closed:objective:issue-42",
+            "--words", "42 codex reviews",
+            "--json",
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        rf_doc = json.loads(out)["overlay"]
+        self.assertEqual((rf_doc["scope"], rf_doc["until"]), ("objective:issue-42", "closed:objective:issue-42"))
+
+        # pod models --json keeps profiles/routing.profiles host-effective while showing objective overlays with scope.
+        models_doc = json.loads(self.run_cli("--json")[1])
+        self.assertEqual(models_doc["profiles"]["build-fast"], models_doc["base_profiles"]["build-fast"])
+        self.assertEqual(models_doc["routing"]["profiles"]["build-fast"]["routes"][0], "antigravity/gemini-4-neon/medium")
+        self.assertEqual(
+            [(ov["name"], ov["scope"], ov["until"]) for ov in models_doc["overlays"]],
+            [
+                ("fix-42", "objective:issue-42", "closed:objective:issue-42"),
+                ("rf-42", "objective:issue-42", "closed:objective:issue-42"),
+            ],
+        )
+        self.assertEqual(
+            [(item["name"], item["scope"], item["until"]) for item in models_doc["temporary"]],
+            [
+                ("fix-42", "objective:issue-42", "closed:objective:issue-42"),
+                ("rf-42", "objective:issue-42", "closed:objective:issue-42"),
+            ],
+        )
+
+        # overlay list text shows the objective scope; status counts both active overlays.
+        code, list_text, err = self.run_cli("overlay", "list")
+        self.assertEqual((code, err), (0, ""), list_text)
+        self.assertIn("[scope: objective:issue-42]", list_text)
+        self.assertIn("until: closed:objective:issue-42", list_text)
+        code, status_text, err = self.run_cli("status")
+        self.assertEqual((code, err), (0, ""), status_text)
+        self.assertIn("Overlays 2", status_text)
+
+        # Closing issue-42 causes the next `pod models overlay list` to auto-end both overlays with ended_by="pod".
+        from pod import log
+        with log.writer(log.path("acme--widgets", "issue-42")) as writer:
+            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+        listed_after = json.loads(self.run_cli("overlay", "list", "--json")[1])
+        self.assertEqual(listed_after["overlays"], [])
+        self.assertEqual(listed_after["temporary"], [])
+        reloaded = routefile.load(target)
+        self.assertEqual(reloaded.overlays, [])
+        self.assertEqual(
+            [(ov.name, ov.ended_by, ov.ended_reason, ov.ended_words) for ov in reloaded.ended_overlays],
+            [
+                ("fix-42", "pod", "objective issue-42 closed", "auto: closed:objective:issue-42"),
+                ("rf-42", "pod", "objective issue-42 closed", "auto: closed:objective:issue-42"),
+            ],
+        )
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

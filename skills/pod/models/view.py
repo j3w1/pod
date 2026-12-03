@@ -7,7 +7,9 @@
 | Enabled                   | the personal preference file             |
 | Unknown or no route       | everything else, shown with the reason   |
 
-Building the view reads; it changes nothing. A public observation never makes a route.
+Building the view reads local files and may perform a due overlay auto-end (or derive it in memory
+when preferences are not writable), without writing to stderr. A public observation never makes a
+route.
 """
 
 from dataclasses import dataclass, field
@@ -15,7 +17,7 @@ import re
 
 from . import adapters, registry, snapshot
 from .leaderboard import METRICS
-from .. import routefile
+from .. import overlays, routefile
 
 VALUE_TOLERANCE_POINTS = 2     # a cheaper route within this many index points beats the row
 VALUE_FLOOR_QUANTILE = 0.5     # the row's index must reach this quantile of routable routes
@@ -66,6 +68,7 @@ class View:
     attempt: dict | None
     preferences: routefile.Preferences
     providers: list                  # providers the registry routes, in registry order
+    notes: list[str] = field(default_factory=list)
 
     def header(self) -> list[str]:
         """Always the snapshot's age and the last failure."""
@@ -92,6 +95,12 @@ class View:
         active_drained = routefile.active_holds(self.preferences.soft_drained_meta, agents=self.preferences.soft_drained_agents)
         if active_drained:
             lines.append("Soft-drained agents: " + ", ".join(routefile.hold_summary(v) for v in active_drained.values()))
+        active_ovs = routefile.all_active_overlays(self.preferences)
+        if active_ovs:
+            lines.append("Active overlays: " + ", ".join(
+                ov.name if ov.scope == "host" else f"{ov.name} ({ov.scope})" for ov in active_ovs
+            ))
+        lines.extend(self.notes)
         return lines
 
 
@@ -157,7 +166,8 @@ def build(*, models=None, shot="load", preferences=None, catalogs=None, attempt=
     models = registry.load() if models is None else models
     shot = snapshot.load() if shot == "load" else shot
     attempt = snapshot.last_attempt() if attempt == "load" else attempt
-    preferences = routefile.load() if preferences is None else preferences
+    view_notes: list[str] = []
+    preferences = overlays.evaluate(notes=view_notes) if preferences is None else preferences
     catalogs = adapters.catalogs() if catalogs is None else catalogs
     supported = {provider.casefold() for provider in registry.SUPPORTED_PROVIDERS}
     indexed = [(orig_idx, entry) for orig_idx, entry in enumerate((shot or {}).get("rows", []))
@@ -262,7 +272,7 @@ def build(*, models=None, shot="load", preferences=None, catalogs=None, attempt=
                                 reason=f"known to the installed {agent}; not in the shipped registry"))
     mark_value(rows)
     providers = sorted(dict.fromkeys(model.provider for model in models))
-    return View(rows, shot, attempt, preferences, providers)
+    return View(rows, shot, attempt, preferences, providers, notes=view_notes)
 
 
 def select(view: View, *, provider: str = "routed", search: str = "", sort: str = "index",

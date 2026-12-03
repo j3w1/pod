@@ -175,7 +175,10 @@ class Workspace:
     def _selected_pool(self) -> str | None:
         if self.tab == "profiles":
             prof = self.current_profile
-            return routefile.route_pool(prof.routes[0]) if prof and prof.routes else None
+            if not prof:
+                return None
+            eff = routefile.effective_profiles(self.view.preferences).get(prof.name) or prof
+            return routefile.route_pool(eff.routes[0]) if eff.routes else None
         row = self.current
         if row is None:
             return None
@@ -359,6 +362,8 @@ class Workspace:
             lines.extend((part, "dim") for part in textwrap.wrap("Wire: " + wire_cmd, width))
             if res.review_independence:
                 lines.append((f"Review tag: {res.review_independence}", "accent"))
+            if res.review_family_overlay:
+                lines.append((f"Review-family overlay: {res.review_family_overlay}", "accent"))
             if res.review_fallback_reason:
                 lines.extend((part, "warn") for part in textwrap.wrap("Fallback: " + res.review_fallback_reason, width))
         else:
@@ -367,13 +372,29 @@ class Workspace:
                 lines.extend((part, "") for part in textwrap.wrap(res.error_message, width))
             if res.error_fix:
                 lines.extend((part, "accent") for part in textwrap.wrap("Unblock: " + res.error_fix, width))
-        lines += [("", ""), ("Configured routes", "head")]
+        covering = routefile.covering_overlays(self.view.preferences, prof.name)
         known = registry.routes(self.models)
-        for index, route in enumerate(prof.routes):
-            marker = "default" if index == 0 else f"fb {index}"
-            state = self.view.preferences.routes.get(route) or ("not enabled" if route in known else "unlisted")
-            style = "good" if state == "enabled" else "warn"
-            lines.extend((part, style) for part in textwrap.wrap(f"  [{marker}] {route} ({state})", width))
+        if covering:
+            eff = routefile.effective_profiles(self.view.preferences).get(prof.name) or prof
+            ov_names = ", ".join(ov.name for ov in covering)
+            lines += [("", ""), (f"Effective routes (overlay: {ov_names})", "head")]
+            for index, route in enumerate(eff.routes):
+                marker = "default" if index == 0 else f"fb {index}"
+                state = self.view.preferences.routes.get(route) or ("not enabled" if route in known else "unlisted")
+                style = "good" if state == "enabled" else "warn"
+                lines.extend((part, style) for part in textwrap.wrap(f"  [{marker}] {route} ({state})", width))
+            lines += [("", ""), ("Base routes", "head")]
+            for index, route in enumerate(prof.routes):
+                marker = "base" if index == 0 else f"fb {index}"
+                state = self.view.preferences.routes.get(route) or ("not enabled" if route in known else "unlisted")
+                lines.extend((part, "dim") for part in textwrap.wrap(f"  [{marker}] {route} ({state})", width))
+        else:
+            lines += [("", ""), ("Configured routes", "head")]
+            for index, route in enumerate(prof.routes):
+                marker = "default" if index == 0 else f"fb {index}"
+                state = self.view.preferences.routes.get(route) or ("not enabled" if route in known else "unlisted")
+                style = "good" if state == "enabled" else "warn"
+                lines.extend((part, style) for part in textwrap.wrap(f"  [{marker}] {route} ({state})", width))
         if res.trace:
             lines += [("", ""), ("Decision trace", "head")]
             for step in res.trace:

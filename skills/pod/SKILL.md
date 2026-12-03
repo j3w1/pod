@@ -92,7 +92,9 @@ review by a worker that changed nothing.
   family authored part of the diff, and another non-Claude author family is held for quota, the
   remaining author-family route reviews as `same_provider_fallback`. To use another agent outside
   `review_agents` or override a non-quota same-family refusal, pass their own `--words` for this
-  review or use `--after aN --why "…"` for a failed, void, or discarded-unreported allowed assignment on the same commit
+  review, set an active `review-family` overlay for the agent (which lifts only
+  `reviewer_same_family` without per-dispatch `--words` and never changes `review_agents`,
+  `review_cap`, waivers or merge authorization), or use `--after aN --why "…"` for a failed, void, or discarded-unreported allowed assignment on the same commit
   without a review result.
 - A review keeps covering a file while that file's content stays the same, and a review that
   fails still covers the files it raised nothing required on. After a correction, review only
@@ -175,7 +177,7 @@ When a host or role worker cap is configured, new dispatches and follow-ups can 
 Pod sends the wake when a later command observes available capacity. Scouts are exempt unless
 the person sets an investigate cap. `pod models status` shows the caps.
 Choose by the task: its difficulty, risk and size. `pod models` is the person's TUI (and CLI flag twins `--pause`, `--drain`, `--unpause`,
-`--profile`, `--default-profile`, `--clear-default`) for comparing and configuring routes,
+`--profile`, `--default-profile`, `--clear-default`, plus `pod models overlay set|end|list` for temporary host or `--scope objective:ID` profile and review-family overlays with the person's `--words`, automatic `closed:objective:ID` end on closure, and a unified view of temporary settings) for comparing and configuring routes,
 profiles and pool holds; do not change their preferences without their direction.
 
 ## Document types
