@@ -199,6 +199,88 @@ class EditTests(ModelCase):
         self.assertEqual(cleared.default_profiles, {})
         self.assertIn("default_profiles: {} # owner comment\n", target.read_text())
 
+    def test_overlay_add_and_end_preserve_base_bytes_comments_and_end_audit(self):
+        base = (
+            ROUTES
+            + "profiles:\n"
+            + "  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.1-sol/high  # base comment\n"
+            + "overlays: []  # keep overlay header comment\n"
+            + "extra_key: kept_verbatim\n"
+        )
+        target = self.write_routes(base)
+        ov = routefile.Overlay(
+            name="codex-first",
+            kind="profile",
+            change={"build-fast": routefile.parse_profile("build-fast", "implement codex/gpt-6.1-sol/high")},
+            scope="host",
+            until="manual",
+            words="Codex first until the reset",
+            reason="quota",
+            source="card-1",
+            set_by="alice",
+            set_at="2026-12-02T22:00:00Z",
+        )
+        res = edit.apply(overlay_add=ov)
+        self.assertEqual(len(routefile.active_overlays(res)), 1)
+        after_set = target.read_text()
+        self.assertIn("  codex/gpt-6.1-sol/medium: disabled   # kept comment\n", after_set)
+        self.assertIn("  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.1-sol/high  # base comment\n", after_set)
+        self.assertIn("overlays:  # keep overlay header comment\n", after_set)
+        self.assertIn("extra_key: kept_verbatim\n", after_set)
+        # Duplicate active overlay name and deleting covered profile are refused without touching the file.
+        before_refusal = target.read_bytes()
+        for code, kwargs in (
+            ("overlay_exists", dict(overlay_add=ov)),
+            ("profile_in_use", dict(profiles={"build-fast": None})),
+            ("profile_role_mismatch", dict(profiles={"build-fast": "review codex/gpt-6.1-sol/high"})),
+        ):
+            with self.subTest(code=code), self.assertRaises(PodError) as caught:
+                edit.apply(**kwargs)
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual(target.read_bytes(), before_refusal)
+        # Ending records who ended it and why while keeping every byte outside overlays identical.
+        res_end, ended = edit.end_overlay(
+            name="codex-first", by="bob", at="2026-12-02T22:30:00Z",
+            words="back to normal", reason="reset done", source="card-2",
+        )
+        self.assertEqual(len(ended), 1)
+        self.assertEqual((ended[0].ended_by, ended[0].ended_at, ended[0].ended_words, ended[0].ended_reason, ended[0].ended_source),
+                         ("bob", "2026-12-02T22:30:00Z", "back to normal", "reset done", "card-2"))
+        self.assertEqual(routefile.active_overlays(res_end), [])
+        # Setting the same overlay name again succeeds and preserves the earlier ended entry.
+        ov2 = routefile.Overlay(
+            name="codex-first", kind="profile",
+            change={"build-fast": routefile.parse_profile("build-fast", "implement codex/gpt-6.1-sol/high")},
+            scope="host", until="manual", words="again", set_by="alice", set_at="2026-12-02T22:45:00Z",
+        )
+        res2 = edit.apply(overlay_add=ov2)
+        self.assertEqual(len(res2.overlays), 2)
+        self.assertEqual([item.active for item in res2.overlays], [False, True])
+        # Everything outside the overlays block is byte-identical to the original file.
+        after_lines = target.read_text().splitlines(keepends=True)
+        start = next(i for i, line in enumerate(after_lines) if line.startswith("overlays:"))
+        end = next(i for i, line in enumerate(after_lines) if line.startswith("extra_key:"))
+        base_lines = base.splitlines(keepends=True)
+        b_start = next(i for i, line in enumerate(base_lines) if line.startswith("overlays:"))
+        b_end = next(i for i, line in enumerate(base_lines) if line.startswith("extra_key:"))
+        self.assertEqual(after_lines[:start] + after_lines[end:], base_lines[:b_start] + base_lines[b_end:])
+
+    def test_staged_write_dropping_overlays_is_refused(self):
+        from unittest.mock import patch
+
+        target = self.write_routes(ROUTES + "profiles:\n  build-fast: implement codex/gpt-6.1-sol/high\n")
+        before = target.read_bytes()
+        ov = routefile.Overlay(
+            name="codex-first", kind="profile",
+            change={"build-fast": routefile.parse_profile("build-fast", "implement codex/gpt-6.1-sol/high")},
+            scope="host", until="manual", words="test", set_by="alice", set_at="2026-12-02T22:00:00Z",
+        )
+        with patch.object(edit, "_rewrite_overlays", lambda lines, overlays, ending: lines):
+            with self.assertRaises(PodError) as caught:
+                edit.apply(overlay_add=ov)
+        self.assertEqual(caught.exception.code, "preferences_edit_unsafe")
+        self.assertEqual(target.read_bytes(), before)
+
 
 if __name__ == "__main__":
     import unittest

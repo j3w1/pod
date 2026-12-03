@@ -92,6 +92,9 @@ class View:
         active_drained = routefile.active_holds(self.preferences.soft_drained_meta, agents=self.preferences.soft_drained_agents)
         if active_drained:
             lines.append("Soft-drained agents: " + ", ".join(routefile.hold_summary(v) for v in active_drained.values()))
+        active_ovs = routefile.active_overlays(self.preferences)
+        if active_ovs:
+            lines.append("Active overlays: " + ", ".join(ov.name for ov in active_ovs))
         return lines
 
 

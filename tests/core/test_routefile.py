@@ -1016,3 +1016,180 @@ class RouteFileTests(PodCase):
         self.assertNotIn("--route", res_pin.error_fix)
         self.assertIn("Pin", res_pin.error_fix)
         self.assertIn("wait for a pool", res_pin.error_fix)
+
+    def test_overlay_parsing_validation_and_not_yet_supported_refusals(self):
+        base = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  codex/gpt-6.2-sol/medium: enabled\n"
+            "preferred: null\npinned: null\n"
+            "profiles:\n"
+            "  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.2-sol/medium\n"
+        )
+        valid = base + (
+            "overlays:\n"
+            "  - name: codex-first\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    reason: "quota # switch"\n'
+            '    words: "Codex first until \'normal standards\' or \\"reset\\""\n'
+            "    source: card-42\n"
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      build-fast: implement codex/gpt-6.2-sol/medium antigravity/gemini-4-neon/medium\n"
+        )
+        prefs = routefile.load(self.write_routes(valid))
+        self.assertEqual((prefs.status, prefs.problem), ("ok", None))
+        self.assertEqual(len(prefs.overlays), 1)
+        ov = prefs.overlays[0]
+        self.assertTrue(ov.active)
+        self.assertEqual(ov.words, "Codex first until 'normal standards' or \"reset\"")
+        self.assertEqual(ov.reason, "quota # switch")
+        self.assertEqual(ov.source, "card-42")
+
+        # Empty inline overlays: [] and null are valid.
+        for empty in ("overlays: []\n", "overlays: null\n"):
+            p = routefile.load(self.write_routes(base + empty))
+            self.assertEqual((p.status, p.overlays), ("ok", []))
+
+        # Unsupported slice (b)-(d) values fail closed with "not yet supported".
+        for field_line in (
+            "kind: review-family",
+            "scope: objective:issue-42",
+            "until: time:2026-12-03T00:00:00Z",
+            "until: closed:objective:issue-42",
+            "until: reset:codex",
+        ):
+            with self.subTest(field=field_line):
+                entry = valid.replace("kind: profile", field_line) if field_line.startswith("kind:") else (
+                    valid.replace("scope: host", field_line) if field_line.startswith("scope:") else
+                    valid.replace("until: manual", field_line)
+                )
+                bad = routefile.load(self.write_routes(entry))
+                self.assertEqual(bad.status, "invalid")
+                self.assertIn("not yet supported", bad.problem)
+
+        # Invalid records fail closed.
+        for label, mutated in (
+            ("missing words", valid.replace('    words: "Codex first until \'normal standards\' or \\"reset\\""\n', "")),
+            ("empty words", valid.replace('    words: "Codex first until \'normal standards\' or \\"reset\\""\n', '    words: "   "\n')),
+            ("unknown profile", valid.replace("build-fast: implement codex", "missing-prof: implement codex")),
+            ("role mismatch", valid.replace("build-fast: implement codex", "build-fast: review codex")),
+            ("ended without ended_at", valid.replace("    set_at: 2026-12-02T22:00:00Z\n",
+                                                     "    set_at: 2026-12-02T22:00:00Z\n    ended_by: alice\n")),
+            ("ended_at without ended_by", valid.replace("    set_at: 2026-12-02T22:00:00Z\n",
+                                                        "    set_at: 2026-12-02T22:00:00Z\n    ended_at: 2026-12-02T23:00:00Z\n")),
+            ("duplicate active name", valid + (
+                "  - name: codex-first\n    kind: profile\n    scope: host\n    until: manual\n"
+                '    words: "again"\n    set_by: alice\n    set_at: 2026-12-02T22:05:00Z\n'
+                "    change:\n      build-fast: implement codex/gpt-6.2-sol/medium\n"
+            )),
+            ("unknown field", valid.replace("    source: card-42\n", "    source: card-42\n    extra: nope\n")),
+        ):
+            with self.subTest(label=label):
+                bad = routefile.load(self.write_routes(mutated))
+                self.assertEqual((bad.status, bad.overlays), ("invalid", []))
+
+    def test_overlay_substitution_precedence_and_temporary_view(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/low: enabled\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  antigravity/claude-sonnet-5-5/high: enabled\n"
+            "  codex/gpt-6.2-sol/medium: enabled\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  claude/claude-sonnet-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "max_active_workers: 4\n"
+            "max_active_workers_by_role:\n"
+            "  implement: 2\n"
+            "paused_agents:\n"
+            "  agy-gemini: owner=quota-mon quota_low ttl=600 until=2026-12-02T23:00:00Z\n"
+            "  expired-pool: owner=quota-mon old ttl=60 until=2026-12-02T21:00:00Z\n"
+            "soft_drained_agents:\n"
+            "  agy-claude: owner=quota-mon keep_bonus_pool ttl=1800 until=2026-12-02T23:30:00Z\n"
+            "role_holds:\n"
+            "  review: owner=alice maintenance\n"
+            "profiles:\n"
+            "  scout: investigate+mcp:full antigravity/gemini-4-neon/low codex/gpt-6.2-sol/medium\n"
+            "  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.2-sol/medium\n"
+            "overlays:\n"
+            "  - name: ended-old\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "old"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T20:00:00Z\n"
+            "    ended_by: alice\n"
+            "    ended_at: 2026-12-02T20:30:00Z\n"
+            '    ended_words: "done"\n'
+            "    change:\n"
+            "      build-fast: implement claude/claude-sonnet-5-5/high\n"
+            "  - name: first-ov\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "first"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      build-fast: implement codex/gpt-6.2-sol/medium\n"
+            "      scout: investigate codex/gpt-6.2-sol/medium\n"
+            "  - name: second-ov\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    reason: "prefer high"\n'
+            '    words: "second wins"\n'
+            "    set_by: bob\n"
+            "    set_at: 2026-12-02T22:10:00Z\n"
+            "    change:\n"
+            "      build-fast: implement codex/gpt-6.2-sol/high\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        self.assertEqual(prefs.status, "ok", prefs.problem)
+        now = datetime(2026, 12, 2, 22, 15, tzinfo=timezone.utc)
+        # Last set wins per profile; base mcp and browser_scope stay intact on scout.
+        eff = routefile.effective_profiles(prefs)
+        self.assertEqual(eff["build-fast"].routes, ("codex/gpt-6.2-sol/high",))
+        self.assertEqual(eff["scout"].routes, ("codex/gpt-6.2-sol/medium",))
+        self.assertTrue(eff["scout"].mcp)
+        self.assertEqual(eff["scout"].browser_scope, "full")
+        # Base profiles are untouched.
+        self.assertEqual(prefs.profiles["build-fast"].routes,
+                         ("antigravity/gemini-4-neon/medium", "codex/gpt-6.2-sol/medium"))
+        # resolve_dispatch picks the winning overlay route.
+        res = routefile.resolve_dispatch(prefs, profile="build-fast", now=now)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.route, "codex/gpt-6.2-sol/high")
+        # Existing mechanisms still apply on top: Pin beats overlay, role hold beats overlay, --exclude-agent skips.
+        pinned_prefs = routefile.load(self.write_routes(cfg.replace("pinned: null", "pinned: claude/claude-sonnet-5-5/high")))
+        self.assertEqual(routefile.resolve_dispatch(pinned_prefs, profile="build-fast", now=now).route,
+                         "claude/claude-sonnet-5-5/high")
+        self.assertEqual(routefile.resolve_dispatch(prefs, role="review", now=now).error_code, "role_held")
+        self.assertEqual(routefile.resolve_dispatch(prefs, profile="build-fast", exclude_agents=["codex"], now=now).error_code,
+                         "no_eligible_route")
+        # routing_policy keeps profiles=effective, adds base_profiles, overlays (active only), temporary (active only).
+        policy = routefile.routing_policy(prefs, now=now)
+        self.assertEqual(policy["profiles"]["build-fast"]["routes"], ["codex/gpt-6.2-sol/high"])
+        self.assertEqual(policy["base_profiles"]["build-fast"]["routes"],
+                         ["antigravity/gemini-4-neon/medium", "codex/gpt-6.2-sol/medium"])
+        self.assertEqual([ov["name"] for ov in policy["overlays"]], ["first-ov", "second-ov"])
+        temp = policy["temporary"]
+        self.assertEqual([item["kind"] for item in temp],
+                         ["overlay", "overlay", "pause", "drain", "role_hold", "worker_cap", "worker_cap"])
+        # Expired pause is excluded; every item carries what/scope/why/who/since/until.
+        for item in temp:
+            for key in ("what", "scope", "why", "who", "since", "until"):
+                self.assertIn(key, item)
+        self.assertEqual(temp[1]["why"], "prefer high (second wins)")
+        self.assertEqual(temp[2]["what"], "pause agy-gemini")
+        self.assertEqual((temp[2]["who"], temp[2]["ttl"]), ("quota-mon", 600))
+        self.assertEqual(temp[3]["what"], "drain agy-claude")
+        self.assertEqual((temp[3]["who"], temp[3]["ttl"]), ("quota-mon", 1800))
+        self.assertEqual((temp[4]["what"], temp[4]["who"], temp[4]["why"]), ("role hold review", "alice", "maintenance"))
+        self.assertEqual((temp[5]["what"], temp[5]["scope"]), ("worker cap 4", "host"))
+        self.assertEqual((temp[6]["what"], temp[6]["scope"]), ("worker cap implement=2", "role:implement"))

@@ -89,6 +89,39 @@ class RoleHold:
     reason: str | None = None
 
 
+OVERLAY_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+OVERLAY_KINDS = ("profile", "review-family")
+SUPPORTED_OVERLAY_KINDS = ("profile",)
+_OVERLAY_FIELDS = frozenset({
+    "name", "kind", "change", "scope", "until", "reason", "words", "source",
+    "set_by", "set_at", "ended_by", "ended_at", "ended_words", "ended_reason", "ended_source",
+})
+
+
+@dataclass(frozen=True)
+class Overlay:
+    """One named temporary routing overlay in `config.yaml` (active while `ended_at` is None)."""
+    name: str
+    kind: str                                      # "profile" (later: "review-family")
+    change: dict[str, Profile] | tuple[str, ...]   # profile: {name: Profile}; review-family: (agent, ...)
+    scope: str = "host"                            # "host" (later: "objective:ID")
+    until: str = "manual"                          # "manual" (later: "time:ISO", "closed:objective:ID", "reset:POOL")
+    words: str = ""
+    reason: str | None = None
+    source: str | None = None
+    set_by: str = ""
+    set_at: str = ""
+    ended_by: str | None = None
+    ended_at: str | None = None
+    ended_words: str | None = None
+    ended_reason: str | None = None
+    ended_source: str | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.ended_at is None
+
+
 @dataclass(frozen=True)
 class TraceStep:
     route: str
@@ -140,6 +173,7 @@ class Preferences:
     role_holds: dict[str, RoleHold] = field(default_factory=dict)
     profiles: dict[str, Profile] = field(default_factory=dict)
     default_profiles: dict[str, str] = field(default_factory=dict)
+    overlays: list[Overlay] = field(default_factory=list)
 
     def enabled(self) -> list[str]:
         return [key for key, state in self.routes.items() if state == "enabled"]
@@ -565,6 +599,284 @@ def format_profile(profile: Profile) -> str:
     return " ".join((head, *profile.routes))
 
 
+def clean_overlay_text(value: object, field_name: str, *, required: bool = False) -> str | None:
+    """Normalize one single-line overlay text field."""
+    if value is None:
+        if required:
+            raise ValueError(f"overlay {field_name} is required")
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"overlay {field_name} must be text")
+    cleaned = " ".join(value.split())
+    if not cleaned:
+        if required:
+            raise ValueError(f"overlay {field_name} must not be empty")
+        return None
+    if not cleaned.isprintable():
+        raise ValueError(f"overlay {field_name} must be printable text")
+    return cleaned
+
+
+def validate_overlay_kind(kind: object) -> str:
+    if kind == "profile":
+        return "profile"
+    if kind == "review-family":
+        raise ValueError("overlay kind 'review-family' is not yet supported")
+    raise ValueError(f"overlay kind {kind!r} must be one of {', '.join(OVERLAY_KINDS)}")
+
+
+def validate_overlay_scope(scope: object) -> str:
+    if scope is None or scope == "host":
+        return "host"
+    if isinstance(scope, str) and scope.startswith("objective:"):
+        raise ValueError(f"overlay scope {scope!r} is not yet supported")
+    raise ValueError(f"overlay scope {scope!r} must be 'host' or 'objective:ID'")
+
+
+def validate_overlay_until(until: object) -> str:
+    if until is None or until == "manual":
+        return "manual"
+    if isinstance(until, str) and until.startswith(("time:", "closed:", "reset:")):
+        raise ValueError(f"overlay until {until!r} is not yet supported")
+    raise ValueError(f"overlay until {until!r} must be 'manual', 'time:ISO', 'closed:objective:ID' or 'reset:POOL'")
+
+
+def _normalize_iso_utc(stamp: object, field_name: str) -> str:
+    if not isinstance(stamp, str) or not stamp.strip():
+        raise ValueError(f"overlay {field_name} must be an ISO-8601 UTC timestamp")
+    return _parse_iso_utc(stamp).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None) -> Overlay:
+    """Validate and construct one Overlay record from parsed YAML data."""
+    if not isinstance(raw, dict):
+        raise ValueError("each overlay entry must be a mapping")
+    unknown = sorted(set(raw) - _OVERLAY_FIELDS)
+    if unknown:
+        raise ValueError(f"overlay contains unknown field(s): {', '.join(unknown)}")
+    name = raw.get("name")
+    if not isinstance(name, str) or not OVERLAY_NAME.fullmatch(name):
+        raise ValueError(f"overlay name {name!r} must start with a lowercase letter and use only lowercase letters, digits, . _ -")
+    kind = validate_overlay_kind(raw.get("kind"))
+    scope = validate_overlay_scope(raw.get("scope", "host"))
+    until = validate_overlay_until(raw.get("until", "manual"))
+    words = clean_overlay_text(raw.get("words"), "words", required=True)
+    reason = clean_overlay_text(raw.get("reason"), "reason")
+    source = clean_overlay_text(raw.get("source"), "source")
+    set_by = clean_overlay_text(raw.get("set_by"), "set_by", required=True)
+    set_at = _normalize_iso_utc(raw.get("set_at"), "set_at")
+    raw_ended_at = raw.get("ended_at")
+    ended_at = _normalize_iso_utc(raw_ended_at, "ended_at") if raw_ended_at is not None else None
+    ended_by = clean_overlay_text(raw.get("ended_by"), "ended_by", required=ended_at is not None)
+    ended_words = clean_overlay_text(raw.get("ended_words"), "ended_words")
+    ended_reason = clean_overlay_text(raw.get("ended_reason"), "ended_reason")
+    ended_source = clean_overlay_text(raw.get("ended_source"), "ended_source")
+    if ended_at is None and any(val is not None for val in (ended_by, ended_words, ended_reason, ended_source)):
+        raise ValueError(f"overlay {name!r} has ended metadata without ended_at")
+    raw_change = raw.get("change")
+    if not isinstance(raw_change, dict) or not raw_change:
+        raise ValueError(f"overlay {name!r} must define at least one profile in change")
+    parsed_change: dict[str, Profile] = {}
+    for pname, spec in raw_change.items():
+        parsed = parse_profile(pname, spec)
+        if profiles is not None and ended_at is None:
+            base = profiles.get(pname)
+            if base is None:
+                raise ValueError(f"overlay {name!r} references unknown profile {pname!r}")
+            if parsed.role != base.role:
+                raise ValueError(f"overlay {name!r} profile {pname!r} has role {parsed.role}, expected {base.role}")
+        parsed_change[pname] = parsed
+    return Overlay(
+        name=name, kind=kind, change=parsed_change, scope=scope, until=until,
+        words=words, reason=reason, source=source, set_by=set_by, set_at=set_at,
+        ended_by=ended_by, ended_at=ended_at, ended_words=ended_words,
+        ended_reason=ended_reason, ended_source=ended_source,
+    )
+
+
+def load_overlays(block: yamlsubset.Block, *, profiles: dict[str, Profile]) -> list[Overlay]:
+    entries = yamlsubset.records(block)
+    overlays: list[Overlay] = []
+    active_names: set[str] = set()
+    for entry in entries:
+        overlay = parse_overlay(entry, profiles=profiles)
+        if overlay.active:
+            if overlay.name in active_names:
+                raise ValueError(f"active overlay {overlay.name!r} appears more than once")
+            active_names.add(overlay.name)
+        overlays.append(overlay)
+    return overlays
+
+
+def format_overlay_lines(overlay: Overlay, ending: str = "") -> list[str]:
+    """Serialize one Overlay entry as indented YAML lines under `overlays:`."""
+    lines = [
+        f"  - name: {yamlsubset.format_scalar(overlay.name)}{ending}",
+        f"    kind: {yamlsubset.format_scalar(overlay.kind)}{ending}",
+        f"    scope: {yamlsubset.format_scalar(overlay.scope)}{ending}",
+        f"    until: {yamlsubset.format_scalar(overlay.until)}{ending}",
+    ]
+    if overlay.reason is not None:
+        lines.append(f"    reason: {yamlsubset.format_scalar(overlay.reason)}{ending}")
+    lines.append(f"    words: {yamlsubset.format_scalar(overlay.words, always_quote=True)}{ending}")
+    if overlay.source is not None:
+        lines.append(f"    source: {yamlsubset.format_scalar(overlay.source)}{ending}")
+    lines.append(f"    set_by: {yamlsubset.format_scalar(overlay.set_by)}{ending}")
+    lines.append(f"    set_at: {yamlsubset.format_scalar(overlay.set_at)}{ending}")
+    if overlay.ended_at is not None:
+        lines.append(f"    ended_by: {yamlsubset.format_scalar(overlay.ended_by or '')}{ending}")
+        lines.append(f"    ended_at: {yamlsubset.format_scalar(overlay.ended_at)}{ending}")
+        if overlay.ended_words is not None:
+            lines.append(f"    ended_words: {yamlsubset.format_scalar(overlay.ended_words, always_quote=True)}{ending}")
+        if overlay.ended_reason is not None:
+            lines.append(f"    ended_reason: {yamlsubset.format_scalar(overlay.ended_reason)}{ending}")
+        if overlay.ended_source is not None:
+            lines.append(f"    ended_source: {yamlsubset.format_scalar(overlay.ended_source)}{ending}")
+    lines.append(f"    change:{ending}")
+    if overlay.kind == "profile" and isinstance(overlay.change, dict):
+        for pname, prof in overlay.change.items():
+            lines.append(f"      {pname}: {format_profile(prof)}{ending}")
+    else:
+        for item in overlay.change:
+            lines.append(f"      - {yamlsubset.format_scalar(str(item))}{ending}")
+    return lines
+
+
+def active_overlays(preferences: Preferences, *, scope: str | None = None) -> list[Overlay]:
+    """Active overlays applicable to `scope`: host scope first in set order, then matching objective scope."""
+    host = [ov for ov in preferences.overlays if ov.active and ov.scope == "host"]
+    if scope and scope != "host":
+        scoped = [ov for ov in preferences.overlays if ov.active and ov.scope == scope]
+        return host + scoped
+    return host
+
+
+def effective_profiles(preferences: Preferences, *, scope: str | None = None) -> dict[str, Profile]:
+    """Base profiles with active profile-overlay route substitutions applied (last set wins per profile)."""
+    resolved = dict(preferences.profiles)
+    for ov in active_overlays(preferences, scope=scope):
+        if ov.kind != "profile" or not isinstance(ov.change, dict):
+            continue
+        for pname, override in ov.change.items():
+            base = resolved.get(pname)
+            if base is not None:
+                resolved[pname] = replace(base, routes=override.routes)
+    return resolved
+
+
+def covering_overlays(preferences: Preferences, profile_name: str, *, scope: str | None = None) -> list[Overlay]:
+    """Active profile overlays that currently cover `profile_name`, in application order."""
+    return [
+        ov for ov in active_overlays(preferences, scope=scope)
+        if ov.kind == "profile" and isinstance(ov.change, dict) and profile_name in ov.change
+    ]
+
+
+def overlay_as_dict(overlay: Overlay, *, include_ended: bool = False) -> dict:
+    change = (
+        {pname: format_profile(prof) for pname, prof in overlay.change.items()}
+        if overlay.kind == "profile" and isinstance(overlay.change, dict)
+        else list(overlay.change)
+    )
+    data: dict = {
+        "name": overlay.name,
+        "kind": overlay.kind,
+        "change": change,
+        "scope": overlay.scope,
+        "until": overlay.until,
+        "reason": overlay.reason,
+        "words": overlay.words,
+        "source": overlay.source,
+        "set_by": overlay.set_by,
+        "set_at": overlay.set_at,
+    }
+    if include_ended or not overlay.active:
+        data.update({
+            "ended_by": overlay.ended_by,
+            "ended_at": overlay.ended_at,
+            "ended_words": overlay.ended_words,
+            "ended_reason": overlay.ended_reason,
+            "ended_source": overlay.ended_source,
+        })
+    return data
+
+
+def temporary_view(preferences: Preferences, *, now: datetime | None = None) -> list[dict]:
+    """Unified list of every active temporary setting Pod owns: overlays, pauses, drains, role holds and worker caps."""
+    items: list[dict] = []
+    for ov in active_overlays(preferences):
+        if ov.kind == "profile" and isinstance(ov.change, dict):
+            summary = "; ".join(f"{pname}={format_profile(prof)}" for pname, prof in ov.change.items())
+        else:
+            summary = ", ".join(str(item) for item in ov.change)
+        why = f"{ov.reason} ({ov.words})" if ov.reason else ov.words
+        items.append({
+            "kind": "overlay",
+            "name": ov.name,
+            "what": f"overlay {ov.name}: {summary}",
+            "scope": ov.scope,
+            "why": why,
+            "who": ov.set_by,
+            "since": ov.set_at,
+            "until": ov.until,
+        })
+    active_paused = active_holds(preferences.paused_meta, agents=preferences.paused_agents, now=now)
+    for agent, hold in active_paused.items():
+        items.append({
+            "kind": "pause",
+            "what": f"pause {agent}",
+            "scope": "host",
+            "why": hold.reason,
+            "who": hold.owner,
+            "since": None,
+            "until": hold.until or "manual",
+            "ttl": hold.ttl,
+        })
+    active_drained = active_holds(preferences.soft_drained_meta, agents=preferences.soft_drained_agents, now=now)
+    for agent, hold in active_drained.items():
+        items.append({
+            "kind": "drain",
+            "what": f"drain {agent}",
+            "scope": "host",
+            "why": hold.reason,
+            "who": hold.owner,
+            "since": None,
+            "until": hold.until or "manual",
+            "ttl": hold.ttl,
+        })
+    for role, hold in preferences.role_holds.items():
+        items.append({
+            "kind": "role_hold",
+            "what": f"role hold {role}",
+            "scope": f"role:{role}",
+            "why": hold.reason,
+            "who": hold.owner,
+            "since": None,
+            "until": "manual",
+        })
+    if preferences.max_active_workers is not None:
+        items.append({
+            "kind": "worker_cap",
+            "what": f"worker cap {preferences.max_active_workers}",
+            "scope": "host",
+            "why": None,
+            "who": None,
+            "since": None,
+            "until": "manual",
+        })
+    for role, cap in sorted(preferences.max_active_workers_by_role.items()):
+        items.append({
+            "kind": "worker_cap",
+            "what": f"worker cap {role}={cap}",
+            "scope": f"role:{role}",
+            "why": None,
+            "who": None,
+            "since": None,
+            "until": "manual",
+        })
+    return items
+
+
 def review_tag(
     reviewer: str,
     author_families: set[str] | frozenset[str],
@@ -625,7 +937,7 @@ def _agent_holds(block: yamlsubset.Block, raw_line: str, key: str) -> tuple[list
 
 
 def _route_hint(preferences: Preferences, route: str) -> str:
-    profile_routes = {item for prof in preferences.profiles.values() for item in prof.routes}
+    profile_routes = {item for prof in effective_profiles(preferences).values() for item in prof.routes}
     if route in profile_routes:
         return f"--route {route}"
     return f"--route {route} --reason 'why this route is needed'"
@@ -777,6 +1089,18 @@ def routing_policy(preferences: Preferences, *, now: datetime | None = None) -> 
             rows.append({**hold_as_dict(hold), "active": agent in active})
         return rows
 
+    def _profile_block(mapping: dict[str, Profile]) -> dict[str, dict]:
+        return {
+            name: {
+                "role": prof.role,
+                "mcp": prof.mcp,
+                "routes": list(prof.routes),
+                "spec": format_profile(prof),
+            }
+            for name, prof in mapping.items()
+        }
+
+    eff_profiles = effective_profiles(preferences)
     return {
         "schema": "pod-routing/v1",
         "status": preferences.status,
@@ -784,15 +1108,10 @@ def routing_policy(preferences: Preferences, *, now: datetime | None = None) -> 
         "pinned": preferences.pinned,
         "default_profiles": effective_default_profiles(preferences),
         "review_agents": list(preferences.review_agents),
-        "profiles": {
-            name: {
-                "role": prof.role,
-                "mcp": prof.mcp,
-                "routes": list(prof.routes),
-                "spec": format_profile(prof),
-            }
-            for name, prof in preferences.profiles.items()
-        },
+        "profiles": _profile_block(eff_profiles),
+        "base_profiles": _profile_block(preferences.profiles),
+        "overlays": [overlay_as_dict(ov) for ov in active_overlays(preferences)],
+        "temporary": temporary_view(preferences, now=now),
         "pauses": {
             "paused_agents": _hold_rows(preferences.paused_agents, preferences.paused_meta, active_paused),
             "soft_drained_agents": _hold_rows(preferences.soft_drained_agents, preferences.soft_drained_meta, active_drained),
@@ -823,12 +1142,14 @@ def resolve_dispatch(
         return Resolution(False, role, None, None, profile, False, None, [],
                           error.code, str(error), error.fix,
                           author_families=sorted_authors, reviewer_notes=kept_notes)
+    # Single substitution point: apply active profile overlays before every existing routing mechanism.
+    profiles = effective_profiles(preferences)
     prof: Profile | None = None
     mcp = False
     if profile is not None:
-        prof = preferences.profiles.get(profile)
+        prof = profiles.get(profile)
         if prof is None:
-            known = ", ".join(preferences.profiles) or "none configured; define profiles in `pod models`"
+            known = ", ".join(profiles) or "none configured; define profiles in `pod models`"
             return Resolution(False, role, None, None, profile, False, None, [],
                               "profile_unknown", f"There is no profile {profile!r}.",
                               f"choose one of: {known}",
@@ -857,7 +1178,7 @@ def resolve_dispatch(
     if prof is None and route is None:
         default_name = effective_default_profiles(preferences).get(role)
         if default_name:
-            prof = preferences.profiles[default_name]
+            prof = profiles[default_name]
             profile = prof.name
             mcp = prof.mcp
     excluded_list = [item.strip() for item in exclude_agents if item and item.strip()]
@@ -870,7 +1191,7 @@ def resolve_dispatch(
     paused = active_holds(preferences.paused_meta, agents=preferences.paused_agents, now=now)
     drained = active_holds(preferences.soft_drained_meta, agents=preferences.soft_drained_agents, now=now)
     excluded = set(excluded_list)
-    profile_routes = {item for prof_item in preferences.profiles.values() for item in prof_item.routes}
+    profile_routes = {item for prof_item in profiles.values() for item in prof_item.routes}
     trace: list[TraceStep] = []
 
     def _refuse_outside_profiles(chosen_route: str) -> Resolution:
@@ -1273,6 +1594,8 @@ def load(path: Path | None = None) -> Preferences:
         if "profiles" in blocks:
             raw_profiles = yamlsubset.mapping(blocks["profiles"])
             result.profiles = {name: parse_profile(name, spec) for name, spec in raw_profiles.items()}
+        if "overlays" in blocks:
+            result.overlays = load_overlays(blocks["overlays"], profiles=result.profiles)
         if "default_profiles" in blocks:
             raw_defaults = yamlsubset.mapping(blocks["default_profiles"])
             parsed_defaults: dict[str, str] = {}
@@ -1295,6 +1618,6 @@ def load(path: Path | None = None) -> Preferences:
         result.merge_authorization, result.authorization_verifier, result.review_cap = "person", None, 2
         result.review_agents, result.paused_agents, result.paused_meta = [], [], {}
         result.soft_drained_agents, result.soft_drained_meta, result.profiles = [], {}, {}
-        result.default_profiles, result.role_holds = {}, {}
+        result.default_profiles, result.role_holds, result.overlays = {}, {}, []
         result.max_active_workers, result.max_active_workers_by_role = None, {}
     return result

@@ -339,12 +339,20 @@ in which a closed or dropped objective holds nothing.
     "profiles": {
       "build-fast": {"role": "implement", "mcp": false, "routes": ["..."], "spec": "implement ..."}
     },
+    "base_profiles": {
+      "build-fast": {"role": "implement", "mcp": false, "routes": ["..."], "spec": "implement ..."}
+    },
+    "overlays": [],
+    "temporary": [],
     "pauses": {
       "paused_agents": [{"agent": "agy-gemini", "owner": "quota-monitor", "reason": "...", "until": null, "ttl": null, "active": true}],
       "soft_drained_agents": [{"agent": "agy-claude", "reason": "...", "until": null, "ttl": null, "active": true}]
     }
   }
   ```
+  `profiles` stays the effective host-scope routes (with active profile overlays applied).
+  `base_profiles`, `overlays` and `temporary` are additive fields, emitted both inside `routing`
+  and at the top level of `pod models --json`.
 - **The verifier hook.** When the preference file names an `authorization_verifier` command,
   Pod sends it one JSON request on standard input,
   `{"schema": "pod-authorization/v1", "action": "merge", "objective", "repository", "target",
@@ -370,7 +378,7 @@ No file means no rule. A file this version cannot read requires review and says 
 ## Preferences
 
 `<config home>/config.yaml` (`schema: pod/v2`) is the only authority for enabled routes,
-Preferred, Pin, `profiles`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
+Preferred, Pin, `profiles`, `overlays`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
 `role_holds`, `merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20,
 default 2), `max_active_workers`, `max_active_workers_by_role` and the verifier command. The
 person changes it through `pod models` or an editor and can name an
@@ -449,6 +457,29 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   holds (by quota pool id such as `agy-gemini`, `agy-claude`, `codex`, `claude-max`, or by agent
   name, with optional reason and TTL/`until` expiry). For fresh dispatches it also respects
   `--exclude-agent` and a fail-closed Pin.
+- **Temporary route overlays.** An optional `overlays` list in `config.yaml` holds named temporary
+  routing rules without rewriting base `profiles`. Each entry records `name`, `kind` (`profile`
+  supported now; `review-family` reserved), `change` (`NAME=SPEC` map for `profile`), `scope`
+  (`host` supported now; `objective:ID` reserved), `until` (`manual` supported now; `time:ISO`,
+  `closed:objective:ID` and `reset:POOL` reserved), `words` (required; only the person changes
+  preferences), optional `reason` and `source`, `set_by` and `set_at`. Unsupported kinds, scopes
+  and end conditions are refused clearly. Active status is derived on read (`ended_at` absent).
+  - `pod models overlay set NAME --profile NAME=SPEC [...] --words '…' [--reason …] [--source …]`
+    adds an active overlay under the preference lock with staged verification; `pod models overlay
+    end NAME --words '…'` or `pod models overlay end --all --words '…'` marks active overlay(s)
+    ended in place with `ended_by`, `ended_at`, `ended_words` (and optional `ended_reason` and
+    `ended_source`) so every byte outside `overlays` stays unchanged and base profiles apply again
+    immediately. Editing a base profile with `--profile` under an active overlay updates the base
+    only and prints that the overlay still masks it.
+  - Routing uses one substitution step at the top of `resolve_dispatch()` (`effective_profiles()`):
+    active profile overlays substitute covered profiles' route lists in set order (last set wins per
+    profile within host scope), keeping each base profile's role, MCP flag and browser scope, before
+    Pin, Preferred, pauses, drains, role holds, worker caps, `--disable`, `--exclude-agent`, review
+    independence and content-gate fallback act as usual.
+  - `pod models overlay list` and the additive `temporary` block in `pod models --json` show every
+    active overlay together with Pod's other temporary settings (active pauses and drains with
+    reason, owner and TTL, role holds with owner, and worker caps), each with `what`, `scope`,
+    `why`, `who`, `since` and `until`.
 - **Pool holds.** `pod models --pause POOL` and `pod models --drain POOL` can take
   `--owner NAME`, `--reason TEXT` and `--ttl DURATION`. An owned entry starts with `owner=NAME`
   in the existing pool metadata value, followed by its optional reason, `ttl=` and `until=`.
@@ -618,7 +649,8 @@ has a CLI flag twin (`--enable`, `--disable`, `--preferred`, `--pin`, `--pause`,
 `--unpause`, `--reason`, `--ttl`, `--profile`, `--delete-profile`, `--default-profile`,
 `--clear-default`, `--review-agents`). Use `--owner` with `--pause`, `--drain` or `--unpause`
 for an owned pool hold. `--hold-role` and `--release-role` require `--owner` and edit `role_holds`.
-`--max-workers` and `--max-workers-role` edit worker caps.
+`--max-workers` and `--max-workers-role` edit worker caps. `pod models overlay set|end|list`
+manages temporary route overlays and shows all active temporary settings Pod owns.
 
 | State | Source |
 | --- | --- |

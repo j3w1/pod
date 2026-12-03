@@ -818,7 +818,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                       **({"profile": res.profile, "mcp": res.mcp} if res.profile else {}),
-                      "browser_scope": routefile.browser_scope(preferences.profiles.get(res.profile) if res.profile else None),
+                      "browser_scope": routefile.browser_scope(routefile.effective_profiles(preferences).get(res.profile) if res.profile else None),
                       **({"reason": res.reason} if res.reason else {}),
                       **({"context": context} if context else {}),
                       **({"plan": hashlib.sha256(spec.strip().encode()).hexdigest()} if role == "review" and in_folder else {}),

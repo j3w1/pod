@@ -6,6 +6,7 @@ leave a file Pod cannot read. Refresh, discovery and update never call this modu
 """
 
 from contextlib import contextmanager
+from dataclasses import replace
 import fcntl
 import os
 from pathlib import Path
@@ -243,10 +244,32 @@ def _rewrite_holds(lines: list[str], key: str, holds: dict[str, routefile.AgentH
     return _rewrite_mapping(lines, key, updates, ending, keep_removed_comments=True)
 
 
+def _rewrite_overlays(lines: list[str], overlays: list[routefile.Overlay], ending: str) -> list[str]:
+    blocks = yamlsubset.parse("\n".join(lines))
+    block = blocks.get("overlays")
+    if not overlays:
+        if block is None:
+            return lines
+        lines[block.start] = _set_line(lines[block.start], "[]")
+        del lines[block.start + 1:block.end]
+        return lines
+    formatted: list[str] = []
+    for overlay in overlays:
+        formatted.extend(routefile.format_overlay_lines(overlay, ending))
+    if block is None:
+        if lines and lines[-1] == "":
+            lines.pop()
+        return lines + [f"overlays:{ending}", *formatted, ""]
+    lines[block.start] = _set_line(lines[block.start], None)
+    lines[block.start + 1:block.end] = formatted
+    return lines
+
+
 def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = None,
              holds: dict[str, dict[str, routefile.AgentHold]] | None = None,
              default_profiles: dict[str, str | None] | None = None,
-             role_caps: dict[str, str | None] | None = None) -> str:
+             role_caps: dict[str, str | None] | None = None,
+             overlays: list[routefile.Overlay] | None = None) -> str:
     lines = text.split("\n")
     ending = "\r" if lines and lines[0].endswith("\r") else ""
     lines = _rewrite_mapping(lines, "routes", routes, ending)
@@ -255,6 +278,8 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
     lines = _rewrite_mapping(lines, "max_active_workers_by_role", role_caps or {}, ending, keep_removed_comments=True)
     for key, mapping in (holds or {}).items():
         lines = _rewrite_holds(lines, key, mapping, ending)
+    if overlays is not None:
+        lines = _rewrite_overlays(lines, overlays, ending)
     if scalars:
         blocks = yamlsubset.parse("\n".join(lines))
         for name, value in scalars.items():
@@ -325,6 +350,8 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
           pool_holds: dict[str, tuple[str, routefile.AgentHold] | None] | None = None,
           role_holds: dict[str, routefile.RoleHold | None] | None = None, owner: str | None = None,
           max_workers=KEEP, role_caps: dict[str, int | None] | None = None,
+          overlay_add: routefile.Overlay | None = None, overlay_end: dict | None = None,
+          _ended_out: list[routefile.Overlay] | None = None,
           expected: bytes | None = None, path: Path | None = None, models=None) -> routefile.Preferences:
     """Apply one explicit change. `expected` is the file content the person was looking at.
 
@@ -405,6 +432,66 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 raise PodError("profile_in_use",
                                f"Profile {pname!r} is the default profile for {role_key} and cannot be removed or changed to another role.",
                                fix=f"update or clear default_profiles.{role_key} first")
+
+        wanted_overlays = list(current.overlays)
+        overlays_changed = False
+        ended_records: list[routefile.Overlay] = []
+        if overlay_add is not None and overlay_end is not None:
+            raise PodError("overlay_invalid", "Cannot set and end an overlay in the same change.",
+                           fix="run `pod models overlay set` and `pod models overlay end` separately")
+        if overlay_add is not None:
+            if any(ov.active and ov.name == overlay_add.name for ov in wanted_overlays):
+                raise PodError("overlay_exists", f"Active overlay {overlay_add.name!r} already exists.",
+                               fix=f"end it first with `pod models overlay end {overlay_add.name} --words '...'`, or choose another name")
+            if overlay_add.kind == "profile" and isinstance(overlay_add.change, dict):
+                for pname, ov_prof in overlay_add.change.items():
+                    base = after_profiles.get(pname)
+                    if base is None:
+                        raise PodError("profile_unknown", f"There is no base profile {pname!r} to overlay.",
+                                       fix="choose one of: " + (", ".join(after_profiles) or "define a profile first"))
+                    if ov_prof.role != base.role:
+                        raise PodError("profile_role_mismatch",
+                                       f"Overlay profile {pname!r} has role {ov_prof.role}, not {base.role}.",
+                                       fix=f"use role {base.role} for profile {pname!r}")
+            wanted_overlays.append(overlay_add)
+            overlays_changed = True
+        if overlay_end is not None:
+            end_all = bool(overlay_end.get("all"))
+            target_name = overlay_end.get("name")
+            if not end_all:
+                if not any(ov.active and ov.name == target_name for ov in wanted_overlays):
+                    raise PodError("overlay_unknown", f"There is no active overlay {target_name!r}.",
+                                   fix="run `pod models overlay list` to see active overlays")
+            updated_list: list[routefile.Overlay] = []
+            for ov in wanted_overlays:
+                if ov.active and (end_all or ov.name == target_name):
+                    ended = replace(
+                        ov,
+                        ended_by=overlay_end["by"],
+                        ended_at=overlay_end["at"],
+                        ended_words=overlay_end["words"],
+                        ended_reason=overlay_end.get("reason"),
+                        ended_source=overlay_end.get("source"),
+                    )
+                    updated_list.append(ended)
+                    ended_records.append(ended)
+                    overlays_changed = True
+                else:
+                    updated_list.append(ov)
+            wanted_overlays = updated_list
+        for ov in wanted_overlays:
+            if not ov.active or ov.kind != "profile" or not isinstance(ov.change, dict):
+                continue
+            for pname, ov_prof in ov.change.items():
+                base = after_profiles.get(pname)
+                if base is None:
+                    raise PodError("profile_in_use",
+                                   f"Profile {pname!r} is covered by active overlay {ov.name!r} and cannot be removed.",
+                                   fix=f"end overlay {ov.name!r} first with `pod models overlay end {ov.name} --words '...'`")
+                if base.role != ov_prof.role:
+                    raise PodError("profile_role_mismatch",
+                                   f"Profile {pname!r} is covered by active overlay {ov.name!r} with role {ov_prof.role}, not {base.role}.",
+                                   fix=f"end overlay {ov.name!r} first or keep role {ov_prof.role}")
         after = {**current.routes, **routes}
         scalars = {}
         for name, value in (("preferred", preferred), ("pinned", pinned)):
@@ -520,14 +607,17 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 formatted_defaults[role_key] = installer.yaml_string(pname)
 
         creating = current.status == "absent" and bool(
-            routes or scalars or parsed_profiles or default_updates or hold_updates or cap_updates
+            routes or scalars or parsed_profiles or default_updates or hold_updates or cap_updates or overlays_changed
         )
-        if not (creating or routes or scalars or formatted_profiles or formatted_defaults or hold_updates or cap_updates):
+        if not (creating or routes or scalars or formatted_profiles or formatted_defaults or hold_updates or cap_updates
+                or overlays_changed):
+            if _ended_out is not None:
+                _ended_out.extend(ended_records)
             return current
         base_text = raw.decode("utf-8") if current.status == "ok" else _initial_text()
         base_prefs = current if current.status == "ok" else None
         text = _rewrite(base_text, routes, scalars, formatted_profiles, hold_updates, formatted_defaults,
-                        role_caps=cap_updates)
+                        role_caps=cap_updates, overlays=wanted_overlays if overlays_changed else None)
         handle, temporary = tempfile.mkstemp(prefix=".config.", dir=path.parent)
         try:
             with os.fdopen(handle, "wb") as stream:
@@ -562,7 +652,8 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                     or result.max_active_workers_by_role != wanted_role_caps
                     or result.review_agents != expected_review
                     or result.profiles != expected_profiles
-                    or result.default_profiles != expected_defaults):
+                    or result.default_profiles != expected_defaults
+                    or result.overlays != wanted_overlays):
                 raise PodError("preferences_edit_unsafe", "The change could not be written as a one-line edit.",
                                fix="make the change with `pod config edit`")
             os.replace(temporary, path)
@@ -573,4 +664,19 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 pass
             raise
         result.path = path
+        if _ended_out is not None:
+            _ended_out.extend(ended_records)
         return result
+
+
+def end_overlay(*, name: str | None = None, end_all: bool = False, by: str, at: str,
+                words: str, reason: str | None = None, source: str | None = None,
+                path: Path | None = None) -> tuple[routefile.Preferences, list[routefile.Overlay]]:
+    """End one named active overlay or all active overlays under the preference lock."""
+    ended: list[routefile.Overlay] = []
+    result = apply(
+        overlay_end={"name": name, "all": end_all, "by": by, "at": at, "words": words, "reason": reason, "source": source},
+        _ended_out=ended,
+        path=path,
+    )
+    return result, ended
