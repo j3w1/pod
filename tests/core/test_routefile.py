@@ -1018,7 +1018,7 @@ class RouteFileTests(PodCase):
         self.assertIn("wait for a pool", res_pin.error_fix)
 
     def test_legacy_yamlsubset_scalar_contract_unchanged(self):
-        # Pre-existing configs with literal backslash sequences and doubled single quotes parse identically to legacy yamlsubset.
+        # Configs written before overlays, with literal backslash sequences and doubled single quotes, parse the same as before.
         from pod import yamlsubset
         cfg = (
             "schema: pod/v2\n"
@@ -1040,7 +1040,7 @@ class RouteFileTests(PodCase):
         self.assertEqual(yamlsubset.scalar(r'"a\nb"'), r"a\nb")
         self.assertEqual(yamlsubset.scalar("'a''b'"), "a''b")
         self.assertEqual(yamlsubset._unquote(r'"k\nv"'), r"k\nv")
-        # Legacy strip_comment does not treat `\"` as an escape.
+        # strip_comment does not treat `\"` as an escape, as before.
         self.assertEqual(yamlsubset.strip_comment('key: "foo\\" # trailing'), 'key: "foo\\"')
 
     def test_overlay_parsing_validation_and_not_yet_supported_refusals(self):
