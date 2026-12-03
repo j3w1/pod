@@ -444,6 +444,45 @@ class EditTests(ModelCase):
                          ("review-family", ("codex", "antigravity")))
         self.assertIn("overlays: []  # keep overlay comment\n", target.read_text())
 
+    def test_objective_scoped_overlay_validates_open_objective_and_preserves_setter_fields(self):
+        from pod import log
+        target = self.write_routes(
+            ROUTES + "profiles:\n  build-fast: implement codex/gpt-6.1-sol/high\n"
+        )
+        ov_missing = routefile.Overlay(
+            name="fix-1", kind="profile", change={"build-fast": ("codex/gpt-6.1-sol/high",)},
+            scope="objective:issue-1", until="closed:objective:issue-1",
+            words="only issue 1", set_by="alice", set_at="2026-12-02T22:00:00Z",
+            set_run="run_9", set_handle="term_coord",
+        )
+        with self.assertRaises(PodError) as caught:
+            edit.apply(overlay_add=ov_missing)
+        self.assertEqual(caught.exception.code, "objective_unknown")
+
+        obj_log = log.path("acme--widgets", "issue-1")
+        with log.writer(obj_log, create=True) as writer:
+            writer.append(
+                {"kind": "objective", "id": "issue-1", "source": {"kind": "text", "text": "one"},
+                 "repository": "acme--widgets", "target": "main", "worktree": "/tmp/w", "branch": "w",
+                 "delivery": "none"},
+                {"kind": "criterion", "id": "c1", "text": "done", "state": "open"},
+            )
+        res = edit.apply(overlay_add=ov_missing)
+        self.assertEqual((res.overlays[0].scope, res.overlays[0].until, res.overlays[0].set_run, res.overlays[0].set_handle),
+                         ("objective:issue-1", "closed:objective:issue-1", "run_9", "term_coord"))
+        # Closing the objective prevents adding a new overlay targeting it.
+        with log.writer(obj_log) as writer:
+            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+        ov_closed = routefile.Overlay(
+            name="fix-1-again", kind="profile", change={"build-fast": ("codex/gpt-6.1-sol/high",)},
+            scope="objective:issue-1", until="closed:objective:issue-1",
+            words="too late", set_by="alice", set_at="2026-12-02T22:05:00Z",
+        )
+        with self.assertRaises(PodError) as caught:
+            edit.apply(overlay_add=ov_closed)
+        self.assertEqual(caught.exception.code, "objective_closed")
+        self.assertEqual(len(routefile.load(target).overlays), 1)
+
 
 if __name__ == "__main__":
     import unittest

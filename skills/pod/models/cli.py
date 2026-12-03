@@ -8,7 +8,7 @@ import os
 import shutil
 import sys
 
-from .. import routefile, yamlsubset
+from .. import overlays, routefile, yamlsubset
 from ..errors import PodError
 from . import adapters, edit, registry, snapshot, table, view
 
@@ -136,7 +136,7 @@ def _status(args) -> int:
           f"Preferred {preferences.preferred or 'none'}; Pin {preferences.pinned or 'none'}; "
           f"Paused {paused}; Drained {drained}; "
           f"Held {', '.join(routefile.role_hold_summary(v) for v in preferences.role_holds.values()) or 'none'}; "
-          f"Profiles {len(preferences.profiles)}; Overlays {len(routefile.active_overlays(preferences))}")
+          f"Profiles {len(preferences.profiles)}; Overlays {len(routefile.all_active_overlays(preferences))}")
     role_caps = ", ".join(f"{role} {cap}" for role, cap in sorted(preferences.max_active_workers_by_role.items()))
     print(f"Worker caps: host {preferences.max_active_workers or 'none'}, by role {role_caps or 'none'}")
     print("Rows by state: " + ", ".join(f"{state} {count}" for state, count in sorted(counts.items())))
@@ -265,14 +265,15 @@ def _edit(args) -> list[str]:
         except ValueError as exc:
             raise PodError("worker_cap_invalid", str(exc),
                            fix="use --max-workers N|none or --max-workers-role ROLE=N|none") from exc
+    overlays.evaluate()
     result = edit.apply(**changes)
     notes: list[str] = []
     for pname in (changes.get("profiles") or {}):
         if changes["profiles"][pname] is None:
             continue
-        covering = routefile.covering_overlays(result, pname)
+        covering = routefile.covering_overlays(result, pname, all_scopes=True)
         if covering:
-            names = ", ".join(ov.name for ov in covering)
+            names = ", ".join(ov.name if ov.scope == "host" else f"{ov.name} ({ov.scope})" for ov in covering)
             noun = "overlay" if len(covering) == 1 else "overlays"
             verb = "masks" if len(covering) == 1 else "mask"
             notes.append(f"Base profile {pname} updated, but active {noun} {names} still {verb} its routes.")
@@ -330,8 +331,9 @@ def _overlay_parser() -> argparse.ArgumentParser:
     set_p.add_argument("--kind", default=None,
                        help="overlay kind: profile or review-family (inferred from --profile or --allow-same-family)")
     set_p.add_argument("--scope", default="host", help="overlay scope: host (default) or objective:ID")
-    set_p.add_argument("--until", default="manual",
-                       help="when the overlay ends: manual (default), time:ISO, closed:objective:ID or reset:POOL")
+    set_p.add_argument("--until", default=None,
+                       help="when the overlay ends: manual (default for host), closed:objective:ID "
+                            "(default for objective:ID), time:ISO or reset:POOL")
     set_p.add_argument("--words", metavar="TEXT", help="the person's own words authorizing this overlay (required)")
     set_p.add_argument("--reason", metavar="TEXT", help="optional short reason for this overlay")
     set_p.add_argument("--source", metavar="ID", help="optional card or message id")
@@ -369,18 +371,22 @@ def _overlay_set(args) -> int:
         if kind == "review-family" and args.profile:
             raise PodError("overlay_invalid", "--profile goes with kind 'profile', not 'review-family'.",
                            fix="omit --kind or pass --kind profile, or use --allow-same-family AGENT[,AGENT...]")
-    if args.scope != "host":
-        if isinstance(args.scope, str) and args.scope.startswith("objective:"):
-            raise PodError("overlay_unsupported", f"Overlay scope {args.scope!r} is not yet supported.",
-                           fix="omit --scope or pass --scope host")
-        raise PodError("overlay_invalid", f"Invalid overlay scope {args.scope!r}.",
-                       fix="omit --scope or pass --scope host")
-    if args.until != "manual":
-        if isinstance(args.until, str) and args.until.startswith(("time:", "closed:", "reset:")):
+    try:
+        scope = routefile.validate_overlay_scope(args.scope)
+    except ValueError as exc:
+        raise PodError("overlay_invalid", str(exc),
+                       fix="omit --scope or pass --scope host or --scope objective:ID") from exc
+    if args.until is None:
+        until = f"closed:{scope}" if scope.startswith("objective:") else "manual"
+    else:
+        if isinstance(args.until, str) and args.until.startswith(("time:", "reset:")):
             raise PodError("overlay_unsupported", f"Overlay until {args.until!r} is not yet supported.",
-                           fix="omit --until or pass --until manual")
-        raise PodError("overlay_invalid", f"Invalid overlay until {args.until!r}.",
-                       fix="omit --until or pass --until manual")
+                           fix="omit --until or pass --until manual or --until closed:objective:ID")
+        try:
+            until = routefile.validate_overlay_until(args.until)
+        except ValueError as exc:
+            raise PodError("overlay_invalid", str(exc),
+                           fix="omit --until or pass --until manual or --until closed:objective:ID") from exc
     if not isinstance(args.name, str) or not routefile.OVERLAY_NAME.fullmatch(args.name):
         raise PodError("overlay_invalid",
                        f"Invalid overlay name {args.name!r}: must start with a lowercase letter and use only lowercase letters, digits, . _ -.",
@@ -437,20 +443,24 @@ def _overlay_set(args) -> int:
     except ValueError as exc:
         raise PodError("overlay_invalid", str(exc),
                        fix="supply single-line printable text within 2000 characters without mixing single and double quotes") from exc
+    overlays.evaluate()
+    set_run, set_handle = overlays.setter_orca_identity()
     overlay = routefile.Overlay(
         name=args.name,
         kind=kind,
         change=parsed_change,
-        scope="host",
-        until="manual",
+        scope=scope,
+        until=until,
         words=words,
         reason=reason,
         source=source,
         set_by=actor,
         set_at=_now_utc(),
+        set_run=set_run,
+        set_handle=set_handle,
     )
     result = edit.apply(overlay_add=overlay)
-    active = [routefile.overlay_as_dict(ov) for ov in routefile.active_overlays(result)]
+    active = [routefile.overlay_as_dict(ov) for ov in routefile.all_active_overlays(result)]
     temporary = routefile.temporary_view(result)
     if args.json:
         _emit({"overlay": routefile.overlay_as_dict(overlay), "overlays": active, "temporary": temporary})
@@ -484,6 +494,7 @@ def _overlay_end(args) -> int:
     except ValueError as exc:
         raise PodError("overlay_invalid", str(exc),
                        fix="supply single-line printable text within 2000 characters without mixing single and double quotes") from exc
+    overlays.evaluate()
     result, ended = edit.end_overlay(
         name=args.name,
         end_all=bool(args.all),
@@ -493,7 +504,7 @@ def _overlay_end(args) -> int:
         reason=reason,
         source=source,
     )
-    active = [routefile.overlay_as_dict(ov) for ov in routefile.active_overlays(result)]
+    active = [routefile.overlay_as_dict(ov) for ov in routefile.all_active_overlays(result)]
     temporary = routefile.temporary_view(result)
     ended_dicts = [routefile.overlay_as_dict(ov, include_ended=True) for ov in ended]
     if args.json:
@@ -502,7 +513,9 @@ def _overlay_end(args) -> int:
         print("No active overlays to end.")
     else:
         names = ", ".join(ov.name for ov in ended)
-        remaining = routefile.active_overlays(result)
+        remaining = routefile.all_active_overlays(result)
+        ended_scopes = {ov.scope for ov in ended}
+        check_scope = next(iter(ended_scopes)) if len(ended_scopes) == 1 else "host"
         ended_profiles = list(dict.fromkeys(
             pname for ov in ended if ov.kind == "profile" and isinstance(ov.change, dict) for pname in ov.change
         ))
@@ -524,7 +537,7 @@ def _overlay_end(args) -> int:
             parts: list[str] = []
             if ended_profiles:
                 per_profile = [
-                    (pname, (cov[-1].name if (cov := routefile.covering_overlays(result, pname)) else None))
+                    (pname, (cov[-1].name if (cov := routefile.covering_overlays(result, pname, scope=check_scope)) else None))
                     for pname in ended_profiles
                 ]
                 covering_names = [ov_name for _p, ov_name in per_profile if ov_name is not None]
@@ -540,7 +553,7 @@ def _overlay_end(args) -> int:
                     )
                     parts.append(f"Active now: {details}.")
             if ended_agents:
-                rem_rf = routefile.review_family_overlays(result)
+                rem_rf = routefile.review_family_overlays(result, scope=check_scope)
                 per_agent = [(agent, rem_rf[agent].name if agent in rem_rf else None) for agent in ended_agents]
                 agent_covers = [ov_name for _a, ov_name in per_agent if ov_name is not None]
                 if not agent_covers:
@@ -559,11 +572,11 @@ def _overlay_end(args) -> int:
 
 
 def _overlay_list(args) -> int:
-    preferences = routefile.load()
+    preferences = overlays.evaluate()
     if preferences.status == "invalid":
         raise PodError("preferences_invalid", f"The preference file cannot be read: {preferences.problem}.",
                        fix="correct it with `pod config edit`; Pod never repairs or replaces it")
-    active = [routefile.overlay_as_dict(ov) for ov in routefile.active_overlays(preferences)]
+    active = [routefile.overlay_as_dict(ov) for ov in routefile.all_active_overlays(preferences)]
     temporary = routefile.temporary_view(preferences)
     if args.json:
         _emit({"overlays": active, "temporary": temporary})
@@ -658,7 +671,7 @@ def main(argv: list[str]) -> int:
                    "soft_drained_meta": {k: routefile.hold_as_dict(v) for k, v in model.preferences.soft_drained_meta.items()},
                    "profiles": {name: routefile.format_profile(prof) for name, prof in eff_profiles.items()},
                    "base_profiles": {name: routefile.format_profile(prof) for name, prof in model.preferences.profiles.items()},
-                   "overlays": [routefile.overlay_as_dict(ov) for ov in routefile.active_overlays(model.preferences)],
+                   "overlays": [routefile.overlay_as_dict(ov) for ov in routefile.all_active_overlays(model.preferences)],
                    "temporary": routefile.temporary_view(model.preferences),
                    **({"notes": notes} if notes else {})})
         else:

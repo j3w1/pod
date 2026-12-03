@@ -90,13 +90,15 @@ class RoleHold:
 
 
 OVERLAY_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+OBJECTIVE_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
 OVERLAY_KINDS = ("profile", "review-family")
 SUPPORTED_OVERLAY_KINDS = ("profile", "review-family")
 MAX_OVERLAY_TEXT = 2000
 MAX_OVERLAY_ACTOR = 128
 MAX_ENDED_OVERLAYS = 20
 _ACTIVE_OVERLAY_FIELDS = frozenset({
-    "name", "kind", "change", "scope", "until", "reason", "words", "source", "set_by", "set_at",
+    "name", "kind", "change", "scope", "until", "reason", "words", "source",
+    "set_by", "set_at", "set_run", "set_handle",
 })
 _ENDED_ONLY_FIELDS = frozenset({
     "ended_by", "ended_at", "ended_words", "ended_reason", "ended_source",
@@ -110,13 +112,15 @@ class Overlay:
     name: str
     kind: str                                          # "profile" or "review-family"
     change: dict[str, tuple[str, ...]] | tuple[str, ...]  # profile: {name: (route, ...)}; review-family: (agent, ...)
-    scope: str = "host"                                # "host" (later: "objective:ID")
-    until: str = "manual"                              # "manual" (later: "time:ISO", "closed:objective:ID", "reset:POOL")
+    scope: str = "host"                                # "host" or "objective:ID"
+    until: str = "manual"                              # "manual", "closed:objective:ID" (later: "time:ISO", "reset:POOL")
     words: str = ""
     reason: str | None = None
     source: str | None = None
     set_by: str = ""
     set_at: str = ""
+    set_run: str | None = None
+    set_handle: str | None = None
     ended_by: str | None = None
     ended_at: str | None = None
     ended_words: str | None = None
@@ -679,18 +683,45 @@ def validate_overlay_kind(kind: object) -> str:
     raise ValueError(f"overlay kind {kind!r} must be one of {', '.join(OVERLAY_KINDS)}")
 
 
+def overlay_scope_objective(scope: str | None) -> str | None:
+    """Objective id named by an `objective:ID` scope, or None for host scope."""
+    if isinstance(scope, str) and scope.startswith("objective:"):
+        obj_id = scope[len("objective:"):]
+        if OBJECTIVE_ID.fullmatch(obj_id):
+            return obj_id
+    return None
+
+
+def overlay_until_closed_objective(until: str | None) -> str | None:
+    """Objective id named by a `closed:objective:ID` end condition, or None."""
+    if isinstance(until, str) and until.startswith("closed:objective:"):
+        obj_id = until[len("closed:objective:"):]
+        if OBJECTIVE_ID.fullmatch(obj_id):
+            return obj_id
+    return None
+
+
 def validate_overlay_scope(scope: object) -> str:
     if scope is None or scope == "host":
         return "host"
     if isinstance(scope, str) and scope.startswith("objective:"):
-        raise ValueError(f"overlay scope {scope!r} is not yet supported")
+        obj_id = scope[len("objective:"):]
+        if OBJECTIVE_ID.fullmatch(obj_id):
+            return scope
+        raise ValueError(
+            f"overlay scope {scope!r} must name a valid objective id (lowercase letters, digits, . _ -)"
+        )
     raise ValueError(f"overlay scope {scope!r} must be 'host' or 'objective:ID'")
 
 
 def validate_overlay_until(until: object) -> str:
     if until is None or until == "manual":
         return "manual"
-    if isinstance(until, str) and until.startswith(("time:", "closed:", "reset:")):
+    if isinstance(until, str) and until.startswith("closed:"):
+        if until.startswith("closed:objective:") and OBJECTIVE_ID.fullmatch(until[len("closed:objective:"):]):
+            return until
+        raise ValueError(f"overlay until {until!r} must name a valid objective id as 'closed:objective:ID'")
+    if isinstance(until, str) and until.startswith(("time:", "reset:")):
         raise ValueError(f"overlay until {until!r} is not yet supported")
     raise ValueError(f"overlay until {until!r} must be 'manual', 'time:ISO', 'closed:objective:ID' or 'reset:POOL'")
 
@@ -724,6 +755,8 @@ def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None, en
     source = clean_overlay_text(raw.get("source"), "source")
     set_by = clean_overlay_text(raw.get("set_by"), "set_by", required=True, max_length=MAX_OVERLAY_ACTOR)
     set_at = _normalize_iso_utc(raw.get("set_at"), "set_at")
+    set_run = clean_overlay_text(raw.get("set_run"), "set_run", max_length=MAX_OVERLAY_ACTOR)
+    set_handle = clean_overlay_text(raw.get("set_handle"), "set_handle", max_length=MAX_OVERLAY_ACTOR)
     if ended:
         ended_at = _normalize_iso_utc(raw.get("ended_at"), "ended_at")
         ended_by = clean_overlay_text(raw.get("ended_by"), "ended_by", required=True, max_length=MAX_OVERLAY_ACTOR)
@@ -748,6 +781,7 @@ def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None, en
     return Overlay(
         name=name, kind=kind, change=parsed_change, scope=scope, until=until,
         words=words, reason=reason, source=source, set_by=set_by, set_at=set_at,
+        set_run=set_run, set_handle=set_handle,
         ended_by=ended_by, ended_at=ended_at, ended_words=ended_words,
         ended_reason=ended_reason, ended_source=ended_source,
     )
@@ -788,6 +822,10 @@ def format_overlay_lines(overlay: Overlay, ending: str = "", *, indent: int = 2)
         lines.append(f"{fpad}source: {yamlsubset.format_scalar(overlay.source)}{ending}")
     lines.append(f"{fpad}set_by: {yamlsubset.format_scalar(overlay.set_by)}{ending}")
     lines.append(f"{fpad}set_at: {yamlsubset.format_scalar(overlay.set_at)}{ending}")
+    if overlay.set_run is not None:
+        lines.append(f"{fpad}set_run: {yamlsubset.format_scalar(overlay.set_run)}{ending}")
+    if overlay.set_handle is not None:
+        lines.append(f"{fpad}set_handle: {yamlsubset.format_scalar(overlay.set_handle)}{ending}")
     if overlay.ended_at is not None:
         lines.append(f"{fpad}ended_by: {yamlsubset.format_scalar(overlay.ended_by or '')}{ending}")
         lines.append(f"{fpad}ended_at: {yamlsubset.format_scalar(overlay.ended_at)}{ending}")
@@ -807,19 +845,35 @@ def format_overlay_lines(overlay: Overlay, ending: str = "", *, indent: int = 2)
     return lines
 
 
-def active_overlays(preferences: Preferences, *, scope: str | None = None) -> list[Overlay]:
-    """Active overlays applicable to `scope`: host scope first in set order, then matching objective scope."""
+def _overlay_scope(*, scope: str | None = None, objective: str | None = None) -> str:
+    if scope is not None:
+        return scope
+    if objective:
+        return objective if objective.startswith("objective:") else f"objective:{objective}"
+    return "host"
+
+
+def all_active_overlays(preferences: Preferences) -> list[Overlay]:
+    """Every active overlay across all scopes (host and objective), in set order."""
+    return [ov for ov in preferences.overlays if ov.active]
+
+
+def active_overlays(preferences: Preferences, *, scope: str | None = None,
+                    objective: str | None = None) -> list[Overlay]:
+    """Active overlays applicable to `scope`/`objective`: host scope first in set order, then matching objective scope."""
     host = [ov for ov in preferences.overlays if ov.active and ov.scope == "host"]
-    if scope and scope != "host":
-        scoped = [ov for ov in preferences.overlays if ov.active and ov.scope == scope]
+    target = _overlay_scope(scope=scope, objective=objective)
+    if target != "host":
+        scoped = [ov for ov in preferences.overlays if ov.active and ov.scope == target]
         return host + scoped
     return host
 
 
-def effective_profiles(preferences: Preferences, *, scope: str | None = None) -> dict[str, Profile]:
-    """Base profiles with active profile-overlay route substitutions applied (last set wins per profile)."""
+def effective_profiles(preferences: Preferences, *, scope: str | None = None,
+                       objective: str | None = None) -> dict[str, Profile]:
+    """Base profiles with active profile-overlay route substitutions applied (objective beats host; last set wins per scope)."""
     resolved = dict(preferences.profiles)
-    for ov in active_overlays(preferences, scope=scope):
+    for ov in active_overlays(preferences, scope=scope, objective=objective):
         if ov.kind != "profile" or not isinstance(ov.change, dict):
             continue
         for pname, routes in ov.change.items():
@@ -829,18 +883,21 @@ def effective_profiles(preferences: Preferences, *, scope: str | None = None) ->
     return resolved
 
 
-def covering_overlays(preferences: Preferences, profile_name: str, *, scope: str | None = None) -> list[Overlay]:
+def covering_overlays(preferences: Preferences, profile_name: str, *, scope: str | None = None,
+                      objective: str | None = None, all_scopes: bool = False) -> list[Overlay]:
     """Active profile overlays that currently cover `profile_name`, in application order."""
+    source = all_active_overlays(preferences) if all_scopes else active_overlays(preferences, scope=scope, objective=objective)
     return [
-        ov for ov in active_overlays(preferences, scope=scope)
+        ov for ov in source
         if ov.kind == "profile" and isinstance(ov.change, dict) and profile_name in ov.change
     ]
 
 
-def review_family_overlays(preferences: Preferences, *, scope: str | None = None) -> dict[str, Overlay]:
-    """Active review-family overlays indexed by allowed agent name (last set wins per agent)."""
+def review_family_overlays(preferences: Preferences, *, scope: str | None = None,
+                           objective: str | None = None) -> dict[str, Overlay]:
+    """Active review-family overlays indexed by allowed agent name (objective beats host; last set wins per scope)."""
     allowed: dict[str, Overlay] = {}
-    for ov in active_overlays(preferences, scope=scope):
+    for ov in active_overlays(preferences, scope=scope, objective=objective):
         if ov.kind != "review-family" or not isinstance(ov.change, tuple):
             continue
         for agent in ov.change:
@@ -865,6 +922,8 @@ def overlay_as_dict(overlay: Overlay, *, include_ended: bool = False) -> dict:
         "source": overlay.source,
         "set_by": overlay.set_by,
         "set_at": overlay.set_at,
+        "set_run": overlay.set_run,
+        "set_handle": overlay.set_handle,
     }
     if include_ended or not overlay.active:
         data.update({
@@ -891,7 +950,7 @@ def _hold_since(hold: AgentHold) -> str | None:
 def temporary_view(preferences: Preferences, *, now: datetime | None = None) -> list[dict]:
     """Unified list of every active temporary setting Pod owns: overlays, pauses, drains, role holds and worker caps."""
     items: list[dict] = []
-    for ov in active_overlays(preferences):
+    for ov in all_active_overlays(preferences):
         if ov.kind == "profile" and isinstance(ov.change, dict):
             summary = "; ".join(f"{pname}={format_overlay_routes(routes)}" for pname, routes in ov.change.items())
             what = f"overlay {ov.name}: {summary}"
@@ -1025,8 +1084,8 @@ def _agent_holds(block: yamlsubset.Block, raw_line: str, key: str) -> tuple[list
     return agents_out, meta_out
 
 
-def _route_hint(preferences: Preferences, route: str) -> str:
-    profile_routes = {item for prof in effective_profiles(preferences).values() for item in prof.routes}
+def _route_hint(preferences: Preferences, route: str, *, objective: str | None = None) -> str:
+    profile_routes = {item for prof in effective_profiles(preferences, objective=objective).values() for item in prof.routes}
     if route in profile_routes:
         return f"--route {route}"
     return f"--route {route} --reason 'why this route is needed'"
@@ -1038,6 +1097,7 @@ def _review_disallowed_fix(
     exclude_agents: list[str] | tuple[str, ...] | set[str] = (),
     author_families: set[str] | frozenset[str] = frozenset(),
     author_counts: dict[str, int] | None = None,
+    objective: str | None = None,
     now: datetime | None = None,
 ) -> str:
     agents = preferences.review_agents
@@ -1054,12 +1114,13 @@ def _review_disallowed_fix(
             exclude_agents=exclude_agents,
             author_families=author_families,
             author_counts=author_counts,
+            objective=objective,
             now=now,
         ).ok:
             allowed = key
             break
     if allowed:
-        fix = f"pass {_route_hint(preferences, allowed)}"
+        fix = f"pass {_route_hint(preferences, allowed, objective=objective)}"
         return f"clear or change the Pin in `pod models`, then {fix}" if preferences.pinned else fix
     if preferences.pinned:
         return ("clear or change the Pin in `pod models`, and enable or unpause an eligible route on an allowed "
@@ -1123,14 +1184,15 @@ def _route_in_effective(effective: str, routes: tuple[str, ...]) -> bool:
     return any(_route_parts(item) == (agent, model) for item in routes)
 
 
-def check_follow_up(preferences: Preferences, effective: str, *, profile: str | None = None) -> None:
+def check_follow_up(preferences: Preferences, effective: str, *, profile: str | None = None,
+                    objective: str | None = None) -> None:
     """Check preferences, active overlay parity and holds for Orca's inherited agent and model."""
     if error := preferences.unavailable():
         raise error
     if profile:
-        covering = covering_overlays(preferences, profile)
+        covering = covering_overlays(preferences, profile, objective=objective)
         if covering:
-            eff_prof = effective_profiles(preferences).get(profile)
+            eff_prof = effective_profiles(preferences, objective=objective).get(profile)
             if eff_prof is not None and not _route_in_effective(effective, eff_prof.routes):
                 names = ", ".join(ov.name for ov in covering)
                 noun = "overlay" if len(covering) == 1 else "overlays"
@@ -1241,6 +1303,7 @@ def _resolve_dispatch_once(
     allow_same_family_agents: frozenset[str] = frozenset(),
     review_family_overlay_by_agent: dict[str, Overlay] | None = None,
     author_counts: dict[str, int] | None = None,
+    objective: str | None = None,
     now: datetime | None = None,
 ) -> Resolution:
     """Single pure dispatch pass; `allow_same_family_agents` lifts only `reviewer_same_family` for those agents."""
@@ -1252,8 +1315,8 @@ def _resolve_dispatch_once(
         return Resolution(False, role, None, None, profile, False, None, [],
                           error.code, str(error), error.fix,
                           author_families=sorted_authors, reviewer_notes=kept_notes)
-    # Single substitution point: apply active profile overlays before every existing routing mechanism.
-    profiles = effective_profiles(preferences)
+    # Single substitution point: apply active profile overlays (host, then objective) before every existing routing mechanism.
+    profiles = effective_profiles(preferences, objective=objective)
     prof: Profile | None = None
     mcp = False
     if profile is not None:
@@ -1323,7 +1386,7 @@ def _resolve_dispatch_once(
             return Resolution(False, role, None, None, profile, mcp, None, trace,
                               "route_not_pinned",
                               f"The Pin is {preferences.pinned}; {route} cannot be used while it is set.",
-                              f"omit --route, use {_route_hint(preferences, preferences.pinned)}, or clear the Pin in `pod models`",
+                              f"omit --route, use {_route_hint(preferences, preferences.pinned, objective=objective)}, or clear the Pin in `pod models`",
                               author_families=sorted_authors, reviewer_notes=kept_notes)
         pin_agent = split(preferences.pinned)[0]
         paused_hit = _matched_hold(preferences.pinned, paused)
@@ -1370,7 +1433,7 @@ def _resolve_dispatch_once(
                               f"The review agent {pin_agent} is outside review_agents.",
                               _review_disallowed_fix(preferences, exclude_agents=excluded_list,
                                                      author_families=normalized_authors,
-                                                     author_counts=author_counts, now=now),
+                                                     author_counts=author_counts, objective=objective, now=now),
                               author_families=sorted_authors, reviewer_notes=kept_notes)
         same_family_pin = (role == "review" and route is None and bool(normalized_authors)
                            and route_family(preferences.pinned) in normalized_authors)
@@ -1621,7 +1684,7 @@ def _resolve_dispatch_once(
                               f"The review agent {agent} is outside review_agents.",
                               _review_disallowed_fix(preferences, exclude_agents=excluded_list,
                                                      author_families=normalized_authors,
-                                                     author_counts=author_counts, now=now),
+                                                     author_counts=author_counts, objective=objective, now=now),
                               author_families=sorted_authors, reviewer_notes=kept_notes)
         if only.code == "effort_not_supported" and only.route in effort_errors:
             exc = effort_errors[only.route]
@@ -1675,6 +1738,7 @@ def resolve_dispatch(
     allow_review_exception: bool = False,
     apply_review_family_overlays: bool = True,
     author_counts: dict[str, int] | None = None,
+    objective: str | None = None,
     now: datetime | None = None,
 ) -> Resolution:
     """Single pure dispatch resolver used by `pod dispatch`, `--dry-run`, and `pod models` What-If.
@@ -1686,11 +1750,11 @@ def resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason,
         exclude_agents=exclude_agents, author_families=author_families,
         reviewer_notes=reviewer_notes, allow_review_exception=allow_review_exception,
-        author_counts=author_counts, now=now,
+        author_counts=author_counts, objective=objective, now=now,
     )
     if (not res.ok and res.error_code == "reviewer_same_family"
             and not allow_review_exception and apply_review_family_overlays):
-        rf_overlays = review_family_overlays(preferences)
+        rf_overlays = review_family_overlays(preferences, objective=objective)
         if rf_overlays:
             overlaid = _resolve_dispatch_once(
                 preferences, role=role, profile=profile, route=route, reason=reason,
@@ -1698,7 +1762,7 @@ def resolve_dispatch(
                 reviewer_notes=reviewer_notes, allow_review_exception=False,
                 allow_same_family_agents=frozenset(rf_overlays),
                 review_family_overlay_by_agent=rf_overlays,
-                author_counts=author_counts, now=now,
+                author_counts=author_counts, objective=objective, now=now,
             )
             if overlaid.ok:
                 return overlaid

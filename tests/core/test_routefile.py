@@ -1102,21 +1102,48 @@ class RouteFileTests(PodCase):
         self.assertEqual((pe.status, len(pe.overlays), len(pe.ended_overlays)), ("ok", 0, 1))
         self.assertEqual((pe.ended_overlays[0].name, pe.ended_overlays[0].ended_by), ("old-ov", "bob"))
 
-        # Unsupported slice (c)-(d) values fail closed with "not yet supported".
+        # Unsupported slice (d) values fail closed with "not yet supported".
         for field_line in (
-            "scope: objective:issue-42",
             "until: time:2026-12-03T00:00:00Z",
-            "until: closed:objective:issue-42",
             "until: reset:codex",
         ):
             with self.subTest(field=field_line):
-                entry = (
-                    valid.replace("scope: host", field_line) if field_line.startswith("scope:") else
-                    valid.replace("until: manual", field_line)
-                )
+                entry = valid.replace("until: manual", field_line)
                 bad = routefile.load(self.write_routes(entry))
                 self.assertEqual(bad.status, "invalid")
                 self.assertIn("not yet supported", bad.problem)
+
+        # Slice (c): valid objective:ID scope, closed:objective:ID until, and set_run/set_handle parse cleanly;
+        # malformed objective scopes and closed: conditions fail closed.
+        scoped_valid = (
+            valid.replace("scope: host", "scope: objective:issue-42")
+            .replace("until: manual", "until: closed:objective:issue-42")
+            .replace("    set_at: 2026-12-02T22:00:00Z\n",
+                     "    set_at: 2026-12-02T22:00:00Z\n    set_run: run_7\n    set_handle: term_coord\n")
+        )
+        ps = routefile.load(self.write_routes(scoped_valid))
+        self.assertEqual((ps.status, ps.problem), ("ok", None))
+        self.assertEqual(
+            (ps.overlays[0].scope, ps.overlays[0].until, ps.overlays[0].set_run, ps.overlays[0].set_handle),
+            ("objective:issue-42", "closed:objective:issue-42", "run_7", "term_coord"),
+        )
+        as_dict = routefile.overlay_as_dict(ps.overlays[0])
+        self.assertEqual((as_dict["set_run"], as_dict["set_handle"]), ("run_7", "term_coord"))
+        for bad_line in (
+            "scope: objective:",
+            "scope: objective:UPPER",
+            "scope: objective:repo/issue-1",
+            "until: closed:",
+            "until: closed:issue-42",
+            "until: closed:objective:",
+            "until: closed:objective:UPPER",
+        ):
+            with self.subTest(bad_line=bad_line):
+                entry = (
+                    valid.replace("scope: host", bad_line) if bad_line.startswith("scope:") else
+                    valid.replace("until: manual", bad_line)
+                )
+                self.assertEqual(routefile.load(self.write_routes(entry)).status, "invalid")
 
         # Valid review-family overlay (active and ended) parses cleanly; malformed change fails closed.
         valid_rf = base + (
@@ -1445,3 +1472,106 @@ class RouteFileTests(PodCase):
         self.assertEqual(temp[0]["why"], "codex reviews (codex may review codex)")
         self.assertEqual((temp[0]["who"], temp[0]["since"], temp[0]["until"]),
                          ("alice", "2026-12-02T22:00:00Z", "manual"))
+
+    def test_objective_overlay_scope_precedence_for_profiles_review_family_and_follow_up(self):
+        base = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  codex/gpt-6.2-sol/medium: enabled\n"
+            "  claude/claude-sonnet-5-5/high: enabled\n"
+            "  codex/gpt-6.1-terra/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity, claude]\n"
+            "profiles:\n"
+            "  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.2-sol/medium\n"
+            "  review-codex: review codex/gpt-6.1-terra/high\n"
+            "  scout: investigate antigravity/gemini-4-neon/medium codex/gpt-6.2-sol/medium\n"
+        )
+        # Objective overlay set BEFORE a later host overlay STILL beats the host overlay for its objective.
+        text = base + (
+            "overlays:\n"
+            "  - name: obj-686-first\n"
+            "    kind: profile\n"
+            "    scope: objective:issue-686\n"
+            "    until: closed:objective:issue-686\n"
+            '    words: "first 686"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      build-fast: antigravity/gemini-4-neon/medium\n"
+            "      scout: claude/claude-sonnet-5-5/high\n"
+            "  - name: obj-686-second\n"
+            "    kind: profile\n"
+            "    scope: objective:issue-686\n"
+            "    until: closed:objective:issue-686\n"
+            '    words: "686 builders on claude sonnet"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:01:00Z\n"
+            "    change:\n"
+            "      build-fast: claude/claude-sonnet-5-5/high\n"
+            "  - name: host-later\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "codex first host-wide"\n'
+            "    set_by: bob\n"
+            "    set_at: 2026-12-02T22:02:00Z\n"
+            "    change:\n"
+            "      build-fast: codex/gpt-6.2-sol/medium\n"
+            "  - name: rf-686\n"
+            "    kind: review-family\n"
+            "    scope: objective:issue-686\n"
+            "    until: closed:objective:issue-686\n"
+            '    words: "codex reviews on 686"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:03:00Z\n"
+            "    change:\n"
+            "      - codex\n"
+        )
+        prefs = routefile.load(self.write_routes(text))
+        self.assertEqual(prefs.status, "ok", prefs.problem)
+
+        # Host-effective view ignores objective overlays; objective-effective applies host then objective (last set wins per scope).
+        self.assertEqual(routefile.effective_profiles(prefs)["build-fast"].routes, ("codex/gpt-6.2-sol/medium",))
+        self.assertEqual(routefile.routing_policy(prefs)["profiles"]["build-fast"]["routes"], ["codex/gpt-6.2-sol/medium"])
+        self.assertEqual(
+            routefile.effective_profiles(prefs, objective="issue-686")["build-fast"].routes,
+            ("claude/claude-sonnet-5-5/high",),
+        )
+        self.assertEqual(
+            routefile.effective_profiles(prefs, objective="issue-999")["build-fast"].routes,
+            ("codex/gpt-6.2-sol/medium",),
+        )
+
+        # resolve_dispatch respects objective scope for both profile and review-family overlays.
+        self.assertEqual(
+            routefile.resolve_dispatch(prefs, profile="build-fast", objective="issue-686").route,
+            "claude/claude-sonnet-5-5/high",
+        )
+        self.assertEqual(
+            routefile.resolve_dispatch(prefs, profile="build-fast", objective="issue-999").route,
+            "codex/gpt-6.2-sol/medium",
+        )
+        rev_686 = routefile.resolve_dispatch(prefs, profile="review-codex", author_families={"OpenAI"}, objective="issue-686")
+        self.assertEqual((rev_686.ok, rev_686.route, rev_686.review_family_overlay),
+                         (True, "codex/gpt-6.1-terra/high", "rf-686"))
+        rev_999 = routefile.resolve_dispatch(prefs, profile="review-codex", author_families={"OpenAI"}, objective="issue-999")
+        self.assertEqual((rev_999.ok, rev_999.error_code), (False, "reviewer_same_family"))
+
+        # check_follow_up enforces objective overlay parity only for that objective.
+        with self.assertRaises(PodError) as caught:
+            routefile.check_follow_up(prefs, "antigravity/gemini-4-neon/medium", profile="scout", objective="issue-686")
+        self.assertEqual(caught.exception.code, "overlay_route_changed")
+        routefile.check_follow_up(prefs, "antigravity/gemini-4-neon/medium", profile="scout", objective="issue-999")
+
+        # temporary_view and all_active_overlays include objective overlays with their scope.
+        self.assertEqual(
+            [(item["name"], item["scope"], item["until"]) for item in routefile.temporary_view(prefs)],
+            [
+                ("obj-686-first", "objective:issue-686", "closed:objective:issue-686"),
+                ("obj-686-second", "objective:issue-686", "closed:objective:issue-686"),
+                ("host-later", "host", "manual"),
+                ("rf-686", "objective:issue-686", "closed:objective:issue-686"),
+            ],
+        )

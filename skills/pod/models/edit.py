@@ -5,31 +5,23 @@ version does not use. The result is checked before it replaces the file, so an e
 leave a file Pod cannot read. Refresh, discovery and update never call this module.
 """
 
-from contextlib import contextmanager
 from dataclasses import replace
-import fcntl
 import os
 from pathlib import Path
-import re
 import stat
 import tempfile
 
-from .. import installer, paths, routefile, yamlsubset
+from .. import installer, overlays, paths, routefile, yamlsubset
 from ..errors import PodError
 from . import registry
 
 KEEP = object()
-_KEY_PREFIX = re.compile(r"^\s*(?:\"[^\"]*\"|'[^']*'|[^:#]+?)\s*:")
 _OVERLAY_END_HEADER_RESERVE = 64
 _OVERLAY_END_PER_ENTRY_RESERVE = 6500
-
-
-@contextmanager
-def _locked(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(path.parent / ".config.lock", "a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+_locked = overlays.config_lock
+_set_line = overlays.set_line
+_rewrite_record_block = overlays.rewrite_record_block
+_ended_overlay_plan = overlays.ended_overlay_plan
 
 
 def _regular(path: Path) -> bool:
@@ -160,13 +152,6 @@ def _refuse_invalid(preferences: routefile.Preferences) -> None:
                        fix="correct it with `pod config edit`; Pod never repairs or replaces it")
 
 
-def _set_line(line: str, value: str | None) -> str:
-    """Replace the value of one `key: value` line, keeping indentation, comment and line ending."""
-    head = _KEY_PREFIX.match(line).group()
-    tail = line[len(yamlsubset.strip_comment(line)):]
-    return head + (f" {value}" if value is not None else "") + tail
-
-
 def _rewrite_mapping(lines: list[str], key: str, updates: dict[str, str | None], ending: str,
                      *, keep_removed_comments: bool = False) -> list[str]:
     if not updates:
@@ -244,60 +229,6 @@ def _rewrite_holds(lines: list[str], key: str, holds: dict[str, routefile.AgentH
     updates.update({agent: routefile.format_agent_hold(hold) for agent, hold in holds.items()
                     if before.get(agent) != hold})
     return _rewrite_mapping(lines, key, updates, ending, keep_removed_comments=True)
-
-
-def _rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
-                          append_records: list[routefile.Overlay], ending: str) -> list[str]:
-    if not remove_indices and not append_records:
-        return lines
-    blocks = yamlsubset.parse("\n".join(lines))
-    block = blocks.get(key)
-    if block is None:
-        if not append_records:
-            return lines
-        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending)]
-        if lines and lines[-1] == "":
-            lines.pop()
-        return lines + [f"{key}:{ending}", *formatted, ""]
-    if block.value is not None:
-        if not append_records:
-            return lines
-        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending)]
-        lines[block.start] = _set_line(lines[block.start], None)
-        lines[block.start + 1:block.start + 1] = formatted
-        return lines
-    spans = yamlsubset.record_line_indices(block)
-    indent = 2
-    if block.lines:
-        first_content = block.lines[0][1]
-        indent = len(first_content) - len(first_content.lstrip(" "))
-    drop_lines = {
-        line_idx
-        for rec_idx in remove_indices
-        if 0 <= rec_idx < len(spans)
-        for line_idx in spans[rec_idx]
-    }
-    formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending, indent=indent)]
-    if formatted:
-        lines[block.end:block.end] = formatted
-    if drop_lines:
-        lines = [line for idx, line in enumerate(lines) if idx not in drop_lines]
-    if drop_lines and not formatted and len(remove_indices & set(range(len(spans)))) == len(spans):
-        re_blocks = yamlsubset.parse("\n".join(lines))
-        re_block = re_blocks.get(key)
-        if re_block is not None and re_block.value is None and not re_block.lines:
-            lines[re_block.start] = _set_line(lines[re_block.start], "[]")
-    return lines
-
-
-def _ended_overlay_plan(existing_count: int, ended_records: list[routefile.Overlay],
-                        keep_total: int) -> tuple[set[int], list[routefile.Overlay]]:
-    if keep_total <= 0:
-        return set(range(existing_count)), []
-    if keep_total >= len(ended_records):
-        keep_existing = min(existing_count, keep_total - len(ended_records))
-        return set(range(existing_count - keep_existing)), list(ended_records)
-    return set(range(existing_count)), list(ended_records[-keep_total:])
 
 
 def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = None,
@@ -487,6 +418,10 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 routefile.clean_overlay_text(overlay_add.source, "source")
                 routefile.clean_overlay_text(overlay_add.set_by, "set_by", required=True,
                                              max_length=routefile.MAX_OVERLAY_ACTOR)
+                routefile.clean_overlay_text(overlay_add.set_run, "set_run",
+                                             max_length=routefile.MAX_OVERLAY_ACTOR)
+                routefile.clean_overlay_text(overlay_add.set_handle, "set_handle",
+                                             max_length=routefile.MAX_OVERLAY_ACTOR)
             except ValueError as exc:
                 raise PodError("overlay_invalid", str(exc),
                                fix="supply single-line printable text within 2000 characters without mixing single and double quotes") from exc
@@ -499,7 +434,16 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 routefile.validate_overlay_until(overlay_add.until)
             except ValueError as exc:
                 raise PodError("overlay_invalid", str(exc),
-                               fix="use kind 'profile' or 'review-family', scope 'host' and until 'manual'") from exc
+                               fix="use kind 'profile' or 'review-family', scope 'host' or 'objective:ID', "
+                                   "and until 'manual' or 'closed:objective:ID'") from exc
+            referenced_objectives = list(dict.fromkeys(
+                obj_id for obj_id in (
+                    routefile.overlay_scope_objective(overlay_add.scope),
+                    routefile.overlay_until_closed_objective(overlay_add.until),
+                ) if obj_id is not None
+            ))
+            for obj_id in referenced_objectives:
+                overlays.require_open_objective(obj_id)
             if overlay_add.kind == "profile":
                 if not isinstance(overlay_add.change, dict) or not overlay_add.change:
                     raise PodError("overlay_invalid", f"Profile overlay {overlay_add.name!r} must define at least one profile.",

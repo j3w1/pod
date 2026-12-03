@@ -1,11 +1,14 @@
-"""End-to-end replay tests for temporary route overlays (Slices a & b) through the fake Orca."""
+"""End-to-end replay tests for temporary route overlays (Slices a, b & c) through the fake Orca."""
 
 import contextlib
 import io
 import json
+import os
+import threading
 import unittest
+from unittest.mock import patch
 
-from pod import cli, commands, routefile, state
+from pod import cli, commands, gate, log, orca, overlays, routefile, state
 from pod.models import cli as models_cli
 from tests.core.support import CoreCase
 
@@ -498,6 +501,351 @@ class OverlayReplayTests(CoreCase):
         handle = self.orca()["workers"][recovered["dispatch"]]["agentTerminalHandle"]
         title = self.orca()["titles"][handle]
         self.assertTrue(title.startswith("⚑ Reviewer (fast) │ "), title)
+
+    def test_slice_c_objective_exception_beats_host_and_ends_on_deliver_with_one_notice(self):
+        # Director has a Run on term_director; two open objectives run in parallel.
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        commands.open_(self.repo, text="Lane 686", objective="issue-686", criteria=["lane 686 done"])
+        commands.open_(self.repo, text="Other lane", objective="other-lane", criteria=["other done"])
+
+        # Host overlay: codex-first on build-fast; objective overlay: issue-686 builders on Claude Sonnet.
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "codex-first",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium antigravity/gemini-4-neon/medium",
+                "--words", "Codex first host-wide",
+            )[0], 0)
+            code, out, err = self.run_models(
+                "overlay", "set", "fix-686",
+                "--profile", "build-fast=claude/claude-sonnet-5-5/high",
+                "--scope", "objective:issue-686",
+                "--words", "issue 686 builders on Claude Sonnet",
+                "--json",
+            )
+        self.assertEqual((code, err), (0, ""), out)
+        ov_doc = json.loads(out)["overlay"]
+        self.assertEqual(
+            (ov_doc["scope"], ov_doc["until"], ov_doc["set_run"], ov_doc["set_handle"]),
+            ("objective:issue-686", "closed:objective:issue-686", director_run, "term_director"),
+        )
+
+        # Host-scope views stay host-effective, while overlays & temporary show fix-686 with its objective scope.
+        models_doc = self.models_json()
+        self.assertEqual(models_doc["profiles"]["build-fast"],
+                         "implement codex/gpt-6.2-sol/medium antigravity/gemini-4-neon/medium")
+        self.assertEqual(models_doc["routing"]["profiles"]["build-fast"]["routes"][0], "codex/gpt-6.2-sol/medium")
+        self.assertEqual(
+            [(ov["name"], ov["scope"]) for ov in models_doc["overlays"]],
+            [("codex-first", "host"), ("fix-686", "objective:issue-686")],
+        )
+        self.assertEqual(
+            [(item["name"], item["scope"], item["until"]) for item in models_doc["temporary"]],
+            [("codex-first", "host", "manual"), ("fix-686", "objective:issue-686", "closed:objective:issue-686")],
+        )
+
+        # While active: issue-686 beats host overlay (uses Claude Sonnet); other-lane uses host overlay (Codex).
+        dry_686 = commands.dispatch(self.repo, "issue-686", profile="build-fast", dry_run=True)
+        dry_other = commands.dispatch(self.repo, "other-lane", profile="build-fast", dry_run=True)
+        self.assertEqual((dry_686["ok"], dry_686["route"]), (True, "claude/claude-sonnet-5-5/high"))
+        self.assertEqual((dry_other["ok"], dry_other["route"]), (True, "codex/gpt-6.2-sol/medium"))
+
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_686"):
+            w686 = commands.dispatch(self.repo, "issue-686", profile="build-fast",
+                                     title="build 686", spec="Build 686.", paths_=["src/s686.py"])
+            self.assertEqual(w686["route"], "claude/claude-sonnet-5-5/high")
+            self.assert_orca_received(w686["dispatch"], "claude/claude-sonnet-5-5/high")
+            c686 = self.commit({"src/s686.py": "686\n"}, "686 change")
+            self.finish(w686["task"], {"outcome": "succeeded", "commit": c686, "summary": "done"})
+            acc686 = commands.accept(self.repo, "issue-686", w686["assignment"], integrated=c686)
+
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_other"):
+            wother = commands.dispatch(self.repo, "other-lane", profile="build-fast",
+                                       title="build other", spec="Build other.", paths_=["src/other.py"])
+            self.assertEqual(wother["route"], "codex/gpt-6.2-sol/medium")
+            self.assert_orca_received(wother["dispatch"], "codex/gpt-6.2-sol/medium")
+            cother = self.commit({"src/other.py": "other\n"}, "other change")
+            self.finish(wother["task"], {"outcome": "succeeded", "commit": cother, "summary": "done"})
+            commands.accept(self.repo, "other-lane", wother["assignment"], integrated=cother)
+
+        # Deliver issue-686 (after reminting Director's handle via run-use to verify #393 terminal-addressed routing).
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director_new"):
+            orca.run_use(director_run)
+        self.pull_request(number=686, head=cother)
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_686"):
+            commands.record(self.repo, "issue-686", pr=686, met=["c1"], facts=[str(acc686["facts"][0])],
+                            authorize=True, words="ship 686")
+            delivered = gate.deliver(self.repo, "issue-686")
+        self.assertEqual(delivered["state"], "closed")
+
+        # fix-686 is removed, recorded in ended_overlays with ended_by="pod", and ONE notice went to Director's Run.
+        loaded = routefile.load(self.config_path)
+        self.assertEqual([ov.name for ov in loaded.overlays], ["codex-first"])
+        self.assertEqual(len(loaded.ended_overlays), 1)
+        ended = loaded.ended_overlays[0]
+        self.assertEqual(
+            (ended.name, ended.ended_by, ended.ended_reason, ended.ended_words),
+            ("fix-686", "pod", "objective issue-686 closed", "auto: closed:objective:issue-686"),
+        )
+        mail = self.orca().get("run_mail", [])
+        self.assertEqual(mail, [{
+            "to": f"run:{director_run}",
+            "subject": "Overlay fix-686 ended",
+            "body": "overlay fix-686 ended (objective issue-686 closed); overlay codex-first applies",
+        }])
+
+        # Follow-up commands see codex-first still active and send NO duplicate notice.
+        self.assertEqual([ov["name"] for ov in self.models_json()["overlays"]], ["codex-first"])
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_other"):
+            dry_after = commands.dispatch(self.repo, "other-lane", profile="build-fast", dry_run=True)
+        self.assertEqual((dry_after["ok"], dry_after["route"]), (True, "codex/gpt-6.2-sol/medium"))
+        self.assertEqual(len(self.orca().get("run_mail", [])), 1)
+        self.assertEqual(self.orca().get("wake_attempts"), 1)
+
+        # Now end host overlay codex-first and test an objective overlay returning to base routes on delivery.
+        self.assertEqual(self.run_models("overlay", "end", "codex-first", "--words", "back to base")[0], 0)
+        commands.open_(self.repo, text="Lane 687", objective="issue-687", criteria=["lane 687 done"])
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director_new"):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "fix-687",
+                "--profile", "build-fast=claude/claude-sonnet-5-5/high",
+                "--scope", "objective:issue-687",
+                "--words", "687 on sonnet",
+            )[0], 0)
+        self.assertEqual(commands.dispatch(self.repo, "issue-687", profile="build-fast", dry_run=True)["route"],
+                         "claude/claude-sonnet-5-5/high")
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_other"):
+            self.assertEqual(commands.dispatch(self.repo, "other-lane", profile="build-fast", dry_run=True)["route"],
+                             "antigravity/gemini-4-neon/medium")
+        c687 = self.commit({"src/s687.py": "687\n"}, "687 change")
+        self.pull_request(number=687, head=c687)
+        commands.record(self.repo, "issue-687", pr=687, met=["c1"], why="verified", authorize=True, words="ship 687")
+        self.assertEqual(gate.deliver(self.repo, "issue-687")["state"], "closed")
+        self.assertEqual(self.overlay_list_json()["overlays"], [])
+        self.assertEqual(self.orca()["run_mail"][-1], {
+            "to": f"run:{director_run}",
+            "subject": "Overlay fix-687 ended",
+            "body": "overlay fix-687 ended (objective issue-687 closed); base routes apply",
+        })
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_other"):
+            self.assertEqual(commands.dispatch(self.repo, "other-lane", profile="build-fast", dry_run=True)["route"],
+                             "antigravity/gemini-4-neon/medium")
+
+    def test_slice_c_racing_commands_end_and_notify_once(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        commands.open_(self.repo, text="Race obj", objective="race-obj", criteria=["done"], delivery=False)
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "race-ov",
+                "--profile", "build-fast=claude/claude-sonnet-5-5/high",
+                "--scope", "objective:race-obj",
+                "--words", "race test",
+            )[0], 0)
+        # Close race-obj directly in its log so race-ov is still active when two commands race to evaluate it.
+        with log.writer(log.path("acme--widgets", "race-obj")) as writer:
+            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+
+        barrier = threading.Barrier(2)
+        real_end_locked = overlays._end_closed_locked
+
+        def synchronized_end_locked(path):
+            barrier.wait(timeout=5)
+            return real_end_locked(path)
+
+        results: list[routefile.Preferences] = []
+        errors: list[BaseException] = []
+
+        def worker():
+            try:
+                results.append(overlays.evaluate(path=self.config_path))
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.object(overlays, "_end_closed_locked", side_effect=synchronized_end_locked):
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        for prefs in results:
+            self.assertEqual(prefs.overlays, [])
+        reloaded = routefile.load(self.config_path)
+        self.assertEqual(reloaded.overlays, [])
+        self.assertEqual(len(reloaded.ended_overlays), 1)
+        self.assertEqual(reloaded.ended_overlays[0].name, "race-ov")
+        self.assertEqual(reloaded.ended_overlays[0].ended_by, "pod")
+        self.assertEqual(reloaded.ended_overlays[0].ended_reason, "objective race-obj closed")
+        self.assertEqual(reloaded.ended_overlays[0].ended_words, "auto: closed:objective:race-obj")
+        self.assertEqual(self.orca().get("run_mail", []), [{
+            "to": f"run:{director_run}",
+            "subject": "Overlay race-ov ended",
+            "body": "overlay race-ov ended (objective race-obj closed); base routes apply",
+        }])
+        self.assertEqual(self.orca().get("wake_attempts"), 1)
+        self.assertEqual(len(self.orca().get("wake_requests", [])), 1)
+
+    def test_slice_c_objective_scoped_review_family_overlay_works_only_in_its_objective_and_ends_on_drop(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        commands.open_(self.repo, text="RF one", objective="obj-rf", criteria=["done"])
+        commands.open_(self.repo, text="RF two", objective="obj-other", criteria=["done"])
+
+        # Host puts build-fast and review-fast on Codex; objective-scoped review-family allows Codex ONLY for obj-rf.
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "codex-only",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--profile", "review-fast=codex/gpt-6.1-terra/high",
+                "--words", "codex profiles",
+            )[0], 0)
+            code, out, err = self.run_models(
+                "overlay", "set", "rf-only",
+                "--allow-same-family", "codex",
+                "--scope", "objective:obj-rf",
+                "--words", "allow codex reviews on obj-rf",
+                "--json",
+            )
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(json.loads(out)["overlay"]["until"], "closed:objective:obj-rf")
+
+        # Author Codex commits on both objectives.
+        for obj_id, handle, path in (("obj-rf", "term_rf", "src/rf_a.py"), ("obj-other", "term_rf_b", "src/rf_b.py")):
+            with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=handle):
+                w = commands.dispatch(self.repo, obj_id, profile="build-fast", title=f"impl {obj_id}",
+                                      spec="Implement.", paths_=[path])
+                commit = self.commit({path: f"{obj_id}\n"}, obj_id)
+                self.finish(w["task"], {"outcome": "succeeded", "commit": commit, "summary": "done"})
+                commands.accept(self.repo, obj_id, w["assignment"], integrated=commit)
+
+        # obj-rf review passes without per-dispatch --words; obj-other review is refused with reviewer_same_family.
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_rf"):
+            rev = commands.dispatch(self.repo, "obj-rf", role="review", title="review obj-rf", spec="Review it.")
+            self.assertEqual((rev["route"], rev["review_independence"], rev["review_family_overlay"]),
+                             ("codex/gpt-6.1-terra/high", "same_provider", "rf-only"))
+            self.assert_orca_received(rev["dispatch"], "codex/gpt-6.1-terra/high")
+            handle = self.orca()["workers"][rev["dispatch"]]["agentTerminalHandle"]
+            self.assertTrue(self.orca()["titles"][handle].startswith("⚑ Reviewer (fast) │ "))
+
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_rf_b"):
+            dry_other = commands.dispatch(self.repo, "obj-other", role="review", dry_run=True)
+            self.assertEqual((dry_other["ok"], dry_other["refused"]["code"]), (False, "reviewer_same_family"))
+            self.refused("reviewer_same_family", commands.dispatch, self.repo, "obj-other",
+                         role="review", title="blocked other", spec="Review it.")
+
+        # Dropping obj-rf immediately auto-ends rf-only with one notice.
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_rf"):
+            commands.drop(self.repo, "obj-rf", why="cancelled")
+        loaded = routefile.load(self.config_path)
+        self.assertEqual([ov.name for ov in loaded.overlays], ["codex-only"])
+        self.assertEqual(loaded.ended_overlays[-1].name, "rf-only")
+        self.assertEqual(loaded.ended_overlays[-1].ended_by, "pod")
+        self.assertEqual(loaded.ended_overlays[-1].ended_reason, "objective obj-rf closed")
+        self.assertEqual(self.orca().get("run_mail", []), [{
+            "to": f"run:{director_run}",
+            "subject": "Overlay rf-only ended",
+            "body": "overlay rf-only ended (objective obj-rf closed); base routes apply",
+        }])
+
+    def test_slice_c_evaluation_points_and_dispatched_coordinator_notice(self):
+        # Verify each read/closure evaluation point (dispatch, accept, status, models, record) ends a closed overlay once,
+        # including when triggered from a dispatched worker in a different Run (the #393 terminal-addressed path).
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        # Create a nested worker terminal in widget's Run to prove cross-run terminal-addressed notification works.
+        parent = commands.dispatch(self.repo, "widget", profile="build-fast", title="parent",
+                                   spec="Work.", paths_=["src/ev0.py"])
+        nested_sender = self.orca()["workers"][parent["dispatch"]]["agentTerminalHandle"]
+
+        def setup_closed(obj_id: str, ov_name: str, *, close_directly: bool = True) -> None:
+            commands.open_(self.repo, text=obj_id, objective=obj_id, criteria=["done"], delivery=False)
+            with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+                self.assertEqual(self.run_models(
+                    "overlay", "set", ov_name,
+                    "--profile", "build-fast=claude/claude-sonnet-5-5/high",
+                    "--scope", f"objective:{obj_id}",
+                    "--words", f"for {obj_id}",
+                )[0], 0)
+            if close_directly:
+                with log.writer(log.path("acme--widgets", obj_id)) as writer:
+                    writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+
+        # 1. Trigger via `pod dispatch --dry-run` from nested_sender (a dispatched worker coordinating its own objective).
+        commands.open_(self.repo, text="Nested obj", objective="nested-obj", criteria=["done"])
+        setup_closed("ev-dispatch", "ov-dispatch")
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=nested_sender):
+            # Prove direct run: send would fail with dispatch_run_mismatch, whereas #393 terminal-addressed succeeds.
+            self.refused("dispatch_run_mismatch", orca.call, "orchestration", "send",
+                         "--environment", "local", "--to", f"run:{director_run}", "--type", "handoff",
+                         "--retry-request", "direct-run-check", "--subject", "Direct", "--body", "Check")
+            dry = commands.dispatch(self.repo, "nested-obj", profile="build-fast", dry_run=True)
+        self.assertEqual(dry["route"], "antigravity/gemini-4-neon/medium")
+        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 1)
+        self.assertEqual(self.orca()["run_mail"][-1]["to"], f"run:{director_run}")
+        self.assertIn("overlay ov-dispatch ended (objective ev-dispatch closed); base routes apply",
+                      self.orca()["run_mail"][-1]["body"])
+
+        # 2. Trigger via `pod accept` (for an implement assignment on widget).
+        setup_closed("ev-accept", "ov-accept")
+        c1 = self.commit({"src/ev0.py": "done\n"}, "ev0")
+        self.finish(parent["task"], {"outcome": "succeeded", "commit": c1, "summary": "done"})
+        commands.accept(self.repo, "widget", parent["assignment"], integrated=c1)
+        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 2)
+        self.assertIn("overlay ov-accept ended (objective ev-accept closed); base routes apply",
+                      self.orca()["run_mail"][-1]["body"])
+
+        # 3. Trigger via `pod status`.
+        setup_closed("ev-status", "ov-status")
+        commands.status(self.repo, "widget", remote=False)
+        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 3)
+        self.assertIn("overlay ov-status ended (objective ev-status closed); base routes apply",
+                      self.orca()["run_mail"][-1]["body"])
+
+        # 4. Trigger via `pod models --json`.
+        setup_closed("ev-models", "ov-models")
+        self.assertEqual(self.models_json()["overlays"], [])
+        self.assertEqual(len(self.orca()["run_mail"]), 4)
+        self.assertIn("overlay ov-models ended (objective ev-models closed); base routes apply",
+                      self.orca()["run_mail"][-1]["body"])
+
+        # 5. Trigger via `pod record --met` closing a --no-delivery objective.
+        setup_closed("ev-record", "ov-record", close_directly=False)
+        commands.record(self.repo, "ev-record", met=["c1"], why="verified")
+        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 5)
+        self.assertIn("overlay ov-record ended (objective ev-record closed); base routes apply",
+                      self.orca()["run_mail"][-1]["body"])
+
+        # 6. Setter had no Run yet at set time (set_run=None, set_handle recorded), then later bound a Run:
+        # auto-end still notifies that Run via set_handle.
+        commands.open_(self.repo, text="Late run obj", objective="late-run", criteria=["done"], delivery=False)
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_late"):
+            code, out, err = self.run_models(
+                "overlay", "set", "ov-late",
+                "--profile", "build-fast=claude/claude-sonnet-5-5/high",
+                "--scope", "objective:late-run",
+                "--words", "before run exists",
+                "--json",
+            )
+            self.assertEqual((code, err), (0, ""), out)
+            ov_late = json.loads(out)["overlay"]
+            self.assertEqual((ov_late["set_run"], ov_late["set_handle"]), (None, "term_late"))
+            late_run = orca.run_create("Late Run")
+        commands.record(self.repo, "late-run", met=["c1"], why="done")
+        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 6)
+        self.assertEqual(self.orca()["run_mail"][-1], {
+            "to": f"run:{late_run}",
+            "subject": "Overlay ov-late ended",
+            "body": "overlay ov-late ended (objective late-run closed); base routes apply",
+        })
 
 
 if __name__ == "__main__":

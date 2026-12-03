@@ -151,9 +151,9 @@ def _run_binding(result: object, *, expected: str | None = None) -> dict | None:
     raise PodError("orca_unknown", "Orca did not report this conversation's Run binding.", fix=REPEAT)
 
 
-def run_current() -> dict | None:
+def run_current(*, timeout: int = 90) -> dict | None:
     """The full Run record Orca binds to the calling conversation, or explicit absence."""
-    return _run_binding(call("orchestration", "run-current"))
+    return _run_binding(call("orchestration", "run-current", timeout=timeout))
 
 
 def run_create(objective: str) -> str:
@@ -179,8 +179,9 @@ def capacity_recipient(run: str) -> str:
     return binding["coordinator_handle"] or f"run:{run}"
 
 
-def wake_for_capacity(run: str, recipient: str, request: str, *, recover: bool) -> bool:
-    """Confirm one mail delivery, reading Orca's receipt if an earlier attempt might have sent it."""
+def notify_run(run: str | None, recipient: str, request: str, *, subject: str, body: str,
+               recover: bool = False) -> bool:
+    """Confirm one mail delivery to a Run (via terminal handle or run:ID), optionally checking an earlier receipt."""
     result = None
     if recover:
         answer = call("orchestration", "request-show", "--environment", "local", "--request", request, timeout=15)
@@ -192,15 +193,23 @@ def wake_for_capacity(run: str, recipient: str, request: str, *, recover: bool) 
             return False
     if result is None:
         result = call("orchestration", "send", "--environment", "local", "--to", recipient,
-                      "--type", "handoff", "--subject", "Worker slot available",
-                      "--body", "a worker slot is free; retry your dispatch", "--retry-request", request, timeout=15)
+                      "--type", "handoff", "--subject", subject, "--body", body,
+                      "--retry-request", request, timeout=15)
     message = result.get("message") if isinstance(result, dict) else None
     if not isinstance(message, dict) or not isinstance(message.get("id"), str) or not message["id"]:
         return False
     destination = message.get("to_handle")
-    if destination and destination != f"run:{run}":
-        raise PodError("wake_misdirected", "Orca routed the handoff to a different mailbox.")
-    return destination == f"run:{run}"
+    if run is not None:
+        if destination and destination != f"run:{run}":
+            raise PodError("wake_misdirected", "Orca routed the handoff to a different mailbox.")
+        return destination == f"run:{run}"
+    return bool(destination)
+
+
+def wake_for_capacity(run: str, recipient: str, request: str, *, recover: bool) -> bool:
+    """Confirm one mail delivery, reading Orca's receipt if an earlier attempt might have sent it."""
+    return notify_run(run, recipient, request, subject="Worker slot available",
+                      body="a worker slot is free; retry your dispatch", recover=recover)
 
 
 def start(*, run: str, spec: str, title: str, worktree: str, route: tuple[str, str, str | None], request: str,

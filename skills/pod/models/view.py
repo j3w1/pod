@@ -15,7 +15,7 @@ import re
 
 from . import adapters, registry, snapshot
 from .leaderboard import METRICS
-from .. import routefile
+from .. import overlays, routefile
 
 VALUE_TOLERANCE_POINTS = 2     # a cheaper route within this many index points beats the row
 VALUE_FLOOR_QUANTILE = 0.5     # the row's index must reach this quantile of routable routes
@@ -92,9 +92,11 @@ class View:
         active_drained = routefile.active_holds(self.preferences.soft_drained_meta, agents=self.preferences.soft_drained_agents)
         if active_drained:
             lines.append("Soft-drained agents: " + ", ".join(routefile.hold_summary(v) for v in active_drained.values()))
-        active_ovs = routefile.active_overlays(self.preferences)
+        active_ovs = routefile.all_active_overlays(self.preferences)
         if active_ovs:
-            lines.append("Active overlays: " + ", ".join(ov.name for ov in active_ovs))
+            lines.append("Active overlays: " + ", ".join(
+                ov.name if ov.scope == "host" else f"{ov.name} ({ov.scope})" for ov in active_ovs
+            ))
         return lines
 
 
@@ -160,7 +162,7 @@ def build(*, models=None, shot="load", preferences=None, catalogs=None, attempt=
     models = registry.load() if models is None else models
     shot = snapshot.load() if shot == "load" else shot
     attempt = snapshot.last_attempt() if attempt == "load" else attempt
-    preferences = routefile.load() if preferences is None else preferences
+    preferences = overlays.evaluate() if preferences is None else preferences
     catalogs = adapters.catalogs() if catalogs is None else catalogs
     supported = {provider.casefold() for provider in registry.SUPPORTED_PROVIDERS}
     indexed = [(orig_idx, entry) for orig_idx, entry in enumerate((shot or {}).get("rows", []))

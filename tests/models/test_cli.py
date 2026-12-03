@@ -658,14 +658,8 @@ class OverlayCliTests(CliCase):
         target = self.write_routes(self.BASE)
         before = target.read_bytes()
         cases = (
-            ("overlay", "set", "scoped", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
-             "--scope", "objective:issue-42", "--words", "only this issue", "--json"),
-            ("overlay", "set", "scoped-rf", "--allow-same-family", "codex",
-             "--scope", "objective:issue-42", "--words", "only this issue", "--json"),
             ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
              "--until", "time:2026-12-03T00:00:00Z", "--words", "until midnight", "--json"),
-            ("overlay", "set", "closed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
-             "--until", "closed:objective:issue-42", "--words", "until closed", "--json"),
             ("overlay", "set", "reset", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
              "--until", "reset:codex", "--words", "until reset", "--json"),
             ("overlay", "end", "--when", "reset:codex", "--source", "reading-1", "--words", "reset", "--json"),
@@ -914,6 +908,118 @@ class OverlayCliTests(CliCase):
         code, out, err = self.run_cli("overlay", "end", "--all", "--words", "back to normal")
         self.assertEqual((code, err), (0, ""), out)
         self.assertIn("Base routes apply; same-family review refusal restored for codex.", out)
+
+    def _write_objective_log(self, repo: str, obj_id: str, *, closed: bool = False) -> None:
+        from pod import log
+        target = log.path(repo, obj_id)
+        with log.writer(target, create=True) as writer:
+            writer.append(
+                {"kind": "objective", "id": obj_id, "source": {"kind": "text", "text": obj_id},
+                 "repository": repo, "target": "main", "worktree": "/tmp/wt", "branch": "work",
+                 "delivery": "none"},
+                {"kind": "criterion", "id": "c1", "text": "done", "state": "met" if closed else "open"},
+            )
+
+    def test_objective_scope_defaults_validation_and_host_effective_views(self):
+        target = self.write_routes(self.BASE)
+        self._write_objective_log("acme--widgets", "issue-42", closed=False)
+        self._write_objective_log("acme--widgets", "issue-closed", closed=True)
+
+        # Missing, closed and malformed objectives are refused cleanly without touching config.yaml.
+        before = target.read_bytes()
+        for expected_code, argv in (
+            ("objective_unknown", ("overlay", "set", "missing", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                   "--scope", "objective:issue-999", "--words", "missing", "--json")),
+            ("objective_closed", ("overlay", "set", "closed-obj", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                  "--scope", "objective:issue-closed", "--words", "closed", "--json")),
+            ("objective_closed", ("overlay", "set", "closed-until", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                  "--until", "closed:objective:issue-closed", "--words", "closed", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad-scope", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                 "--scope", "objective:BAD", "--words", "bad", "--json")),
+            ("overlay_invalid", ("overlay", "set", "bad-until", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                 "--until", "closed:issue-42", "--words", "bad", "--json")),
+        ):
+            with self.subTest(expected_code=expected_code, argv=argv):
+                code, out, _ = self.run_cli(*argv)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(json.loads(out)["error"]["code"], expected_code)
+        self.assertEqual(target.read_bytes(), before)
+
+        # Ambiguous open objective id across two repositories is refused clearly.
+        self._write_objective_log("other--repo", "issue-dup", closed=False)
+        self._write_objective_log("acme--widgets", "issue-dup", closed=False)
+        code, out, _ = self.run_cli("overlay", "set", "dup", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                    "--scope", "objective:issue-dup", "--words", "dup", "--json")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "objective_unclear"))
+
+        # --scope objective:issue-42 defaults --until to closed:objective:issue-42 (profile & review-family).
+        code, out, err = self.run_cli(
+            "overlay", "set", "fix-42",
+            "--profile", "build-fast=claude/claude-sonnet-5-5/high",
+            "--scope", "objective:issue-42",
+            "--words", "42 builders on sonnet",
+            "--json",
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        ov_doc = json.loads(out)["overlay"]
+        self.assertEqual((ov_doc["scope"], ov_doc["until"]), ("objective:issue-42", "closed:objective:issue-42"))
+
+        code, out, err = self.run_cli(
+            "overlay", "set", "rf-42",
+            "--allow-same-family", "codex",
+            "--scope", "objective:issue-42",
+            "--until", "closed:objective:issue-42",
+            "--words", "42 codex reviews",
+            "--json",
+        )
+        self.assertEqual((code, err), (0, ""), out)
+        rf_doc = json.loads(out)["overlay"]
+        self.assertEqual((rf_doc["scope"], rf_doc["until"]), ("objective:issue-42", "closed:objective:issue-42"))
+
+        # pod models --json keeps profiles/routing.profiles host-effective while showing objective overlays with scope.
+        models_doc = json.loads(self.run_cli("--json")[1])
+        self.assertEqual(models_doc["profiles"]["build-fast"], models_doc["base_profiles"]["build-fast"])
+        self.assertEqual(models_doc["routing"]["profiles"]["build-fast"]["routes"][0], "antigravity/gemini-4-neon/medium")
+        self.assertEqual(
+            [(ov["name"], ov["scope"], ov["until"]) for ov in models_doc["overlays"]],
+            [
+                ("fix-42", "objective:issue-42", "closed:objective:issue-42"),
+                ("rf-42", "objective:issue-42", "closed:objective:issue-42"),
+            ],
+        )
+        self.assertEqual(
+            [(item["name"], item["scope"], item["until"]) for item in models_doc["temporary"]],
+            [
+                ("fix-42", "objective:issue-42", "closed:objective:issue-42"),
+                ("rf-42", "objective:issue-42", "closed:objective:issue-42"),
+            ],
+        )
+
+        # overlay list text shows the objective scope; status counts both active overlays.
+        code, list_text, err = self.run_cli("overlay", "list")
+        self.assertEqual((code, err), (0, ""), list_text)
+        self.assertIn("[scope: objective:issue-42]", list_text)
+        self.assertIn("until: closed:objective:issue-42", list_text)
+        code, status_text, err = self.run_cli("status")
+        self.assertEqual((code, err), (0, ""), status_text)
+        self.assertIn("Overlays 2", status_text)
+
+        # Closing issue-42 causes the next `pod models overlay list` to auto-end both overlays with ended_by="pod".
+        from pod import log
+        with log.writer(log.path("acme--widgets", "issue-42")) as writer:
+            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+        listed_after = json.loads(self.run_cli("overlay", "list", "--json")[1])
+        self.assertEqual(listed_after["overlays"], [])
+        self.assertEqual(listed_after["temporary"], [])
+        reloaded = routefile.load(target)
+        self.assertEqual(reloaded.overlays, [])
+        self.assertEqual(
+            [(ov.name, ov.ended_by, ov.ended_reason, ov.ended_words) for ov in reloaded.ended_overlays],
+            [
+                ("fix-42", "pod", "objective issue-42 closed", "auto: closed:objective:issue-42"),
+                ("rf-42", "pod", "objective issue-42 closed", "auto: closed:objective:issue-42"),
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -190,7 +190,8 @@ coordinator.
   plus `fallback_reason` when recorded) and `events` (`kind` is `dispatched`, `accepted` or
   `review_verdict`, `at` is epoch seconds or null, `detail`, in log order; `dispatched` needs a
   recorded Orca dispatch and `effective_route` is null where no launch was observed; both list
-  keys are always present, possibly empty; a follow-up's record also has `follows`), plus a
+  keys are always present, possibly empty; a follow-up's record also has `follows`, and a review
+  dispatched under a `review-family` overlay also has `review_family_overlay`), plus a
   top-level `events` list of `merged` events. All come from the objective log; Pod records no separate "reported" event.
   `pod config edit` edits a copy and saves under the same `.config.lock` as `pod models`: it
   refuses a symlinked or non-regular file, a failed or missing editor and an editor output that is
@@ -461,43 +462,62 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `name`, `kind` (`profile` and `review-family` supported now), `change` (`NAME=<route> ...`
   routes-only map for `profile`, where the base profile controls role, MCP and browser scope; or
   a non-empty list of unique lowercase agent names for `review-family`), `scope`
-  (`host` supported now; `objective:ID` reserved), `until` (`manual` supported now; `time:ISO`,
-  `closed:objective:ID` and `reset:POOL` reserved), `words` (required verbatim single-line text up
-  to 2000 characters; only the person changes preferences), optional `reason` and `source` (also
-  bounded to 2000 characters), `set_by` (derived from the user environment, never caller-supplied)
-  and `set_at`. Unsupported scopes and end conditions are refused clearly.
-  - `pod models overlay set NAME (--profile NAME='<route> [...]' … | --allow-same-family AGENT[,AGENT...]) --words '…' [--reason …] [--source …]`
-    appends an active overlay under the preference lock with staged verification and headroom
-    sufficient to end it within the 256 KiB config limit; `pod models overlay end NAME --words '…'`
-    or `pod models overlay end --all --words '…'` removes active overlay(s) from `overlays` and
+  (`host` default, or `objective:ID`), `until` (`manual` default for `host`, `closed:objective:ID`
+  default for `objective:ID` and also accepted explicitly; `time:ISO` and `reset:POOL` reserved),
+  `words` (required verbatim single-line text up to 2000 characters; only the person changes
+  preferences), optional `reason` and `source` (also bounded to 2000 characters), `set_by`
+  (derived from the user environment, never caller-supplied), `set_at`, and optional `set_run` /
+  `set_handle` captured from Orca at set time so auto-ends can notify the Run that set it.
+  Unsupported end conditions are refused clearly.
+  - `pod models overlay set NAME (--profile NAME='<route> [...]' … | --allow-same-family AGENT[,AGENT...]) --words '…' [--scope host|objective:ID] [--until manual|closed:objective:ID] [--reason …] [--source …]`
+    validates that any referenced objective exists and is open, then appends an active overlay under
+    the preference lock with staged verification and headroom sufficient to end it within the
+    256 KiB config limit; `pod models overlay end NAME --words '…'` or
+    `pod models overlay end --all --words '…'` removes active overlay(s) from `overlays` and
     records the ended audit entry (`ended_by`, `ended_at`, `ended_words`, and optional
     `ended_reason`, `ended_source`) in `ended_overlays` (keeping the 20 most recent and preserving
     untouched lines and comments). Editing a base profile with `--profile` (including a role
     change) under an active profile overlay updates the base only and prints that the overlay still
     masks its routes.
-  - Routing uses one substitution step at the top of `resolve_dispatch()` (`effective_profiles()`):
-    active profile overlays substitute covered profiles' route lists in set order (last set wins per
-    profile within host scope), keeping each base profile's role, MCP flag and browser scope, before
-    Pin, Preferred, pauses, drains, role holds, worker caps, `--disable`, `--exclude-agent`, review
-    independence and content-gate fallback act as usual.
+  - Routing uses one substitution step at the top of `resolve_dispatch()` (`effective_profiles()`,
+    given the dispatching objective): active profile overlays substitute covered profiles' route
+    lists in scope order — `host` overlays in set order, then matching `objective:ID` overlays in
+    set order (an objective overlay beats any host overlay for that objective's dispatches, and
+    within one scope the last set wins per profile) — keeping each base profile's role, MCP flag
+    and browser scope, before Pin, Preferred, pauses, drains, role holds, worker caps, `--disable`,
+    `--exclude-agent`, review independence and content-gate fallback act as usual. Host-scope views
+    (`profiles` and `routing.profiles` in `pod models --json`) stay host-effective, while `overlays`
+    and `temporary` include objective-scoped overlays with their `scope`.
   - A `review-family` overlay lifts ONLY the `reviewer_same_family` refusal for its named agents
-    (last set wins per agent within host scope). It never changes `review_agents` enforcement, the
-    review cap, finding waivers, merge authorization, the one-re-scope rule or security-review
-    routing. It is evaluated at the single review-exception check point (`resolve_dispatch()` /
-    `_resolve_review_dispatch()`): only when the base same-family rule refuses with
-    `reviewer_same_family` and no per-dispatch `--words`/`--after`/`--why` was supplied, an active
-    `review-family` overlay supplies the person's words for its named agents, so it agrees
-    automatically with any change to the same-family author basis (pod#348). Reviews dispatched under
-    it pass without per-dispatch `--words`, record `review_exception` with `kind: "words"`, the
-    overlay's `words` and `review_family_overlay: NAME`, carry `review_family_overlay: NAME` on the
-    assignment, dispatch/accept/status JSON outputs and recorded `review` fact, and get `⚑ ` on
-    their tab title. Per-dispatch `--words` still works as before; ending the overlay restores the
-    refusal immediately for new dispatches.
+    in its scope (`objective:ID` beats `host`; last set wins per agent within one scope). It never
+    changes `review_agents` enforcement, the review cap, finding waivers, merge authorization, the
+    one-re-scope rule or security-review routing. It is evaluated at the single review-exception check
+    point (`resolve_dispatch()` / `_resolve_review_dispatch()`): only when the base same-family rule
+    refuses with `reviewer_same_family` and no per-dispatch `--words`/`--after`/`--why` was
+    supplied, an active `review-family` overlay supplies the person's words for its named agents, so
+    it agrees automatically with any change to the same-family author basis (pod#348). Reviews
+    dispatched under it pass without per-dispatch `--words`, record `review_exception` with
+    `kind: "words"`, the overlay's `words` and `review_family_overlay: NAME`, carry
+    `review_family_overlay: NAME` on the assignment, dispatch/accept/status JSON outputs and recorded
+    `review` fact, and get `⚑ ` on their tab title. Per-dispatch `--words` still works as before;
+    ending the overlay restores the refusal immediately for new dispatches.
+  - `closed:objective:ID` ends without a daemon (`skills/pod/overlays.py`): evaluated whenever a
+    Pod command reads config (`dispatch`, `--dry-run`, `--follow-up`, `--retry`, `accept`, `status`,
+    `open`, `resume`, `models`, `models status`, `models overlay set|end|list`, `config` read) or
+    closes an objective (`deliver`, `drop`, `record` when closure is reached). When an overlay's
+    objective is closed or dropped, the first command to observe it under `.config.lock` removes it
+    from `overlays`, appends it to `ended_overlays` with `ended_by: "pod"`,
+    `ended_reason: "objective ID closed"` and `ended_words: "auto: closed:objective:ID"`, verifies
+    and replaces `config.yaml` atomically, and outside the lock sends one Orca handoff notice to
+    the Run that set it (using the #393 terminal-addressed path via `set_run` / `set_handle` and a
+    deterministic request id): `"overlay NAME ended (objective ID closed); base routes apply"` (or
+    the remaining overlay). A racing command re-reads under `.config.lock`, sees the overlay
+    already gone, and sends no duplicate notice. `manual` overlays never end by themselves.
   - `pod models overlay list` and the additive `temporary` block at the top level of `pod models --json`
-    show every active overlay (profile route overrides and `review-family` allowed agents) together
-    with Pod's other temporary settings (active pauses and drains with reason, owner, TTL and
-    derived `since` when both `until` and `ttl` exist, role holds with owner, and worker caps), each
-    with `what`, `scope`, `why`, `who`, `since` and `until`.
+    show every active overlay across all scopes (profile route overrides and `review-family` allowed
+    agents, each with its `scope`) together with Pod's other temporary settings (active pauses and
+    drains with reason, owner, TTL and derived `since` when both `until` and `ttl` exist, role holds
+    with owner, and worker caps), each with `what`, `scope`, `why`, `who`, `since` and `until`.
 - **Pool holds.** `pod models --pause POOL` and `pod models --drain POOL` can take
   `--owner NAME`, `--reason TEXT` and `--ttl DURATION`. An owned entry starts with `owner=NAME`
   in the existing pool metadata value, followed by its optional reason, `ttl=` and `until=`.

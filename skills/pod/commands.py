@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from . import capacity, cleanup, github, gitio, issue, log, orca, proof, routefile
+from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, proof, routefile
 from .errors import PodError
 from .state import ROLES, State, apply, fold
 
@@ -564,6 +564,7 @@ def _resolve_review_dispatch(
     root: Path | None,
     commit: str | None,
     dry_run: bool,
+    objective: str | None = None,
 ) -> tuple[routefile.Resolution, dict | None, dict | None, str | None]:
     """Single review-exception check point shared by `dispatch` and `--dry-run`.
 
@@ -572,12 +573,14 @@ def _resolve_review_dispatch(
     overlay supplies the person's `--words` for its named agents only when the base same-family rule
     refuses with `reviewer_same_family`.
     """
+    scope_objective = objective if objective is not None else (state.id if state is not None else None)
     has_exception_flags = not (words is after is why is None)
     res = routefile.resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
         author_families=author_families, author_counts=author_counts, reviewer_notes=reviewer_notes,
         allow_review_exception=False,
         apply_review_family_overlays=not has_exception_flags,
+        objective=scope_objective,
     )
     if not has_exception_flags:
         if res.ok and res.review_family_overlay:
@@ -604,6 +607,7 @@ def _resolve_review_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
         author_families=author_families, author_counts=author_counts, reviewer_notes=reviewer_notes,
         allow_review_exception=True,
+        objective=scope_objective,
     )
     if not res.ok:
         return res, None, None, None
@@ -654,11 +658,12 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         _require_owner(folded)
         authors = folded.author_families()
         notes = _reviewer_note_lines(folded)
-    preferences = routefile.load()
+    preferences = overlays.evaluate()
     excluded = list(exclude_agents or ())
+    scope_objective = folded.id if folded is not None else None
     admission = routefile.resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason,
-        author_families=authors, reviewer_notes=notes)
+        author_families=authors, reviewer_notes=notes, objective=scope_objective)
     refused_override: dict | None = None
     preview_note: str | None = None
     if admission.error_code == "role_held":    # the admission decision comes before Git and folder checks
@@ -675,6 +680,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
             author_families=authors, author_counts=counts, reviewer_notes=notes,
             words=words, after=after, why=why, state=folded, root=root, commit=frozen, dry_run=True,
+            objective=scope_objective,
         )
     if res.ok and refused_override is None:
         try:
@@ -787,8 +793,9 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         if (role is None and profile is None) or (role is not None and role not in ROLES) or not (title or "").strip() or not spec:
             raise PodError("dispatch_incomplete", "A dispatch needs a role (or profile), a title and the task text.",
                            fix="pass --role implement|review|investigate (or --profile NAME), --title and --spec or --spec-file")
-        preferences = routefile.load()
-        admission = routefile.resolve_dispatch(preferences, role=role, profile=profile, route=route, reason=reason)
+        preferences = overlays.evaluate()
+        admission = routefile.resolve_dispatch(preferences, role=role, profile=profile, route=route, reason=reason,
+                                               objective=state.id)
         if admission.error_code == "role_held":    # the admission decision comes before anything else is checked
             raise PodError(admission.error_code, admission.error_message, fix=admission.error_fix)
         authors = state.author_families()
@@ -856,7 +863,9 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                       **({"profile": res.profile, "mcp": res.mcp} if res.profile else {}),
-                      "browser_scope": routefile.browser_scope(routefile.effective_profiles(preferences).get(res.profile) if res.profile else None),
+                      "browser_scope": routefile.browser_scope(
+                          routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
+                          if res.profile else None),
                       **({"reason": res.reason} if res.reason else {}),
                       **({"context": context} if context else {}),
                       **({"plan": hashlib.sha256(spec.strip().encode()).hexdigest()} if role == "review" and in_folder else {}),
@@ -1163,8 +1172,8 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
             effective = observed
             break
         ancestor = state.assignments.get(ancestor.get("follows"))
-    preferences = routefile.load()
-    routefile.check_follow_up(preferences, effective, profile=parent.get("profile"))
+    preferences = overlays.evaluate()
+    routefile.check_follow_up(preferences, effective, profile=parent.get("profile"), objective=state.id)
     counts = _check_worker_cap(preferences, role, target, state, writer=writer)
     route = effective if routefile.ROUTE.fullmatch(effective) else parent["route"]
     run = state.objective["run"]
@@ -1418,7 +1427,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
         raise PodError("start_unknown", f"Orca has yet to confirm one Task and Dispatch for {ident}'s request "
                        f"{row['request']}.", fix=fix)
     launch = receipt.get("launch") if isinstance(receipt.get("launch"), dict) else {}
-    prefs = routefile.load()
+    prefs = overlays.evaluate()
     primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
     effective_raw = launch.get("effective")
     started_info = {"task": found, "dispatch": dispatch_, **({"effective": effective_raw} if effective_raw else {})}
@@ -1464,6 +1473,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
     with _write_objective(target) as (writer, state):
         guard(state, here)
         _require_owner(state)
+        prefs = overlays.evaluate()
         row = state.assignments.get(ident)
         if not row or row.get("void"):
             raise PodError("assignment_unknown", f"There is no started assignment {ident}.", fix="run `pod status` for the ids")
@@ -1574,7 +1584,6 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                     except PodError:
                         pass
                 reviewer_route = row.get("effective") or row["route"]
-                prefs = routefile.load()
                 primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
                 authors = sorted(state.author_families())
                 tag, fallback_reason = _effective_review_proof(
@@ -1741,10 +1750,13 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         writer.append(*entries)
         result = {"recorded": done, "entries": [row["n"] for row in writer.entries[-len(entries):]]}
         after = fold(writer.entries)
-        if after.closed:           # its last criterion is met: tidy now, and again on any later record or deliver
+        closed = after.closed
+        if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
             result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
                                        again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
-        return result
+    if closed:
+        overlays.evaluate()
+    return result
 
 
 def _line(text: str, limit: int = 160) -> str:
@@ -1857,7 +1869,7 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
         result["note"] = info["note"]
     result["criteria"] = [f"{row['id']} {row['state']}{' (after merge)' if row.get('after_merge') else ''}: {row['text'][:160]}"
                           for row in state.criteria.values()]
-    preferences = routefile.load()
+    preferences = overlays.evaluate()
     result["review_rounds"] = review_rounds(state, target, preferences.review_cap)
     if preferences.role_holds:
         result["role_holds"] = routefile.role_holds_view(preferences)
@@ -2034,6 +2046,8 @@ def drop(cwd: Path, objective: str | None, *, why: str) -> dict:
         if not state.dropped:
             writer.append({"kind": "objective", "dropped": True, "why": why, **({"workspace_gone": gone} if gone else {})})
         state = fold(writer.entries)
-        return {"objective": state.id, "state": "dropped",
-                **cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
-                               again=f"pod drop --objective {state.id} --why …")}
+        result = {"objective": state.id, "state": "dropped",
+                  **cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
+                                 again=f"pod drop --objective {state.id} --why …")}
+    overlays.evaluate()
+    return result
