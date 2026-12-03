@@ -1,15 +1,18 @@
 """End-to-end replay tests for temporary route overlays (Slices a, b & c) through the fake Orca."""
 
 import contextlib
+import fcntl
 import io
 import json
 import os
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
 from pod import cli, commands, gate, log, orca, overlays, routefile, state
-from pod.models import cli as models_cli
+from pod.errors import PodError
+from pod.models import cli as models_cli, view as models_view
 from tests.core.support import CoreCase
 
 REPLAY_CONFIG = """schema: pod/v2
@@ -846,6 +849,317 @@ class OverlayReplayTests(CoreCase):
             "subject": "Overlay ov-late ended",
             "body": "overlay ov-late ended (objective late-run closed); base routes apply",
         })
+
+    def test_pending_notice_survives_crash_retries_on_failure_and_recovers_without_duplicate(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+
+        def setup_closed(obj_id: str, ov_name: str) -> None:
+            commands.open_(self.repo, text=obj_id, objective=obj_id, criteria=["done"], delivery=False)
+            with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+                self.assertEqual(self.run_models(
+                    "overlay", "set", ov_name,
+                    "--profile", "build-fast=claude/claude-sonnet-5-5/high",
+                    "--scope", f"objective:{obj_id}",
+                    "--words", f"for {obj_id}",
+                )[0], 0)
+            with log.writer(log.path("acme--widgets", obj_id)) as writer:
+                writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+
+        # 1. Simulated crash right after ending in config.yaml (before flush runs): notice is persisted in state home,
+        # not config.yaml, and a later command delivers it exactly once with recover=True.
+        setup_closed("crash-obj", "ov-crash")
+        result, ended = overlays._end_closed_locked(self.config_path)
+        self.assertEqual(result.overlays, [])
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(self.orca().get("run_mail", []), [])
+        notice_path = overlays.notice_file()
+        self.assertTrue(notice_path.is_file())
+        stored = json.loads(notice_path.read_text())["pending"]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(
+            (stored[0]["name"], stored[0]["set_run"], stored[0]["set_handle"], stored[0]["reason"]),
+            ("ov-crash", director_run, "term_director", "objective crash-obj closed"),
+        )
+        self.assertTrue(stored[0]["request"])
+        self.assertNotIn("overlay-end-notices", self.config_path.read_text())
+
+        # Later read command flushes the persisted pending notice with recover=True, delivers once, and clears it.
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            cli.execute(cli.parser().parse_args(["config", "--json"]), self.repo)
+        self.assertEqual(err_buf.getvalue(), "")
+        self.assertEqual(self.orca().get("run_mail", []), [{
+            "to": f"run:{director_run}",
+            "subject": "Overlay ov-crash ended",
+            "body": "overlay ov-crash ended (objective crash-obj closed); base routes apply",
+        }])
+        self.assertEqual(json.loads(notice_path.read_text())["pending"], [])
+
+        # With nothing pending, a subsequent evaluation makes ZERO Orca calls.
+        with patch.object(orca, "call", wraps=orca.call) as native_call:
+            overlays.evaluate(path=self.config_path)
+            native_call.assert_not_called()
+
+        # 2. Failed send (wake_refuses=True) keeps the notice pending silently; next command retries and succeeds.
+        setup_closed("fail-obj", "ov-fail")
+        self.set_orca(wake_refuses=True)
+        code, out, err = self.run_models("overlay", "list", "--json")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(json.loads(out)["overlays"], [])
+        self.assertEqual(len(self.orca().get("run_mail", [])), 1)
+        self.assertEqual([row["name"] for row in json.loads(notice_path.read_text())["pending"]], ["ov-fail"])
+
+        self.set_orca(wake_refuses=False)
+        code, out, err = self.run_models("--json")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(len(self.orca().get("run_mail", [])), 2)
+        self.assertIn("ov-fail", self.orca()["run_mail"][-1]["body"])
+        self.assertEqual(json.loads(notice_path.read_text())["pending"], [])
+
+        # 3. Lost send reply (lose_wake_reply=True): notice stays pending; next command reads Orca's completed
+        # receipt via recover=True without sending a duplicate message.
+        setup_closed("lost-obj", "ov-lost")
+        attempts_before = self.orca().get("wake_attempts", 0)
+        self.set_orca(lose_wake_reply=True)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            overlays.evaluate(path=self.config_path)
+        self.assertEqual(err_buf.getvalue(), "")
+        self.assertEqual(self.orca().get("wake_attempts"), attempts_before + 1)
+        self.assertEqual(len(self.orca().get("run_mail", [])), 3)
+        self.assertEqual([row["name"] for row in json.loads(notice_path.read_text())["pending"]], ["ov-lost"])
+
+        with contextlib.redirect_stderr(err_buf):
+            overlays.evaluate(path=self.config_path)
+        self.assertEqual(err_buf.getvalue(), "")
+        self.assertEqual(self.orca().get("wake_attempts"), attempts_before + 1)
+        self.assertEqual(len(self.orca().get("run_mail", [])), 3)
+        self.assertEqual(json.loads(notice_path.read_text())["pending"], [])
+
+        # 4. Vanished Run (run_not_found) drops the pending notice without stderr; next evaluate makes no Orca calls.
+        overlays._record_pending_notices([{
+            "at": time.time(),
+            "body": "overlay ov-gone ended (objective gone-obj closed); base routes apply",
+            "name": "ov-gone",
+            "reason": "objective gone-obj closed",
+            "request": "req-gone-1",
+            "set_handle": "term_gone",
+            "set_run": "run_does_not_exist",
+            "subject": "Overlay ov-gone ended",
+        }])
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            overlays.evaluate(path=self.config_path)
+        self.assertEqual(err_buf.getvalue(), "")
+        self.assertEqual(json.loads(notice_path.read_text())["pending"], [])
+        with patch.object(orca, "call", wraps=orca.call) as native_call:
+            overlays.evaluate(path=self.config_path)
+            native_call.assert_not_called()
+
+        # 5. TTL pruning (>24h) removes stale entries without calling Orca, and queue stays bounded.
+        stale = {
+            "at": time.time() - overlays.NOTICE_TTL_SECONDS - 10,
+            "body": "stale",
+            "name": "ov-stale",
+            "reason": "objective stale closed",
+            "request": "req-stale",
+            "set_handle": "term_director",
+            "set_run": director_run,
+            "subject": "Overlay ov-stale ended",
+        }
+        notice_path.write_text(json.dumps({"pending": [stale]}))
+        with patch.object(orca, "call", wraps=orca.call) as native_call:
+            overlays.evaluate(path=self.config_path)
+            native_call.assert_not_called()
+        self.assertEqual(json.loads(notice_path.read_text())["pending"], [])
+
+        now = time.time()
+        overflow = [{
+            "at": now,
+            "body": f"body {i}",
+            "name": f"ov-{i}",
+            "reason": f"objective o-{i} closed",
+            "request": f"req-bound-{i}",
+            "set_handle": "term_director",
+            "set_run": director_run,
+            "subject": f"Overlay ov-{i} ended",
+        } for i in range(overlays.MAX_PENDING_NOTICES + 15)]
+        overlays._record_pending_notices(overflow)
+        kept = json.loads(notice_path.read_text())["pending"]
+        self.assertEqual(len(kept), overlays.MAX_PENDING_NOTICES)
+        self.assertEqual(kept[0]["request"], "req-bound-15")
+        self.assertEqual(kept[-1]["request"], f"req-bound-{overlays.MAX_PENDING_NOTICES + 14}")
+        notice_path.write_text(json.dumps({"pending": []}))
+
+    def test_unwritable_config_dir_derives_ended_in_memory_without_stderr_until_writable(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        commands.open_(self.repo, text="RO obj", objective="ro-obj", criteria=["done"], delivery=False)
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "fix-ro",
+                "--profile", "build-fast=claude/claude-sonnet-5-5/high",
+                "--scope", "objective:ro-obj",
+                "--until", "closed:objective:ro-obj",
+                "--words", "ro test",
+            )[0], 0)
+        # Close ro-obj directly so fix-ro is due to end.
+        with log.writer(log.path("acme--widgets", "ro-obj")) as writer:
+            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+        before_bytes = self.config_path.read_bytes()
+
+        config_dir = self.config_path.parent
+        lock_path = config_dir / ".config.lock"
+        if lock_path.exists():
+            lock_path.chmod(0o400)
+        config_dir.chmod(0o500)
+        try:
+            # 1. Routing (dispatch dry-run) derives fix-ro as ended and uses base route, with zero stderr.
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                dry = commands.dispatch(self.repo, "ro-obj", profile="build-fast", dry_run=True)
+            self.assertEqual(err_buf.getvalue(), "")
+            self.assertEqual((dry["ok"], dry["route"]), (True, "antigravity/gemini-4-neon/medium"))
+
+            # 2. pod models --json treats fix-ro as ended, surfaces a note, and writes nothing to stderr.
+            code, out, err = self.run_models("--json")
+            self.assertEqual((code, err), (0, ""), out)
+            models_doc = json.loads(out)
+            self.assertEqual(models_doc["overlays"], [])
+            self.assertEqual(models_doc["temporary"], [])
+            self.assertTrue(any("fix-ro" in note for note in models_doc.get("notes", [])))
+
+            # 3. pod models overlay list --json treats fix-ro as ended, zero stderr.
+            code, out, err = self.run_models("overlay", "list", "--json")
+            self.assertEqual((code, err), (0, ""), out)
+            list_doc = json.loads(out)
+            self.assertEqual(list_doc["overlays"], [])
+            self.assertEqual(list_doc["temporary"], [])
+            self.assertTrue(any("fix-ro" in note for note in list_doc.get("notes", [])))
+
+            # 4. view.build() (used by curses TUI) writes zero stderr and sees fix-ro ended in memory.
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                built = models_view.build()
+            self.assertEqual(err_buf.getvalue(), "")
+            self.assertEqual(built.preferences.overlays, [])
+            self.assertTrue(any("fix-ro" in note for note in built.notes))
+            self.assertTrue(any("fix-ro" in line for line in built.header()))
+
+            # 5. pod models status --json and pod config --json stay free of stderr and keep their schemas.
+            code, out, err = self.run_models("status", "--json")
+            self.assertEqual((code, err), (0, ""), out)
+            self.assertNotIn("notes", json.loads(out)["status"]["preferences"])
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                cfg_doc = cli.execute(cli.parser().parse_args(["config", "--json"]), self.repo)
+            self.assertEqual(err_buf.getvalue(), "")
+            self.assertNotIn("notes", cfg_doc)
+
+            # Config file was not modified and no notice was sent yet.
+            self.assertEqual(self.config_path.read_bytes(), before_bytes)
+            self.assertEqual(self.orca().get("run_mail", []), [])
+        finally:
+            config_dir.chmod(0o700)
+            if lock_path.exists():
+                lock_path.chmod(0o600)
+
+        # Lock failure also derives ended in memory without stderr or writing.
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf), patch.object(fcntl, "flock", side_effect=OSError("lock busy")):
+            lock_notes: list[str] = []
+            derived = overlays.evaluate(path=self.config_path, notes=lock_notes)
+        self.assertEqual(err_buf.getvalue(), "")
+        self.assertEqual(derived.overlays, [])
+        self.assertTrue(any("fix-ro" in note for note in lock_notes))
+        self.assertEqual(self.config_path.read_bytes(), before_bytes)
+
+        # A later writable command performs the real end and delivers ONE notice.
+        code, out, err = self.run_models("overlay", "list", "--json")
+        self.assertEqual((code, err), (0, ""), out)
+        after_doc = json.loads(out)
+        self.assertEqual(after_doc["overlays"], [])
+        self.assertNotIn("notes", after_doc)
+        reloaded = routefile.load(self.config_path)
+        self.assertEqual(reloaded.overlays, [])
+        self.assertEqual(reloaded.ended_overlays[-1].name, "fix-ro")
+        self.assertEqual(reloaded.ended_overlays[-1].ended_by, "pod")
+        self.assertEqual(self.orca().get("run_mail", []), [{
+            "to": f"run:{director_run}",
+            "subject": "Overlay fix-ro ended",
+            "body": "overlay fix-ro ended (objective ro-obj closed); base routes apply",
+        }])
+
+    def test_setter_identity_ignores_fake_orca_state_and_delivery_fallbacks_and_run_current_shape(self):
+        # a8.1: run_current() passes no timeout kwarg unless explicitly supplied.
+        with patch.object(orca, "call", wraps=orca.call) as native_call:
+            orca.run_current()
+            native_call.assert_called_once_with("orchestration", "run-current")
+        with patch.object(orca, "call", wraps=orca.call) as native_call:
+            orca.run_current(timeout=15)
+            native_call.assert_called_once_with("orchestration", "run-current", timeout=15)
+
+        # a8.4: production code does not inspect FAKE_ORCA_STATE; plain non-Orca caller skips run_current().
+        self.assertNotIn("FAKE_ORCA_STATE", overlays._ORCA_CALLER_ENV)
+        self.assertTrue(os.environ.get("FAKE_ORCA_STATE"))
+        with (patch.dict(os.environ, {}, clear=False),
+              patch.object(orca, "run_current", wraps=orca.run_current) as rc):
+            for var in ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID", "ORCA_PANE_KEY"):
+                os.environ.pop(var, None)
+            self.assertEqual(overlays.setter_orca_identity(), (None, None))
+            rc.assert_not_called()
+
+        # a8.5 (1): when capacity_recipient returns run:ID, try set_handle first before run:ID.
+        entry = {
+            "at": time.time(),
+            "body": "overlay ov-fb ended (objective fb-obj closed); base routes apply",
+            "name": "ov-fb",
+            "reason": "objective fb-obj closed",
+            "request": "req-fb-1",
+            "set_handle": "term_recorded",
+            "set_run": "run_fb",
+            "subject": "Overlay ov-fb ended",
+        }
+        seen_recipients: list[str] = []
+
+        def fake_notify_succeeds_on_handle(run, recipient, request, *, subject, body, recover=False):
+            self.assertTrue(recover)
+            seen_recipients.append(recipient)
+            return True
+
+        with (patch.object(orca, "capacity_recipient", return_value="run:run_fb"),
+              patch.object(orca, "notify_run", side_effect=fake_notify_succeeds_on_handle)):
+            self.assertEqual(overlays._deliver_notice(entry), "done")
+        self.assertEqual(seen_recipients, ["term_recorded"])
+
+        # If set_handle fails with terminal_not_found, fall back to run:ID.
+        seen_recipients.clear()
+
+        def fake_notify_falls_back_to_run(run, recipient, request, *, subject, body, recover=False):
+            self.assertTrue(recover)
+            seen_recipients.append(recipient)
+            if recipient == "term_recorded":
+                raise PodError("terminal_not_found", "no such terminal")
+            return True
+
+        with (patch.object(orca, "capacity_recipient", return_value="run:run_fb"),
+              patch.object(orca, "notify_run", side_effect=fake_notify_falls_back_to_run)):
+            self.assertEqual(overlays._deliver_notice(entry), "done")
+        self.assertEqual(seen_recipients, ["term_recorded", "run:run_fb"])
+
+        # a8.5 (2): when capacity_recipient fails with orca_unavailable, do NOT call notify_run at all.
+        overlays._record_pending_notices([entry])
+        err_buf = io.StringIO()
+        with (contextlib.redirect_stderr(err_buf),
+              patch.object(orca, "capacity_recipient", side_effect=PodError("orca_unavailable", "no orca")),
+              patch.object(orca, "notify_run") as notify_mock):
+            overlays.evaluate(path=self.config_path)
+            notify_mock.assert_not_called()
+        self.assertEqual(err_buf.getvalue(), "")
+        self.assertEqual([row["request"] for row in json.loads(overlays.notice_file().read_text())["pending"]],
+                         ["req-fb-1"])
+        overlays.notice_file().write_text(json.dumps({"pending": []}))
 
 
 if __name__ == "__main__":

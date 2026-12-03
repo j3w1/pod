@@ -151,8 +151,10 @@ def _run_binding(result: object, *, expected: str | None = None) -> dict | None:
     raise PodError("orca_unknown", "Orca did not report this conversation's Run binding.", fix=REPEAT)
 
 
-def run_current(*, timeout: int = 90) -> dict | None:
+def run_current(*, timeout: int | None = None) -> dict | None:
     """The full Run record Orca binds to the calling conversation, or explicit absence."""
+    if timeout is None:
+        return _run_binding(call("orchestration", "run-current"))
     return _run_binding(call("orchestration", "run-current", timeout=timeout))
 
 

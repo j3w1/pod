@@ -7,18 +7,21 @@ stays free of model-catalog, terminal and network code.
 from contextlib import contextmanager
 from dataclasses import replace
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
-import sys
 import tempfile
+import time
 import uuid
 
 from . import log, orca, paths, routefile, state, yamlsubset
 from .errors import PodError
 
 _KEY_PREFIX = re.compile(r"^\s*(?:\"[^\"]*\"|'[^']*'|[^:#]+?)\s*:")
-_ORCA_CALLER_ENV = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID", "ORCA_PANE_KEY", "FAKE_ORCA_STATE")
+_ORCA_CALLER_ENV = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID", "ORCA_PANE_KEY")
+NOTICE_TTL_SECONDS = 24 * 60 * 60
+MAX_PENDING_NOTICES = 100
 
 
 @contextmanager
@@ -267,7 +270,14 @@ def _end_closed_locked(path: Path) -> tuple[routefile.Preferences, list[tuple[ro
                     or result.ended_overlays != wanted_ended):
                 raise PodError("preferences_edit_unsafe", "The overlay auto-end could not be verified safely.",
                                fix="check the preference file with `pod config edit`")
-            os.replace(temporary, path)
+            pending = _build_pending_notices(result, ended_with_ids)
+            recorded_requests = _record_pending_notices(pending) if pending else set()
+            try:
+                os.replace(temporary, path)
+            except BaseException:
+                if recorded_requests:
+                    _remove_pending_notices(recorded_requests)
+                raise
         except BaseException:
             try:
                 os.unlink(temporary)
@@ -316,53 +326,281 @@ def _end_notice_body(after_prefs: routefile.Preferences, ended_ov: routefile.Ove
     return f"overlay {ended_ov.name} ended (objective {obj_id} closed); {_remaining_clause(after_prefs, ended_ov, obj_id)}"
 
 
-def _notify_ended(after_prefs: routefile.Preferences, ended_ov: routefile.Overlay, obj_id: str) -> None:
-    """Send one Orca handoff notice to the Run that set `ended_ov`, using the #393 terminal-addressed path."""
-    if not ended_ov.set_run and not ended_ov.set_handle:
-        return
-    request = str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:overlay-end:{ended_ov.name}:{ended_ov.set_at}:{ended_ov.until}"))
-    subject = f"Overlay {ended_ov.name} ended"
-    body = _end_notice_body(after_prefs, ended_ov, obj_id)
+def notice_file() -> Path:
+    """Persisted queue of pending overlay auto-end notices in Pod's state home."""
+    return paths.state_home() / "overlay-end-notices.json"
+
+
+def _notice_request_id(ended_ov: routefile.Overlay) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:overlay-end:{ended_ov.name}:{ended_ov.set_at}:{ended_ov.until}"))
+
+
+def _build_pending_notices(after_prefs: routefile.Preferences,
+                           ended_with_ids: list[tuple[routefile.Overlay, str]]) -> list[dict]:
+    now = time.time()
+    notices: list[dict] = []
+    for ended_ov, obj_id in ended_with_ids:
+        if not ended_ov.set_run and not ended_ov.set_handle:
+            continue
+        notices.append({
+            "at": now,
+            "body": _end_notice_body(after_prefs, ended_ov, obj_id),
+            "name": ended_ov.name,
+            "reason": ended_ov.ended_reason or f"objective {obj_id} closed",
+            "request": _notice_request_id(ended_ov),
+            "set_handle": ended_ov.set_handle,
+            "set_run": ended_ov.set_run,
+            "subject": f"Overlay {ended_ov.name} ended",
+        })
+    return notices
+
+
+def _valid_notice(row: object, now: float) -> bool:
+    if not isinstance(row, dict):
+        return False
+    at = row.get("at")
+    if type(at) not in (int, float) or at <= now - NOTICE_TTL_SECONDS:
+        return False
+    for key in ("request", "name", "subject", "body"):
+        if not isinstance(row.get(key), str) or not row[key]:
+            return False
+    set_run = row.get("set_run")
+    set_handle = row.get("set_handle")
+    if set_run is not None and (not isinstance(set_run, str) or not set_run):
+        return False
+    if set_handle is not None and (not isinstance(set_handle, str) or not set_handle):
+        return False
+    if not (set_run or set_handle):
+        return False
+    reason = row.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        return False
+    return True
+
+
+def _read_notices(path: Path, now: float) -> tuple[list[dict], bool]:
+    """Read, validate, deduplicate, bound and TTL-prune pending notices. Returns `(pending, changed)`."""
     try:
-        if ended_ov.set_run:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [], False
+    except ValueError:
+        return [], True
+    if not isinstance(raw, dict) or not isinstance(raw.get("pending"), list):
+        return [], True
+    rows = raw["pending"]
+    kept: list[dict] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not _valid_notice(row, now):
+            continue
+        req = row["request"]
+        if req in seen:
+            continue
+        seen.add(req)
+        kept.append(row)
+    if len(kept) > MAX_PENDING_NOTICES:
+        kept = kept[-MAX_PENDING_NOTICES:]
+    return kept, kept != rows
+
+
+def _save_notices(path: Path, pending: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=".overlay-end-notices-", delete=False
+    ) as out:
+        temporary = Path(out.name)
+        try:
+            json.dump({"pending": pending}, out, sort_keys=True)
+            out.flush()
+            os.fsync(out.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                recipient = orca.capacity_recipient(ended_ov.set_run)
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _record_pending_notices(notices: list[dict]) -> set[str]:
+    """Record new pending notices under `overlay-end-notices.lock`. Returns newly added request ids."""
+    if not notices:
+        return set()
+    path = notice_file()
+    with log.locked(path.with_suffix(".lock")):
+        now = time.time()
+        pending, _ = _read_notices(path, now)
+        existing = {row["request"] for row in pending}
+        added: set[str] = set()
+        for row in notices:
+            if row["request"] not in existing:
+                pending.append(row)
+                existing.add(row["request"])
+                added.add(row["request"])
+        if len(pending) > MAX_PENDING_NOTICES:
+            pending = pending[-MAX_PENDING_NOTICES:]
+        _save_notices(path, pending)
+        return added
+
+
+def _remove_pending_notices(requests: set[str]) -> None:
+    """Best-effort rollback of newly added pending notices if replacing `config.yaml` fails."""
+    if not requests:
+        return
+    path = notice_file()
+    try:
+        with log.locked(path.with_suffix(".lock")):
+            now = time.time()
+            pending, _ = _read_notices(path, now)
+            kept = [row for row in pending if row["request"] not in requests]
+            if kept != pending:
+                _save_notices(path, kept)
+    except OSError:
+        pass
+
+
+def _deliver_notice(entry: dict) -> str:
+    """Deliver one pending end notice with `recover=True`. Returns `'done'`, `'retry'` or `'stop'`."""
+    set_run: str | None = entry.get("set_run")
+    set_handle: str | None = entry.get("set_handle")
+    request: str = entry["request"]
+    subject: str = entry["subject"]
+    body: str = entry["body"]
+    if not set_run and not set_handle:
+        return "done"
+    if set_run:
+        run_address = f"run:{set_run}"
+        try:
+            resolved = orca.capacity_recipient(set_run)
+        except PodError as exc:
+            if exc.code == "run_not_found":
+                return "done"
+            if exc.code == "orca_unavailable":
+                return "stop"
+            candidates = [set_handle, run_address] if set_handle else [run_address]
+        except OSError:
+            return "retry"
+        else:
+            if resolved == run_address and set_handle:
+                candidates = [set_handle, run_address]
+            else:
+                candidates = [resolved]
+        for idx, recipient in enumerate(candidates):
+            try:
+                if orca.notify_run(set_run, recipient, request, subject=subject, body=body, recover=True):
+                    return "done"
+                return "retry"
             except PodError as exc:
                 if exc.code == "run_not_found":
-                    print(f"pod: overlay end notice for {ended_ov.name} skipped (run_not_found): {ended_ov.set_run}",
-                          file=sys.stderr)
-                    return
-                recipient = ended_ov.set_handle or f"run:{ended_ov.set_run}"
-            if not orca.notify_run(ended_ov.set_run, recipient, request, subject=subject, body=body):
-                raise PodError("orca_unknown", "Orca did not confirm delivery.")
-        else:
-            if not orca.notify_run(None, ended_ov.set_handle, request, subject=subject, body=body):
-                raise PodError("orca_unknown", "Orca did not confirm delivery.")
-    except (OSError, PodError) as exc:
-        code = exc.code if isinstance(exc, PodError) else type(exc).__name__
-        print(f"pod: overlay end notice for {ended_ov.name} unconfirmed ({code}): {exc}", file=sys.stderr)
+                    return "done"
+                if exc.code == "orca_unavailable":
+                    return "stop"
+                if idx + 1 < len(candidates) and exc.code in ("terminal_not_found", "recipient_ambiguous"):
+                    continue
+                return "retry"
+            except OSError:
+                return "retry"
+        return "retry"
+    try:
+        if orca.notify_run(None, set_handle, request, subject=subject, body=body, recover=True):
+            return "done"
+        return "retry"
+    except PodError as exc:
+        if exc.code == "run_not_found":
+            return "done"
+        if exc.code == "orca_unavailable":
+            return "stop"
+        return "retry"
+    except OSError:
+        return "retry"
 
 
-def evaluate(preferences: routefile.Preferences | None = None, *, path: Path | None = None) -> routefile.Preferences:
-    """Load preferences and auto-end any active overlay whose `closed:objective:ID` objective is closed.
+def _flush_pending_notices() -> None:
+    """Retry persisted end notices with `recover=True`; make no Orca call when nothing is pending."""
+    path = notice_file()
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and data.get("pending") == []:
+            return
+    except ValueError:
+        pass
+    try:
+        with log.locked(path.with_suffix(".lock")):
+            now = time.time()
+            pending, changed = _read_notices(path, now)
+            if changed:
+                _save_notices(path, pending)
+            if not pending:
+                return
+            remaining: list[dict] = []
+            for idx, entry in enumerate(pending):
+                outcome = _deliver_notice(entry)
+                if outcome == "done":
+                    _save_notices(path, remaining + pending[idx + 1:])
+                elif outcome == "stop":
+                    remaining.extend(pending[idx:])
+                    break
+                else:
+                    remaining.append(entry)
+    except OSError:
+        pass
 
-    Fast path: returns immediately without locking or scanning logs when no active overlay uses `closed:`.
-    When two commands race, only the first winner under `.config.lock` removes the overlay and sends one notice.
+
+def _derive_ended(preferences: routefile.Preferences,
+                  due: list[tuple[int, routefile.Overlay, str]]) -> routefile.Preferences:
+    """Derive due overlays as ended in memory when `config.yaml` cannot be written."""
+    remove_indices = {idx for idx, _, _ in due}
+    ended_at = log.now()
+    ended_records = [
+        replace(
+            ov,
+            ended_by="pod",
+            ended_at=ended_at,
+            ended_words=f"auto: {ov.until}",
+            ended_reason=f"objective {obj_id} closed",
+            ended_source=None,
+        )
+        for _, ov, obj_id in due
+    ]
+    remaining = [ov for idx, ov in enumerate(preferences.overlays) if idx not in remove_indices]
+    wanted_ended = (list(preferences.ended_overlays) + ended_records)[-routefile.MAX_ENDED_OVERLAYS:]
+    return replace(preferences, overlays=remaining, ended_overlays=wanted_ended)
+
+
+def evaluate(preferences: routefile.Preferences | None = None, *, path: Path | None = None,
+             notes: list[str] | None = None) -> routefile.Preferences:
+    """Retry pending notices, then auto-end any active overlay whose `closed:objective:ID` objective is closed.
+
+    Fast path: makes no Orca call when nothing is pending, and returns without locking or scanning logs
+    when no active overlay uses `closed:`. When two commands race, only the first winner under
+    `.config.lock` removes the overlay and records its pending notice. When the preference file cannot
+    be written, due overlays are derived as ended in memory without writing or printing to stderr.
     """
-    target = paths.route_file() if path is None else path
+    _flush_pending_notices()
+    target = (preferences.path if preferences is not None else paths.route_file()) if path is None else path
     loaded = routefile.load(target) if preferences is None else preferences
     if loaded.status != "ok" or not loaded.overlays:
         return loaded
     if not any(ov.active and routefile.overlay_until_closed_objective(ov.until) is not None for ov in loaded.overlays):
         return loaded
-    if not _closed_candidates(loaded):
+    due = _closed_candidates(loaded)
+    if not due:
         return loaded
     try:
         result, ended = _end_closed_locked(target)
-    except (OSError, PodError) as exc:
-        code = exc.code if isinstance(exc, PodError) else type(exc).__name__
-        print(f"pod: overlay auto-end skipped ({code}): {exc}", file=sys.stderr)
-        return loaded
-    for ended_ov, obj_id in ended:
-        _notify_ended(result, ended_ov, obj_id)
+    except (OSError, PodError):
+        if notes is not None:
+            names = ", ".join(ov.name for _, ov, _ in due)
+            noun = "Overlay" if len(due) == 1 else "Overlays"
+            notes.append(f"{noun} {names} treated as ended in memory (preference file not writable).")
+        return _derive_ended(loaded, due)
+    if ended:
+        _flush_pending_notices()
     return result

@@ -572,17 +572,20 @@ def _overlay_end(args) -> int:
 
 
 def _overlay_list(args) -> int:
-    preferences = overlays.evaluate()
+    list_notes: list[str] = []
+    preferences = overlays.evaluate(notes=list_notes)
     if preferences.status == "invalid":
         raise PodError("preferences_invalid", f"The preference file cannot be read: {preferences.problem}.",
                        fix="correct it with `pod config edit`; Pod never repairs or replaces it")
     active = [routefile.overlay_as_dict(ov) for ov in routefile.all_active_overlays(preferences)]
     temporary = routefile.temporary_view(preferences)
     if args.json:
-        _emit({"overlays": active, "temporary": temporary})
+        _emit({"overlays": active, "temporary": temporary, **({"notes": list_notes} if list_notes else {})})
         return 0
     if not temporary:
         print("No active overlays or temporary settings.")
+        for note in list_notes:
+            print(f"Note: {note}")
         return 0
     overlay_items = [item for item in temporary if item["kind"] == "overlay"]
     other_items = [item for item in temporary if item["kind"] != "overlay"]
@@ -599,6 +602,8 @@ def _overlay_list(args) -> int:
             print(f"  {item['what']} [scope: {item['scope']}]")
             print(f"    why: {item['why'] or '-'} | who: {item['who'] or '-'} | "
                   f"since: {item['since'] or '-'} | until: {item['until']}{ttl}")
+    for note in list_notes:
+        print(f"Note: {note}")
     return 0
 
 
@@ -661,6 +666,7 @@ def main(argv: list[str]) -> int:
         if args.json:
             routing = routefile.routing_policy(model.preferences)
             eff_profiles = routefile.effective_profiles(model.preferences)
+            all_notes = [*notes, *model.notes]
             _emit({"header": model.header(), "rows": [view.as_json(row) for row in rows],
                    "routing": routing,
                    "default_profiles": routing["default_profiles"],
@@ -673,7 +679,7 @@ def main(argv: list[str]) -> int:
                    "base_profiles": {name: routefile.format_profile(prof) for name, prof in model.preferences.profiles.items()},
                    "overlays": [routefile.overlay_as_dict(ov) for ov in routefile.all_active_overlays(model.preferences)],
                    "temporary": routefile.temporary_view(model.preferences),
-                   **({"notes": notes} if notes else {})})
+                   **({"notes": all_notes} if all_notes else {})})
         else:
             sys.stdout.write(table.plain(model, view.visible(rows), shutil.get_terminal_size((120, 24)).columns))
         return 0

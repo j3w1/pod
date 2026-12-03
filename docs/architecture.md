@@ -508,11 +508,20 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     objective is closed or dropped, the first command to observe it under `.config.lock` removes it
     from `overlays`, appends it to `ended_overlays` with `ended_by: "pod"`,
     `ended_reason: "objective ID closed"` and `ended_words: "auto: closed:objective:ID"`, verifies
-    and replaces `config.yaml` atomically, and outside the lock sends one Orca handoff notice to
-    the Run that set it (using the #393 terminal-addressed path via `set_run` / `set_handle` and a
-    deterministic request id): `"overlay NAME ended (objective ID closed); base routes apply"` (or
-    the remaining overlay). A racing command re-reads under `.config.lock`, sees the overlay
-    already gone, and sends no duplicate notice. `manual` overlays never end by themselves.
+    the staged file, persists a pending end notice (overlay name, `set_run`, `set_handle`, reason,
+    body and deterministic request id) to `<state home>/overlay-end-notices.json` under
+    `overlay-end-notices.lock`, and replaces `config.yaml` atomically. Every evaluation point first
+    retries persisted pending notices with `recover=True` (`request-show` before `send`, falling
+    back to `set_handle` before `run:ID` when `capacity_recipient` returns `run:ID`, and skipping
+    `notify_run` when Orca is unavailable), removing a notice only after Orca confirms delivery or
+    returns `run_not_found`; pending notices are bounded (100 entries) and pruned after 24 hours,
+    and nothing calls Orca when no notice is pending. Notice body:
+    `"overlay NAME ended (objective ID closed); base routes apply"` (or the remaining overlay).
+    A racing command re-reads under `.config.lock`, sees the overlay already gone, and sends no
+    duplicate notice. When `config.yaml` or `.config.lock` cannot be written (for example from a
+    read-only caller), evaluation derives due overlays as ended in memory for routing and views
+    without writing or printing to stderr (surfacing a note in view headers/notes when available),
+    and a later writable command performs the end. `manual` overlays never end by themselves.
   - `pod models overlay list` and the additive `temporary` block at the top level of `pod models --json`
     show every active overlay across all scopes (profile route overrides and `review-family` allowed
     agents, each with its `scope`) together with Pod's other temporary settings (active pauses and
