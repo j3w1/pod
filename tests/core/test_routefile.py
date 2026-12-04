@@ -1662,7 +1662,7 @@ class RouteFileTests(PodCase):
         )
         self.assertEqual((second_hop.ok, second_hop.route, second_hop.review_independence),
                          (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
-        self.assertEqual([step.code for step in second_hop.trace], ["provider_refusal", "selected"])
+        self.assertEqual([step.code for step in second_hop.trace], ["provider_refusal", "provider_refusal", "selected"])
         self.assertEqual(
             [(u["route"], u["family"], u["reason"]) for u in second_hop.same_family_fallback["unusable_routes"]],
             [
@@ -1780,14 +1780,14 @@ class RouteFileTests(PodCase):
         prefs = routefile.load(self.write_routes(cfg))
         # Canonical refused route skips suffixed alias that resolves to the same Orca launch identity.
         res1 = routefile.resolve_dispatch(
-            prefs, profile="review-suffixed", author_families={"Google"},
+            prefs, profile="review-suffixed", author_families={"OpenAI"},
             refusal_hop=True, refused_routes={"antigravity/claude-opus-5-5/high"},
         )
         self.assertEqual((res1.ok, res1.route), (True, "antigravity/gemini-4-neon/high"))
         self.assertEqual([step.code for step in res1.trace], ["provider_refusal", "selected"])
         # Suffixed refused route skips canonical alias that resolves to the same Orca launch identity.
         res2 = routefile.resolve_dispatch(
-            prefs, profile="review-canonical", author_families={"Google"},
+            prefs, profile="review-canonical", author_families={"OpenAI"},
             refusal_hop=True, refused_routes={"antigravity/claude-opus-5-5-high/high"},
         )
         self.assertEqual((res2.ok, res2.route), (True, "antigravity/gemini-4-neon/high"))
@@ -1822,3 +1822,128 @@ class RouteFileTests(PodCase):
         self.assertEqual((ra_res.ok, ra_res.error_code), (False, "no_eligible_route"))
         self.assertIn("review_agents", ra_res.error_fix)
         self.assertNotIn("--words", ra_res.error_fix)
+
+    def test_refusal_hop_checks_normal_chain_before_same_family_fallback(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  review-cross: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
+            "on-refusal antigravity/claude-opus-5-5/high\n"
+            "  review-astra: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high "
+            "on-refusal antigravity/claude-opus-5-5/high codex/gpt-6.2-sol/high\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        # A usable same-family on-refusal route must NOT stop scanning the normal chain for a different-family route.
+        cross = routefile.resolve_dispatch(
+            prefs, profile="review-cross", author_families={"Anthropic"},
+            author_routes={"claude/claude-opus-5-5/high"},
+            refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"},
+        )
+        self.assertEqual((cross.ok, cross.route, cross.review_independence, cross.same_family_fallback),
+                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", None))
+        # When on-refusal only offers the author's Sol (Claude paused, Gemini refused), normal-chain Astra wins
+        # as a different resolved model instead of stopping at Sol.
+        paused_cl = routefile.load(self.write_routes(cfg + "paused_agents: [agy-claude]\n"))
+        astra = routefile.resolve_dispatch(
+            paused_cl, profile="review-astra", author_families={"OpenAI"},
+            author_routes={"codex/gpt-6.2-sol/high"},
+            refusal_hop=True, refused_routes={"antigravity/gemini-4-neon/high"},
+        )
+        self.assertEqual((astra.ok, astra.route, astra.review_independence),
+                         (True, "codex/gpt-6.2-astra/high", "same_family_fallback"))
+
+    def test_review_profile_order_wins_over_review_agents_order(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  review-gem-first: review antigravity/gemini-4-neon/high codex/gpt-6.2-sol/high\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        # Both agents are allowed by review_agents; profile order (antigravity first) decides.
+        res = routefile.resolve_dispatch(prefs, profile="review-gem-first", author_families={"Anthropic"})
+        self.assertEqual((res.ok, res.route, res.review_independence),
+                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback"))
+        # review_agents still filters out disallowed agents.
+        codex_only = routefile.load(self.write_routes(cfg.replace("review_agents: [codex, antigravity]", "review_agents: [codex]")))
+        filtered = routefile.resolve_dispatch(codex_only, profile="review-gem-first", author_families={"Anthropic"})
+        self.assertEqual((filtered.ok, filtered.route, filtered.review_independence),
+                         (True, "codex/gpt-6.2-sol/high", "cross_provider"))
+
+    def test_refusal_hop_skips_per_route_across_normal_chain_on_review_profile_with_on_refusal(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "paused_agents: [agy-claude]\n"
+            "profiles:\n"
+            "  review-with-refusal: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high "
+            "on-refusal antigravity/claude-opus-5-5/high\n"
+            "  review-no-refusal: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        # Review profile with on-refusal: untried codex/gpt-6.2-astra/high stays eligible when codex/gpt-6.2-sol/high refused.
+        per_route = routefile.resolve_dispatch(
+            prefs, profile="review-with-refusal", author_families={"Google"},
+            refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"},
+        )
+        self.assertEqual((per_route.ok, per_route.route, per_route.review_independence),
+                         (True, "codex/gpt-6.2-astra/high", "cross_provider_fallback"))
+        # Profile without on-refusal keeps whole-agent skip across all codex routes.
+        whole_agent = routefile.resolve_dispatch(
+            prefs, profile="review-no-refusal", author_families={"Anthropic"},
+            refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"},
+        )
+        self.assertEqual((whole_agent.ok, whole_agent.route), (True, "antigravity/gemini-4-neon/high"))
+        self.assertEqual([step.code for step in whole_agent.trace], ["provider_refusal", "provider_refusal", "selected"])
+
+    def test_same_family_model_and_effort_ranking_uses_resolved_launch_identity(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/gemini-4-neon-medium/medium: enabled\n"
+            "  antigravity/gemini-4-neon-high/high: enabled\n"
+            "  antigravity/gemini-4-pro/medium: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [antigravity]\n"
+            "profiles:\n"
+            "  review-canon: review antigravity/gemini-4-neon/high antigravity/gemini-4-pro/medium\n"
+            "  review-suffix: review antigravity/gemini-4-neon-medium/medium antigravity/gemini-4-pro/medium\n"
+            "  review-effort-suffix: review antigravity/gemini-4-neon-medium/medium antigravity/gemini-4-neon-high/high\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        # Suffixed author route resolves to gemini-4-neon, so genuinely different model gemini-4-pro beats neon/high.
+        res1 = routefile.resolve_dispatch(
+            prefs, profile="review-canon", author_families={"Google"},
+            author_routes={"antigravity/gemini-4-neon-medium/medium"},
+        )
+        self.assertEqual((res1.ok, res1.route, res1.review_independence),
+                         (True, "antigravity/gemini-4-pro/medium", "same_family_fallback"))
+        # Canonical author route matches suffixed candidate alias, so gemini-4-pro beats neon-medium/medium.
+        res2 = routefile.resolve_dispatch(
+            prefs, profile="review-suffix", author_families={"Google"},
+            author_routes={"antigravity/gemini-4-neon/medium"},
+        )
+        self.assertEqual((res2.ok, res2.route, res2.review_independence),
+                         (True, "antigravity/gemini-4-pro/medium", "same_family_fallback"))
+        # Same resolved model with suffixed spellings still ranks higher effort first.
+        res3 = routefile.resolve_dispatch(
+            prefs, profile="review-effort-suffix", author_families={"Google"},
+            author_routes={"antigravity/gemini-4-neon/medium"},
+        )
+        self.assertEqual((res3.ok, res3.route, res3.review_independence),
+                         (True, "antigravity/gemini-4-neon-high/high", "same_family_fallback"))

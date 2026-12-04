@@ -569,31 +569,36 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   - `pod config --json` and `pod models status --json` list `role_holds` as
     `{role, owner, reason}`, and `pod status` lists them while any is set.
 - **Review agents & reviewer notes.** An optional `review_agents` list such as
-  `[codex, antigravity, claude]` limits new review dispatches to those agents in preference order.
+  `[codex, antigravity, claude]` filters which agents are allowed for new review dispatches;
+  profile order decides among allowed routes.
   Review independence compares model families (`provider`: `Anthropic`, `OpenAI`, `Google`) rather
   than raw agent names. For automatic and role-only review selection (`--role review` or
-  `--profile review-*` without an explicit `--route` or manual `Pin`), Pod prefers any usable
-  allowed route whose model family did not author the candidate (in profile/`review_agents` order,
-  and in `on-refusal` order during a pending refusal hop). When no different-family route is usable
-  — because every other family authored the candidate, is paused or soft-drained (quota or
-  otherwise), refused this work, or is not allowed — Pod selects a same-family route from the
-  routes the profile and current rules already allow (normal chain, then `on-refusal` routes when a
-  refusal is pending; never opening an Anthropic route outside a pending refusal without `--words`)
-  instead of refusing. Among usable same-family routes it prefers a different model than the
-  authoring route(s), then higher effort, then normal-chain order before refusal routes. It records
-  `review_independence: same_family_fallback`, `review_fallback_reason` and
+  `--profile review-*` without an explicit `--route` or manual `Pin`), Pod builds the candidate list
+  in profile order — the `on-refusal` list followed by the untried normal chain during a pending
+  refusal hop on a review profile with `on-refusal`, or the normal chain otherwise — drops
+  ineligible routes (held, excluded, disabled, unsupported effort, already-refused routes per
+  resolved launch identity on review profiles with `on-refusal` or by agent on profiles without
+  `on-refusal`, routes disallowed by `review_agents` outside `on-refusal`, Anthropic routes without
+  `--words` outside `on-refusal` during a hop, and the builder's own session), and chooses the
+  first remaining route whose model family did not author the candidate. Only when no
+  different-family route is usable — because every other family authored the candidate, is paused
+  or soft-drained (quota or otherwise), refused this work, or is not allowed — Pod chooses a
+  same-family route from the remaining eligible candidates, preferring a different resolved model
+  than the authoring route(s), then higher effort, then profile order (as built above), instead of
+  refusing. It records `review_independence: same_family_fallback`, `review_fallback_reason` and
   `same_family_fallback: {reason, unusable_routes}` (listing each unusable different-family route
   with `route`, `family`, `reason` in `authored`/`paused`/`drained`/`quota`/`refused`/`not_allowed`,
-  and `detail`) bound to the observed effective launch on the assignment, `review` fact and inside
-  `assignment_records[]` of `pod status --json` (never row-level or `unaccepted[]` keys), and still
-  requires a fresh session (`same_session_review`); once an other-family reviewer is usable again,
-  new reviews return to cross-family. Automatic route choice never returns `reviewer_same_family`:
-  `no_eligible_route` remains only when no route at all is usable. Manual `Pin` keeps its
-  fail-closed `reviewer_same_family` check unless `--words`, non-Claude `--after`/`--why` or a
-  matching `review-family` overlay is supplied. Explicit `--words` or non-Claude `--after`/`--why`
-  remain accepted when a same-family fallback would apply. Each review records a factual
-  `review_independence` tag (`cross_provider`, `cross_provider_fallback`, `same_provider`,
-  `same_provider_fallback`, `same_family_fallback`, `unknown_author`, or `fallback_unknown_author`).
+  and `detail`) bound to the observed effective launch identity on the assignment, `review` fact
+  and inside `assignment_records[]` of `pod status --json` (never row-level or `unaccepted[]` keys),
+  and still requires a fresh session (`same_session_review`); once an other-family reviewer is
+  usable again, new reviews return to cross-family. Automatic route choice never returns
+  `reviewer_same_family`: `no_eligible_route` remains only when no route at all is usable. Manual
+  `Pin` keeps its fail-closed `reviewer_same_family` check unless `--words`, non-Claude
+  `--after`/`--why` or a matching `review-family` overlay is supplied. Explicit `--words` or
+  non-Claude `--after`/`--why` remain accepted when a same-family fallback would apply. Each review
+  records a factual `review_independence` tag (`cross_provider`, `cross_provider_fallback`,
+  `same_provider`, `same_provider_fallback`, `same_family_fallback`, `unknown_author`, or
+  `fallback_unknown_author`).
   - **Provider refusal routing.** When a provider refuses an attempt (the worker stopped or failed
     with no report), settle it with `pod accept aN --refused [--why "…"]`. Pod appends one durable
     `result` fact (`decision: "refused", refusal: "provider_refusal"`) from which routing,
@@ -605,15 +610,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     settled refusal takes precedence over manual `Pin` so Pin never relaunches a refused route:
     - If the profile defines `on-refusal` routes (shipped `review-fast` and `review-deep` keep
       Claude out of their normal chains and list Claude by depth then `antigravity/gemini-4-neon/high`
-      under `on-refusal`), Pod walks `on-refusal` in configured order, skipping `review_agents`,
-      any paused, soft-drained or excluded route, and each already-refused route (per-route skip,
-      not the whole agent, so `antigravity/gemini-4-neon/high` stays eligible after
-      `antigravity/claude-opus-5-5/high` refuses), preferring any usable non-author family first
-      (and checking unseen non-refused normal-chain routes if `on-refusal` has no usable
-      different-family route). If no different-family route is usable, the same-family fallback
-      selects a usable same-family route from the profile (including an Anthropic route in
-      `on-refusal` when Anthropic authored and no other family is usable), recorded as
-      `same_family_fallback` with no overlay needed. The refusal-hop assignment records
+      under `on-refusal`), Pod skips `review_agents` on `on-refusal` routes, skips already-refused
+      routes per resolved launch identity across both `on-refusal` and the untried normal chain
+      (not the whole agent, so `antigravity/gemini-4-neon/high` stays eligible after
+      `antigravity/claude-opus-5-5/high` refuses), and applies the reviewer-selection rule above
+      (with no overlay needed for `same_family_fallback`). The refusal-hop assignment records
       `review_independence` and `refusal_of: {assignment, task, dispatch}` (visible inside
       `assignment_records[]` of `pod status --json`).
     - If the profile has no `on-refusal` routes (including all `implement` and `investigate` profiles, which do not accept `on-refusal`),

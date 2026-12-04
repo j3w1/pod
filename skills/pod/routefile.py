@@ -1147,7 +1147,6 @@ def _review_disallowed_fix(
     *,
     exclude_agents: list[str] | tuple[str, ...] | set[str] = (),
     author_families: set[str] | frozenset[str] = frozenset(),
-    author_counts: dict[str, int] | None = None,
     objective: str | None = None,
     now: datetime | None = None,
     claude_route: bool = False,
@@ -1167,7 +1166,6 @@ def _review_disallowed_fix(
             reason="hint",
             exclude_agents=exclude_agents,
             author_families=author_families,
-            author_counts=author_counts,
             objective=objective,
             now=now,
         ).ok:
@@ -1266,17 +1264,27 @@ def _hold_fallback_reason(all_hits: list[tuple[str, str, str, AgentHold]]) -> tu
     return reason, "; ".join(details)
 
 
+def _canonical_route(route: str) -> str:
+    """Normalize a route string via its resolved Orca launch identity."""
+    ident = _launch_identity(route)
+    if ident is None:
+        return route
+    agent, model, effort = ident
+    return canonical_effective({"agent": agent, "model": model, "effort": effort}) or route
+
+
 def _route_model_key(route: str) -> tuple[str, str] | None:
-    """Model identity `(family, model_id)` for comparing whether a fallback reviewer uses a different model."""
-    _, model = _route_parts(route)
+    """Resolved model identity `(family, model_id)` for comparing whether a fallback reviewer uses a different model."""
+    canon = _canonical_route(route)
+    _, model = _route_parts(canon)
     if not model:
         return None
-    return (route_family(route), model)
+    return (route_family(canon), model)
 
 
 def _effort_rank(route: str) -> int:
-    """Ordinal effort rank from `EFFORTS` (higher is deeper effort; unknown is -1)."""
-    parts = (route or "").split("/")
+    """Ordinal effort rank from `EFFORTS` for the resolved route (higher is deeper effort; unknown is -1)."""
+    parts = _canonical_route(route).split("/")
     effort = parts[2] if len(parts) >= 3 else ""
     try:
         return EFFORTS.index(effort)
@@ -1435,7 +1443,6 @@ def _resolve_dispatch_once(
     refused_routes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     allow_same_family_agents: frozenset[str] = frozenset(),
     review_family_overlay_by_agent: dict[str, Overlay] | None = None,
-    author_counts: dict[str, int] | None = None,
     objective: str | None = None,
     now: datetime | None = None,
 ) -> Resolution:
@@ -1591,7 +1598,7 @@ def _resolve_dispatch_once(
                                   "reviewer_agent_not_allowed", err_msg,
                                   _review_disallowed_fix(preferences, exclude_agents=excluded_list,
                                                          author_families=normalized_authors,
-                                                         author_counts=author_counts, objective=objective, now=now,
+                                                         objective=objective, now=now,
                                                          claude_route=_is_claude_route(preferences.pinned)),
                                   author_families=sorted_authors, reviewer_notes=kept_notes)
         same_family_pin = (role == "review" and route is None and bool(normalized_authors)
@@ -1628,22 +1635,26 @@ def _resolve_dispatch_once(
                           review_family_overlay=rf_overlay.name if rf_overlay is not None else None,
                           review_family_overlay_words=rf_overlay.words if rf_overlay is not None else None)
 
-    # Ordered candidate list: explicit --route, else refusal route (when hopping), else --profile / default_profiles, else Preferred (or bypassed Pin).
+    # Ordered candidate list in profile order: explicit --route, else (during a pending refusal hop on a
+    # review profile with on-refusal) the on-refusal list followed by the untried normal chain, else
+    # --profile / default_profiles, else Preferred (or bypassed Pin).
     if route is not None:
         if not ROUTE.fullmatch(route or ""):
             return Resolution(False, role, None, None, profile, mcp, None, [],
                               "route_invalid", f"{route!r} is not an agent/model/effort route.",
                               "name one enabled route, for example " + (preferences.enabled() or ["agent/model/effort"])[0],
                               author_families=sorted_authors, reviewer_notes=kept_notes)
-        candidates = [route]
+        candidate_entries = [(route, False)]
     elif use_refusal_chain:
-        candidates = list(prof.refusal_routes)
+        candidate_entries = [(cand, True) for cand in prof.refusal_routes] + [
+            (cand, False) for cand in prof.routes
+        ]
     elif prof is not None:
-        candidates = list(prof.routes)
+        candidate_entries = [(cand, False) for cand in prof.routes]
     elif preferences.preferred:
-        candidates = [preferences.preferred]
+        candidate_entries = [(preferences.preferred, False)]
     elif preferences.pinned:
-        candidates = [preferences.pinned]
+        candidate_entries = [(preferences.pinned, False)]
     else:
         return Resolution(False, role, None, None, profile, mcp, None, [],
                           "route_required", "No Pin, default profile or Preferred route is set.",
@@ -1656,157 +1667,152 @@ def _resolve_dispatch_once(
     effort_errors: dict[str, PodError] = {}
     auto_review_family_check = (role == "review" and route is None and bool(normalized_authors)
                                 and not allow_review_exception)
-    same_family_eligible: list[tuple[int, str]] = []
+    same_family_eligible: list[str] = []
     evaluated_skips: list[dict] = []
     seen_candidates: set[str] = set()
 
-    def _eval_candidates(route_list: list[str], *, is_refusal_chain: bool) -> None:
-        for cand in route_list:
-            if cand in seen_candidates:
-                continue
-            seen_candidates.add(cand)
-            agent = split(cand)[0]
-            family = route_family(cand)
-            paused_hits = _matched_holds(cand, paused)
-            drained_hits = _matched_holds(cand, drained)
-            if paused_hits or drained_hits:
-                all_hits = (
-                    [("paused", kind, key, hold) for kind, key, hold in paused_hits]
-                    + [("soft_drained", kind, key, hold) for kind, key, hold in drained_hits]
-                )
-                for _, _, key, _ in all_hits:
-                    held_keys.add(key)
-                hold_reason, hold_detail = _hold_fallback_reason(all_hits)
-                evaluated_skips.append({"route": cand, "family": family, "reason": hold_reason, "detail": hold_detail})
-                if paused_hits:
-                    kind, key, hold = paused_hits[0]
-                    trace.append(TraceStep(cand, "skipped", "paused_agent",
-                                           f"Skipped {cand}: {kind} {key} is paused in paused_agents{_hold_clause(hold)}."))
-                else:
-                    kind, key, hold = drained_hits[0]
-                    trace.append(TraceStep(cand, "skipped", "soft_drained_agent",
-                                           f"Skipped {cand}: {kind} {key} is soft-drained in soft_drained_agents"
-                                           f"{_hold_clause(hold)}."))
-                continue
-            excluded_hit = _matched_exclude(cand, excluded)
-            if excluded_hit:
-                kind, key = excluded_hit
-                evaluated_skips.append({
-                    "route": cand, "family": family, "reason": "not_allowed",
-                    "detail": f"{kind} {key} is excluded by --exclude-agent",
-                })
-                trace.append(TraceStep(cand, "skipped", "excluded_agent",
-                                       f"Skipped {cand}: {kind} {key} is excluded by --exclude-agent."))
-                continue
-            if refusal_hop:
-                if is_refusal_chain:
-                    cand_launch = _launch_identity(cand)
-                    if (cand in refused_route_set
-                            or (cand_launch is not None and cand_launch in refused_launch_set)
-                            or (not refused_route_set and agent in refused_agent_set)):
-                        evaluated_skips.append({
-                            "route": cand, "family": family, "reason": "refused",
-                            "detail": f"route {cand} refused a prior attempt",
-                        })
-                        trace.append(TraceStep(cand, "skipped", "provider_refusal",
-                                               f"Skipped {cand}: route {cand} refused a prior attempt."))
-                        continue
-                elif agent in refused_agent_set:
+    for cand, is_refusal_chain in candidate_entries:
+        if cand in seen_candidates:
+            continue
+        seen_candidates.add(cand)
+        agent = split(cand)[0]
+        family = route_family(cand)
+        paused_hits = _matched_holds(cand, paused)
+        drained_hits = _matched_holds(cand, drained)
+        if paused_hits or drained_hits:
+            all_hits = (
+                [("paused", kind, key, hold) for kind, key, hold in paused_hits]
+                + [("soft_drained", kind, key, hold) for kind, key, hold in drained_hits]
+            )
+            for _, _, key, _ in all_hits:
+                held_keys.add(key)
+            hold_reason, hold_detail = _hold_fallback_reason(all_hits)
+            evaluated_skips.append({"route": cand, "family": family, "reason": hold_reason, "detail": hold_detail})
+            if paused_hits:
+                kind, key, hold = paused_hits[0]
+                trace.append(TraceStep(cand, "skipped", "paused_agent",
+                                       f"Skipped {cand}: {kind} {key} is paused in paused_agents{_hold_clause(hold)}."))
+            else:
+                kind, key, hold = drained_hits[0]
+                trace.append(TraceStep(cand, "skipped", "soft_drained_agent",
+                                       f"Skipped {cand}: {kind} {key} is soft-drained in soft_drained_agents"
+                                       f"{_hold_clause(hold)}."))
+            continue
+        excluded_hit = _matched_exclude(cand, excluded)
+        if excluded_hit:
+            kind, key = excluded_hit
+            evaluated_skips.append({
+                "route": cand, "family": family, "reason": "not_allowed",
+                "detail": f"{kind} {key} is excluded by --exclude-agent",
+            })
+            trace.append(TraceStep(cand, "skipped", "excluded_agent",
+                                   f"Skipped {cand}: {kind} {key} is excluded by --exclude-agent."))
+            continue
+        if refusal_hop:
+            if use_refusal_chain:
+                cand_launch = _launch_identity(cand)
+                if (cand in refused_route_set
+                        or (cand_launch is not None and cand_launch in refused_launch_set)
+                        or (not refused_route_set and agent in refused_agent_set)):
                     evaluated_skips.append({
                         "route": cand, "family": family, "reason": "refused",
-                        "detail": f"agent {agent} refused a prior attempt",
+                        "detail": f"route {cand} refused a prior attempt",
                     })
                     trace.append(TraceStep(cand, "skipped", "provider_refusal",
-                                           f"Skipped {cand}: agent {agent} refused a prior attempt."))
+                                           f"Skipped {cand}: route {cand} refused a prior attempt."))
                     continue
-            if preferences.routes.get(cand) != "enabled":
+            elif agent in refused_agent_set:
+                evaluated_skips.append({
+                    "route": cand, "family": family, "reason": "refused",
+                    "detail": f"agent {agent} refused a prior attempt",
+                })
+                trace.append(TraceStep(cand, "skipped", "provider_refusal",
+                                       f"Skipped {cand}: agent {agent} refused a prior attempt."))
+                continue
+        if preferences.routes.get(cand) != "enabled":
+            evaluated_skips.append({
+                "route": cand, "family": family, "reason": "not_allowed",
+                "detail": "route is not enabled",
+            })
+            trace.append(TraceStep(cand, "skipped", "route_not_enabled",
+                                   f"Skipped {cand}: route is not enabled."))
+            continue
+        try:
+            wire_route(cand)
+        except PodError as exc:
+            effort_errors[cand] = exc
+            evaluated_skips.append({
+                "route": cand, "family": family, "reason": "not_allowed",
+                "detail": str(exc),
+            })
+            trace.append(TraceStep(cand, "skipped", exc.code, f"Skipped {cand}: {exc}"))
+            continue
+        cand_exception = allow_review_exception and (allow_claude_exception or not _is_claude_route(cand))
+        if role == "review":
+            blocked = _review_route_block_reason(
+                preferences, cand,
+                use_refusal_chain=is_refusal_chain,
+                allow_review_exception=allow_review_exception,
+                allow_claude_exception=allow_claude_exception,
+            )
+            if blocked is not None:
+                trace_why, _ = blocked
                 evaluated_skips.append({
                     "route": cand, "family": family, "reason": "not_allowed",
-                    "detail": "route is not enabled",
+                    "detail": trace_why,
                 })
-                trace.append(TraceStep(cand, "skipped", "route_not_enabled",
-                                       f"Skipped {cand}: route is not enabled."))
+                trace.append(TraceStep(cand, "skipped", "reviewer_agent_not_allowed",
+                                       f"Skipped {cand}: {trace_why}."))
                 continue
-            try:
-                wire_route(cand)
-            except PodError as exc:
-                effort_errors[cand] = exc
-                evaluated_skips.append({
-                    "route": cand, "family": family, "reason": "not_allowed",
-                    "detail": str(exc),
-                })
-                trace.append(TraceStep(cand, "skipped", exc.code, f"Skipped {cand}: {exc}"))
-                continue
-            cand_exception = allow_review_exception and (allow_claude_exception or not _is_claude_route(cand))
-            if role == "review":
-                blocked = _review_route_block_reason(
-                    preferences, cand,
-                    use_refusal_chain=is_refusal_chain,
-                    allow_review_exception=allow_review_exception,
-                    allow_claude_exception=allow_claude_exception,
-                )
-                if blocked is not None:
-                    trace_why, _ = blocked
-                    evaluated_skips.append({
-                        "route": cand, "family": family, "reason": "not_allowed",
-                        "detail": trace_why,
-                    })
-                    trace.append(TraceStep(cand, "skipped", "reviewer_agent_not_allowed",
-                                           f"Skipped {cand}: {trace_why}."))
-                    continue
-            if auto_review_family_check and not cand_exception and family in normalized_authors:
-                source_rank = (
-                    0 if (not is_refusal_chain
-                          or (prof is not None and cand in prof.routes and agent not in refused_agent_set))
-                    else 1
-                )
-                same_family_eligible.append((source_rank, cand))
-                evaluated_skips.append({
-                    "route": cand, "family": family, "reason": "authored",
-                    "detail": f"model family {family} authored this diff",
-                })
-                trace.append(TraceStep(cand, "skipped", "author_family",
-                                       f"Skipped {cand}: model family {family} authored this diff."))
-                continue
-            eligible.append(cand)
-
-    _eval_candidates(candidates, is_refusal_chain=use_refusal_chain)
-    if use_refusal_chain and not eligible and not same_family_eligible and prof is not None:
-        _eval_candidates(list(prof.routes), is_refusal_chain=False)
+        if auto_review_family_check and not cand_exception and family in normalized_authors:
+            same_family_eligible.append(cand)
+            evaluated_skips.append({
+                "route": cand, "family": family, "reason": "authored",
+                "detail": f"model family {family} authored this diff",
+            })
+            trace.append(TraceStep(cand, "skipped", "author_family",
+                                   f"Skipped {cand}: model family {family} authored this diff."))
+            continue
+        eligible.append(cand)
+        if not (role == "review" and normalized_authors and family in normalized_authors):
+            break
 
     review_fallback_reason: str | None = None
     same_family_fallback: dict | None = None
     if eligible:
-        if role == "review" and len(eligible) > 1 and not use_refusal_chain:
-            order = {agent: index for index, agent in enumerate(preferences.review_agents)}
-            fallback_rank = len(order)
-            eligible = sorted(eligible, key=lambda item: (route_family(item) in normalized_authors,
-                                                          order.get(split(item)[0], fallback_rank)))
+        if role == "review" and len(eligible) > 1 and normalized_authors:
+            eligible = sorted(eligible, key=lambda item: route_family(item) in normalized_authors)
     elif auto_review_family_check and same_family_eligible:
         ranked = sorted(
             same_family_eligible,
-            key=lambda pair: (
-                _route_model_key(pair[1]) in author_models,
-                -_effort_rank(pair[1]),
-                pair[0],
+            key=lambda cand: (
+                _route_model_key(cand) in author_models,
+                -_effort_rank(cand),
             ),
         )
-        chosen = ranked[0][1]
+        chosen = ranked[0]
         eligible = [chosen]
         chosen_family = route_family(chosen)
         unusable_routes: list[dict] = []
         seen_unusable: set[str] = set()
+        seen_unusable_launches: set[tuple[str, str, str | None]] = set()
         for item in evaluated_skips:
             if item["family"] == chosen_family or item["route"] in seen_unusable:
                 continue
             seen_unusable.add(item["route"])
+            if (launch_id := _launch_identity(item["route"])) is not None:
+                seen_unusable_launches.add(launch_id)
             unusable_routes.append(dict(item))
         if refusal_hop:
             for refused_route in sorted(refused_route_set):
                 ref_family = route_family(refused_route)
-                if ref_family == chosen_family or refused_route in seen_unusable:
+                ref_launch = _launch_identity(refused_route)
+                if (ref_family == chosen_family or refused_route in seen_unusable
+                        or (ref_launch is not None and ref_launch in seen_unusable_launches)):
                     continue
                 seen_unusable.add(refused_route)
+                if ref_launch is not None:
+                    seen_unusable_launches.add(ref_launch)
                 unusable_routes.append({
                     "route": refused_route,
                     "family": ref_family,
@@ -1877,7 +1883,7 @@ def _resolve_dispatch_once(
                               "reviewer_agent_not_allowed", err_msg,
                               _review_disallowed_fix(preferences, exclude_agents=excluded_list,
                                                      author_families=normalized_authors,
-                                                     author_counts=author_counts, objective=objective, now=now,
+                                                     objective=objective, now=now,
                                                      claude_route=_is_claude_route(only.route)),
                               author_families=sorted_authors, reviewer_notes=kept_notes)
         if only.code == "effort_not_supported" and only.route in effort_errors:
@@ -1908,7 +1914,7 @@ def _resolve_dispatch_once(
             hints.append("pass the person's own --words for an Anthropic review")
     if any(step.code == "effort_not_supported" for step in trace):
         hints.append("choose a supported effort for the model")
-    subject = f"profile {profile}" if profile else f"route {candidates[0]}"
+    subject = f"profile {profile}" if profile else f"route {candidate_entries[0][0]}"
     return Resolution(False, role, None, None, profile, mcp, None, trace,
                       "no_eligible_route",
                       f"Paused: no eligible route remains for {subject}. {reasons}",
@@ -1933,7 +1939,6 @@ def resolve_dispatch(
     refused_agents: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     refused_routes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     apply_review_family_overlays: bool = True,
-    author_counts: dict[str, int] | None = None,
     objective: str | None = None,
     now: datetime | None = None,
 ) -> Resolution:
@@ -1950,7 +1955,7 @@ def resolve_dispatch(
         reviewer_notes=reviewer_notes, allow_review_exception=allow_review_exception,
         allow_claude_exception=allow_claude_exception, refusal_hop=refusal_hop,
         refused_agents=refused_agents, refused_routes=refused_routes,
-        author_counts=author_counts, objective=objective, now=now,
+        objective=objective, now=now,
     )
     if (not res.ok and res.error_code == "reviewer_same_family"
             and not allow_review_exception and apply_review_family_overlays):
@@ -1965,7 +1970,7 @@ def resolve_dispatch(
                 refused_agents=refused_agents, refused_routes=refused_routes,
                 allow_same_family_agents=frozenset(rf_overlays),
                 review_family_overlay_by_agent=rf_overlays,
-                author_counts=author_counts, objective=objective, now=now,
+                objective=objective, now=now,
             )
             if overlaid.ok:
                 return overlaid
