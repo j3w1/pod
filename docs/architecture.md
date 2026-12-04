@@ -608,14 +608,13 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     same work (same commit and paths, or same folder-plan spec digest for folder-plan reviews, and
     same profile, with no explicit `--route` or exception flags; Pod spawns nothing on its own), a
     settled refusal takes precedence over manual `Pin` so Pin never relaunches a refused route:
-    - If the profile defines `on-refusal` routes (shipped `review-fast` and `review-deep` keep
-      Claude out of their normal chains and list Claude by depth then `antigravity/gemini-4-neon/high`
-      under `on-refusal`), Pod follows the reviewer-selection rule above and records
-      `review_independence` and `refusal_of: {assignment, task, dispatch}` (visible inside
-      `assignment_records[]` of `pod status --json`).
-    - If the profile has no `on-refusal` routes (including all `implement` and `investigate` profiles, which do not accept `on-refusal`),
-      Pod walks its normal chain skipping every route on the refused agent(s) and records
-      `refusal_of`.
+    - All `review` profiles (shipped `review-fast` and `review-deep` keep Claude out of their normal
+      chains and list Claude by depth then `antigravity/gemini-4-neon/high` under `on-refusal`)
+      follow the reviewer-selection rule above and record `review_independence` and
+      `refusal_of: {assignment, task, dispatch}` (visible inside `assignment_records[]` of
+      `pod status --json`).
+    - `implement` and `investigate` profiles (which do not accept `on-refusal`) skip every route on
+      the refused agent(s) and record `refusal_of`.
   Reviews must run in a separate session from any implementer, and optional reviewer `notes` (or
   partial findings on an interrupted review) are persisted in the objective log and passed into
   successor dispatches. Omit `review_agents` or use `[]` to allow any enabled non-Claude agent.
