@@ -1575,3 +1575,49 @@ class RouteFileTests(PodCase):
                 ("rf-686", "objective:issue-686", "closed:objective:issue-686"),
             ],
         )
+
+    def test_profile_on_refusal_parses_formats_validates_and_survives_profile_overlay(self):
+        spec = ("review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
+                "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high")
+        prof = routefile.parse_profile("review-deep", spec)
+        self.assertEqual(prof.routes, ("codex/gpt-6.2-sol/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(prof.refusal_routes, ("claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(routefile.format_profile(prof), spec)
+        for bad in (
+            "review on-refusal claude/claude-opus-5-5/high",
+            "review codex/gpt-6.2-sol/high on-refusal",
+            "review codex/gpt-6.2-sol/high on-refusal claude/claude-opus-5-5/high on-refusal antigravity/gemini-4-neon/high",
+            "review codex/gpt-6.2-sol/high on-refusal not-a-route",
+            "review codex/gpt-6.2-sol/high on-refusal claude/claude-opus-5-5/high claude/claude-opus-5-5/high",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                routefile.parse_profile("review-deep", bad)
+        cfg = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "profiles:\n"
+            f"  review-deep: {spec}\n"
+            "overlays:\n"
+            "  - name: codex-only\n"
+            "    kind: profile\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "codex only"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-03T00:00:00Z\n"
+            "    change:\n"
+            "      review-deep: codex/gpt-6.2-sol/high\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        self.assertEqual(prefs.status, "ok", prefs.problem)
+        eff = routefile.effective_profiles(prefs)["review-deep"]
+        self.assertEqual(eff.routes, ("codex/gpt-6.2-sol/high",))
+        self.assertEqual(eff.refusal_routes, ("claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"))
+        policy_prof = routefile.routing_policy(prefs)["profiles"]["review-deep"]
+        self.assertEqual(policy_prof["routes"], ["codex/gpt-6.2-sol/high"])
+        self.assertEqual(policy_prof["refusal_routes"], ["claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"])
+        self.assertIn("on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high", policy_prof["spec"])

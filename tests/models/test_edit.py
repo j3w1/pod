@@ -483,6 +483,29 @@ class EditTests(ModelCase):
         self.assertEqual(caught.exception.code, "objective_closed")
         self.assertEqual(len(routefile.load(target).overlays), 1)
 
+    def test_profile_with_on_refusal_routes_round_trips_and_rejects_malformed_specs(self):
+        target = self.write_routes(ROUTES)
+        spec = ("review codex/gpt-6.1-sol/high antigravity/gemini-4-neon/high "
+                "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high")
+        result = edit.apply(profiles={"review-deep": spec})
+        prof = result.profiles["review-deep"]
+        self.assertEqual(prof.routes, ("codex/gpt-6.1-sol/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(prof.refusal_routes, ("claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(routefile.format_profile(prof), spec)
+        self.assertIn(f"  review-deep: {spec}\n", target.read_text())
+        before = target.read_bytes()
+        for bad in (
+            "review on-refusal claude/claude-opus-5-5/high",
+            "review codex/gpt-6.1-sol/high on-refusal",
+            "review codex/gpt-6.1-sol/high on-refusal bad-route",
+            "review codex/gpt-6.1-sol/high on-refusal claude/claude-opus-5-5/high on-refusal antigravity/gemini-4-neon/high",
+            "review codex/gpt-6.1-sol/high on-refusal claude/claude-opus-5-5/high claude/claude-opus-5-5/high",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(PodError) as caught:
+                edit.apply(profiles={"review-deep": bad})
+            self.assertEqual(caught.exception.code, "profile_invalid")
+            self.assertEqual(target.read_bytes(), before)
+
 
 if __name__ == "__main__":
     import unittest

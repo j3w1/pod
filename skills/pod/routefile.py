@@ -52,6 +52,7 @@ EDIT = "run `pod models` to choose routes, or `pod config edit` to correct the f
 
 
 BROWSER_SCOPES = ("none", "readonly", "full")      # what a worker's browser MCP may do; CE_BROWSER_SCOPE takes the same
+REFUSAL_MARKER = "on-refusal"
 
 
 def browser_scope(profile: "Profile | None") -> str:
@@ -66,6 +67,7 @@ class Profile:
     mcp: bool
     routes: tuple[str, ...]
     browser_scope: str | None = None    # declared with `+mcp:<scope>`; bare `+mcp` declares none
+    refusal_routes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -578,7 +580,7 @@ def _shipped_default_profiles(path: Path | None = None) -> dict[str, str]:
 
 
 def parse_profile(name: str, spec: object) -> Profile:
-    """Parse one flat profile line: `<role>[+mcp[:none|readonly|full]] <route1> [<route2> ...]`."""
+    """Parse one flat profile line: `<role>[+mcp[:none|readonly|full]] <route1> [<route2> ...] [on-refusal <r1> ...]`."""
     if not valid_profile_name(name):
         raise ValueError(f"profiles.{name!r} must be a lowercase profile name")
     if not isinstance(spec, str) or not spec.strip():
@@ -599,17 +601,38 @@ def parse_profile(name: str, spec: object) -> Profile:
     if role not in ROLES:
         raise ValueError(f"profiles.{name} role {head!r} must be one of {', '.join(ROLES)} "
                          f"(with optional +mcp or +mcp:{'|'.join(BROWSER_SCOPES)})")
-    routes = tuple(parts[1:])
+    tail = parts[1:]
+    marker_count = tail.count(REFUSAL_MARKER)
+    if marker_count > 1:
+        raise ValueError(f"profiles.{name} names {REFUSAL_MARKER!r} more than once")
+    if marker_count == 1:
+        split_at = tail.index(REFUSAL_MARKER)
+        raw_routes, raw_refusal = tail[:split_at], tail[split_at + 1:]
+        if not raw_routes:
+            raise ValueError(f"profiles.{name} must name at least one route before {REFUSAL_MARKER!r}")
+        if not raw_refusal:
+            raise ValueError(f"profiles.{name} must name at least one route after {REFUSAL_MARKER!r}")
+    else:
+        raw_routes, raw_refusal = tail, []
+    routes = tuple(raw_routes)
     if any(not ROUTE.fullmatch(item) for item in routes):
         raise ValueError(f"profiles.{name} routes must be agent/model/effort values")
     if len(set(routes)) != len(routes):
         raise ValueError(f"profiles.{name} lists the same route more than once")
-    return Profile(name=name, role=role, mcp=mcp, routes=routes, browser_scope=scope)
+    refusal_routes = tuple(raw_refusal)
+    if any(not ROUTE.fullmatch(item) for item in refusal_routes):
+        raise ValueError(f"profiles.{name} refusal routes must be agent/model/effort values")
+    if len(set(refusal_routes)) != len(refusal_routes):
+        raise ValueError(f"profiles.{name} lists the same refusal route more than once")
+    return Profile(name=name, role=role, mcp=mcp, routes=routes, browser_scope=scope, refusal_routes=refusal_routes)
 
 
 def format_profile(profile: Profile) -> str:
     head = (f"{profile.role}+mcp" + (f":{profile.browser_scope}" if profile.browser_scope else "")) if profile.mcp else profile.role
-    return " ".join((head, *profile.routes))
+    parts = [head, *profile.routes]
+    if profile.refusal_routes:
+        parts.extend((REFUSAL_MARKER, *profile.refusal_routes))
+    return " ".join(parts)
 
 
 def parse_overlay_routes(name: str, spec: object) -> tuple[str, ...]:
@@ -1085,7 +1108,10 @@ def _agent_holds(block: yamlsubset.Block, raw_line: str, key: str) -> tuple[list
 
 
 def _route_hint(preferences: Preferences, route: str, *, objective: str | None = None) -> str:
-    profile_routes = {item for prof in effective_profiles(preferences, objective=objective).values() for item in prof.routes}
+    profile_routes = {
+        item for prof in effective_profiles(preferences, objective=objective).values()
+        for item in (*prof.routes, *prof.refusal_routes)
+    }
     if route in profile_routes:
         return f"--route {route}"
     return f"--route {route} --reason 'why this route is needed'"
@@ -1268,6 +1294,7 @@ def routing_policy(preferences: Preferences, *, now: datetime | None = None) -> 
                 "role": prof.role,
                 "mcp": prof.mcp,
                 "routes": list(prof.routes),
+                "refusal_routes": list(prof.refusal_routes),
                 "spec": format_profile(prof),
             }
             for name, prof in mapping.items()
@@ -1364,7 +1391,10 @@ def _resolve_dispatch_once(
     paused = active_holds(preferences.paused_meta, agents=preferences.paused_agents, now=now)
     drained = active_holds(preferences.soft_drained_meta, agents=preferences.soft_drained_agents, now=now)
     excluded = set(excluded_list)
-    profile_routes = {item for prof_item in profiles.values() for item in prof_item.routes}
+    profile_routes = {
+        item for prof_item in profiles.values()
+        for item in (*prof_item.routes, *prof_item.refusal_routes)
+    }
     trace: list[TraceStep] = []
 
     def _refuse_outside_profiles(chosen_route: str) -> Resolution:

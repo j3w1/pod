@@ -400,6 +400,7 @@ class CliTests(CliCase):
             "role": "investigate",
             "mcp": True,
             "routes": ["antigravity/gemini-4-neon/low", "codex/gpt-6.2-sol/medium"],
+            "refusal_routes": [],
             "spec": "investigate+mcp antigravity/gemini-4-neon/low codex/gpt-6.2-sol/medium",
         })
         self.assertEqual(routing["pauses"]["paused_agents"],
@@ -420,6 +421,36 @@ class CliTests(CliCase):
         self.assertEqual((code, err), (0, ""), out)
         self.assertNotIn("implement", routefile.load().default_profiles)
         self.assertEqual(self.run_cli("--default-profile", "implement=build-deep", "--clear-default", "implement")[0], 2)
+
+    def test_profile_on_refusal_round_trips_through_models_and_config_json(self):
+        from pod import cli as pod_cli
+
+        self.write_routes(ROUTES)
+        spec = ("review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
+                "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high")
+        code, out, err = self.run_cli("--profile", f"review-deep={spec}", "--json")
+        self.assertEqual((code, err), (0, ""), out)
+        document = json.loads(out)
+        self.assertEqual(document["profiles"]["review-deep"], spec)
+        self.assertEqual(document["routing"]["profiles"]["review-deep"], {
+            "role": "review",
+            "mcp": False,
+            "routes": ["codex/gpt-6.2-sol/high", "antigravity/gemini-4-neon/high"],
+            "refusal_routes": ["claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"],
+            "spec": spec,
+        })
+        cfg_out = io.StringIO()
+        with contextlib.redirect_stdout(cfg_out):
+            self.assertEqual(pod_cli.main(["config", "--json"]), 0)
+        cfg_doc = json.loads(cfg_out.getvalue())
+        self.assertEqual(cfg_doc["profiles"]["review-deep"], spec)
+        self.assertIsInstance(cfg_doc["profiles"]["review-deep"], str)
+        # pod models status --json preserves pod-models/v1 preferences contract.
+        status_doc = json.loads(self.run_cli("status", "--json")[1])
+        self.assertEqual(status_doc["schema"], "pod-models/v1")
+        prefs = status_doc["status"]["preferences"]
+        self.assertEqual(set(prefs["paused_agents"]), set(prefs["paused_meta"]))
+        self.assertEqual(set(prefs["soft_drained_agents"]), set(prefs["soft_drained_meta"]))
 
     def test_default_profile_against_absent_config_creates_file_even_when_matching_seed(self):
         target = routefile.load().path
