@@ -432,7 +432,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `<role>[+mcp[:none|readonly|full]] <route1> [<route2> ...] [on-refusal <refusal1> [<refusal2> ...]]`.
   The first route is the default and the rest before `on-refusal` are the ordered normal fallback
   chain; the optional `on-refusal` suffix (review profiles only) names an ordered refusal route list used only when there is
-  a pending refusal for the same work, until its linked hop settles (`pod accept aN --refused`).
+  a pending refusal for the same work, until a refusal hop dispatched after that refusal settles (`pod accept aN --refused`).
   `+mcp` declares MCP access (default: no MCP), and `+mcp:<scope>` also
   declares the worker's browser scope. Pod records that scope on the assignment before Orca is asked
   to start the worker, and publishes it as `browser_scope` on each unaccepted assignment row of

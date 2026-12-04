@@ -589,7 +589,8 @@ def _pending_refusal(
 
     Returns `(latest_refusal_row, refused_routes)`. A refusal only applies to the exact profile it was
     recorded under (if that profile no longer exists or this dispatch resolves another profile, no hop),
-    and stays in force until an assignment whose `refusal_of` names it is settled with a result.
+    and stays in force until a non-void refusal hop (`refusal_of`) dispatched after that refusal was
+    recorded settles with a result.
     """
     if state is None or preferences.status != "ok":
         return None, frozenset()
@@ -627,18 +628,39 @@ def _pending_refusal(
         and (not folder_review or row.get("plan") == plan)
         and row.get("profile") == target_profile
     ]
-    by_id = {row["id"]: row for row in same_work}
+    dispatched_at: dict[str, int] = {}
+    refused_at: dict[str, int] = {}
+    for pos, entry in enumerate(state.entries):
+        kind = entry.get("kind")
+        if kind == "assignment":
+            ident = entry.get("id")
+            if isinstance(ident, str) and ident:
+                dispatched_at.setdefault(ident, pos)
+                if entry.get("refusal") == PROVIDER_REFUSAL:
+                    refused_at.setdefault(ident, pos)
+        elif (
+            kind == "fact"
+            and entry.get("fact") == "result"
+            and entry.get("decision") == "refused"
+            and entry.get("refusal") == PROVIDER_REFUSAL
+        ):
+            ident = entry.get("assignment")
+            if isinstance(ident, str) and ident:
+                refused_at.setdefault(ident, pos)
     cleared: set[str] = set()
-    for row in same_work:
+    for idx, row in enumerate(same_work):
         if row.get("void") or row.get("refusal") == PROVIDER_REFUSAL or state.result(row["id"]) is None:
             continue
         ref = row.get("refusal_of")
-        target = ref.get("assignment") if isinstance(ref, dict) else None
-        while isinstance(target, str) and target and target not in cleared:
-            cleared.add(target)
-            prior = by_id.get(target)
-            prior_ref = prior.get("refusal_of") if isinstance(prior, dict) else None
-            target = prior_ref.get("assignment") if isinstance(prior_ref, dict) else None
+        if not (isinstance(ref, dict) and isinstance(ref.get("assignment"), str) and ref.get("assignment")):
+            continue
+        hop_pos = dispatched_at.get(row["id"])
+        for prior in same_work[:idx]:
+            if prior.get("refusal") != PROVIDER_REFUSAL:
+                continue
+            prior_refusal_pos = refused_at.get(prior["id"])
+            if hop_pos is None or prior_refusal_pos is None or prior_refusal_pos < hop_pos:
+                cleared.add(prior["id"])
     latest: dict | None = None
     refused_routes: set[str] = set()
     for row in reversed(same_work):
