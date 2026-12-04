@@ -25,6 +25,7 @@ REVIEW_FORMAT = (
     'A finding may carry an optional "basis" ("a", "b" or "advisory") when the project\'s review rules ask for one.'
 )
 FINDING_BASES = ("a", "b", "advisory")
+PROVIDER_REFUSAL = "provider_refusal"
 
 
 # --- finding the objective -------------------------------------------------------------------------
@@ -1468,14 +1469,17 @@ def parse_result(body: str | None) -> dict:
 
 
 def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | None = None, discarded: bool = False,
-           why: str | None = None) -> dict:
+           refused: bool = False, why: str | None = None) -> dict:
+    if refused and integrated:
+        raise PodError("accept_invalid", "A refused attempt cannot be integrated.",
+                       fix="pass --refused without --integrated")
     target, root, _, here = locate(cwd, objective)
     with _write_objective(target) as (writer, state):
         guard(state, here)
         _require_owner(state)
         prefs = overlays.evaluate()
         row = state.assignments.get(ident)
-        if not row or row.get("void"):
+        if not row:
             raise PodError("assignment_unknown", f"There is no started assignment {ident}.", fix="run `pod status` for the ids")
         if result := state.result(ident):
             if dispatch_ := row.get("dispatch"):
@@ -1489,9 +1493,15 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                         pass  # keep the recorded decision available if Orca cannot confirm settlement
                 if settled:
                     capacity.wake(settled=(dispatch_,))
-            return {"assignment": ident, "already": True, "decision": result["decision"]}
+            return {
+                "assignment": ident, "already": True, "decision": result["decision"],
+                **({"void": True} if row.get("void") else {}),
+                **({"refusal": row["refusal"]} if row.get("refusal") else {}),
+            }
+        if row.get("void"):
+            raise PodError("assignment_unknown", f"There is no started assignment {ident}.", fix="run `pod status` for the ids")
         if not row.get("task"):
-            if discarded and not integrated and not folder(state) and not row.get("follows"):
+            if discarded and not refused and not integrated and not folder(state) and not row.get("follows"):
                 return _settle_start(writer, state, ident, discarded=True, why=why)
             raise PodError("start_unknown", f"Whether {ident} started is not known yet.", fix=f"run `pod dispatch --retry {ident}`")
         run = state.objective["run"]
@@ -1499,13 +1509,13 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
         worker_stopped = False
         if not task or task["status"] not in ("completed", "failed"):
             # Orca blocks the Task of a worker it is stopping; only its stopped worker proves the work can no longer
-            # change, and then only to be discarded. A hold, a stop in progress or an unproven stop is not that.
-            asked = bool(task and discarded and row.get("dispatch"))
+            # change, and then only to be discarded or settled as refused. A hold, a stop in progress or an unproven stop is not that.
+            asked = bool(task and (discarded or refused) and row.get("dispatch"))
             worker = next((item for item in orca.workers(run) if item["dispatch"] == row.get("dispatch")), {}) if asked else {}
             worker_stopped = worker.get("state") == "stopped"
             if not worker_stopped:
                 fix = ("wait for Orca to wake you, or stop the worker through Orca and, once Orca shows it "
-                       "stopped, accept with --discarded")
+                       "stopped, accept with --discarded or --refused")
                 if worker.get("state") == "abandoned":
                     fix = ("abandonment does not prove process exit; Pod cannot discard this unfinished Task; "
                            f"inspect `orca orchestration worker-show --dispatch {row['dispatch']}` and follow Orca's "
@@ -1514,6 +1524,12 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                                + (f", its worker {worker.get('state') or 'not listed'}" if asked else "") + ").",
                                fix=fix)
         report = task["report"] or {}
+        if refused and report:
+            raise PodError(
+                "refusal_has_report",
+                f"{ident} sent a report, so it cannot be settled as a provider refusal.",
+                fix=f"accept {ident} normally without --refused, or with --discarded if its work is not used",
+            )
         stated = parse_result(report.get("body"))
         outcome = report.get("outcome") if report.get("outcome") in ("succeeded", "failed") else "unknown"
         in_folder = folder(state)
@@ -1526,110 +1542,133 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
         if in_folder and integrated:
             raise PodError("folder_no_commit", "A folder workspace objective has no Git commit to integrate into.",
                            fix=f"accept {ident} without --integrated (its work stays in the folder), or with --discarded")
-        if writes and not discarded and not integrated and not in_folder:
+        if writes and not discarded and not refused and not integrated and not in_folder:
             raise PodError("decision_required", f"State what you did with {ident}'s result.",
                            fix="pass --integrated COMMIT (where its work now is) or --discarded")
-        changed = gitio.changed(root, row["base"], commit) if commit and commit != row["base"] else []
-        fact = {"kind": "fact", "fact": "result", "assignment": ident, "role": row["role"], "outcome": outcome,
-                "commit": commit, "decision": "discarded" if discarded else "integrated" if writes else "read",
-                "summary": str(stated.get("summary") or report.get("body") or report.get("subject") or "")[:600]}
-        if why:
-            fact["why"] = why
-        output = {"assignment": ident, "outcome": outcome, "decision": fact["decision"]}
-        facts = [fact]
-        if writes:
-            fact["paths"] = changed
-            outside = [name for name in changed if row.get("paths") and not gitio.under(name, row["paths"])]
-            if outside:
-                fact["outside"] = output["outside_declared_paths"] = outside
-            if in_folder:
-                output["note"] = "a folder workspace has no Git: its work stays in the folder and no content is recorded"
-            elif not commit:
-                output["note"] = "the worker named no result commit; nothing about its content is recorded"
-            if integrated:
-                at = gitio.commit(root, integrated)
-                fact["integrated_at"] = at
-                held = bool(commit) and (gitio.is_ancestor(root, commit, at) or gitio.blobs(root, at, changed)
-                                         == gitio.blobs(root, commit, changed))
-                fact["contained"] = held
-                if commit and not held:
-                    output["note"] = f"{at[:12]} does not contain the worker's result {commit[:12]} unchanged"
-            if commit:
-                tree = gitio.tree(root, commit)
-                facts += [{"kind": "fact", "fact": "check", "commit": commit, "tree": tree, "command": str(item.get("command"))[:300],
-                           "exit": item.get("exit"), "source": f"reported by {ident}"}
-                          for item in stated.get("checks") or [] if isinstance(item, dict) and isinstance(item.get("exit"), int)]
-        elif row["role"] == "review":
-            verdict = stated.get("verdict") if stated.get("verdict") in ("pass", "fail") else None
-            reviewer_notes = _normalize_notes(stated.get("notes"))
-            found = []
-            for index, item in enumerate(stated.get("findings") or [], 1):
-                if not isinstance(item, dict):
-                    continue
-                basis = _normalize_basis(item.get("basis"))
-                found.append({"id": f"{ident}.{index}", "path": item.get("path") or None,
-                              "required": bool(item.get("required")), "text": str(item.get("text") or "")[:1000],
-                              **({"basis": basis} if basis is not None else {})})
-            if discarded:
-                output["note"] = "discarded: no review is recorded"
-            elif verdict:
-                impl_dispatches = state.implement_dispatches()
-                same_session = bool(row.get("dispatch") and row["dispatch"] in impl_dispatches)
-                if not same_session and row.get("dispatch") and impl_dispatches:
-                    try:
-                        by_dispatch = {item["dispatch"]: item.get("handle") for item in orca.workers(run) if item.get("dispatch")}
-                        review_handle = by_dispatch.get(row["dispatch"])
-                        impl_handles = {by_dispatch.get(d) for d in impl_dispatches} - {None, ""}
-                        same_session = bool(review_handle and review_handle in impl_handles)
-                    except PodError:
-                        pass
-                reviewer_route = row.get("effective") or row["route"]
-                primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
-                authors = sorted(state.author_families())
-                tag, fallback_reason = _effective_review_proof(
-                    row["route"], reviewer_route, set(authors), primary_agent,
-                    row.get("requested_review_fallback_reason") or row.get("review_fallback_reason"),
-                    observed_effective=not row.get("effective_unknown"),
+        assignment_updates: list[dict] = []
+        if refused:
+            fact = {"kind": "fact", "fact": "result", "assignment": ident, "role": row["role"], "outcome": outcome,
+                    "commit": None, "decision": "refused", "refusal": PROVIDER_REFUSAL,
+                    "summary": str(stated.get("summary") or report.get("body") or report.get("subject") or "")[:600],
+                    **({"paths": []} if writes else {}),
+                    **({"why": why} if why else {})}
+            assignment_updates.append({"kind": "assignment", "id": ident, "void": True, "refusal": PROVIDER_REFUSAL})
+            output = {"assignment": ident, "outcome": outcome, "decision": "refused", "void": True,
+                      "refusal": PROVIDER_REFUSAL,
+                      "note": "provider refusal: void attempt; next dispatch will route around the refusal"}
+            facts = [fact]
+        else:
+            changed = gitio.changed(root, row["base"], commit) if commit and commit != row["base"] else []
+            fact = {"kind": "fact", "fact": "result", "assignment": ident, "role": row["role"], "outcome": outcome,
+                    "commit": commit, "decision": "discarded" if discarded else "integrated" if writes else "read",
+                    "summary": str(stated.get("summary") or report.get("body") or report.get("subject") or "")[:600]}
+            if why:
+                fact["why"] = why
+            output = {"assignment": ident, "outcome": outcome, "decision": fact["decision"]}
+            facts = [fact]
+            if writes:
+                fact["paths"] = changed
+                outside = [name for name in changed if row.get("paths") and not gitio.under(name, row["paths"])]
+                if outside:
+                    fact["outside"] = output["outside_declared_paths"] = outside
+                if in_folder:
+                    output["note"] = "a folder workspace has no Git: its work stays in the folder and no content is recorded"
+                elif not commit:
+                    output["note"] = "the worker named no result commit; nothing about its content is recorded"
+                if integrated:
+                    at = gitio.commit(root, integrated)
+                    fact["integrated_at"] = at
+                    held = bool(commit) and (gitio.is_ancestor(root, commit, at) or gitio.blobs(root, at, changed)
+                                             == gitio.blobs(root, commit, changed))
+                    fact["contained"] = held
+                    if commit and not held:
+                        output["note"] = f"{at[:12]} does not contain the worker's result {commit[:12]} unchanged"
+                if commit:
+                    tree = gitio.tree(root, commit)
+                    facts += [{"kind": "fact", "fact": "check", "commit": commit, "tree": tree, "command": str(item.get("command"))[:300],
+                               "exit": item.get("exit"), "source": f"reported by {ident}"}
+                              for item in stated.get("checks") or [] if isinstance(item, dict) and isinstance(item.get("exit"), int)]
+            elif row["role"] == "review":
+                verdict = stated.get("verdict") if stated.get("verdict") in ("pass", "fail") else None
+                reviewer_notes = _normalize_notes(stated.get("notes"))
+                found = []
+                for index, item in enumerate(stated.get("findings") or [], 1):
+                    if not isinstance(item, dict):
+                        continue
+                    basis = _normalize_basis(item.get("basis"))
+                    found.append({"id": f"{ident}.{index}", "path": item.get("path") or None,
+                                  "required": bool(item.get("required")), "text": str(item.get("text") or "")[:1000],
+                                  **({"basis": basis} if basis is not None else {})})
+                if discarded:
+                    output["note"] = "discarded: no review is recorded"
+                elif verdict:
+                    impl_dispatches = state.implement_dispatches()
+                    same_session = bool(row.get("dispatch") and row["dispatch"] in impl_dispatches)
+                    if not same_session and row.get("dispatch") and impl_dispatches:
+                        try:
+                            by_dispatch = {item["dispatch"]: item.get("handle") for item in orca.workers(run) if item.get("dispatch")}
+                            review_handle = by_dispatch.get(row["dispatch"])
+                            impl_handles = {by_dispatch.get(d) for d in impl_dispatches} - {None, ""}
+                            same_session = bool(review_handle and review_handle in impl_handles)
+                        except PodError:
+                            pass
+                    reviewer_route = row.get("effective") or row["route"]
+                    primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
+                    authors = sorted(state.author_families())
+                    tag, fallback_reason = _effective_review_proof(
+                        row["route"], reviewer_route, set(authors), primary_agent,
+                        row.get("requested_review_fallback_reason") or row.get("review_fallback_reason"),
+                        observed_effective=not row.get("effective_unknown"),
+                    )
+                    rf_overlay = row.get("review_family_overlay")
+                    facts.append({"kind": "fact", "fact": "review", "commit": row["base"],
+                                  "tree": None if in_folder else gitio.tree(root, row["base"]),
+                                  "paths": row["paths"], "context": row.get("context") or [], "verdict": verdict,
+                                  "reviewer": ident, "wrote": bool(changed), "completed": outcome == "succeeded",
+                                  **({"review_independence": tag} if tag is not None else {}),
+                                  **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
+                                  **({"review_family_overlay": rf_overlay} if rf_overlay else {}),
+                                  **({"author_families": authors} if authors else {}),
+                                  **({"notes": reviewer_notes} if reviewer_notes else {}),
+                                  **({"same_session": True} if same_session else {}),
+                                  "findings": found})
+                    output.update(verdict=verdict,
+                                  **({"review_independence": tag} if tag is not None else {}),
+                                  **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
+                                  **({"review_family_overlay": rf_overlay} if rf_overlay else {}),
+                                  **({"author_families": authors} if authors else {}),
+                                  **({"notes": reviewer_notes} if reviewer_notes else {}),
+                                  findings=[_format_finding(item) for item in found])
+                    if same_session:
+                        output["note"] = "the review ran in the same session as an implementer, so this review covers nothing"
+                    elif changed:
+                        output["note"] = "the reviewer changed files, so this review covers nothing"
+                    elif outcome != "succeeded":
+                        output["note"] = (f"Orca reports the review as {outcome}, not completed: its findings are kept, "
+                                          "and it covers nothing and closes no finding")
+                else:
+                    if reviewer_notes:
+                        fact["reviewer_notes"] = reviewer_notes
+                        output["reviewer_notes"] = reviewer_notes
+                    if found:
+                        fact["partial_findings"] = found
+                        output["partial_findings"] = [_format_finding(item) for item in found]
+                    output["note"] = ("the reviewer's message has no result object with a verdict, so no review is recorded; "
+                                      "dispatch the review again if it is needed")
+            if fact["summary"]:
+                output["summary"] = fact["summary"]
+        written = writer.append(*facts, *assignment_updates)
+        output["facts"] = [entry["n"] for entry in written if entry["kind"] == "fact"]
+        settled_dispatch = bool(report or worker_stopped)
+        if not settled_dispatch and refused and row.get("dispatch"):
+            try:
+                settled_dispatch = any(
+                    item["dispatch"] == row["dispatch"] and orca.start_attempt_settled(item)
+                    for item in orca.workers(run, until=row["dispatch"])
                 )
-                rf_overlay = row.get("review_family_overlay")
-                facts.append({"kind": "fact", "fact": "review", "commit": row["base"],
-                              "tree": None if in_folder else gitio.tree(root, row["base"]),
-                              "paths": row["paths"], "context": row.get("context") or [], "verdict": verdict,
-                              "reviewer": ident, "wrote": bool(changed), "completed": outcome == "succeeded",
-                              **({"review_independence": tag} if tag is not None else {}),
-                              **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
-                              **({"review_family_overlay": rf_overlay} if rf_overlay else {}),
-                              **({"author_families": authors} if authors else {}),
-                              **({"notes": reviewer_notes} if reviewer_notes else {}),
-                              **({"same_session": True} if same_session else {}),
-                              "findings": found})
-                output.update(verdict=verdict,
-                              **({"review_independence": tag} if tag is not None else {}),
-                              **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
-                              **({"review_family_overlay": rf_overlay} if rf_overlay else {}),
-                              **({"author_families": authors} if authors else {}),
-                              **({"notes": reviewer_notes} if reviewer_notes else {}),
-                              findings=[_format_finding(item) for item in found])
-                if same_session:
-                    output["note"] = "the review ran in the same session as an implementer, so this review covers nothing"
-                elif changed:
-                    output["note"] = "the reviewer changed files, so this review covers nothing"
-                elif outcome != "succeeded":
-                    output["note"] = (f"Orca reports the review as {outcome}, not completed: its findings are kept, "
-                                      "and it covers nothing and closes no finding")
-            else:
-                if reviewer_notes:
-                    fact["reviewer_notes"] = reviewer_notes
-                    output["reviewer_notes"] = reviewer_notes
-                if found:
-                    fact["partial_findings"] = found
-                    output["partial_findings"] = [_format_finding(item) for item in found]
-                output["note"] = ("the reviewer's message has no result object with a verdict, so no review is recorded; "
-                                  "dispatch the review again if it is needed")
-        if fact["summary"]:
-            output["summary"] = fact["summary"]
-        output["facts"] = [entry["n"] for entry in writer.append(*facts)]
-        if report or worker_stopped:
+            except PodError:
+                settled_dispatch = False
+        if settled_dispatch:
             capacity.wake(settled=(row["dispatch"],) if row.get("dispatch") else ())
         return output
 
@@ -1836,12 +1875,24 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
             merged.append({"kind": "merged", "at": _epoch(entry.get("at")), "detail": str(entry.get("observed") or "")[:120]})
     records = []
     for row in state.assignments.values():
-        confirmed = bool(row.get("dispatch")) and not row.get("void")
+        confirmed = bool(row.get("dispatch")) and (not row.get("void") or bool(row.get("refusal")))
         seen = row.get("effective") or (row.get("route") if row.get("effective_seen") else None)
         effective = None if (not confirmed or row.get("effective_unknown")) else seen
+        refusal_obj = None
+        if row.get("refusal"):
+            done = state.result(row["id"])
+            refusal_obj = {
+                "kind": row["refusal"],
+                "task": row.get("task"),
+                "dispatch": row.get("dispatch"),
+                "why": (done or {}).get("why"),
+            }
         records.append({"assignment": row["id"], "role": row.get("role"), "profile": row.get("profile"),
                         **({"follows": row["follows"]} if row.get("follows") else {}),
                         **({"review_family_overlay": row["review_family_overlay"]} if row.get("review_family_overlay") else {}),
+                        **({"review_independence": row["review_independence"]} if row.get("review_independence") else {}),
+                        **({"refusal": refusal_obj} if refusal_obj else {}),
+                        **({"refusal_of": row["refusal_of"]} if row.get("refusal_of") else {}),
                         "title": row.get("title"), "void": bool(row.get("void")),
                         "requested_route": _route_record(row.get("route"), None, row.get("requested_review_fallback_reason")),
                         "effective_route": _route_record(effective, row.get("review_independence"),
@@ -1879,7 +1930,8 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     rows = []
     for row in state.assignments.values():
         done = state.result(row["id"])
-        status = ("void" if row.get("void") else f"accepted ({done['decision']}, {done['outcome']})" if done
+        status = ("void (refused)" if row.get("refusal") else "void" if row.get("void")
+                  else f"accepted ({done['decision']}, {done['outcome']})" if done
                   else "start unknown" if not row.get("dispatch") else "running" if live.get(row["id"]) else
                   "finished, not accepted" if live.get(row["id"]) is False else "not read")
         follows = f" (follows {row['follows']})" if row.get("follows") else ""
