@@ -2993,3 +2993,61 @@ class RefusalRoutingTests(CoreCase):
         self.assertEqual(by_id["a13"]["effective_route"]["fallback_tag"], "same_provider_fallback")
         for ident in ("a10", "a11", "a12", "a13"):
             self.assertNotIn("same_family_fallback", by_id[ident])
+
+    def test_accept_keeps_recorded_same_provider_for_02336_inflight_assignment(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/gemini-4-neon-high/high: enabled\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "paused_agents:\n  codex: quota\n"
+            "profiles:\n"
+            "  build-deep: implement antigravity/gemini-4-neon/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon-high/high\n"
+        )
+        self.write_routes(cfg)
+        commit = self._author("antigravity/gemini-4-neon/high", {"src/a.py": "google\n"})
+        target, _, _, _ = commands.locate(self.repo, None)
+        with commands._write_objective(target) as (writer, _):
+            # In-flight 0.23.36 assignment: Codex held, requested suffixed route, observed canonical route,
+            # recorded same_provider with a requested quota-fallback reason and no structured same_family_fallback.
+            writer.append({
+                "kind": "assignment", "id": "a10", "role": "review", "title": "0.23.36 suffix quota",
+                "paths": ["src/a.py"], "base": commit,
+                "route": "antigravity/gemini-4-neon-high/high", "request": "req-02336-suffix",
+                "requested_review_fallback_reason": "codex paused (quota)",
+            })
+            writer.append({
+                "kind": "assignment", "id": "a10", "task": "task_02336_s", "dispatch": "ctx_02336_s",
+                "effective": "antigravity/gemini-4-neon/high", "effective_seen": True,
+                "review_independence": "same_provider",
+            })
+        import json as _json
+        native = self.orca()
+        run_id = next(iter(native["runs"]))
+        native["tasks"]["task_02336_s"] = {
+            "id": "task_02336_s", "run_id": run_id, "task_title": "task_02336_s",
+            "status": "dispatched", "result": None, "spec": "Review.",
+        }
+        self.orca_file.write_text(_json.dumps(native))
+        self.finish("task_02336_s", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+
+        acc = commands.accept(self.repo, None, "a10")
+        self.assertEqual(acc["review_independence"], "same_provider")
+        self.assertNotIn("review_fallback_reason", acc)
+        self.assertNotIn("same_family_fallback", acc)
+
+        review_fact = next(e for e in self.entries("widget") if e.get("fact") == "review" and e.get("reviewer") == "a10")
+        self.assertEqual(review_fact["review_independence"], "same_provider")
+        self.assertNotIn("review_fallback_reason", review_fact)
+        self.assertNotIn("same_family_fallback", review_fact)
+
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == "a10")
+        self.assertEqual(rec["review_independence"], "same_provider")
+        self.assertEqual(rec["effective_route"]["fallback_tag"], "same_provider")
+        self.assertNotIn("fallback_reason", rec["effective_route"])
+        self.assertEqual(rec["requested_route"]["fallback_reason"], "codex paused (quota)")
+        self.assertNotIn("same_family_fallback", rec)

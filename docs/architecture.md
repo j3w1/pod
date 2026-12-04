@@ -610,11 +610,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     settled refusal takes precedence over manual `Pin` so Pin never relaunches a refused route:
     - If the profile defines `on-refusal` routes (shipped `review-fast` and `review-deep` keep
       Claude out of their normal chains and list Claude by depth then `antigravity/gemini-4-neon/high`
-      under `on-refusal`), Pod skips `review_agents` on `on-refusal` routes, skips already-refused
-      routes per resolved launch identity across both `on-refusal` and the untried normal chain
-      (not the whole agent, so `antigravity/gemini-4-neon/high` stays eligible after
-      `antigravity/claude-opus-5-5/high` refuses), and applies the reviewer-selection rule above
-      (with no overlay needed for `same_family_fallback`). The refusal-hop assignment records
+      under `on-refusal`), Pod follows the reviewer-selection rule above and records
       `review_independence` and `refusal_of: {assignment, task, dispatch}` (visible inside
       `assignment_records[]` of `pod status --json`).
     - If the profile has no `on-refusal` routes (including all `implement` and `investigate` profiles, which do not accept `on-refusal`),

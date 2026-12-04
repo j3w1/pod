@@ -1432,6 +1432,21 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict, *, counts=Non
     return result
 
 
+def _recorded_review_proof(row: dict) -> tuple[str | None, str | None]:
+    """Keep the recorded review classification and reason for a row without structured same_family_fallback."""
+    tag = row.get("review_independence")
+    reason = row.get("review_fallback_reason")
+    if tag == "same_family_fallback":
+        fb_reason = reason or row.get("requested_review_fallback_reason")
+        if isinstance(fb_reason, str) and fb_reason.startswith("mixed authors: "):
+            tag = "mixed_author_fallback"
+        elif fb_reason:
+            tag = "same_provider_fallback"
+        else:
+            tag = "same_provider"
+    return tag, reason
+
+
 def _effective_review_proof(
     requested_route: str,
     actual_route: str | None,
@@ -1458,7 +1473,7 @@ def _effective_review_proof(
         act_launch = routefile._launch_identity(actual_route)
         same_launch = (
             actual_route == requested_route
-            or (req_launch is not None and req_launch == act_launch)
+            or (has_structured and req_launch is not None and req_launch == act_launch)
         )
         authorized_fallback = (
             same_launch
@@ -1821,16 +1836,21 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                             same_session = bool(review_handle and review_handle in impl_handles)
                         except PodError:
                             pass
-                    reviewer_route = row.get("effective") or row["route"]
-                    primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
                     authors = sorted(state.author_families())
-                    tag, fallback_reason, applied_sff = _effective_review_proof(
-                        row["route"], reviewer_route, set(authors), primary_agent,
-                        row.get("requested_review_fallback_reason") or row.get("review_fallback_reason"),
-                        row.get("requested_same_family_fallback") or row.get("same_family_fallback"),
-                        observed_effective=not row.get("effective_unknown"),
-                        refusal_hop=bool(row.get("refusal_of")),
-                    )
+                    structured_sff = row.get("requested_same_family_fallback") or row.get("same_family_fallback")
+                    if isinstance(structured_sff, dict) and structured_sff:
+                        reviewer_route = row.get("effective") or row["route"]
+                        primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
+                        tag, fallback_reason, applied_sff = _effective_review_proof(
+                            row["route"], reviewer_route, set(authors), primary_agent,
+                            row.get("requested_review_fallback_reason") or row.get("review_fallback_reason"),
+                            structured_sff,
+                            observed_effective=not row.get("effective_unknown"),
+                            refusal_hop=bool(row.get("refusal_of")),
+                        )
+                    else:
+                        tag, fallback_reason = _recorded_review_proof(row)
+                        applied_sff = None
                     rf_overlay = row.get("review_family_overlay")
                     facts.append({"kind": "fact", "fact": "review", "commit": row["base"],
                                   "tree": None if in_folder else gitio.tree(root, row["base"]),
@@ -2102,15 +2122,10 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
                 "why": (done or {}).get("why"),
             }
         has_sff = isinstance(row.get("same_family_fallback"), dict) and bool(row.get("same_family_fallback"))
-        review_ind = row.get("review_independence")
-        if review_ind == "same_family_fallback" and not has_sff:
-            fb_reason = row.get("review_fallback_reason") or row.get("requested_review_fallback_reason")
-            if isinstance(fb_reason, str) and fb_reason.startswith("mixed authors: "):
-                review_ind = "mixed_author_fallback"
-            elif fb_reason:
-                review_ind = "same_provider_fallback"
-            else:
-                review_ind = "same_provider"
+        if has_sff:
+            review_ind = row.get("review_independence")
+        else:
+            review_ind, _ = _recorded_review_proof(row)
         records.append({"assignment": row["id"], "role": row.get("role"), "profile": row.get("profile"),
                         **({"follows": row["follows"]} if row.get("follows") else {}),
                         **({"review_family_overlay": row["review_family_overlay"]} if row.get("review_family_overlay") else {}),

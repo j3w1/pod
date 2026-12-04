@@ -1563,25 +1563,25 @@ class RouteFileTests(PodCase):
         prefs = routefile.load(self.write_routes(cfg))
         # Normal refusal hop skips review_agents and picks Claude Opus high in configured order.
         hop = routefile.resolve_dispatch(prefs, profile="review-deep", author_families={"Google"},
-                                         refusal_hop=True, refused_agents={"codex"})
+                                         refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"})
         self.assertEqual((hop.ok, hop.route, hop.review_independence),
                          (True, "claude/claude-opus-5-5/high", "cross_provider_fallback"))
         # Claude-authored diff (Anthropic) skips Claude -> picks Gemini (cross_provider_fallback).
         claude_auth = routefile.resolve_dispatch(prefs, profile="review-deep", author_families={"Anthropic"},
-                                                 refusal_hop=True, refused_agents={"codex"})
+                                                 refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"})
         self.assertEqual((claude_auth.ok, claude_auth.route, claude_auth.review_independence),
                          (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback"))
         # Claude paused on Google-authored diff -> picks Gemini as same_family_fallback.
         paused_claude = routefile.load(self.write_routes(cfg + "paused_agents: [claude-max]\n"))
         gem_fb = routefile.resolve_dispatch(paused_claude, profile="review-deep", author_families={"Google"},
-                                            refusal_hop=True, refused_agents={"codex"})
+                                            refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"})
         self.assertEqual((gem_fb.ok, gem_fb.route, gem_fb.review_independence),
                          (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
         self.assertEqual(gem_fb.same_family_fallback["unusable_routes"][0]["reason"], "paused")
         # Both refusal routes held -> no_eligible_route.
         both_held = routefile.load(self.write_routes(cfg + "paused_agents: [claude-max, agy-gemini]\n"))
         blocked = routefile.resolve_dispatch(both_held, profile="review-deep", author_families={"Google"},
-                                             refusal_hop=True, refused_agents={"codex"})
+                                             refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"})
         self.assertEqual((blocked.ok, blocked.error_code), (False, "no_eligible_route"))
         # Profile without refusal_routes skips every route on the refused agent.
         build_hop = routefile.resolve_dispatch(prefs, profile="build-deep", refusal_hop=True, refused_agents={"codex"})

@@ -1712,8 +1712,7 @@ def _resolve_dispatch_once(
             if use_refusal_chain:
                 cand_launch = _launch_identity(cand)
                 if (cand in refused_route_set
-                        or (cand_launch is not None and cand_launch in refused_launch_set)
-                        or (not refused_route_set and agent in refused_agent_set)):
+                        or (cand_launch is not None and cand_launch in refused_launch_set)):
                     evaluated_skips.append({
                         "route": cand, "family": family, "reason": "refused",
                         "detail": f"route {cand} refused a prior attempt",
