@@ -131,7 +131,8 @@ def main():
             with open(STATE, "w") as stream:
                 json.dump(state, stream)
             raise SystemExit(1)
-        reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
+        start_reply = {k: v for k, v in receipt.items() if k != "launch"} if state.get("omit_start_launch") else receipt
+        reply(True, {**start_reply, "mutation": {"requestId": request, "replayed": False}}, state)
     if command == "send" and (option(args, "--to") or "").startswith(("run:", "term_")):
         recipient = option(args, "--to")
         request = option(args, "--retry-request")

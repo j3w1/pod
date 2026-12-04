@@ -1450,18 +1450,32 @@ def _dispatch_author_families(state: State, row: dict) -> set[str]:
     return set()
 
 
+def _receipt_effective(request: str | None) -> str | None:
+    """Read `receipt.launch.effective` from Orca's completion receipt, or None if unavailable."""
+    if not request:
+        return None
+    try:
+        answer = orca.call("orchestration", "request-show", "--request", request)
+    except PodError:
+        return None
+    receipt = answer.get("receipt") if isinstance(answer, dict) and answer.get("state") == "completed" else None
+    launch = receipt.get("launch") if isinstance(receipt, dict) and isinstance(receipt.get("launch"), dict) else {}
+    return routefile.canonical_effective(launch.get("effective"))
+
+
 def _review_proof(
     row: dict,
     *,
     authors: set[str] | None = None,
     primary_agent: str | None = None,
     compute: bool = False,
+    observed_route: str | None = None,
 ) -> tuple[str | None, str | None, dict | None]:
     """Return `(review_independence, review_fallback_reason, same_family_fallback)` for an assignment.
 
     If the assignment already stores a classification bound to its observed launch, return it
     verbatim with no rewriting. Only when `compute=True` and none is stored yet, derive it once
-    from the observed launch against the dispatch-time `authors`."""
+    from the observed launch against the dispatch-time `authors`; never fall back to `row["route"]`."""
     tag = row.get("review_independence")
     reason = row.get("review_fallback_reason")
     raw_sff = row.get("same_family_fallback")
@@ -1470,16 +1484,22 @@ def _review_proof(
         return tag, reason, sff
     if not compute or row.get("role") != "review":
         return None, reason, sff
-    seen = row.get("effective") or (row.get("route") if row.get("effective_seen") else None)
-    observed = bool(seen) and not row.get("effective_unknown")
+    if observed_route:
+        seen = observed_route
+        observed = True
+    else:
+        seen = row.get("effective") or (row.get("route") if row.get("effective_seen") else None)
+        observed = bool(seen) and not row.get("effective_unknown")
+    if not observed:
+        return None, None, None
     return _effective_review_proof(
         row["route"],
-        seen or row["route"],
+        seen,
         authors or set(),
         primary_agent,
         row.get("requested_review_fallback_reason") or reason,
         row.get("requested_same_family_fallback") or sff,
-        observed_effective=observed,
+        observed_effective=True,
         refusal_hop=bool(row.get("refusal_of")),
     )
 
@@ -1877,16 +1897,32 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                     authors = sorted(dispatch_authors)
                     primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
                     stored_tag = row.get("review_independence")
+                    has_stored_tag = isinstance(stored_tag, str) and bool(stored_tag)
+                    seen = row.get("effective") or (row.get("route") if row.get("effective_seen") else None)
+                    launch_observed = bool(seen) and not row.get("effective_unknown")
+                    receipt_effective = (
+                        _receipt_effective(row.get("request"))
+                        if not has_stored_tag and not launch_observed
+                        else None
+                    )
                     tag, fallback_reason, applied_sff = _review_proof(
                         row, authors=dispatch_authors, primary_agent=primary_agent, compute=True,
+                        observed_route=receipt_effective,
                     )
-                    if not (isinstance(stored_tag, str) and stored_tag) and tag is not None:
-                        facts.append({
+                    if not has_stored_tag and tag is not None:
+                        assignment_update = {
                             "kind": "assignment", "id": ident,
                             "review_independence": tag,
                             **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
                             **({"same_family_fallback": applied_sff} if applied_sff else {}),
-                        })
+                        }
+                        if receipt_effective:
+                            if receipt_effective != row["route"] or row.get("effective"):
+                                assignment_update["effective"] = receipt_effective
+                            assignment_update["effective_seen"] = True
+                            if row.get("effective_unknown"):
+                                assignment_update["effective_unknown"] = False
+                        facts.append(assignment_update)
                     rf_overlay = row.get("review_family_overlay")
                     facts.append({"kind": "fact", "fact": "review", "commit": row["base"],
                                   "tree": None if in_folder else gitio.tree(root, row["base"]),

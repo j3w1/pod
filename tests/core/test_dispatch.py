@@ -3186,3 +3186,158 @@ class RefusalRoutingTests(CoreCase):
         self.assertEqual(by_id["a21"]["review_independence"], "same_family_fallback")
         self.assertEqual(by_id["a21"]["effective_route"]["fallback_tag"], "same_family_fallback")
         self.assertEqual(by_id["a21"]["same_family_fallback"], req_sff)
+
+    def test_accept_reads_receipt_launch_when_start_lacks_launch(self):
+        self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+        # Pause antigravity so review-fast requests Codex same-family fallback, while Orca's start reply omits launch
+        # and the completion receipt records a different model (first cross-family Gemini, then same-family Sol).
+        self.write_routes(self.CFG + "paused_agents:\n  antigravity: quota\n")
+        for label, eff, expected_tag, expected_route in (
+            (
+                "different_family",
+                {"agent": "antigravity", "model": "gemini-4-neon-high", "effort": None},
+                "cross_provider_fallback",
+                {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high", "fallback_tag": "cross_provider_fallback"},
+            ),
+            (
+                "different_same_family_model",
+                {"agent": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                "same_provider",
+                {"agent": "codex", "model": "gpt-6.2-sol", "effort": "high", "fallback_tag": "same_provider"},
+            ),
+        ):
+            with self.subTest(case=label):
+                self.set_orca(omit_start_launch=True, effective=eff)
+                rev = commands.dispatch(self.repo, None, profile="review-fast", title=f"no launch {label}", spec="Review.")
+                self.assertEqual(rev["route"], "codex/gpt-6.1-terra/high")
+                self.assertNotIn("review_independence", rev)
+                self.assertNotIn("same_family_fallback", rev)
+                self.assertNotIn("review_fallback_reason", rev)
+
+                pre_row = state.fold(self.entries("widget")).assignments[rev["assignment"]]
+                self.assertTrue(pre_row.get("effective_unknown"))
+                self.assertNotIn("effective", pre_row)
+                self.assertNotIn("effective_seen", pre_row)
+                self.assertNotIn("review_independence", pre_row)
+
+                pre_status = commands.status(self.repo, None, remote=False, typed=True)
+                pre_rec = next(item for item in pre_status["assignment_records"] if item["assignment"] == rev["assignment"])
+                self.assertIsNone(pre_rec["effective_route"])
+                self.assertNotIn("review_independence", pre_rec)
+                self.assertNotIn("same_family_fallback", pre_rec)
+
+                self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+                acc = commands.accept(self.repo, None, rev["assignment"])
+                self.assertEqual(acc["review_independence"], expected_tag)
+                self.assertNotIn("same_family_fallback", acc)
+                self.assertNotIn("review_fallback_reason", acc)
+
+                entries = self.entries("widget")
+                tagged_updates = [
+                    e for e in entries
+                    if e.get("kind") == "assignment" and e.get("id") == rev["assignment"] and "review_independence" in e
+                ]
+                self.assertEqual(len(tagged_updates), 1)
+                self.assertEqual(tagged_updates[0]["review_independence"], expected_tag)
+
+                review_fact = next(e for e in entries if e.get("fact") == "review" and e.get("reviewer") == rev["assignment"])
+                self.assertEqual(review_fact["review_independence"], expected_tag)
+                self.assertNotIn("same_family_fallback", review_fact)
+                self.assertNotIn("review_fallback_reason", review_fact)
+
+                post_status = commands.status(self.repo, None, remote=False, typed=True)
+                post_rec = next(item for item in post_status["assignment_records"] if item["assignment"] == rev["assignment"])
+                self.assertEqual(post_rec["review_independence"], expected_tag)
+                self.assertEqual(post_rec["effective_route"], expected_route)
+                self.assertNotIn("same_family_fallback", post_rec)
+
+                # Repeat accept is idempotent and stores no duplicate assignment entry.
+                repeat = commands.accept(self.repo, None, rev["assignment"])
+                self.assertTrue(repeat["already"])
+                self.assertEqual(len(self.entries("widget")), len(entries))
+
+    def test_accept_stores_no_classification_without_observed_launch(self):
+        commit = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+        target, _, _, _ = commands.locate(self.repo, None)
+        with commands._write_objective(target) as (writer, _):
+            writer.append({
+                "kind": "assignment", "id": "a10", "role": "review", "title": "unobserved review",
+                "paths": ["src/a.py"], "base": commit,
+                "route": "antigravity/gemini-4-neon/high", "request": "req-unobserved-no-launch",
+                "task": "task_unobs", "dispatch": "ctx_unobs",
+            })
+        import json as _json
+        native = self.orca()
+        run_id = next(iter(native["runs"]))
+        native["tasks"]["task_unobs"] = {
+            "id": "task_unobs", "run_id": run_id, "task_title": "task_unobs",
+            "status": "dispatched", "result": None, "spec": "Review.",
+        }
+        native["requests"]["req-unobserved-no-launch"] = {
+            "spec": "Review.",
+            "receipt": {"taskId": "task_unobs", "dispatchId": "ctx_unobs", "state": "ready"},
+        }
+        self.orca_file.write_text(_json.dumps(native))
+        self.finish("task_unobs", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+
+        before = self.entries("widget")
+        acc = commands.accept(self.repo, None, "a10")
+        self.assertEqual(acc["verdict"], "pass")
+        self.assertNotIn("review_independence", acc)
+        self.assertNotIn("review_fallback_reason", acc)
+        self.assertNotIn("same_family_fallback", acc)
+
+        added = self.entries("widget")[len(before):]
+        self.assertEqual([e for e in added if e.get("kind") == "assignment"], [])
+        review_fact = next(e for e in added if e.get("fact") == "review" and e.get("reviewer") == "a10")
+        self.assertNotIn("review_independence", review_fact)
+        self.assertNotIn("review_fallback_reason", review_fact)
+        self.assertNotIn("same_family_fallback", review_fact)
+
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == "a10")
+        self.assertIsNone(rec["effective_route"])
+        self.assertNotIn("review_independence", rec)
+        self.assertNotIn("same_family_fallback", rec)
+
+    def test_accept_succeeds_without_classification_when_request_show_raises(self):
+        commit = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+        target, _, _, _ = commands.locate(self.repo, None)
+        with commands._write_objective(target) as (writer, _):
+            writer.append({
+                "kind": "assignment", "id": "a10", "role": "review", "title": "unobserved request-show fails",
+                "paths": ["src/a.py"], "base": commit,
+                "route": "antigravity/gemini-4-neon/high", "request": "req-show-raises",
+                "task": "task_show_raises", "dispatch": "ctx_show_raises",
+            })
+        import json as _json
+        native = self.orca()
+        run_id = next(iter(native["runs"]))
+        native["tasks"]["task_show_raises"] = {
+            "id": "task_show_raises", "run_id": run_id, "task_title": "task_show_raises",
+            "status": "dispatched", "result": None, "spec": "Review.",
+        }
+        self.orca_file.write_text(_json.dumps(native))
+        self.finish("task_show_raises", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        self.set_orca(fail="request-show")
+
+        before = self.entries("widget")
+        acc = commands.accept(self.repo, None, "a10")
+        self.assertEqual(acc["verdict"], "pass")
+        self.assertIsNone(self.orca()["fail"])
+        self.assertNotIn("review_independence", acc)
+        self.assertNotIn("review_fallback_reason", acc)
+        self.assertNotIn("same_family_fallback", acc)
+
+        added = self.entries("widget")[len(before):]
+        self.assertEqual([e for e in added if e.get("kind") == "assignment"], [])
+        review_fact = next(e for e in added if e.get("fact") == "review" and e.get("reviewer") == "a10")
+        self.assertNotIn("review_independence", review_fact)
+        self.assertNotIn("review_fallback_reason", review_fact)
+        self.assertNotIn("same_family_fallback", review_fact)
+
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == "a10")
+        self.assertIsNone(rec["effective_route"])
+        self.assertNotIn("review_independence", rec)
+        self.assertNotIn("same_family_fallback", rec)
