@@ -301,7 +301,7 @@ class DrawTests(WorkspaceCase):
         self.assertEqual(self.space.what_if_author, "OpenAI")
         held_screen = "\n".join(text(self.space.lines(120, 30)))
         self.assertIn("What-If exclude:", held_screen)
-        self.assertIn("Review tag: same_provider_fallback", held_screen)
+        self.assertIn("Review tag: same_family_fallback", held_screen)
         self.assertIn("Fallback:", held_screen)
         self.assertIn("agy-gemini", held_screen)
         self.assertNotIn("Skipped codex/gpt-6.1-terra/high: model family", held_screen)
@@ -317,7 +317,7 @@ class DrawTests(WorkspaceCase):
         cfg = (
             "schema: pod/v2\nroutes:\n"
             "  codex/gpt-6.1-terra/high: enabled\n"
-            "preferred: null\npinned: null\n"
+            "preferred: null\npinned: codex/gpt-6.1-terra/high\n"
             "review_agents: [codex]\n"
             "profiles:\n"
             "  review-fast: review codex/gpt-6.1-terra/high\n"

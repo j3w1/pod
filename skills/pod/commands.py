@@ -683,7 +683,7 @@ def _resolve_review_dispatch(
     reason: str | None,
     exclude_agents: list[str],
     author_families: set[str],
-    author_counts: dict[str, int],
+    author_routes: set[str] | frozenset[str] = frozenset(),
     reviewer_notes: list[str],
     words: str | None,
     after: str | None,
@@ -722,7 +722,8 @@ def _resolve_review_dispatch(
             }
     res = routefile.resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
-        author_families=author_families, author_counts=author_counts, reviewer_notes=reviewer_notes,
+        author_families=author_families, author_routes=author_routes,
+        reviewer_notes=reviewer_notes,
         allow_review_exception=False,
         refusal_hop=bool(refusal_of),
         refused_routes=refused_routes,
@@ -753,7 +754,8 @@ def _resolve_review_dispatch(
     allow_claude = (after is None and why is None)
     res = routefile.resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
-        author_families=author_families, author_counts=author_counts, reviewer_notes=reviewer_notes,
+        author_families=author_families, author_routes=author_routes,
+        reviewer_notes=reviewer_notes,
         allow_review_exception=True,
         allow_claude_exception=allow_claude,
         objective=scope_objective,
@@ -796,7 +798,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                       spec: str | None = None) -> dict:
     """Read-only route resolution and worker-cap admission."""
     authors: set[str] = set()
-    counts: dict[str, int] = {}
+    author_routes: set[str] = set()
     frozen: str | None = None
     notes: list[str] = []
     folded: State | None = None
@@ -820,13 +822,14 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
     if folded is not None:
         _require_owner(folded)
         authors = folded.author_families()
+        author_routes = folded.author_routes()
         notes = _reviewer_note_lines(folded)
     preferences = overlays.evaluate()
     excluded = list(exclude_agents or ())
     scope_objective = folded.id if folded is not None else None
     admission = routefile.resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason,
-        author_families=authors, reviewer_notes=notes, objective=scope_objective)
+        author_families=authors, author_routes=author_routes, reviewer_notes=notes, objective=scope_objective)
     refused_override: dict | None = None
     preview_note: str | None = None
     refusal_of: dict | None = None
@@ -843,7 +846,6 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                 plan_digest = _plan_digest(spec)
             else:
                 frozen = gitio.commit(root, commit or "HEAD")
-                counts = folded.author_counts(root, frozen)
                 eff_role = role
                 if eff_role is None and profile:
                     prof_obj = routefile.effective_profiles(preferences, objective=scope_objective).get(profile)
@@ -852,7 +854,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                     match_paths = _review_paths(root, folded, frozen, declared_paths, strict=False)
         res, _exception, refused_override, preview_note, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
-            author_families=authors, author_counts=counts, reviewer_notes=notes,
+            author_families=authors, author_routes=author_routes, reviewer_notes=notes,
             words=words, after=after, why=why, state=folded, root=root, commit=frozen, dry_run=True,
             paths_=match_paths, plan=plan_digest, objective=scope_objective,
         )
@@ -876,6 +878,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         "author_families": list(res.author_families),
         "review_independence": res.review_independence if ok else None,
         **({"review_fallback_reason": res.review_fallback_reason} if ok and res.review_fallback_reason else {}),
+        **({"same_family_fallback": res.same_family_fallback} if ok and res.same_family_fallback else {}),
         **({"review_family_overlay": res.review_family_overlay} if ok and res.review_family_overlay else {}),
         **({"refusal_of": refusal_of} if ok and refusal_of else {}),
         "paused_agents": list(active_paused),
@@ -974,12 +977,12 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         if admission.error_code == "role_held":    # the admission decision comes before anything else is checked
             raise PodError(admission.error_code, admission.error_message, fix=admission.error_fix)
         authors = state.author_families()
+        author_routes = state.author_routes()
         in_folder = folder(state)
         if in_folder:
             _folder_after(state, after)
             worktree = _folder_worktree(state, worktree, commit)
         base = None if in_folder else gitio.commit(root, commit or "HEAD")
-        counts = {} if in_folder else state.author_counts(root, base)
         notes = _reviewer_note_lines(state)
         excluded = list(exclude_agents or ())
         paths_ = gitio.declared(paths_)
@@ -995,7 +998,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                 match_paths = _review_paths(root, state, base, paths_, strict=False)
         res, exception, refused_override, _preview_note, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
-            author_families=authors, author_counts=counts, reviewer_notes=notes,
+            author_families=authors, author_routes=author_routes, reviewer_notes=notes,
             words=words, after=after, why=why, state=state, root=root, commit=base, dry_run=False,
             paths_=match_paths, plan=plan_digest,
         )
@@ -1038,11 +1041,14 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                       **({"reason": res.reason} if res.reason else {}),
                       **({"context": context} if context else {}),
                       **({"plan": plan_digest} if role == "review" and in_folder and plan_digest else {}),
+                      **({"author_families": sorted(authors)} if role == "review" else {}),
                       **({"review_exception": exception} if exception else {}),
                       **({"review_family_overlay": res.review_family_overlay} if res.review_family_overlay else {}),
                       **({"refusal_of": refusal_of} if refusal_of else {}),
                       **({"requested_review_fallback_reason": res.review_fallback_reason}
-                         if res.review_fallback_reason else {})}
+                         if res.review_fallback_reason else {}),
+                      **({"requested_same_family_fallback": res.same_family_fallback}
+                         if res.same_family_fallback else {})}
         text = packet(state, assignment, spec)
         assignment["packet"] = hashlib.sha256(text.encode()).hexdigest()
         writer.append(assignment)
@@ -1427,42 +1433,139 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict, *, counts=Non
     return result
 
 
+def _dispatch_author_families(state: State, row: dict) -> set[str]:
+    """Author families as of this assignment's dispatch, never later integrations."""
+    recorded = row.get("author_families")
+    if isinstance(recorded, list):
+        return {str(item) for item in recorded if item}
+    ident = row.get("id")
+    if ident and state.entries:
+        prior = []
+        for entry in state.entries:
+            if entry.get("kind") == "assignment" and entry.get("id") == ident:
+                break
+            prior.append(entry)
+        if prior and prior[0].get("kind") == "objective":
+            return fold(prior).author_families()
+    return set()
+
+
+def _receipt_effective(request: str | None) -> str | None:
+    """Read `receipt.launch.effective` from Orca's completion receipt, or None if unavailable."""
+    if not request:
+        return None
+    try:
+        answer = orca.call("orchestration", "request-show", "--request", request)
+    except PodError:
+        return None
+    receipt = answer.get("receipt") if isinstance(answer, dict) and answer.get("state") == "completed" else None
+    launch = receipt.get("launch") if isinstance(receipt, dict) and isinstance(receipt.get("launch"), dict) else {}
+    return routefile.canonical_effective(launch.get("effective"))
+
+
+def _review_proof(
+    row: dict,
+    *,
+    authors: set[str] | None = None,
+    primary_agent: str | None = None,
+    compute: bool = False,
+    observed_route: str | None = None,
+) -> tuple[str | None, str | None, dict | None]:
+    """Return `(review_independence, review_fallback_reason, same_family_fallback)` for an assignment.
+
+    If the assignment already stores a classification bound to its observed launch, return it
+    verbatim with no rewriting. Only when `compute=True` and none is stored yet, derive it once
+    from the observed launch against the dispatch-time `authors`; never fall back to `row["route"]`."""
+    tag = row.get("review_independence")
+    reason = row.get("review_fallback_reason")
+    raw_sff = row.get("same_family_fallback")
+    sff = raw_sff if isinstance(raw_sff, dict) and raw_sff else None
+    if isinstance(tag, str) and tag:
+        return tag, reason, sff
+    if not compute or row.get("role") != "review":
+        return None, reason, sff
+    if observed_route:
+        seen = observed_route
+        observed = True
+    else:
+        seen = row.get("effective") or (row.get("route") if row.get("effective_seen") else None)
+        observed = bool(seen) and not row.get("effective_unknown")
+    if not observed:
+        return None, None, None
+    return _effective_review_proof(
+        row["route"],
+        seen,
+        authors or set(),
+        primary_agent,
+        row.get("requested_review_fallback_reason") or reason,
+        row.get("requested_same_family_fallback") or sff,
+        observed_effective=True,
+        refusal_hop=bool(row.get("refusal_of")),
+    )
+
+
 def _effective_review_proof(
     requested_route: str,
     actual_route: str | None,
     authors: set[str],
     primary_agent: str | None,
     fallback_reason: str | None,
+    same_family_fallback: dict | None = None,
     *,
     observed_effective: bool = True,
     refusal_hop: bool = False,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, dict | None]:
+    has_structured = isinstance(same_family_fallback, dict) and bool(same_family_fallback)
+    has_fallback = bool(fallback_reason or has_structured)
     if not observed_effective or not actual_route:
-        if fallback_reason:
-            return None, None
+        if has_fallback:
+            return None, None, None
         actual_route = requested_route
     normalized = {routefile.route_family(item) for item in authors if item}
     actual_family = routefile.route_family(actual_route)
-    if fallback_reason:
+    if has_fallback:
         if actual_family not in normalized:
-            return routefile.review_tag(actual_route, normalized, primary_agent, fallback=refusal_hop), None
+            return routefile.review_tag(actual_route, normalized, primary_agent, fallback=refusal_hop), None, None
+        req_launch = routefile._launch_identity(requested_route)
+        act_launch = routefile._launch_identity(actual_route)
+        same_launch = (
+            actual_route == requested_route
+            or (has_structured and req_launch is not None and req_launch == act_launch)
+        )
         authorized_fallback = (
-            actual_route == requested_route and not routefile._is_claude_route(actual_route)
+            same_launch
+            and ((refusal_hop and has_structured) or not routefile._is_claude_route(actual_route))
         )
         if authorized_fallback:
-            return routefile.review_tag(actual_route, normalized, primary_agent, fallback=True,
-                                        mixed=fallback_reason.startswith(routefile.MIXED_PREFIX)), fallback_reason
-        return "same_provider", None
-    return routefile.review_tag(actual_route, normalized, primary_agent, fallback=refusal_hop), None
+            reason = fallback_reason or (same_family_fallback.get("reason") if has_structured else None)
+            if has_structured:
+                return (
+                    routefile.review_tag(
+                        actual_route, normalized, primary_agent, fallback=True, same_family_fallback=True,
+                    ),
+                    reason,
+                    same_family_fallback,
+                )
+            tag = (
+                "mixed_author_fallback"
+                if isinstance(reason, str) and reason.startswith("mixed authors: ")
+                else routefile.review_tag(
+                    actual_route, normalized, primary_agent, fallback=True, same_family_fallback=False,
+                )
+            )
+            return tag, reason, None
+        return "same_provider", None, None
+    return routefile.review_tag(actual_route, normalized, primary_agent, fallback=refusal_hop), None, None
 
 
 def _started(writer, ident: str, started: dict, route: str, *, resolution: routefile.Resolution | None = None,
              role: str | None = None, authors: set[str] | None = None, primary_agent: str | None = None,
-             fallback_reason: str | None = None, review_family_overlay: str | None = None,
-             refusal_of: dict | None = None) -> dict:
+             fallback_reason: str | None = None, same_family_fallback: dict | None = None,
+             review_family_overlay: str | None = None, refusal_of: dict | None = None) -> dict:
     effective = routefile.canonical_effective(started.get("effective"))
     actual_role = resolution.role if resolution else role
     req_fallback = resolution.review_fallback_reason if resolution else fallback_reason
+    req_sff = resolution.same_family_fallback if resolution else same_family_fallback
     rf_overlay = resolution.review_family_overlay if resolution else review_family_overlay
     update = {"kind": "assignment", "id": ident, "task": started["task"], "dispatch": started["dispatch"],
               **({"effective": effective} if effective and effective != route else {}),
@@ -1477,10 +1580,10 @@ def _started(writer, ident: str, started: dict, route: str, *, resolution: route
         result["refusal_of"] = refusal_of
     if actual_role == "review":
         observed_effective = bool(effective)
-        if not observed_effective and req_fallback:
+        if not observed_effective and (req_fallback or req_sff):
             update["effective_unknown"] = True
-        tag, applied_reason = _effective_review_proof(
-            route, effective or route, authors or set(), primary_agent, req_fallback,
+        tag, applied_reason, applied_sff = _effective_review_proof(
+            route, effective or route, authors or set(), primary_agent, req_fallback, req_sff,
             observed_effective=observed_effective,
             refusal_hop=bool(refusal_of),
         )
@@ -1490,6 +1593,9 @@ def _started(writer, ident: str, started: dict, route: str, *, resolution: route
         if applied_reason is not None:
             update["review_fallback_reason"] = applied_reason
             result["review_fallback_reason"] = applied_reason
+        if applied_sff is not None:
+            update["same_family_fallback"] = applied_sff
+            result["same_family_fallback"] = applied_sff
         if rf_overlay:
             result["review_family_overlay"] = rf_overlay
         if authors:
@@ -1610,9 +1716,10 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
     result = _started(
         writer, ident, started_info, row["route"],
         role=row.get("role"),
-        authors=state.author_families() if row.get("role") == "review" else None,
+        authors=_dispatch_author_families(state, row) if row.get("role") == "review" else None,
         primary_agent=primary_agent,
         fallback_reason=row.get("requested_review_fallback_reason"),
+        same_family_fallback=row.get("requested_same_family_fallback"),
         review_family_overlay=row.get("review_family_overlay"),
         refusal_of=row.get("refusal_of"),
     )
@@ -1786,15 +1893,36 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                             same_session = bool(review_handle and review_handle in impl_handles)
                         except PodError:
                             pass
-                    reviewer_route = row.get("effective") or row["route"]
+                    dispatch_authors = _dispatch_author_families(state, row)
+                    authors = sorted(dispatch_authors)
                     primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
-                    authors = sorted(state.author_families())
-                    tag, fallback_reason = _effective_review_proof(
-                        row["route"], reviewer_route, set(authors), primary_agent,
-                        row.get("requested_review_fallback_reason") or row.get("review_fallback_reason"),
-                        observed_effective=not row.get("effective_unknown"),
-                        refusal_hop=bool(row.get("refusal_of")),
+                    stored_tag = row.get("review_independence")
+                    has_stored_tag = isinstance(stored_tag, str) and bool(stored_tag)
+                    seen = row.get("effective") or (row.get("route") if row.get("effective_seen") else None)
+                    launch_observed = bool(seen) and not row.get("effective_unknown")
+                    receipt_effective = (
+                        _receipt_effective(row.get("request"))
+                        if not has_stored_tag and not launch_observed
+                        else None
                     )
+                    tag, fallback_reason, applied_sff = _review_proof(
+                        row, authors=dispatch_authors, primary_agent=primary_agent, compute=True,
+                        observed_route=receipt_effective,
+                    )
+                    if not has_stored_tag and tag is not None:
+                        assignment_update = {
+                            "kind": "assignment", "id": ident,
+                            "review_independence": tag,
+                            **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
+                            **({"same_family_fallback": applied_sff} if applied_sff else {}),
+                        }
+                        if receipt_effective:
+                            if receipt_effective != row["route"] or row.get("effective"):
+                                assignment_update["effective"] = receipt_effective
+                            assignment_update["effective_seen"] = True
+                            if row.get("effective_unknown"):
+                                assignment_update["effective_unknown"] = False
+                        facts.append(assignment_update)
                     rf_overlay = row.get("review_family_overlay")
                     facts.append({"kind": "fact", "fact": "review", "commit": row["base"],
                                   "tree": None if in_folder else gitio.tree(root, row["base"]),
@@ -1802,6 +1930,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                                   "reviewer": ident, "wrote": bool(changed), "completed": outcome == "succeeded",
                                   **({"review_independence": tag} if tag is not None else {}),
                                   **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
+                                  **({"same_family_fallback": applied_sff} if applied_sff else {}),
                                   **({"review_family_overlay": rf_overlay} if rf_overlay else {}),
                                   **({"author_families": authors} if authors else {}),
                                   **({"notes": reviewer_notes} if reviewer_notes else {}),
@@ -1810,6 +1939,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                     output.update(verdict=verdict,
                                   **({"review_independence": tag} if tag is not None else {}),
                                   **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
+                                  **({"same_family_fallback": applied_sff} if applied_sff else {}),
                                   **({"review_family_overlay": rf_overlay} if rf_overlay else {}),
                                   **({"author_families": authors} if authors else {}),
                                   **({"notes": reviewer_notes} if reviewer_notes else {}),
@@ -2063,16 +2193,17 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
                 "dispatch": row.get("dispatch"),
                 "why": (done or {}).get("why"),
             }
+        review_ind, review_fb_reason, sff = _review_proof(row)
         records.append({"assignment": row["id"], "role": row.get("role"), "profile": row.get("profile"),
                         **({"follows": row["follows"]} if row.get("follows") else {}),
                         **({"review_family_overlay": row["review_family_overlay"]} if row.get("review_family_overlay") else {}),
-                        **({"review_independence": row["review_independence"]} if row.get("review_independence") else {}),
+                        **({"review_independence": review_ind} if review_ind else {}),
+                        **({"same_family_fallback": sff} if sff else {}),
                         **({"refusal": refusal_obj} if refusal_obj else {}),
                         **({"refusal_of": row["refusal_of"]} if row.get("refusal_of") else {}),
                         "title": row.get("title"), "void": bool(row.get("void")),
                         "requested_route": _route_record(row.get("route"), None, row.get("requested_review_fallback_reason")),
-                        "effective_route": _route_record(effective, row.get("review_independence"),
-                                                         row.get("review_fallback_reason")),
+                        "effective_route": _route_record(effective, review_ind, review_fb_reason),
                         "events": rows.get(row["id"], {}).get("events", [])})
     return records, merged
 

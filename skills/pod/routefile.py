@@ -159,11 +159,9 @@ class Resolution:
     reviewer_notes: tuple[str, ...] = ()
     reason: str | None = None
     review_fallback_reason: str | None = None
+    same_family_fallback: dict | None = None
     review_family_overlay: str | None = None
     review_family_overlay_words: str | None = None
-
-
-MIXED_PREFIX = "mixed authors: "
 
 
 @dataclass
@@ -1081,7 +1079,7 @@ def review_tag(
     primary_agent: str | None,
     *,
     fallback: bool = False,
-    mixed: bool = False,
+    same_family_fallback: bool = False,
 ) -> str:
     """Compute an honest factual proof tag for a review by comparing model families (providers)."""
     reviewer_agent = _route_parts(reviewer)[0]
@@ -1092,8 +1090,8 @@ def review_tag(
         return "unknown_author" if on_primary else "fallback_unknown_author"
     if reviewer_family not in normalized_authors:
         return "cross_provider" if on_primary else "cross_provider_fallback"
-    if mixed and fallback:
-        return "mixed_author_fallback"
+    if same_family_fallback:
+        return "same_family_fallback"
     return "same_provider" if on_primary else "same_provider_fallback"
 
 
@@ -1149,7 +1147,6 @@ def _review_disallowed_fix(
     *,
     exclude_agents: list[str] | tuple[str, ...] | set[str] = (),
     author_families: set[str] | frozenset[str] = frozenset(),
-    author_counts: dict[str, int] | None = None,
     objective: str | None = None,
     now: datetime | None = None,
     claude_route: bool = False,
@@ -1169,7 +1166,6 @@ def _review_disallowed_fix(
             reason="hint",
             exclude_agents=exclude_agents,
             author_families=author_families,
-            author_counts=author_counts,
             objective=objective,
             now=now,
         ).ok:
@@ -1251,6 +1247,49 @@ def _is_quota_hold(hold: AgentHold) -> bool:
     if _QUOTA_NON_QUOTA_TERMS.search(cleaned):
         return False
     return bool(_QUOTA_POSITIVE_REASON.fullmatch(cleaned))
+
+
+def _hold_fallback_reason(all_hits: list[tuple[str, str, str, AgentHold]]) -> tuple[str, str]:
+    """Classify matched holds into `(reason, detail)` for same-family fallback records."""
+    if any(hold.reason and _is_quota_hold(hold) for _, _, _, hold in all_hits):
+        reason = "quota"
+    elif any(state_kind == "paused" for state_kind, _, _, _ in all_hits):
+        reason = "paused"
+    else:
+        reason = "drained"
+    details = [
+        f"{kind} {key} {'paused' if state_kind == 'paused' else 'soft-drained'}{_hold_clause(hold)}"
+        for state_kind, kind, key, hold in all_hits
+    ]
+    return reason, "; ".join(details)
+
+
+def _canonical_route(route: str) -> str:
+    """Normalize a route string via its resolved Orca launch identity."""
+    ident = _launch_identity(route)
+    if ident is None:
+        return route
+    agent, model, effort = ident
+    return canonical_effective({"agent": agent, "model": model, "effort": effort}) or route
+
+
+def _route_model_key(route: str) -> tuple[str, str] | None:
+    """Resolved model identity `(family, model_id)` for comparing whether a fallback reviewer uses a different model."""
+    canon = _canonical_route(route)
+    _, model = _route_parts(canon)
+    if not model:
+        return None
+    return (route_family(canon), model)
+
+
+def _effort_rank(route: str) -> int:
+    """Ordinal effort rank from `EFFORTS` for the resolved route (higher is deeper effort; unknown is -1)."""
+    parts = _canonical_route(route).split("/")
+    effort = parts[2] if len(parts) >= 3 else ""
+    try:
+        return EFFORTS.index(effort)
+    except ValueError:
+        return -1
 
 
 def _matched_holds(route: str, holds: dict[str, AgentHold]) -> list[tuple[str, str, AgentHold]]:
@@ -1395,6 +1434,7 @@ def _resolve_dispatch_once(
     reason: str | None = None,
     exclude_agents: list[str] | tuple[str, ...] | set[str] = (),
     author_families: set[str] | frozenset[str] = frozenset(),
+    author_routes: set[str] | frozenset[str] = frozenset(),
     reviewer_notes: list[str] | tuple[str, ...] = (),
     allow_review_exception: bool = False,
     allow_claude_exception: bool = True,
@@ -1403,13 +1443,17 @@ def _resolve_dispatch_once(
     refused_routes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     allow_same_family_agents: frozenset[str] = frozenset(),
     review_family_overlay_by_agent: dict[str, Overlay] | None = None,
-    author_counts: dict[str, int] | None = None,
     objective: str | None = None,
     now: datetime | None = None,
 ) -> Resolution:
-    """Single pure dispatch pass; `allow_same_family_agents` lifts only `reviewer_same_family` for those agents."""
-    normalized_authors = frozenset(route_family(item) for item in author_families if item)
+    """Single pure dispatch pass; `allow_same_family_agents` lifts only `reviewer_same_family` (Pin)."""
+    raw_authors = [item for item in (*author_families, *author_routes) if item]
+    normalized_authors = frozenset(route_family(item) for item in raw_authors)
     sorted_authors = tuple(sorted(normalized_authors))
+    author_models = frozenset(
+        key for item in raw_authors
+        if "/" in item and (key := _route_model_key(item)) is not None
+    )
     kept_notes = tuple(str(note) for note in reviewer_notes if str(note).strip())
     cleaned_reason = " ".join(reason.split())[:500] if isinstance(reason, str) and reason.strip() else None
     refused_route_set = frozenset(item.strip() for item in refused_routes if item and item.strip())
@@ -1554,7 +1598,7 @@ def _resolve_dispatch_once(
                                   "reviewer_agent_not_allowed", err_msg,
                                   _review_disallowed_fix(preferences, exclude_agents=excluded_list,
                                                          author_families=normalized_authors,
-                                                         author_counts=author_counts, objective=objective, now=now,
+                                                         objective=objective, now=now,
                                                          claude_route=_is_claude_route(preferences.pinned)),
                                   author_families=sorted_authors, reviewer_notes=kept_notes)
         same_family_pin = (role == "review" and route is None and bool(normalized_authors)
@@ -1591,22 +1635,26 @@ def _resolve_dispatch_once(
                           review_family_overlay=rf_overlay.name if rf_overlay is not None else None,
                           review_family_overlay_words=rf_overlay.words if rf_overlay is not None else None)
 
-    # Ordered candidate list: explicit --route, else refusal route (when hopping), else --profile / default_profiles, else Preferred (or bypassed Pin).
+    # Ordered candidate list in profile order: explicit --route, else (during a pending refusal hop on a
+    # review profile with on-refusal) the on-refusal list followed by the untried normal chain, else
+    # --profile / default_profiles, else Preferred (or bypassed Pin).
     if route is not None:
         if not ROUTE.fullmatch(route or ""):
             return Resolution(False, role, None, None, profile, mcp, None, [],
                               "route_invalid", f"{route!r} is not an agent/model/effort route.",
                               "name one enabled route, for example " + (preferences.enabled() or ["agent/model/effort"])[0],
                               author_families=sorted_authors, reviewer_notes=kept_notes)
-        candidates = [route]
+        candidate_entries = [(route, False)]
     elif use_refusal_chain:
-        candidates = list(prof.refusal_routes)
+        candidate_entries = [(cand, True) for cand in prof.refusal_routes] + [
+            (cand, False) for cand in prof.routes
+        ]
     elif prof is not None:
-        candidates = list(prof.routes)
+        candidate_entries = [(cand, False) for cand in prof.routes]
     elif preferences.preferred:
-        candidates = [preferences.preferred]
+        candidate_entries = [(preferences.preferred, False)]
     elif preferences.pinned:
-        candidates = [preferences.pinned]
+        candidate_entries = [(preferences.pinned, False)]
     else:
         return Resolution(False, role, None, None, profile, mcp, None, [],
                           "route_required", "No Pin, default profile or Preferred route is set.",
@@ -1618,38 +1666,17 @@ def _resolve_dispatch_once(
     held_keys: set[str] = set()
     effort_errors: dict[str, PodError] = {}
     auto_review_family_check = (role == "review" and route is None and bool(normalized_authors)
-                                and not allow_review_exception and not use_refusal_chain)
+                                and not allow_review_exception)
     same_family_eligible: list[str] = []
-    quota_blocked_other: dict[tuple[str, str, str], str] = {}
-    other_family_non_quota_blocked = False
-    # Held candidates whose family also authored the diff: a quota-drained author family is unavailable as a
-    # reviewer either way, so it must not block another author family's fallback reviewer.
-    held_author: dict[str, dict[tuple[str, str, str], str]] = {}
+    evaluated_skips: list[dict] = []
+    seen_candidates: set[str] = set()
 
-    def _is_other_family_allowed_enabled(cand: str, agent: str) -> bool:
-        if not auto_review_family_check or route_family(cand) in normalized_authors or _is_claude_route(cand):
-            return False
-        if preferences.review_agents and agent not in preferences.review_agents:
-            return False
-        return preferences.routes.get(cand) == "enabled"
-
-    def _is_author_family_allowed_enabled(cand: str, agent: str) -> bool:
-        if (not auto_review_family_check or route_family(cand) not in normalized_authors
-                or _is_claude_route(cand)):
-            return False
-        if preferences.review_agents and agent not in preferences.review_agents:
-            return False
-        return preferences.routes.get(cand) == "enabled"
-
-    def _wire_valid(cand: str) -> bool:
-        try:
-            wire_route(cand)
-            return True
-        except PodError:
-            return False
-
-    for cand in candidates:
+    for cand, is_refusal_chain in candidate_entries:
+        if cand in seen_candidates:
+            continue
+        seen_candidates.add(cand)
         agent = split(cand)[0]
+        family = route_family(cand)
         paused_hits = _matched_holds(cand, paused)
         drained_hits = _matched_holds(cand, drained)
         if paused_hits or drained_hits:
@@ -1659,24 +1686,8 @@ def _resolve_dispatch_once(
             )
             for _, _, key, _ in all_hits:
                 held_keys.add(key)
-            if _is_other_family_allowed_enabled(cand, agent):
-                if (not _wire_valid(cand) or _matched_exclude(cand, excluded)
-                        or any(not _is_quota_hold(hold) for _, _, _, hold in all_hits)):
-                    other_family_non_quota_blocked = True
-                else:
-                    for state_kind, kind, key, hold in all_hits:
-                        label = "paused" if state_kind == "paused" else "soft-drained"
-                        quota_blocked_other.setdefault(
-                            (kind, key, state_kind), f"{kind} {key} {label}{_hold_clause(hold)}")
-            elif (_is_author_family_allowed_enabled(cand, agent) and _wire_valid(cand)
-                    and not _matched_exclude(cand, excluded)
-                    and all(_is_quota_hold(hold) for _, _, _, hold in all_hits)):
-                # Only a route that is usable but for its quota hold shows its family is held for quota; an
-                # unusable sibling route adds nothing and takes nothing away.
-                for state_kind, kind, key, hold in all_hits:
-                    label = "paused" if state_kind == "paused" else "soft-drained"
-                    held_author.setdefault(route_family(cand), {}).setdefault(
-                        (kind, key, state_kind), f"{kind} {key} {label}{_hold_clause(hold)}")
+            hold_reason, hold_detail = _hold_fallback_reason(all_hits)
+            evaluated_skips.append({"route": cand, "family": family, "reason": hold_reason, "detail": hold_detail})
             if paused_hits:
                 kind, key, hold = paused_hits[0]
                 trace.append(TraceStep(cand, "skipped", "paused_agent",
@@ -1690,8 +1701,10 @@ def _resolve_dispatch_once(
         excluded_hit = _matched_exclude(cand, excluded)
         if excluded_hit:
             kind, key = excluded_hit
-            if _is_other_family_allowed_enabled(cand, agent):
-                other_family_non_quota_blocked = True
+            evaluated_skips.append({
+                "route": cand, "family": family, "reason": "not_allowed",
+                "detail": f"{kind} {key} is excluded by --exclude-agent",
+            })
             trace.append(TraceStep(cand, "skipped", "excluded_agent",
                                    f"Skipped {cand}: {kind} {key} is excluded by --exclude-agent."))
             continue
@@ -1699,16 +1712,27 @@ def _resolve_dispatch_once(
             if use_refusal_chain:
                 cand_launch = _launch_identity(cand)
                 if (cand in refused_route_set
-                        or (cand_launch is not None and cand_launch in refused_launch_set)
-                        or (not refused_route_set and agent in refused_agent_set)):
+                        or (cand_launch is not None and cand_launch in refused_launch_set)):
+                    evaluated_skips.append({
+                        "route": cand, "family": family, "reason": "refused",
+                        "detail": f"route {cand} refused a prior attempt",
+                    })
                     trace.append(TraceStep(cand, "skipped", "provider_refusal",
                                            f"Skipped {cand}: route {cand} refused a prior attempt."))
                     continue
             elif agent in refused_agent_set:
+                evaluated_skips.append({
+                    "route": cand, "family": family, "reason": "refused",
+                    "detail": f"agent {agent} refused a prior attempt",
+                })
                 trace.append(TraceStep(cand, "skipped", "provider_refusal",
                                        f"Skipped {cand}: agent {agent} refused a prior attempt."))
                 continue
         if preferences.routes.get(cand) != "enabled":
+            evaluated_skips.append({
+                "route": cand, "family": family, "reason": "not_allowed",
+                "detail": "route is not enabled",
+            })
             trace.append(TraceStep(cand, "skipped", "route_not_enabled",
                                    f"Skipped {cand}: route is not enabled."))
             continue
@@ -1716,103 +1740,118 @@ def _resolve_dispatch_once(
             wire_route(cand)
         except PodError as exc:
             effort_errors[cand] = exc
-            if _is_other_family_allowed_enabled(cand, agent):
-                other_family_non_quota_blocked = True
+            evaluated_skips.append({
+                "route": cand, "family": family, "reason": "not_allowed",
+                "detail": str(exc),
+            })
             trace.append(TraceStep(cand, "skipped", exc.code, f"Skipped {cand}: {exc}"))
             continue
         cand_exception = allow_review_exception and (allow_claude_exception or not _is_claude_route(cand))
         if role == "review":
             blocked = _review_route_block_reason(
                 preferences, cand,
-                use_refusal_chain=use_refusal_chain,
+                use_refusal_chain=is_refusal_chain,
                 allow_review_exception=allow_review_exception,
                 allow_claude_exception=allow_claude_exception,
             )
             if blocked is not None:
                 trace_why, _ = blocked
+                evaluated_skips.append({
+                    "route": cand, "family": family, "reason": "not_allowed",
+                    "detail": trace_why,
+                })
                 trace.append(TraceStep(cand, "skipped", "reviewer_agent_not_allowed",
                                        f"Skipped {cand}: {trace_why}."))
                 continue
-        if use_refusal_chain and role == "review":
-            if _is_claude_route(cand) and route_family(cand) in normalized_authors:
-                trace.append(TraceStep(cand, "skipped", "author_family",
-                                       f"Skipped {cand}: model family {route_family(cand)} authored this diff."))
-                continue
-        elif (role == "review" and route is None and bool(normalized_authors)
-                and not cand_exception and route_family(cand) in normalized_authors
-                and agent not in allow_same_family_agents):
-            if not _is_claude_route(cand):
-                same_family_eligible.append(cand)
+        if auto_review_family_check and not cand_exception and family in normalized_authors:
+            same_family_eligible.append(cand)
+            evaluated_skips.append({
+                "route": cand, "family": family, "reason": "authored",
+                "detail": f"model family {family} authored this diff",
+            })
             trace.append(TraceStep(cand, "skipped", "author_family",
-                                   f"Skipped {cand}: model family {route_family(cand)} authored this diff."))
+                                   f"Skipped {cand}: model family {family} authored this diff."))
             continue
         eligible.append(cand)
+        if not (role == "review" and normalized_authors and family in normalized_authors):
+            break
 
     review_fallback_reason: str | None = None
-    if (not eligible and auto_review_family_check and same_family_eligible
-            and quota_blocked_other and not other_family_non_quota_blocked):
-        eligible = list(same_family_eligible)
-        review_fallback_reason = (
-            "other-family review routes unavailable: " + "; ".join(quota_blocked_other.values())
+    same_family_fallback: dict | None = None
+    if eligible:
+        if role == "review" and len(eligible) > 1 and normalized_authors:
+            eligible = sorted(eligible, key=lambda item: route_family(item) in normalized_authors)
+    elif auto_review_family_check and same_family_eligible:
+        ranked = sorted(
+            same_family_eligible,
+            key=lambda cand: (
+                _route_model_key(cand) in author_models,
+                -_effort_rank(cand),
+            ),
         )
-
-    counts = {route_family_: n for route_family_, n in (author_counts or {}).items() if n > 0}
-    enabled_families = {route_family(item) for item, state_ in preferences.routes.items()
-                        if state_ == "enabled" and not _is_claude_route(item)}
-    if (not eligible and auto_review_family_check and same_family_eligible
-            and len(counts) > 1 and enabled_families <= set(counts)
-            and not quota_blocked_other and not other_family_non_quota_blocked):
-        order_ = {agent: index for index, agent in enumerate(preferences.review_agents)}
-        eligible = sorted(same_family_eligible, key=lambda item: (
-            counts.get(route_family(item), 0), order_.get(split(item)[0], len(order_))))
-        review_fallback_reason = (MIXED_PREFIX + ", ".join(f"{family} {n}" for family, n in sorted(counts.items()))
-                                  + "; every enabled non-Claude family authored part of this diff")
-    elif role == "review" and len(eligible) > 1 and not use_refusal_chain:
-        order = {agent: index for index, agent in enumerate(preferences.review_agents)}
-        fallback_rank = len(order)
-        eligible = sorted(eligible, key=lambda item: (route_family(item) in normalized_authors,
-                                                      order.get(split(item)[0], fallback_rank)))
-
-    # The candidate list has no other-family route at all, and another non-Claude author family is held for
-    # quota: that family cannot review either way, so it does not block the fallback reviewer.
-    held_quota_author: dict[tuple[str, str, str], str] = {}
-    for holds in held_author.values():
-        held_quota_author.update(holds)
-    if (not eligible and auto_review_family_check and same_family_eligible and held_quota_author
-            and all(route_family(item) in normalized_authors for item in candidates)):
-        eligible = list(same_family_eligible)
-        review_fallback_reason = (
-            "no other-family review route; author-family routes held for quota: "
-            + "; ".join(held_quota_author.values())
-        )
+        chosen = ranked[0]
+        eligible = [chosen]
+        chosen_family = route_family(chosen)
+        unusable_routes: list[dict] = []
+        seen_unusable: set[str] = set()
+        seen_unusable_launches: set[tuple[str, str, str | None]] = set()
+        for item in evaluated_skips:
+            if item["family"] == chosen_family or item["route"] in seen_unusable:
+                continue
+            seen_unusable.add(item["route"])
+            if (launch_id := _launch_identity(item["route"])) is not None:
+                seen_unusable_launches.add(launch_id)
+            unusable_routes.append(dict(item))
+        if refusal_hop:
+            for refused_route in sorted(refused_route_set):
+                ref_family = route_family(refused_route)
+                ref_launch = _launch_identity(refused_route)
+                if (ref_family == chosen_family or refused_route in seen_unusable
+                        or (ref_launch is not None and ref_launch in seen_unusable_launches)):
+                    continue
+                seen_unusable.add(refused_route)
+                if ref_launch is not None:
+                    seen_unusable_launches.add(ref_launch)
+                unusable_routes.append({
+                    "route": refused_route,
+                    "family": ref_family,
+                    "reason": "refused",
+                    "detail": f"route {refused_route} refused a prior attempt",
+                })
+        if unusable_routes:
+            parts = [
+                f"{item['route']} ({item['reason']}: {item['detail']})"
+                if item["reason"] in ("quota", "paused", "drained")
+                else f"{item['route']} ({item['reason']})"
+                for item in unusable_routes
+            ]
+            review_fallback_reason = "no different-family review route usable: " + "; ".join(parts)
+        else:
+            review_fallback_reason = (
+                f"no different-family review route in profile (authored: {', '.join(sorted_authors)})"
+            )
+        same_family_fallback = {
+            "reason": review_fallback_reason,
+            "unusable_routes": unusable_routes,
+        }
 
     if eligible:
         chosen = eligible[0]
         if route is not None and chosen not in profile_routes and not cleaned_reason:
             return _refuse_outside_profiles(chosen)
-        if use_refusal_chain and role == "review" and route_family(chosen) in normalized_authors:
-            review_fallback_reason = "provider refusal fallback"
-        if review_fallback_reason:
+        if same_family_fallback is not None:
             trace = [step for step in trace if not (step.route == chosen and step.code == "author_family")]
-        chosen_agent = split(chosen)[0]
-        rf_overlay = (
-            (review_family_overlay_by_agent or {}).get(chosen_agent)
-            if (auto_review_family_check and route_family(chosen) in normalized_authors
-                and chosen_agent in allow_same_family_agents and not review_fallback_reason)
-            else None
-        )
         primary_agent = preferences.review_agents[0] if preferences.review_agents else None
-        tag = review_tag(chosen, normalized_authors, primary_agent,
-                         fallback=bool(review_fallback_reason) or use_refusal_chain,
-                         mixed=bool(review_fallback_reason and review_fallback_reason.startswith(MIXED_PREFIX))
-                         ) if role == "review" else None
+        tag = review_tag(
+            chosen, normalized_authors, primary_agent,
+            fallback=bool(same_family_fallback) or use_refusal_chain,
+            same_family_fallback=bool(same_family_fallback),
+        ) if role == "review" else None
         extra = ""
         if tag:
             details = [tag]
             if review_fallback_reason:
                 details.append(review_fallback_reason)
-            if rf_overlay is not None:
-                details.append(f"review-family overlay: {rf_overlay.name}")
             if sorted_authors:
                 details.append(f"authors: {', '.join(sorted_authors)}")
             extra = f" ({'; '.join(details)})"
@@ -1820,10 +1859,9 @@ def _resolve_dispatch_once(
         return Resolution(True, role, chosen, wire_route(chosen), profile, mcp, tag, trace,
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
                           review_fallback_reason=review_fallback_reason,
-                          review_family_overlay=rf_overlay.name if rf_overlay is not None else None,
-                          review_family_overlay_words=rf_overlay.words if rf_overlay is not None else None)
+                          same_family_fallback=same_family_fallback)
 
-    # Zero candidates remain: preserve exact refusal codes for single-route mode and review-family blocks.
+    # Zero candidates remain: preserve exact refusal codes for single-route mode.
     if (prof is None or route is not None) and len(trace) == 1:
         only = trace[0]
         if only.code == "route_not_enabled":
@@ -1844,7 +1882,7 @@ def _resolve_dispatch_once(
                               "reviewer_agent_not_allowed", err_msg,
                               _review_disallowed_fix(preferences, exclude_agents=excluded_list,
                                                      author_families=normalized_authors,
-                                                     author_counts=author_counts, objective=objective, now=now,
+                                                     objective=objective, now=now,
                                                      claude_route=_is_claude_route(only.route)),
                               author_families=sorted_authors, reviewer_notes=kept_notes)
         if only.code == "effort_not_supported" and only.route in effort_errors:
@@ -1854,15 +1892,6 @@ def _resolve_dispatch_once(
                               author_families=sorted_authors, reviewer_notes=kept_notes)
 
     reasons = " ".join(step.reason for step in trace)
-    if any(step.code == "author_family" for step in trace):
-        subject = f"profile {profile}" if profile else f"route {candidates[0]}"
-        return Resolution(False, role, None, None, profile, mcp, None, trace,
-                          "reviewer_same_family",
-                          f"No independent reviewer remains for {subject} outside author families "
-                          f"({', '.join(sorted_authors)}). {reasons}",
-                          "enable or unpause a reviewer from another model family, or pass a review exception "
-                          "(--words or --after/--why)",
-                          author_families=sorted_authors, reviewer_notes=kept_notes)
     hints = []
     held_names = sorted(held_keys)
     if held_names:
@@ -1884,7 +1913,7 @@ def _resolve_dispatch_once(
             hints.append("pass the person's own --words for an Anthropic review")
     if any(step.code == "effort_not_supported" for step in trace):
         hints.append("choose a supported effort for the model")
-    subject = f"profile {profile}" if profile else f"route {candidates[0]}"
+    subject = f"profile {profile}" if profile else f"route {candidate_entries[0][0]}"
     return Resolution(False, role, None, None, profile, mcp, None, trace,
                       "no_eligible_route",
                       f"Paused: no eligible route remains for {subject}. {reasons}",
@@ -1901,6 +1930,7 @@ def resolve_dispatch(
     reason: str | None = None,
     exclude_agents: list[str] | tuple[str, ...] | set[str] = (),
     author_families: set[str] | frozenset[str] = frozenset(),
+    author_routes: set[str] | frozenset[str] = frozenset(),
     reviewer_notes: list[str] | tuple[str, ...] = (),
     allow_review_exception: bool = False,
     allow_claude_exception: bool = True,
@@ -1908,22 +1938,23 @@ def resolve_dispatch(
     refused_agents: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     refused_routes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     apply_review_family_overlays: bool = True,
-    author_counts: dict[str, int] | None = None,
     objective: str | None = None,
     now: datetime | None = None,
 ) -> Resolution:
     """Single pure dispatch resolver used by `pod dispatch`, `--dry-run`, and `pod models` What-If.
 
     An active `review-family` overlay supplies the person's `--words` only when the base same-family
-    rule refuses with `reviewer_same_family`, lifting that refusal for the overlay's named agents alone.
+    rule refuses with `reviewer_same_family` (on a manual Pin), lifting that refusal for the overlay's
+    named agents alone.
     """
     res = _resolve_dispatch_once(
         preferences, role=role, profile=profile, route=route, reason=reason,
         exclude_agents=exclude_agents, author_families=author_families,
+        author_routes=author_routes,
         reviewer_notes=reviewer_notes, allow_review_exception=allow_review_exception,
         allow_claude_exception=allow_claude_exception, refusal_hop=refusal_hop,
         refused_agents=refused_agents, refused_routes=refused_routes,
-        author_counts=author_counts, objective=objective, now=now,
+        objective=objective, now=now,
     )
     if (not res.ok and res.error_code == "reviewer_same_family"
             and not allow_review_exception and apply_review_family_overlays):
@@ -1932,12 +1963,13 @@ def resolve_dispatch(
             overlaid = _resolve_dispatch_once(
                 preferences, role=role, profile=profile, route=route, reason=reason,
                 exclude_agents=exclude_agents, author_families=author_families,
+                author_routes=author_routes,
                 reviewer_notes=reviewer_notes, allow_review_exception=False,
                 allow_claude_exception=allow_claude_exception, refusal_hop=refusal_hop,
                 refused_agents=refused_agents, refused_routes=refused_routes,
                 allow_same_family_agents=frozenset(rf_overlays),
                 review_family_overlay_by_agent=rf_overlays,
-                author_counts=author_counts, objective=objective, now=now,
+                objective=objective, now=now,
             )
             if overlaid.ok:
                 return overlaid

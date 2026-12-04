@@ -192,7 +192,10 @@ coordinator.
   recorded Orca dispatch and `effective_route` is null where no launch was observed; both list
   keys are always present, possibly empty; a follow-up's record also has `follows`, a review has
   `review_independence`, a review dispatched under a `review-family` overlay has
-  `review_family_overlay`, a settled provider refusal keeps its observed `effective_route` with
+  `review_family_overlay`, an automatic same-family fallback review has
+  `same_family_fallback: {reason, unusable_routes}` (each unusable different-family route with
+  `route`, `family`, `reason` in `authored`/`paused`/`drained`/`quota`/`refused`/`not_allowed`, and
+  `detail`), a settled provider refusal keeps its observed `effective_route` with
   `void: true` and `refusal: {kind, task, dispatch, why}`, and its refusal-hop assignment has
   `refusal_of: {assignment, task, dispatch}`), plus a
   top-level `events` list of `merged` events. All come from the objective log; Pod records no separate "reported" event.
@@ -202,10 +205,9 @@ coordinator.
   bytes (`preferences_changed`, the edited copy is kept and its path reported), then that the
   result is readable if the original was, and keeps the live file's mode. Known limit: an editor that
   returns but keeps the copy open and writes again after Pod's last check is not detected.
-  **Known limits (0.23.4):** author families for reviewer filtering and the recorded
-  `author_families` still come from the whole objective, not the reviewed commit; only the
-  mixed-author fallback decision and its counts are scoped to integrated work (`contained: true`)
-  in the reviewed commit's history (tracked in pod#348).
+  **Known limits (0.23.4):** author families and routes for reviewer filtering and the recorded
+  `author_families` still come from the whole objective, not the reviewed commit (tracked in
+  pod#348).
 - `pod dispatch --follow-up aN` sends the next step of an investigation to aN's Dispatch with
   `orchestration send --to dispatch:<id>`, under a request id derived like a start's. Orca turns
   mail to a finished worker into a follow-up Task with its own Dispatch, continuing the same
@@ -494,19 +496,20 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     caps, `--disable`, `--exclude-agent`, review independence and refusal routing act as usual. Host-scope views
     (`profiles` and `routing.profiles` in `pod models --json`) stay host-effective, while `overlays`
     and `temporary` include objective-scoped overlays with their `scope`.
-  - A `review-family` overlay lifts ONLY the `reviewer_same_family` refusal for its named agents
-    in its scope (`objective:ID` beats `host`; last set wins per agent within one scope). It never
-    changes `review_agents` enforcement, the review cap, finding waivers, merge authorization, the
-    one-re-scope rule or security-review routing. It is evaluated at the single review-exception check
-    point (`resolve_dispatch()` / `_resolve_review_dispatch()`): only when the base same-family rule
-    refuses with `reviewer_same_family` and no per-dispatch `--words`/`--after`/`--why` was
-    supplied, an active `review-family` overlay supplies the person's words for its named agents, so
-    it agrees automatically with any change to the same-family author basis (pod#348). Reviews
-    dispatched under it pass without per-dispatch `--words`, record `review_exception` with
-    `kind: "words"`, the overlay's `words` and `review_family_overlay: NAME`, carry
-    `review_family_overlay: NAME` on the assignment, dispatch/accept/status JSON outputs and recorded
-    `review` fact, and get `⚑ ` on their tab title. Per-dispatch `--words` still works as before;
-    ending the overlay restores the refusal immediately for new dispatches.
+  - A `review-family` overlay lifts ONLY the `reviewer_same_family` refusal (which remains only on
+    a manual `Pin`) for its named agents in its scope (`objective:ID` beats `host`; last set wins
+    per agent within one scope). Automatic review selection falls back to same-family by itself and
+    never needs an overlay. It never changes `review_agents` enforcement, the review cap, finding
+    waivers, merge authorization, the one-re-scope rule or Anthropic review gating. It is evaluated
+    at the single review-exception check point (`resolve_dispatch()` / `_resolve_review_dispatch()`):
+    only when the base same-family rule refuses a manual `Pin` with `reviewer_same_family` and no
+    per-dispatch `--words`/`--after`/`--why` was supplied, an active `review-family` overlay
+    supplies the person's words for its named agents. Reviews dispatched under it pass without
+    per-dispatch `--words`, record `review_exception` with `kind: "words"`, the overlay's `words`
+    and `review_family_overlay: NAME`, carry `review_family_overlay: NAME` on the assignment,
+    dispatch/accept/status JSON outputs and recorded `review` fact, and get `⚑ ` on their tab
+    title. Per-dispatch `--words` still works as before; ending the overlay restores the Pin
+    refusal immediately for new dispatches.
   - `closed:objective:ID` ends without a daemon (`skills/pod/overlays.py`): evaluated whenever a
     Pod command reads config (`dispatch`, `--dry-run`, `--follow-up`, `--retry`, `accept`, `status`,
     `open`, `resume`, `models`, `models status`, `models overlay set|end|list`, `config` read) or
@@ -566,44 +569,36 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   - `pod config --json` and `pod models status --json` list `role_holds` as
     `{role, owner, reason}`, and `pod status` lists them while any is set.
 - **Review agents & reviewer notes.** An optional `review_agents` list such as
-  `[codex, antigravity, claude]` limits new review dispatches to those agents in preference order.
+  `[codex, antigravity, claude]` filters which agents are allowed for new review dispatches;
+  profile order decides among allowed routes.
   Review independence compares model families (`provider`: `Anthropic`, `OpenAI`, `Google`) rather
   than raw agent names. For automatic and role-only review selection (`--role review` or
-  `--profile review-*` without an explicit `--route`), candidates whose model family authored the
-  diff (any accepted `implement` dispatch, including mixed authorship after a handoff) are
-  filtered out rather than merely deprioritized, and the remaining candidates are ordered by
-  `review_agents`. When every enabled other-family reviewer route in the candidate list is
-  unavailable because its agent or quota pool has an active quota hold in `paused_agents` or
-  `soft_drained_agents` (unreasoned hold or quota/rate-limit reason, not a non-quota hold
-  such as maintenance, exclusion or unsupported effort), Pod falls back on the profile's normal
-  chain to an eligible non-Claude author-family route within `review_agents` (quota fallback walks
-  only the normal chain and never picks Claude-family routes, bypasses `review_agents` or manual
-  `Pin`, or uses a paused/soft-drained route), records
-  `review_independence: same_provider_fallback` and `review_fallback_reason` (naming the
-  unavailable agent or pool) bound to the observed effective launch on the assignment and review
-  fact, and still requires a fresh session; once an other-family reviewer returns, new reviews go
-  back to cross-family. The same fallback applies, after the mixed-author rule below, when every
-  candidate route's family authored part of the diff and another non-Claude author family is held
-  for quota: it cannot review either way, so it does not block the fallback reviewer. The rule is per
-  family, whichever family is held (a drained Codex lets Gemini review the same way), and an
-  authoring Claude family never stops quota fallback, since quota fallback stays off Claude.
-  Explicit review exceptions (`--words` or non-Claude `--after aN --why "…"`) remain
-  accepted in the quota-fallback case. If no independent candidate remains for any other reason
-  (disabled routes, non-quota holds, `--exclude-agent`, unsupported effort, no other-family route
-  in the profile, or a pinned author-family route) and at least one otherwise-eligible candidate
-  was filtered for matching an author family, Pod refuses with `reviewer_same_family` unless a
-  review exception (`--words` or non-Claude `--after aN --why "…"`) is given; if every candidate was
-  unavailable because it was disabled, paused, soft-drained or excluded, Pod refuses with
-  `no_eligible_route`. Each review records a
-  factual `review_independence` tag (`cross_provider`, `cross_provider_fallback`, `same_provider`,
-  `same_provider_fallback`, `mixed_author_fallback`, `unknown_author`, or `fallback_unknown_author`).
-  When every enabled non-Claude family authored part of the reviewed commit's history (two or more
-  author families counted from integrated implement work that is an ancestor of the reviewed commit,
-  and no enabled non-Claude family left out), the review does not refuse for same-family: Pod picks
-  the author family with the fewest such assignments among routes that are enabled, allowed and not
-  held (ties by `review_agents` order, excluding Claude, a Pin still wins) and records
-  `mixed_author_fallback` with a `review_fallback_reason` beginning `mixed authors:`; if every
-  such route is held, the review is refused.
+  `--profile review-*` without an explicit `--route` or manual `Pin`), Pod builds the candidate list
+  in profile order — the `on-refusal` list followed by the untried normal chain during a pending
+  refusal hop on a review profile with `on-refusal`, or the normal chain otherwise — drops
+  ineligible routes (held, excluded, disabled, unsupported effort, already-refused routes per
+  resolved launch identity on review profiles with `on-refusal` or by agent on profiles without
+  `on-refusal`, routes disallowed by `review_agents` outside `on-refusal`, Anthropic routes without
+  `--words` outside `on-refusal` during a hop, and the builder's own session), and chooses the
+  first remaining route whose model family did not author the candidate. Only when no
+  different-family route is usable — because every other family authored the candidate, is paused
+  or soft-drained (quota or otherwise), refused this work, or is not allowed — Pod chooses a
+  same-family route from the remaining eligible candidates, preferring a different resolved model
+  than the authoring route(s), then higher effort, then profile order (as built above), instead of
+  refusing. It records `review_independence: same_family_fallback`, `review_fallback_reason` and
+  `same_family_fallback: {reason, unusable_routes}` (listing each unusable different-family route
+  with `route`, `family`, `reason` in `authored`/`paused`/`drained`/`quota`/`refused`/`not_allowed`,
+  and `detail`) bound to the observed effective launch identity on the assignment, `review` fact
+  and inside `assignment_records[]` of `pod status --json` (never row-level or `unaccepted[]` keys),
+  and still requires a fresh session (`same_session_review`); once an other-family reviewer is
+  usable again, new reviews return to cross-family. Automatic route choice never returns
+  `reviewer_same_family`: `no_eligible_route` remains only when no route at all is usable. Manual
+  `Pin` keeps its fail-closed `reviewer_same_family` check unless `--words`, non-Claude
+  `--after`/`--why` or a matching `review-family` overlay is supplied. Explicit `--words` or
+  non-Claude `--after`/`--why` remain accepted when a same-family fallback would apply. Each review
+  records a factual `review_independence` tag (`cross_provider`, `cross_provider_fallback`,
+  `same_provider`, `same_provider_fallback`, `same_family_fallback`, `unknown_author`, or
+  `fallback_unknown_author`).
   - **Provider refusal routing.** When a provider refuses an attempt (the worker stopped or failed
     with no report), settle it with `pod accept aN --refused [--why "…"]`. Pod appends one durable
     `result` fact (`decision: "refused", refusal: "provider_refusal"`) from which routing,
@@ -613,33 +608,26 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     same work (same commit and paths, or same folder-plan spec digest for folder-plan reviews, and
     same profile, with no explicit `--route` or exception flags; Pod spawns nothing on its own), a
     settled refusal takes precedence over manual `Pin` so Pin never relaunches a refused route:
-    - If the profile defines `on-refusal` routes (shipped `review-fast` and `review-deep` keep
-      Claude out of their normal chains and list Claude by depth then `antigravity/gemini-4-neon/high`
-      under `on-refusal`), Pod walks `on-refusal` in configured order, skipping `review_agents`,
-      any paused, soft-drained or excluded route, and each already-refused route (per-route skip,
-      not the whole agent, so `antigravity/gemini-4-neon/high` stays eligible after
-      `antigravity/claude-opus-5-5/high` refuses) while still skipping Claude (any Anthropic model,
-      on any agent) when Claude authored the reviewed diff; no `review-family` overlay lifts that
-      author-family exclusion for Claude. A non-Claude route after a skipped Claude may be the
-      author's own family. The refusal-hop assignment records `review_independence` and
+    - All `review` profiles (shipped `review-fast` and `review-deep` keep Claude out of their normal
+      chains and list Claude by depth then `antigravity/gemini-4-neon/high` under `on-refusal`)
+      follow the reviewer-selection rule above and record `review_independence` and
       `refusal_of: {assignment, task, dispatch}` (visible inside `assignment_records[]` of
       `pod status --json`).
-    - If the profile has no `on-refusal` routes (including all `implement` and `investigate` profiles, which do not accept `on-refusal`),
-      Pod walks its normal chain skipping every route on the refused agent(s) and records
-      `refusal_of`.
+    - `implement` and `investigate` profiles (which do not accept `on-refusal`) skip every route on
+      the refused agent(s) and record `refusal_of`.
   Reviews must run in a separate session from any implementer, and optional reviewer `notes` (or
   partial findings on an interrupted review) are persisted in the objective log and passed into
   successor dispatches. Omit `review_agents` or use `[]` to allow any enabled non-Claude agent.
   Outside a settled provider refusal, any Anthropic-family review route (on any agent, whether
   picked by chain, fallback, `Pin` or explicit `--route`) requires the person's own `--words`. To
   use a non-Claude agent outside `review_agents`, or to override a `reviewer_same_family` refusal on
-  automatic or role-only review selection, give the person's own `--words`, set a `review-family`
-  overlay for the agent (which lifts only `reviewer_same_family` without per-dispatch `--words`), or
-  use `--after aN --why "…"` for a non-Claude route after an allowed review of the same commit
-  failed, was voided without a review result, or was accepted as `--discarded` after its worker sent
-  no report; `--after`/`--why` never opens a Claude route. An explicit non-Claude
-  `--route` on an allowed agent (with `--reason` when outside configured profiles) is not
-  filtered by author family and records its factual `review_independence` tag.
+  a manual `Pin`, give the person's own `--words`, set a `review-family` overlay for the pinned
+  agent (which lifts only `reviewer_same_family` without per-dispatch `--words`), or use
+  `--after aN --why "…"` for a non-Claude route after an allowed review of the same commit failed,
+  was voided without a review result, or was accepted as `--discarded` after its worker sent no
+  report; `--after`/`--why` never opens a Claude route. An explicit non-Claude `--route` on an
+  allowed agent (with `--reason` when outside configured profiles) is not filtered by author family
+  and records its factual `review_independence` tag.
 - **Antigravity wire format.** `routefile.wire_route()` translates model-suffix routes such as
   `antigravity/gemini-4-neon/<effort>` and `antigravity/claude-opus-5-5/<effort>` to
   `--agent antigravity --model <id>-<effort>` (omitting `--effort`), refusing efforts not listed

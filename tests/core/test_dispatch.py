@@ -314,23 +314,6 @@ class DispatchTests(CoreCase):
         commands.dispatch(self.repo, None, profile="build-deep", title="Daemon named", spec="Do.", paths_=["b/"], worktree="new-child")
         self.assertEqual(self.orca()["titles"]["term_ctx_2"], "Builder · " + other)
 
-    def test_mixed_author_counts_use_only_contained_work_in_the_frozen_commit(self):
-        first = self.commit({"a.txt": "1\n"}, "first")
-        second = self.commit({"a.txt": "2\n"}, "second")
-        def row(ident, route, at, contained):
-            return [{"kind": "assignment", "id": ident, "role": "implement", "route": route, "title": ident},
-                    {"kind": "fact", "fact": "result", "assignment": ident, "decision": "integrated",
-                     "outcome": "done", "integrated_at": at, "contained": contained}]
-        entries = [{"kind": "objective", "id": "o", "at": "2026-01-01T00:00:00Z"}]
-        for item in (row("a1", "codex/gpt-6.2-sol/high", first, True),
-                     row("a2", "antigravity/gemini-4-neon/high", first, False),
-                     row("a3", "antigravity/gemini-4-neon/high", second, True)):
-            entries += item
-        folded = state.fold([{**entry, "n": index, "at": "2026-01-01T00:00:00Z"} for index, entry in enumerate(entries)])
-        self.assertEqual(folded.author_counts(self.repo, first), {"OpenAI": 1})
-        self.assertEqual(folded.author_counts(self.repo, second), {"OpenAI": 1, "Google": 1})
-        self.assertEqual(folded.author_counts(None, first), {})
-
     def test_marker_guard_and_tab_format_edge_cases(self):
         task = commands._task_title("build-deep", "implement", "antigravity/gemini-4-neon/high", "widget", "a1", "Daemon named")
         mark = "[widget:a1]"
@@ -1173,16 +1156,16 @@ class DispatchTests(CoreCase):
         commit = self.commit({"src/a.py": "a\n"})
         self.finish(built["task"], {"outcome": "succeeded", "commit": commit})
         commands.accept(self.repo, None, built["assignment"], integrated=commit)
-        # Pause Codex -> normal review-fast never picks Claude; quota fallback uses Gemini (same_provider_fallback).
+        # Pause Codex -> normal review-fast never picks Claude; same-family fallback uses Gemini (same_family_fallback).
         self.write_routes(cfg + "paused_agents: [codex]\n")
         rev = commands.dispatch(self.repo, None, profile="review-fast", title="rev", spec="Review it.")
         self.assertEqual((rev["route"], rev["review_independence"]),
-                         ("antigravity/gemini-4-neon/high", "same_provider_fallback"))
+                         ("antigravity/gemini-4-neon/high", "same_family_fallback"))
         self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         accepted = commands.accept(self.repo, None, rev["assignment"])
-        self.assertEqual(accepted["review_independence"], "same_provider_fallback")
+        self.assertEqual(accepted["review_independence"], "same_family_fallback")
         review_fact = [e for e in self.entries("widget") if e.get("fact") == "review"][-1]
-        self.assertEqual(review_fact["review_independence"], "same_provider_fallback")
+        self.assertEqual(review_fact["review_independence"], "same_family_fallback")
 
     def test_same_session_review_covers_nothing_and_never_persists_handles(self):
         from pod import proof
@@ -1235,11 +1218,15 @@ class DispatchTests(CoreCase):
         c2 = self.commit({"src/b.py": "part2\n"})
         self.finish(b2["task"], {"outcome": "succeeded", "commit": c2})
         commands.accept(self.repo, None, b2["assignment"], integrated=c2)
-        # Step 3: Review under mixed authorship {Google, OpenAI} -> normal chain stays off Claude and uses mixed_author_fallback.
+        # Step 3: Review under mixed authorship {Google, OpenAI} -> normal chain stays off Claude and uses same_family_fallback.
         self.write_routes(cfg)
         rev1 = commands.dispatch(self.repo, None, profile="review-fast", title="rev1", spec="Review.")
         self.assertEqual((rev1["route"], rev1["review_independence"], rev1["author_families"]),
-                         ("codex/gpt-6.1-terra/high", "mixed_author_fallback", ["Google", "OpenAI"]))
+                         ("codex/gpt-6.1-terra/high", "same_family_fallback", ["Google", "OpenAI"]))
+        self.assertEqual(
+            [(u["route"], u["family"], u["reason"]) for u in rev1["same_family_fallback"]["unusable_routes"]],
+            [("antigravity/gemini-4-neon/high", "Google", "authored")],
+        )
         self.assertEqual(self.orca()["tasks"][rev1["task"]]["task_title"],
                          "[widget:a3] review-fast · gpt-6.1-terra/high · rev1")
         # Starved/interrupted Reviewer emits notes + partial finding without verdict -> persisted on result fact.
@@ -1391,13 +1378,22 @@ class DispatchTests(CoreCase):
         self.assertEqual((rev["profile"], rev["route"], rev["review_independence"]),
                          ("review-fast", "antigravity/gemini-4-neon/high", "cross_provider_fallback"))
         self.assertTrue(any("authored this diff" in line for line in rev["trace"]))
-        # When no independent reviewer remains for a non-quota reason (other-family routes disabled), role-only review refuses unless given --words/--after.
+        # When other-family routes are disabled, role-only review falls back to same-family (never reviewer_same_family);
+        # explicit --words / --after/--why remain accepted in the fallback case.
         self.write_routes(
             cfg.replace("antigravity/gemini-4-neon/high: enabled", "antigravity/gemini-4-neon/high: disabled")
                .replace("claude/claude-opus-5-5/high: enabled", "claude/claude-opus-5-5/high: disabled")
         )
-        self.refused("reviewer_same_family", commands.dispatch, self.repo, None,
-                     role="review", title="same family blocked", spec="Review.")
+        auto_fb = commands.dispatch(self.repo, None, role="review", dry_run=True)
+        self.assertEqual((auto_fb["ok"], auto_fb["route"], auto_fb["review_independence"]),
+                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
+        self.assertEqual(
+            [(u["route"], u["reason"]) for u in auto_fb["same_family_fallback"]["unusable_routes"]],
+            [
+                ("antigravity/gemini-4-neon/high", "not_allowed"),
+                ("claude/claude-opus-5-5/high", "not_allowed"),
+            ],
+        )
         # Dry-run rejects malformed review exception flags and notes unchecked prior failure for --after/--why.
         for bad_flags in ({"words": "   "}, {"after": "a999", "why": "missing"}, {"after": rev["assignment"]},
                           {"why": "orphan"}, {"words": "ok", "after": rev["assignment"], "why": "both"}):
@@ -1490,32 +1486,37 @@ class DispatchTests(CoreCase):
         self.finish(built["task"], {"outcome": "succeeded", "commit": commit})
         commands.accept(self.repo, None, built["assignment"], integrated=commit)
 
-        # Pause antigravity for quota -> dry-run and real dispatch fall back to Codex tagged same_provider_fallback.
+        # Pause antigravity for quota -> dry-run and real dispatch fall back to Codex tagged same_family_fallback.
         self.write_routes(cfg + "paused_agents:\n  antigravity: quota\n")
         dry = commands.dispatch(self.repo, None, role="review", dry_run=True)
         self.assertEqual((dry["ok"], dry["route"], dry["review_independence"]),
-                         (True, "codex/gpt-6.1-terra/high", "same_provider_fallback"))
+                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
         self.assertIn("antigravity", dry["review_fallback_reason"])
+        self.assertEqual(dry["same_family_fallback"]["unusable_routes"][0]["reason"], "quota")
 
         rev = commands.dispatch(self.repo, None, role="review", title="quota fallback review", spec="Review.")
         self.assertEqual((rev["route"], rev["review_independence"]),
-                         ("codex/gpt-6.1-terra/high", "same_provider_fallback"))
+                         ("codex/gpt-6.1-terra/high", "same_family_fallback"))
         self.assertIn("antigravity", rev["review_fallback_reason"])
+        self.assertEqual(rev["same_family_fallback"]["unusable_routes"][0]["reason"], "quota")
         assignment_row = state.fold(self.entries("widget")).assignments[rev["assignment"]]
         self.assertEqual(assignment_row["id"], rev["assignment"])
-        self.assertEqual(assignment_row["review_independence"], "same_provider_fallback")
+        self.assertEqual(assignment_row["review_independence"], "same_family_fallback")
         self.assertIn("antigravity", assignment_row["review_fallback_reason"])
+        self.assertEqual(assignment_row["same_family_fallback"]["unusable_routes"][0]["reason"], "quota")
         self.assertFalse(any(step["route"] == rev["route"] and step["status"] == "skipped" for step in dry["trace"]))
 
-        # Even if antigravity is unpaused before accept, the accepted review fact keeps same_provider_fallback + reason.
+        # Even if antigravity is unpaused before accept, the accepted review fact keeps same_family_fallback + reason.
         self.write_routes(cfg)
         self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         accepted = commands.accept(self.repo, None, rev["assignment"])
-        self.assertEqual((accepted["verdict"], accepted["review_independence"]), ("pass", "same_provider_fallback"))
+        self.assertEqual((accepted["verdict"], accepted["review_independence"]), ("pass", "same_family_fallback"))
         self.assertIn("antigravity", accepted["review_fallback_reason"])
+        self.assertEqual(accepted["same_family_fallback"]["unusable_routes"][0]["reason"], "quota")
         review_fact = [e for e in self.entries("widget") if e.get("fact") == "review"][-1]
-        self.assertEqual(review_fact["review_independence"], "same_provider_fallback")
+        self.assertEqual(review_fact["review_independence"], "same_family_fallback")
         self.assertIn("antigravity", review_fact["review_fallback_reason"])
+        self.assertEqual(review_fact["same_family_fallback"]["unusable_routes"][0]["reason"], "quota")
 
         # Once antigravity is back, new reviews return to cross-family.
         cross = commands.dispatch(self.repo, None, role="review", title="cross family again", spec="Review.")
@@ -1702,6 +1703,86 @@ class DispatchTests(CoreCase):
         fact5 = [e for e in self.entries("widget") if e.get("fact") == "review"][-1]
         self.assertEqual(fact5["review_independence"], "same_provider")
         self.assertNotIn("review_fallback_reason", fact5)
+        self.assertNotIn("same_family_fallback", fact5)
+
+    def test_same_family_fallback_585_end_to_end_status_schema_and_retry(self):
+        # PoD#1 (#585): Codex and Gemini both built the candidate on a Codex/Gemini-only profile ->
+        # review dispatches same-family (preferring different model gpt-6.2-astra over author gpt-6.2-sol),
+        # no refusal, records same_family_fallback inside assignment_records[] only (never row or unaccepted[]).
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  codex/gpt-6.2-sol/medium: enabled\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  codex/gpt-6.2-astra/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.2-sol/medium\n"
+            "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+        )
+        self.write_routes(cfg)
+        b1 = commands.dispatch(self.repo, None, profile="build-fast", title="part 1", spec="Build part 1.")
+        c1 = self.commit({"src/a.py": "gemini\n"})
+        self.finish(b1["task"], {"outcome": "succeeded", "commit": c1})
+        commands.accept(self.repo, None, b1["assignment"], integrated=c1)
+        self.write_routes(cfg + "paused_agents: [agy-gemini]\n")
+        b2 = commands.dispatch(self.repo, None, profile="build-fast", title="part 2", spec="Build part 2.")
+        self.assertEqual(b2["route"], "codex/gpt-6.2-sol/medium")
+        c2 = self.commit({"src/b.py": "codex\n"})
+        self.finish(b2["task"], {"outcome": "succeeded", "commit": c2})
+        commands.accept(self.repo, None, b2["assignment"], integrated=c2)
+        self.write_routes(cfg)
+
+        rev = commands.dispatch(self.repo, None, profile="review-deep", title="review 585", spec="Review.")
+        self.assertEqual((rev["route"], rev["review_independence"]),
+                         ("codex/gpt-6.2-astra/high", "same_family_fallback"))
+        self.assertEqual(
+            [(u["route"], u["family"], u["reason"]) for u in rev["same_family_fallback"]["unusable_routes"]],
+            [("antigravity/gemini-4-neon/high", "Google", "authored")],
+        )
+        # While unaccepted, pod status --all --json puts same_family_fallback ONLY inside assignment_records[],
+        # never on objective rows or unaccepted[] items.
+        all_doc = commands.listing(typed=True)
+        row = all_doc["objectives"][0]
+        self.assertNotIn("same_family_fallback", row)
+        self.assertNotIn("review_independence", row)
+        self.assertEqual(
+            set(row["unaccepted"][0].keys()),
+            {"assignment", "task", "dispatch", "browser_scope"},
+        )
+        rec = next(item for item in row["assignment_records"] if item["assignment"] == rev["assignment"])
+        self.assertEqual(rec["review_independence"], "same_family_fallback")
+        self.assertEqual(rec["effective_route"]["fallback_tag"], "same_family_fallback")
+        self.assertEqual(rec["effective_route"]["fallback_reason"], rev["review_fallback_reason"])
+        self.assertEqual(rec["same_family_fallback"], rev["same_family_fallback"])
+        self.assertEqual([ev["kind"] for ev in rec["events"]], ["dispatched"])
+
+        # Accept and verify pod status --json preserves same_family_fallback and events[] shape.
+        self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc = commands.accept(self.repo, None, rev["assignment"])
+        self.assertEqual(acc["review_independence"], "same_family_fallback")
+        self.assertEqual(acc["same_family_fallback"], rev["same_family_fallback"])
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        self.assertNotIn("same_family_fallback", status_doc)
+        srec = next(item for item in status_doc["assignment_records"] if item["assignment"] == rev["assignment"])
+        self.assertEqual(srec["review_independence"], "same_family_fallback")
+        self.assertEqual(srec["same_family_fallback"], rev["same_family_fallback"])
+        self.assertEqual([ev["kind"] for ev in srec["events"]], ["dispatched", "accepted", "review_verdict"])
+
+        # Lost-reply + --retry preserves same_family_fallback when receipt reports matching effective launch.
+        self.set_orca(lose_reply=True, effective={"agent": "codex", "model": "gpt-6.2-astra", "effort": "high"})
+        err = self.refused("orca_unknown", commands.dispatch, self.repo, None,
+                           profile="review-deep", title="retry 585", spec="Review.")
+        retry_id = err.fix.split("--retry ")[1].split("`")[0]
+        self.set_orca(lose_reply=False)
+        recovered = commands.dispatch(self.repo, None, retry=retry_id)
+        self.assertEqual(recovered["review_independence"], "same_family_fallback")
+        self.assertEqual(recovered["same_family_fallback"], rev["same_family_fallback"])
+        rrec = next(item for item in commands.status(self.repo, None, remote=False, typed=True)["assignment_records"]
+                    if item["assignment"] == retry_id)
+        self.assertEqual(rrec["same_family_fallback"], rev["same_family_fallback"])
 
 
 class WorkerCapTests(CoreCase):
@@ -2367,7 +2448,9 @@ class RefusalRoutingTests(CoreCase):
         self.assertEqual((h2["route"], h2["review_independence"]),
                          ("antigravity/gemini-4-neon/high", "cross_provider_fallback"))
 
-        # 3. Google-authored diff, Claude paused or soft-drained -> skips Claude -> lands on Gemini (same_provider_fallback, D1).
+        # 3. Google-authored diff, Claude paused or soft-drained -> skips Claude; untried normal-chain
+        #    codex/gpt-6.2-astra/high stays eligible as a different-family route until Codex is also held,
+        #    then falls back to Gemini (same_family_fallback).
         commands.drop(self.repo, "agy-claude", why="fresh objective for holds test")
         commands.open_(self.repo, text="Holds test", objective="holds", criteria=["done"])
         self._author("antigravity/gemini-4-neon/high", {"src/g1.py": "google\n"})
@@ -2382,16 +2465,21 @@ class RefusalRoutingTests(CoreCase):
         for hold_cfg in ("paused_agents: [claude-max]\n", "soft_drained_agents: [claude]\n"):
             with self.subTest(hold_cfg=hold_cfg.strip()):
                 self.write_routes(self.CFG + hold_cfg)
+                dry_cross = commands.dispatch(self.repo, "holds", profile="review-deep", dry_run=True)
+                self.assertEqual((dry_cross["ok"], dry_cross["route"], dry_cross["review_independence"]),
+                                 (True, "codex/gpt-6.2-astra/high", "cross_provider_fallback"))
+                self.write_routes(self.CFG + hold_cfg.replace("]", ", codex]"))
                 dry = commands.dispatch(self.repo, "holds", profile="review-deep", dry_run=True)
                 self.assertEqual((dry["ok"], dry["route"], dry["review_independence"]),
-                                 (True, "antigravity/gemini-4-neon/high", "same_provider_fallback"))
+                                 (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
 
-        # 4. Both Claude and Gemini held -> no_eligible_route.
-        self.write_routes(self.CFG + "paused_agents: [claude-max, agy-gemini]\n")
+        # 4. All eligible routes held (Claude, Gemini, and remaining Codex) -> no_eligible_route.
+        self.write_routes(self.CFG + "paused_agents: [claude-max, agy-gemini, codex]\n")
         self.refused("no_eligible_route", commands.dispatch, self.repo, "holds",
-                     profile="review-deep", title="both held", spec="Review.")
+                     profile="review-deep", title="all held", spec="Review.")
 
-        # 5. Chained refusal (Codex refused, then Claude refused) -> skips both -> lands on Gemini (same_provider_fallback).
+        # 5. Chained refusal (Codex Sol refused, then Claude refused) -> untried normal-chain Codex Astra
+        #    runs cross-family; once Astra also refuses, falls back to Gemini (same_family_fallback).
         self.write_routes(self.CFG)
         h3 = commands.dispatch(self.repo, "holds", profile="review-deep", title="h3", spec="Review.")
         self.assertEqual(h3["route"], "claude/claude-opus-5-5/high")
@@ -2402,8 +2490,17 @@ class RefusalRoutingTests(CoreCase):
         commands.accept(self.repo, "holds", h3["assignment"], refused=True)
         h4 = commands.dispatch(self.repo, "holds", profile="review-deep", title="h4", spec="Review.")
         self.assertEqual((h4["route"], h4["review_independence"]),
-                         ("antigravity/gemini-4-neon/high", "same_provider_fallback"))
+                         ("codex/gpt-6.2-astra/high", "cross_provider_fallback"))
         self.assertEqual(h4["refusal_of"]["assignment"], h3["assignment"])
+        native = self.orca()
+        native["tasks"][h4["task"]]["status"] = "blocked"
+        native["workers"][h4["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(_json.dumps(native))
+        commands.accept(self.repo, "holds", h4["assignment"], refused=True)
+        h5 = commands.dispatch(self.repo, "holds", profile="review-deep", title="h5", spec="Review.")
+        self.assertEqual((h5["route"], h5["review_independence"]),
+                         ("antigravity/gemini-4-neon/high", "same_family_fallback"))
+        self.assertEqual(h5["refusal_of"]["assignment"], h4["assignment"])
 
     def test_pod2b_refused_build_or_scout_skips_every_route_of_refused_agent(self):
         # Refused Codex build-deep (sol) -> skips BOTH codex/sol AND codex/astra -> lands on antigravity/gemini-4-neon/high.
@@ -2443,7 +2540,7 @@ class RefusalRoutingTests(CoreCase):
         self.write_routes(self.CFG + "paused_agents:\n  codex: quota\n")
         quota_dry = commands.dispatch(self.repo, None, profile="review-deep", dry_run=True)
         self.assertEqual((quota_dry["ok"], quota_dry["route"], quota_dry["review_independence"]),
-                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback"))
+                         (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
         self.write_routes(self.CFG + "paused_agents:\n  codex: quota\n  agy-gemini: quota\n")
         self.refused("no_eligible_route", commands.dispatch, self.repo, None,
                      profile="review-deep", title="no claude on quota", spec="Review.")
@@ -2518,7 +2615,8 @@ class RefusalRoutingTests(CoreCase):
             "on-refusal antigravity/claude-opus-5-5/high antigravity/gemini-4-neon/high",
         )
         self.write_routes(agy_cfg)
-        # a2.3: Codex refuses -> AGY Claude runs and refuses -> AGY Gemini (same agent) stays eligible!
+        # a2.3 + a3.1/a3.3: Codex Sol refuses -> AGY Claude runs and refuses -> untried Codex Astra runs
+        # cross-family -> once Astra also refuses, AGY Gemini (same agent as refused AGY Claude) stays eligible!
         r1 = commands.dispatch(self.repo, None, profile="review-deep", title="r1", spec="Review.")
         self.assertEqual(r1["route"], "codex/gpt-6.2-sol/high")
         self._stop_and_refuse(r1)
@@ -2527,34 +2625,56 @@ class RefusalRoutingTests(CoreCase):
         self._stop_and_refuse(r2)
         r3 = commands.dispatch(self.repo, None, profile="review-deep", title="r3", spec="Review.")
         self.assertEqual((r3["route"], r3["review_independence"]),
-                         ("antigravity/gemini-4-neon/high", "same_provider_fallback"))
+                         ("codex/gpt-6.2-astra/high", "cross_provider_fallback"))
         self.assertEqual(r3["refusal_of"]["assignment"], r2["assignment"])
-
-        # a2.2: Anthropic-authored diff + review-family overlay naming claude & antigravity + Gemini paused ->
-        # refusal hop MUST refuse with reviewer_same_family and never select Claude.
-        commands.drop(self.repo, None, why="fresh objective for a2.2")
-        commands.open_(self.repo, text="Overlay exclusion", objective="ov-excl", criteria=["done"])
-        self._author("claude/claude-opus-5-5/high", {"src/c.py": "claude\n"})
-        r_auth = commands.dispatch(self.repo, "ov-excl", profile="review-deep", title="r_auth", spec="Review.")
-        self._stop_and_refuse(r_auth)
-        rf_cfg = (
-            agy_cfg
-            + "paused_agents: [agy-gemini]\n"
-            + "overlays:\n"
-            + "  - name: allow-agy\n"
-            + "    kind: review-family\n"
-            + "    scope: host\n"
-            + "    until: manual\n"
-            + '    words: "allow same family"\n'
-            + "    set_by: alice\n"
-            + "    set_at: 2026-12-04T00:00:00Z\n"
-            + "    change:\n"
-            + "      - antigravity\n"
-            + "      - claude\n"
+        self._stop_and_refuse(r3)
+        r4 = commands.dispatch(self.repo, None, profile="review-deep", title="r4", spec="Review.")
+        self.assertEqual((r4["route"], r4["review_independence"]),
+                         ("antigravity/gemini-4-neon/high", "same_family_fallback"))
+        self.assertEqual(r4["refusal_of"]["assignment"], r3["assignment"])
+        self.assertEqual(
+            [(u["route"], u["family"], u["reason"]) for u in r4["same_family_fallback"]["unusable_routes"]],
+            [
+                ("antigravity/claude-opus-5-5/high", "Anthropic", "refused"),
+                ("codex/gpt-6.2-sol/high", "OpenAI", "refused"),
+                ("codex/gpt-6.2-astra/high", "OpenAI", "refused"),
+            ],
         )
-        self.write_routes(rf_cfg)
-        self.refused("reviewer_same_family", commands.dispatch, self.repo, "ov-excl",
-                     profile="review-deep", title="blocked", spec="Review.")
+
+        # Inside a pending refusal hop, Anthropic-authored diff with Gemini and remaining Codex unavailable
+        # falls back to the Anthropic refusal route as same_family_fallback without needing any review-family overlay.
+        commands.drop(self.repo, None, why="fresh objective for refusal same-family claude")
+        commands.open_(self.repo, text="Refusal same-family claude", objective="rf-claude", criteria=["done"])
+        self._author("claude/claude-opus-5-5/high", {"src/c.py": "claude\n"})
+        r_auth = commands.dispatch(self.repo, "rf-claude", profile="review-deep", title="r_auth", spec="Review.")
+        self._stop_and_refuse(r_auth)
+        self.write_routes(agy_cfg + "paused_agents: [agy-gemini]\n")
+        # Untried Codex Astra still runs cross-family first before falling back to same-family Anthropic.
+        hop_astra = commands.dispatch(self.repo, "rf-claude", profile="review-deep", title="astra cross", spec="Review.")
+        self.assertEqual((hop_astra["route"], hop_astra["review_independence"]),
+                         ("codex/gpt-6.2-astra/high", "cross_provider_fallback"))
+        import json as _json
+        native = self.orca()
+        native["tasks"][hop_astra["task"]]["status"] = "blocked"
+        native["workers"][hop_astra["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(_json.dumps(native))
+        commands.accept(self.repo, "rf-claude", hop_astra["assignment"], refused=True)
+        hop_cl = commands.dispatch(self.repo, "rf-claude", profile="review-deep", title="same-family claude", spec="Review.")
+        self.assertEqual((hop_cl["route"], hop_cl["review_independence"]),
+                         ("antigravity/claude-opus-5-5/high", "same_family_fallback"))
+        self.assertNotIn("review_family_overlay", hop_cl)
+        self.assertEqual(
+            [(u["route"], u["family"], u["reason"]) for u in hop_cl["same_family_fallback"]["unusable_routes"]],
+            [
+                ("antigravity/gemini-4-neon/high", "Google", "paused"),
+                ("codex/gpt-6.2-sol/high", "OpenAI", "refused"),
+                ("codex/gpt-6.2-astra/high", "OpenAI", "refused"),
+            ],
+        )
+        self.finish(hop_cl["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc_cl = commands.accept(self.repo, "rf-claude", hop_cl["assignment"])
+        self.assertEqual(acc_cl["review_independence"], "same_family_fallback")
+        self.assertEqual(acc_cl["same_family_fallback"], hop_cl["same_family_fallback"])
 
     def test_refusal_result_fact_alone_drives_routing_status_and_idempotency(self):
         # a2.7: Even if a log contains ONLY the single result fact (no assignment update line),
@@ -2650,7 +2770,7 @@ class RefusalRoutingTests(CoreCase):
         self.assertEqual(r2["refusal_of"]["assignment"], r1["assignment"])
         self._stop_and_refuse(r2)
         h3 = commands.dispatch(self.repo, None, profile="review-deep", title="chain h3", spec="Review.")
-        self.assertEqual(h3["route"], "antigravity/gemini-4-neon/high")
+        self.assertEqual(h3["route"], "codex/gpt-6.2-astra/high")
         self.assertEqual(h3["refusal_of"]["assignment"], r2["assignment"])
         self.finish(h3["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         commands.accept(self.repo, None, h3["assignment"])
@@ -2715,7 +2835,7 @@ class RefusalRoutingTests(CoreCase):
         self.finish(h1["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         commands.accept(self.repo, None, h1["assignment"])
         dry_after_h1 = commands.dispatch(self.repo, None, profile="review-deep", dry_run=True)
-        self.assertEqual((dry_after_h1["ok"], dry_after_h1["route"]), (True, "antigravity/gemini-4-neon/high"))
+        self.assertEqual((dry_after_h1["ok"], dry_after_h1["route"]), (True, "codex/gpt-6.2-sol/high"))
         self.assertEqual(dry_after_h1["refusal_of"]["assignment"], h2["assignment"])
 
     def test_refusal_hop_skips_model_suffix_alias_with_same_launch_identity(self):
@@ -2725,7 +2845,9 @@ class RefusalRoutingTests(CoreCase):
             "  antigravity/claude-opus-5-5/high: enabled\n"
             "  antigravity/claude-opus-5-5-high/high: enabled\n",
         ).replace(
+            "codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high "
             "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high",
+            "codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
             "on-refusal antigravity/claude-opus-5-5/high antigravity/claude-opus-5-5-high/high antigravity/gemini-4-neon/high",
         )
         self.write_routes(alias_cfg)
@@ -2738,3 +2860,484 @@ class RefusalRoutingTests(CoreCase):
         r3 = commands.dispatch(self.repo, None, profile="review-deep", title="r3", spec="Review.")
         self.assertEqual(r3["route"], "antigravity/gemini-4-neon/high")
         self.assertEqual(r3["refusal_of"]["assignment"], r2["assignment"])
+
+    def test_observed_launch_proof_binding_compares_resolved_launch_identity(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  antigravity/gemini-4-neon-high/high: enabled\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "paused_agents: [codex]\n"
+            "profiles:\n"
+            "  review-suffix: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon-high/high\n"
+        )
+        self.write_routes(cfg)
+        self._author("antigravity/gemini-4-neon/medium", {"src/s.py": "google\n"})
+        # Orca launches the same resolved identity (canonical_effective normalizes to antigravity/gemini-4-neon/high):
+        # proof binding compares resolved launch identity and keeps same_family_fallback.
+        self.set_orca(effective={"agent": "antigravity", "model": "gemini-4-neon-high", "effort": None})
+        rev = commands.dispatch(self.repo, None, profile="review-suffix", title="suffix binding", spec="Review.")
+        self.assertEqual((rev["route"], rev["review_independence"]),
+                         ("antigravity/gemini-4-neon-high/high", "same_family_fallback"))
+        self.assertIsNotNone(rev.get("same_family_fallback"))
+        self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc = commands.accept(self.repo, None, rev["assignment"])
+        self.assertEqual(acc["review_independence"], "same_family_fallback")
+        self.assertEqual(acc["same_family_fallback"], rev["same_family_fallback"])
+        # When Orca actually launches a different effort (distinct resolved launch identity), proof downgrades.
+        self.set_orca(effective={"agent": "antigravity", "model": "gemini-4-neon-medium", "effort": None})
+        mismatch = commands.dispatch(self.repo, None, profile="review-suffix", title="effort mismatch", spec="Review.")
+        self.assertEqual(mismatch["review_independence"], "same_provider")
+        self.assertNotIn("same_family_fallback", mismatch)
+        self.finish(mismatch["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc_m = commands.accept(self.repo, None, mismatch["assignment"])
+        self.assertEqual(acc_m["review_independence"], "same_provider")
+        self.assertNotIn("same_family_fallback", acc_m)
+
+    def test_pre_02337_fallback_assignments_keep_recorded_classification_without_structured_record(self):
+        commit = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+        self._author("antigravity/gemini-4-neon/high", {"src/b.py": "google\n"})
+        head = self.commit({"src/c.py": "both\n"})
+        target, _, _, _ = commands.locate(self.repo, None)
+        with commands._write_objective(target) as (writer, _):
+            # 1. Quota fallback started under 0.23.36 (reason string only, no structured same_family_fallback).
+            writer.append({
+                "kind": "assignment", "id": "a10", "role": "review", "title": "old quota",
+                "paths": ["src/a.py", "src/b.py", "src/c.py"], "base": head,
+                "route": "codex/gpt-6.1-terra/high", "request": "req-old-quota",
+                "requested_review_fallback_reason": "antigravity paused (quota)",
+            })
+            writer.append({
+                "kind": "assignment", "id": "a10", "task": "task_old_q", "dispatch": "ctx_old_q",
+                "effective_seen": True,
+                "review_independence": "same_provider_fallback",
+                "review_fallback_reason": "antigravity paused (quota)",
+            })
+            # 2. Mixed-author fallback started under 0.23.36 (reason string only, no structured same_family_fallback).
+            writer.append({
+                "kind": "assignment", "id": "a11", "role": "review", "title": "old mixed",
+                "paths": ["src/a.py", "src/b.py", "src/c.py"], "base": head,
+                "route": "codex/gpt-6.2-sol/high", "request": "req-old-mixed",
+                "requested_review_fallback_reason": "mixed authors: Google 1, OpenAI 1",
+            })
+            writer.append({
+                "kind": "assignment", "id": "a11", "task": "task_old_m", "dispatch": "ctx_old_m",
+                "effective_seen": True,
+                "review_independence": "mixed_author_fallback",
+                "review_fallback_reason": "mixed authors: Google 1, OpenAI 1",
+            })
+            # 3. Unsettled 0.23.36 mixed-author assignment awaiting --retry (no structured same_family_fallback).
+            writer.append({
+                "kind": "assignment", "id": "a12", "role": "review", "title": "old retry",
+                "paths": ["src/a.py", "src/b.py", "src/c.py"], "base": head,
+                "route": "codex/gpt-6.2-sol/high", "request": "req-old-retry",
+                "requested_review_fallback_reason": "mixed authors: Google 1, OpenAI 1",
+            })
+            # 4. Row carrying same_family_fallback tag without a structured same_family_fallback object.
+            writer.append({
+                "kind": "assignment", "id": "a13", "role": "review", "title": "unstructured tag",
+                "paths": ["src/a.py"], "base": commit,
+                "route": "codex/gpt-6.1-terra/high", "request": "req-unstructured",
+                "task": "task_unstr", "dispatch": "ctx_unstr", "effective_seen": True,
+                "review_independence": "same_family_fallback",
+                "review_fallback_reason": "antigravity paused (quota)",
+            })
+
+        import json as _json
+        native = self.orca()
+        run_id = next(iter(native["runs"]))
+        for task_id in ("task_old_q", "task_old_m", "task_unstr"):
+            native["tasks"][task_id] = {
+                "id": task_id, "run_id": run_id, "task_title": task_id,
+                "status": "dispatched", "result": None, "spec": "Review.",
+            }
+        native["requests"]["req-old-retry"] = {
+            "state": "completed",
+            "receipt": {
+                "taskId": "task_old_r", "dispatchId": "ctx_old_r", "state": "ready",
+                "launch": {"effective": {"agent": "codex", "model": "gpt-6.2-sol", "effort": "high"}},
+            },
+        }
+        self.orca_file.write_text(_json.dumps(native))
+        self.finish("task_old_q", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        self.finish("task_old_m", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        self.finish("task_unstr", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+
+        acc_q = commands.accept(self.repo, None, "a10")
+        self.assertEqual(acc_q["review_independence"], "same_provider_fallback")
+        self.assertEqual(acc_q["review_fallback_reason"], "antigravity paused (quota)")
+        self.assertNotIn("same_family_fallback", acc_q)
+
+        acc_m = commands.accept(self.repo, None, "a11")
+        self.assertEqual(acc_m["review_independence"], "mixed_author_fallback")
+        self.assertEqual(acc_m["review_fallback_reason"], "mixed authors: Google 1, OpenAI 1")
+        self.assertNotIn("same_family_fallback", acc_m)
+
+        acc_u = commands.accept(self.repo, None, "a13")
+        self.assertEqual(acc_u["review_independence"], "same_family_fallback")
+        self.assertEqual(acc_u["review_fallback_reason"], "antigravity paused (quota)")
+        self.assertNotIn("same_family_fallback", acc_u)
+
+        retried = commands.dispatch(self.repo, None, retry="a12")
+        self.assertEqual(retried["review_independence"], "mixed_author_fallback")
+        self.assertNotIn("same_family_fallback", retried)
+
+        review_facts = {e["reviewer"]: e for e in self.entries("widget") if e.get("fact") == "review"}
+        self.assertEqual(review_facts["a10"]["review_independence"], "same_provider_fallback")
+        self.assertNotIn("same_family_fallback", review_facts["a10"])
+        self.assertEqual(review_facts["a11"]["review_independence"], "mixed_author_fallback")
+        self.assertNotIn("same_family_fallback", review_facts["a11"])
+        self.assertEqual(review_facts["a13"]["review_independence"], "same_family_fallback")
+        self.assertEqual(review_facts["a13"]["review_fallback_reason"], "antigravity paused (quota)")
+        self.assertNotIn("same_family_fallback", review_facts["a13"])
+
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        by_id = {rec["assignment"]: rec for rec in status_doc["assignment_records"]}
+        self.assertEqual(by_id["a10"]["review_independence"], "same_provider_fallback")
+        self.assertEqual(by_id["a11"]["review_independence"], "mixed_author_fallback")
+        self.assertEqual(by_id["a12"]["review_independence"], "mixed_author_fallback")
+        self.assertEqual(by_id["a13"]["review_independence"], "same_family_fallback")
+        self.assertEqual(by_id["a13"]["effective_route"]["fallback_tag"], "same_family_fallback")
+        self.assertEqual(by_id["a13"]["effective_route"]["fallback_reason"], "antigravity paused (quota)")
+        for ident in ("a10", "a11", "a12", "a13"):
+            self.assertNotIn("same_family_fallback", by_id[ident])
+
+    def test_accept_keeps_recorded_same_provider_for_02336_inflight_assignment(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/gemini-4-neon-high/high: enabled\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "paused_agents:\n  codex: quota\n"
+            "profiles:\n"
+            "  build-deep: implement antigravity/gemini-4-neon/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon-high/high\n"
+        )
+        self.write_routes(cfg)
+        commit = self._author("antigravity/gemini-4-neon/high", {"src/a.py": "google\n"})
+        target, _, _, _ = commands.locate(self.repo, None)
+        with commands._write_objective(target) as (writer, _):
+            # In-flight 0.23.36 assignment: Codex held, requested suffixed route, observed canonical route,
+            # recorded same_provider with a requested quota-fallback reason and no structured same_family_fallback.
+            writer.append({
+                "kind": "assignment", "id": "a10", "role": "review", "title": "0.23.36 suffix quota",
+                "paths": ["src/a.py"], "base": commit,
+                "route": "antigravity/gemini-4-neon-high/high", "request": "req-02336-suffix",
+                "requested_review_fallback_reason": "codex paused (quota)",
+            })
+            writer.append({
+                "kind": "assignment", "id": "a10", "task": "task_02336_s", "dispatch": "ctx_02336_s",
+                "effective": "antigravity/gemini-4-neon/high", "effective_seen": True,
+                "review_independence": "same_provider",
+            })
+        import json as _json
+        native = self.orca()
+        run_id = next(iter(native["runs"]))
+        native["tasks"]["task_02336_s"] = {
+            "id": "task_02336_s", "run_id": run_id, "task_title": "task_02336_s",
+            "status": "dispatched", "result": None, "spec": "Review.",
+        }
+        self.orca_file.write_text(_json.dumps(native))
+        self.finish("task_02336_s", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+
+        acc = commands.accept(self.repo, None, "a10")
+        self.assertEqual(acc["review_independence"], "same_provider")
+        self.assertNotIn("review_fallback_reason", acc)
+        self.assertNotIn("same_family_fallback", acc)
+
+        review_fact = next(e for e in self.entries("widget") if e.get("fact") == "review" and e.get("reviewer") == "a10")
+        self.assertEqual(review_fact["review_independence"], "same_provider")
+        self.assertNotIn("review_fallback_reason", review_fact)
+        self.assertNotIn("same_family_fallback", review_fact)
+
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == "a10")
+        self.assertEqual(rec["review_independence"], "same_provider")
+        self.assertEqual(rec["effective_route"]["fallback_tag"], "same_provider")
+        self.assertNotIn("fallback_reason", rec["effective_route"])
+        self.assertEqual(rec["requested_route"]["fallback_reason"], "codex paused (quota)")
+        self.assertNotIn("same_family_fallback", rec)
+
+    def test_accept_and_status_keep_cross_provider_classification_when_later_author_integrates(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  codex/gpt-6.1-terra/high: enabled\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  build-fast: implement codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
+            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high\n"
+        )
+        self.write_routes(cfg)
+        c1 = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+
+        # Pause antigravity so Pod requests Codex same_family_fallback, but Orca launches Gemini.
+        self.write_routes(cfg + "paused_agents:\n  antigravity: quota\n")
+        self.set_orca(effective={"agent": "antigravity", "model": "gemini-4-neon-high", "effort": None})
+        rev = commands.dispatch(self.repo, None, profile="review-fast", title="codex fallback launched gemini", spec="Review.")
+        self.assertEqual(rev["route"], "codex/gpt-6.1-terra/high")
+        self.assertEqual(rev["review_independence"], "cross_provider_fallback")
+        self.assertNotIn("same_family_fallback", rev)
+        self.assertNotIn("review_fallback_reason", rev)
+
+        # Assignment log records dispatch-time author_families; status assignment_records never exposes it.
+        rev_row = state.fold(self.entries("widget")).assignments[rev["assignment"]]
+        self.assertIsInstance(rev_row.get("requested_same_family_fallback"), dict)
+
+        # While the review runs, a Gemini-authored change to another file is integrated.
+        self.write_routes(cfg)
+        self.set_orca(effective=None)
+        self._author("antigravity/gemini-4-neon/high", {"src/b.py": "google\n"})
+        self.assertEqual(state.fold(self.entries("widget")).author_families(), {"Google", "OpenAI"})
+
+        # Status before accept, accept result, review fact, and status after accept all say cross_provider_fallback.
+        pre_status = commands.status(self.repo, None, remote=False, typed=True)
+        pre_rec = next(item for item in pre_status["assignment_records"] if item["assignment"] == rev["assignment"])
+        self.assertEqual(pre_rec["review_independence"], "cross_provider_fallback")
+        self.assertEqual(pre_rec["effective_route"]["fallback_tag"], "cross_provider_fallback")
+        self.assertNotIn("same_family_fallback", pre_rec)
+        self.assertNotIn("author_families", pre_rec)
+
+        self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc = commands.accept(self.repo, None, rev["assignment"])
+        self.assertEqual(acc["review_independence"], "cross_provider_fallback")
+        self.assertEqual(rev_row.get("author_families"), ["OpenAI"])
+        self.assertEqual(acc["author_families"], ["OpenAI"])
+        self.assertNotIn("same_family_fallback", acc)
+        self.assertNotIn("review_fallback_reason", acc)
+
+        review_fact = next(e for e in self.entries("widget") if e.get("fact") == "review" and e.get("reviewer") == rev["assignment"])
+        self.assertEqual(review_fact["review_independence"], "cross_provider_fallback")
+        self.assertEqual(review_fact["author_families"], ["OpenAI"])
+        self.assertNotIn("same_family_fallback", review_fact)
+        self.assertNotIn("review_fallback_reason", review_fact)
+
+        post_status = commands.status(self.repo, None, remote=False, typed=True)
+        post_rec = next(item for item in post_status["assignment_records"] if item["assignment"] == rev["assignment"])
+        self.assertEqual(post_rec["review_independence"], "cross_provider_fallback")
+        self.assertEqual(post_rec["effective_route"]["fallback_tag"], "cross_provider_fallback")
+        self.assertNotIn("same_family_fallback", post_rec)
+        self.assertNotIn("author_families", post_rec)
+
+        # First-observed-at-accept (no classification stored yet): computes once from dispatch-time author_families
+        # (never current author_families()) and stores it on the assignment so status matches.
+        req_sff = rev_row["requested_same_family_fallback"]
+        target, _, _, _ = commands.locate(self.repo, None)
+        with commands._write_objective(target) as (writer, _):
+            writer.append({
+                "kind": "assignment", "id": "a20", "role": "review", "title": "first observed mismatch at accept",
+                "paths": ["src/a.py"], "base": c1,
+                "route": "codex/gpt-6.1-terra/high", "request": "req-first-mismatch",
+                "author_families": ["OpenAI"],
+                "requested_review_fallback_reason": req_sff["reason"],
+                "requested_same_family_fallback": req_sff,
+                "task": "task_first_m", "dispatch": "ctx_first_m",
+                "effective": "antigravity/gemini-4-neon/high", "effective_seen": True,
+            })
+            writer.append({
+                "kind": "assignment", "id": "a21", "role": "review", "title": "first observed same launch at accept",
+                "paths": ["src/a.py"], "base": c1,
+                "route": "codex/gpt-6.1-terra/high", "request": "req-first-same",
+                "author_families": ["OpenAI"],
+                "requested_review_fallback_reason": req_sff["reason"],
+                "requested_same_family_fallback": req_sff,
+                "task": "task_first_s", "dispatch": "ctx_first_s",
+                "effective_seen": True,
+            })
+        import json as _json
+        native = self.orca()
+        run_id = next(iter(native["runs"]))
+        for tid in ("task_first_m", "task_first_s"):
+            native["tasks"][tid] = {
+                "id": tid, "run_id": run_id, "task_title": tid,
+                "status": "dispatched", "result": None, "spec": "Review.",
+            }
+        self.orca_file.write_text(_json.dumps(native))
+        self.finish("task_first_m", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        self.finish("task_first_s", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+
+        acc_m = commands.accept(self.repo, None, "a20")
+        self.assertEqual(acc_m["review_independence"], "cross_provider_fallback")
+        self.assertNotIn("same_family_fallback", acc_m)
+        self.assertNotIn("review_fallback_reason", acc_m)
+
+        acc_s = commands.accept(self.repo, None, "a21")
+        self.assertEqual(acc_s["review_independence"], "same_family_fallback")
+        self.assertEqual(acc_s["same_family_fallback"], req_sff)
+        self.assertEqual(acc_s["review_fallback_reason"], req_sff["reason"])
+
+        facts_by_rev = {e["reviewer"]: e for e in self.entries("widget") if e.get("fact") == "review"}
+        self.assertEqual(facts_by_rev["a20"]["review_independence"], "cross_provider_fallback")
+        self.assertNotIn("same_family_fallback", facts_by_rev["a20"])
+        self.assertEqual(facts_by_rev["a21"]["review_independence"], "same_family_fallback")
+        self.assertEqual(facts_by_rev["a21"]["same_family_fallback"], req_sff)
+
+        final_status = commands.status(self.repo, None, remote=False, typed=True)
+        by_id = {item["assignment"]: item for item in final_status["assignment_records"]}
+        self.assertEqual(by_id["a20"]["review_independence"], "cross_provider_fallback")
+        self.assertEqual(by_id["a20"]["effective_route"]["fallback_tag"], "cross_provider_fallback")
+        self.assertNotIn("same_family_fallback", by_id["a20"])
+        self.assertEqual(by_id["a21"]["review_independence"], "same_family_fallback")
+        self.assertEqual(by_id["a21"]["effective_route"]["fallback_tag"], "same_family_fallback")
+        self.assertEqual(by_id["a21"]["same_family_fallback"], req_sff)
+
+    def test_accept_reads_receipt_launch_when_start_lacks_launch(self):
+        self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+        # Pause antigravity so review-fast requests Codex same-family fallback, while Orca's start reply omits launch
+        # and the completion receipt records a different model (first cross-family Gemini, then same-family Sol).
+        self.write_routes(self.CFG + "paused_agents:\n  antigravity: quota\n")
+        for label, eff, expected_tag, expected_route in (
+            (
+                "different_family",
+                {"agent": "antigravity", "model": "gemini-4-neon-high", "effort": None},
+                "cross_provider_fallback",
+                {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high", "fallback_tag": "cross_provider_fallback"},
+            ),
+            (
+                "different_same_family_model",
+                {"agent": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                "same_provider",
+                {"agent": "codex", "model": "gpt-6.2-sol", "effort": "high", "fallback_tag": "same_provider"},
+            ),
+        ):
+            with self.subTest(case=label):
+                self.set_orca(omit_start_launch=True, effective=eff)
+                rev = commands.dispatch(self.repo, None, profile="review-fast", title=f"no launch {label}", spec="Review.")
+                self.assertEqual(rev["route"], "codex/gpt-6.1-terra/high")
+                self.assertNotIn("review_independence", rev)
+                self.assertNotIn("same_family_fallback", rev)
+                self.assertNotIn("review_fallback_reason", rev)
+
+                pre_row = state.fold(self.entries("widget")).assignments[rev["assignment"]]
+                self.assertTrue(pre_row.get("effective_unknown"))
+                self.assertNotIn("effective", pre_row)
+                self.assertNotIn("effective_seen", pre_row)
+                self.assertNotIn("review_independence", pre_row)
+
+                pre_status = commands.status(self.repo, None, remote=False, typed=True)
+                pre_rec = next(item for item in pre_status["assignment_records"] if item["assignment"] == rev["assignment"])
+                self.assertIsNone(pre_rec["effective_route"])
+                self.assertNotIn("review_independence", pre_rec)
+                self.assertNotIn("same_family_fallback", pre_rec)
+
+                self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+                acc = commands.accept(self.repo, None, rev["assignment"])
+                self.assertEqual(acc["review_independence"], expected_tag)
+                self.assertNotIn("same_family_fallback", acc)
+                self.assertNotIn("review_fallback_reason", acc)
+
+                entries = self.entries("widget")
+                tagged_updates = [
+                    e for e in entries
+                    if e.get("kind") == "assignment" and e.get("id") == rev["assignment"] and "review_independence" in e
+                ]
+                self.assertEqual(len(tagged_updates), 1)
+                self.assertEqual(tagged_updates[0]["review_independence"], expected_tag)
+
+                review_fact = next(e for e in entries if e.get("fact") == "review" and e.get("reviewer") == rev["assignment"])
+                self.assertEqual(review_fact["review_independence"], expected_tag)
+                self.assertNotIn("same_family_fallback", review_fact)
+                self.assertNotIn("review_fallback_reason", review_fact)
+
+                post_status = commands.status(self.repo, None, remote=False, typed=True)
+                post_rec = next(item for item in post_status["assignment_records"] if item["assignment"] == rev["assignment"])
+                self.assertEqual(post_rec["review_independence"], expected_tag)
+                self.assertEqual(post_rec["effective_route"], expected_route)
+                self.assertNotIn("same_family_fallback", post_rec)
+
+                # Repeat accept is idempotent and stores no duplicate assignment entry.
+                repeat = commands.accept(self.repo, None, rev["assignment"])
+                self.assertTrue(repeat["already"])
+                self.assertEqual(len(self.entries("widget")), len(entries))
+
+    def test_accept_stores_no_classification_without_observed_launch(self):
+        commit = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+        target, _, _, _ = commands.locate(self.repo, None)
+        with commands._write_objective(target) as (writer, _):
+            writer.append({
+                "kind": "assignment", "id": "a10", "role": "review", "title": "unobserved review",
+                "paths": ["src/a.py"], "base": commit,
+                "route": "antigravity/gemini-4-neon/high", "request": "req-unobserved-no-launch",
+                "task": "task_unobs", "dispatch": "ctx_unobs",
+            })
+        import json as _json
+        native = self.orca()
+        run_id = next(iter(native["runs"]))
+        native["tasks"]["task_unobs"] = {
+            "id": "task_unobs", "run_id": run_id, "task_title": "task_unobs",
+            "status": "dispatched", "result": None, "spec": "Review.",
+        }
+        native["requests"]["req-unobserved-no-launch"] = {
+            "spec": "Review.",
+            "receipt": {"taskId": "task_unobs", "dispatchId": "ctx_unobs", "state": "ready"},
+        }
+        self.orca_file.write_text(_json.dumps(native))
+        self.finish("task_unobs", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+
+        before = self.entries("widget")
+        acc = commands.accept(self.repo, None, "a10")
+        self.assertEqual(acc["verdict"], "pass")
+        self.assertNotIn("review_independence", acc)
+        self.assertNotIn("review_fallback_reason", acc)
+        self.assertNotIn("same_family_fallback", acc)
+
+        added = self.entries("widget")[len(before):]
+        self.assertEqual([e for e in added if e.get("kind") == "assignment"], [])
+        review_fact = next(e for e in added if e.get("fact") == "review" and e.get("reviewer") == "a10")
+        self.assertNotIn("review_independence", review_fact)
+        self.assertNotIn("review_fallback_reason", review_fact)
+        self.assertNotIn("same_family_fallback", review_fact)
+
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == "a10")
+        self.assertIsNone(rec["effective_route"])
+        self.assertNotIn("review_independence", rec)
+        self.assertNotIn("same_family_fallback", rec)
+
+    def test_accept_succeeds_without_classification_when_request_show_raises(self):
+        commit = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+        target, _, _, _ = commands.locate(self.repo, None)
+        with commands._write_objective(target) as (writer, _):
+            writer.append({
+                "kind": "assignment", "id": "a10", "role": "review", "title": "unobserved request-show fails",
+                "paths": ["src/a.py"], "base": commit,
+                "route": "antigravity/gemini-4-neon/high", "request": "req-show-raises",
+                "task": "task_show_raises", "dispatch": "ctx_show_raises",
+            })
+        import json as _json
+        native = self.orca()
+        run_id = next(iter(native["runs"]))
+        native["tasks"]["task_show_raises"] = {
+            "id": "task_show_raises", "run_id": run_id, "task_title": "task_show_raises",
+            "status": "dispatched", "result": None, "spec": "Review.",
+        }
+        self.orca_file.write_text(_json.dumps(native))
+        self.finish("task_show_raises", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        self.set_orca(fail="request-show")
+
+        before = self.entries("widget")
+        acc = commands.accept(self.repo, None, "a10")
+        self.assertEqual(acc["verdict"], "pass")
+        self.assertIsNone(self.orca()["fail"])
+        self.assertNotIn("review_independence", acc)
+        self.assertNotIn("review_fallback_reason", acc)
+        self.assertNotIn("same_family_fallback", acc)
+
+        added = self.entries("widget")[len(before):]
+        self.assertEqual([e for e in added if e.get("kind") == "assignment"], [])
+        review_fact = next(e for e in added if e.get("fact") == "review" and e.get("reviewer") == "a10")
+        self.assertNotIn("review_independence", review_fact)
+        self.assertNotIn("review_fallback_reason", review_fact)
+        self.assertNotIn("same_family_fallback", review_fact)
+
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == "a10")
+        self.assertIsNone(rec["effective_route"])
+        self.assertNotIn("review_independence", rec)
+        self.assertNotIn("same_family_fallback", rec)
