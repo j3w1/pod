@@ -431,7 +431,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
 - **Profiles and role defaults.** An optional flat `profiles:` map defines one line per profile:
   `<role>[+mcp[:none|readonly|full]] <route1> [<route2> ...] [on-refusal <refusal1> [<refusal2> ...]]`.
   The first route is the default and the rest before `on-refusal` are the ordered normal fallback
-  chain; the optional `on-refusal` suffix names an ordered refusal route list used only when the
+  chain; the optional `on-refusal` suffix (review profiles only) names an ordered refusal route list used only when the
   previous attempt for the same work was settled as a provider refusal (`pod accept aN --refused`).
   `+mcp` declares MCP access (default: no MCP), and `+mcp:<scope>` also
   declares the worker's browser scope. Pod records that scope on the assignment before Orca is asked
@@ -624,7 +624,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
       author's own family. The refusal-hop assignment records `review_independence` and
       `refusal_of: {assignment, task, dispatch}` (visible inside `assignment_records[]` of
       `pod status --json`).
-    - If the profile has no `on-refusal` routes (such as `implement` and `investigate` profiles),
+    - If the profile has no `on-refusal` routes (including all `implement` and `investigate` profiles, which do not accept `on-refusal`),
       Pod walks its normal chain skipping every route on the refused agent(s) and records
       `refusal_of`.
   Reviews must run in a separate session from any implementer, and optional reviewer `notes` (or

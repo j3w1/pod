@@ -417,7 +417,7 @@ def _overlay_set(args) -> int:
                 parsed_profiles[pname] = routefile.parse_overlay_routes(pname, spec)
             except ValueError as exc:
                 fix = (
-                    f"set {routefile.REFUSAL_MARKER} routes on the base profile with `pod models --profile`, "
+                    f"set {routefile.REFUSAL_MARKER} routes on a review base profile with `pod models --profile`, "
                     "and pass only normal routes in an overlay"
                     if routefile.REFUSAL_MARKER in str(exc) else
                     "pass routes only as '<agent/model/effort> [...]'; the base profile controls role, MCP, browser scope and on-refusal routes"

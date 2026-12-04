@@ -1784,3 +1784,113 @@ class RouteFileTests(PodCase):
             )
         self.assertIn("on-refusal", str(caught.exception))
         self.assertIn("base profile only", str(caught.exception))
+
+    def test_on_refusal_rejected_for_implement_and_investigate_profiles_and_kept_off_refusal_chain(self):
+        for role_head in ("implement", "implement+mcp", "investigate", "investigate+mcp:full"):
+            spec = f"{role_head} codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high on-refusal codex/gpt-6.2-astra/high"
+            with self.subTest(role_head=role_head), self.assertRaises(ValueError) as caught:
+                routefile.parse_profile("custom", spec)
+            self.assertIn("on-refusal", str(caught.exception))
+            self.assertIn("review profiles", str(caught.exception))
+        # Config load rejects on-refusal on implement/investigate profiles and in overlays.
+        for bad_cfg in (
+            "schema: pod/v2\nroutes:\n  codex/gpt-6.2-sol/high: enabled\n  codex/gpt-6.2-astra/high: enabled\n"
+            "preferred: null\npinned: null\nprofiles:\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high on-refusal codex/gpt-6.2-astra/high\n",
+            "schema: pod/v2\nroutes:\n  codex/gpt-6.1-terra/low: enabled\n  antigravity/gemini-4-neon/low: enabled\n"
+            "preferred: null\npinned: null\nprofiles:\n"
+            "  scout-fast: investigate codex/gpt-6.1-terra/low on-refusal antigravity/gemini-4-neon/low\n",
+            "schema: pod/v2\nroutes:\n  codex/gpt-6.2-sol/high: enabled\n  codex/gpt-6.2-astra/high: enabled\n"
+            "preferred: null\npinned: null\nprofiles:\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high\n"
+            "overlays:\n  - name: bad-ov\n    kind: profile\n    scope: host\n    until: manual\n"
+            '    words: "try"\n    set_by: alice\n    set_at: 2026-12-04T00:00:00Z\n    change:\n'
+            "      build-deep: codex/gpt-6.2-sol/high on-refusal codex/gpt-6.2-astra/high\n",
+        ):
+            prefs = routefile.load(self.write_routes(bad_cfg))
+            self.assertEqual(prefs.status, "invalid")
+            self.assertIn("on-refusal", prefs.problem)
+        # Defense in depth: even a non-review Profile object with refusal_routes keeps whole-agent skip on the normal chain.
+        valid_cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "preferred: null\npinned: null\nprofiles:\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+        )
+        prefs = routefile.load(self.write_routes(valid_cfg))
+        prefs.profiles["build-deep"] = routefile.Profile(
+            name="build-deep", role="implement", mcp=False,
+            routes=("codex/gpt-6.2-sol/high", "codex/gpt-6.2-astra/high", "antigravity/gemini-4-neon/high"),
+            refusal_routes=("codex/gpt-6.2-astra/high",),
+        )
+        hop = routefile.resolve_dispatch(
+            prefs, profile="build-deep", refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"},
+        )
+        self.assertEqual((hop.ok, hop.route), (True, "antigravity/gemini-4-neon/high"))
+        self.assertEqual([step.code for step in hop.trace], ["provider_refusal", "provider_refusal", "selected"])
+
+    def test_refusal_hop_matches_resolved_launch_identity_for_model_suffix_aliases(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "  antigravity/claude-opus-5-5-high/high: enabled\n"
+            "  antigravity/claude-opus-5-5/medium: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  review-suffixed: review codex/gpt-6.2-sol/high "
+            "on-refusal antigravity/claude-opus-5-5-high/high antigravity/gemini-4-neon/high\n"
+            "  review-canonical: review codex/gpt-6.2-sol/high "
+            "on-refusal antigravity/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
+            "  review-effort: review codex/gpt-6.2-sol/high "
+            "on-refusal antigravity/claude-opus-5-5/high antigravity/claude-opus-5-5/medium\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        # Canonical refused route skips suffixed alias that resolves to the same Orca launch identity.
+        res1 = routefile.resolve_dispatch(
+            prefs, profile="review-suffixed", author_families={"Google"},
+            refusal_hop=True, refused_routes={"antigravity/claude-opus-5-5/high"},
+        )
+        self.assertEqual((res1.ok, res1.route), (True, "antigravity/gemini-4-neon/high"))
+        self.assertEqual([step.code for step in res1.trace], ["provider_refusal", "selected"])
+        # Suffixed refused route skips canonical alias that resolves to the same Orca launch identity.
+        res2 = routefile.resolve_dispatch(
+            prefs, profile="review-canonical", author_families={"Google"},
+            refusal_hop=True, refused_routes={"antigravity/claude-opus-5-5-high/high"},
+        )
+        self.assertEqual((res2.ok, res2.route), (True, "antigravity/gemini-4-neon/high"))
+        self.assertEqual([step.code for step in res2.trace], ["provider_refusal", "selected"])
+        # A different effort resolves to a distinct launch identity and remains eligible.
+        res3 = routefile.resolve_dispatch(
+            prefs, profile="review-effort", author_families={"Google"},
+            refusal_hop=True, refused_routes={"antigravity/claude-opus-5-5/high"},
+        )
+        self.assertEqual((res3.ok, res3.route), (True, "antigravity/claude-opus-5-5/medium"))
+
+    def test_no_eligible_route_hint_names_words_for_r4_anthropic_block(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity, claude]\n"
+            "profiles:\n"
+            "  review-claude: review claude/claude-opus-5-5/high antigravity/claude-opus-5-5/high\n"
+            "  review-codex: review codex/gpt-6.2-sol/high\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        r4_res = routefile.resolve_dispatch(prefs, profile="review-claude")
+        self.assertEqual((r4_res.ok, r4_res.error_code), (False, "no_eligible_route"))
+        self.assertIn("--words", r4_res.error_fix)
+        self.assertNotIn("review_agents", r4_res.error_fix)
+        # Non-Claude route outside review_agents still suggests review_agents (not --words).
+        non_claude_prefs = routefile.load(self.write_routes(cfg.replace("review_agents: [codex, antigravity, claude]", "review_agents: [antigravity]")))
+        ra_res = routefile.resolve_dispatch(non_claude_prefs, profile="review-codex")
+        self.assertEqual((ra_res.ok, ra_res.error_code), (False, "no_eligible_route"))
+        self.assertIn("review_agents", ra_res.error_fix)
+        self.assertNotIn("--words", ra_res.error_fix)

@@ -332,6 +332,24 @@ def wire_route(route: str) -> tuple[str, str, str | None]:
     return agent, model, effort
 
 
+def _launch_identity(route: str) -> tuple[str, str, str | None] | None:
+    """Resolved Orca launch identity `(agent, model, effort | None)` for a route string."""
+    if ROUTE.fullmatch(route):
+        try:
+            return wire_route(route)
+        except PodError:
+            agent, model, effort = split(route)
+            info = _registry_index().get((agent, model))
+            use_suffix = (info.wire == "model-suffix") if info is not None else (agent in MODEL_SUFFIX_AGENTS)
+            if use_suffix:
+                return (agent, model if model.endswith(f"-{effort}") else f"{model}-{effort}", None)
+            return (agent, model, effort)
+    parts = route.split("/")
+    if len(parts) == 2 and parts[0] and parts[1]:
+        return (parts[0], parts[1], None)
+    return None
+
+
 def canonical_effective(effective: dict | str | None) -> str | None:
     """Normalize Orca's launch.effective back to canonical 3-part agent/model/effort."""
     if not effective:
@@ -603,6 +621,10 @@ def parse_profile(name: str, spec: object) -> Profile:
                          f"(with optional +mcp or +mcp:{'|'.join(BROWSER_SCOPES)})")
     tail = parts[1:]
     marker_count = tail.count(REFUSAL_MARKER)
+    if marker_count and role != "review":
+        raise ValueError(
+            f"profiles.{name} has role {role}; {REFUSAL_MARKER!r} is only allowed on review profiles"
+        )
     if marker_count > 1:
         raise ValueError(f"profiles.{name} names {REFUSAL_MARKER!r} more than once")
     if marker_count == 1:
@@ -646,7 +668,7 @@ def parse_overlay_routes(name: str, spec: object) -> tuple[str, ...]:
         if token == REFUSAL_MARKER:
             raise ValueError(
                 f"overlay profile {name!r} cannot set {REFUSAL_MARKER!r}: "
-                f"{REFUSAL_MARKER} routes belong on the base profile only"
+                f"{REFUSAL_MARKER} routes belong on the base profile only (review profiles only)"
             )
         head = token.split("+mcp", 1)[0]
         if ("+mcp" in token or token in ROLES or head in ROLES or token in BROWSER_SCOPES
@@ -1391,6 +1413,9 @@ def _resolve_dispatch_once(
     kept_notes = tuple(str(note) for note in reviewer_notes if str(note).strip())
     cleaned_reason = " ".join(reason.split())[:500] if isinstance(reason, str) and reason.strip() else None
     refused_route_set = frozenset(item.strip() for item in refused_routes if item and item.strip())
+    refused_launch_set = frozenset(
+        ident for item in refused_route_set if (ident := _launch_identity(item)) is not None
+    )
     refused_agent_set = frozenset(
         {item.strip() for item in refused_agents if item and item.strip()}
         | {item.partition("/")[0] for item in refused_route_set}
@@ -1467,7 +1492,7 @@ def _resolve_dispatch_once(
 
     # Manual Pin is fail-closed and never silently overridden, except that a settled provider refusal
     # for the same work takes precedence so Pin never relaunches a refused route.
-    use_refusal_chain = bool(refusal_hop and route is None and prof is not None and prof.refusal_routes)
+    use_refusal_chain = bool(refusal_hop and route is None and prof is not None and role == "review" and prof.refusal_routes)
     if preferences.pinned and not (refusal_hop and route is None):
         if route is not None and route != preferences.pinned:
             trace.append(TraceStep(route, "blocked", "route_not_pinned",
@@ -1672,7 +1697,10 @@ def _resolve_dispatch_once(
             continue
         if refusal_hop:
             if use_refusal_chain:
-                if cand in refused_route_set or (not refused_route_set and agent in refused_agent_set):
+                cand_launch = _launch_identity(cand)
+                if (cand in refused_route_set
+                        or (cand_launch is not None and cand_launch in refused_launch_set)
+                        or (not refused_route_set and agent in refused_agent_set)):
                     trace.append(TraceStep(cand, "skipped", "provider_refusal",
                                            f"Skipped {cand}: route {cand} refused a prior attempt."))
                     continue
@@ -1848,8 +1876,12 @@ def _resolve_dispatch_once(
         hints.append("configure or enable a non-refused route for this profile")
     if any(step.code == "route_not_enabled" for step in trace):
         hints.append("enable a candidate route in `pod models`")
-    if any(step.code == "reviewer_agent_not_allowed" for step in trace):
-        hints.append("allow one of the candidate agents in review_agents")
+    disallowed_steps = [step for step in trace if step.code == "reviewer_agent_not_allowed"]
+    if disallowed_steps:
+        if any(not _is_claude_route(step.route) for step in disallowed_steps):
+            hints.append("allow one of the candidate agents in review_agents")
+        if any(_is_claude_route(step.route) for step in disallowed_steps):
+            hints.append("pass the person's own --words for an Anthropic review")
     if any(step.code == "effort_not_supported" for step in trace):
         hints.append("choose a supported effort for the model")
     subject = f"profile {profile}" if profile else f"route {candidates[0]}"

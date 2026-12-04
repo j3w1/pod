@@ -100,7 +100,7 @@ review by a worker that changed nothing.
   over `Pin`: reviews with an `on-refusal` list walk it in order (skipping `review_agents`,
   paused/drained routes, already-refused routes per route, and Claude when Claude authored the diff
   even under a `review-family` overlay, falling through to the next refusal route even if
-  same-family); profiles without `on-refusal` (implement/investigate) skip every route on the
+  same-family); profiles without `on-refusal` (`implement` and `investigate` profiles do not accept `on-refusal`) skip every route on the
   refused agent. Outside a settled provider refusal, any Anthropic-family review route (on any
   agent, whether by chain, fallback, `Pin` or `--route`) requires the person's own `--words`.
 - To use an agent outside `review_agents` or override a non-quota same-family refusal, pass the
@@ -174,7 +174,7 @@ review by a worker that changed nothing.
 
 Workers run only on routes the person enabled; the Pin, when set, is the only route used.
 `pod dispatch` accepts `--profile NAME` (which sets role, ordered fallback routes, optional
-`on-refusal` routes, and optional `+mcp` or `+mcp:none|readonly|full` to also give the worker that browser scope; nothing else gives one), `--route` (which requires `--reason TEXT` whenever the route is outside every configured
+`on-refusal` routes (review profiles only), and optional `+mcp` or `+mcp:none|readonly|full` to also give the worker that browser scope; nothing else gives one), `--route` (which requires `--reason TEXT` whenever the route is outside every configured
 profile), `--exclude-agent AGENT`, and `--dry-run` (read-only routing and worker-cap preview).
 Without `--profile` or `--route`, it uses the Pin, else the role's
 default profile (`default_profiles`, defaulting to `build-fast`, `review-fast` and `scout` when

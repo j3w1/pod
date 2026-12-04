@@ -505,6 +505,15 @@ class EditTests(ModelCase):
                 edit.apply(profiles={"review-deep": bad})
             self.assertEqual(caught.exception.code, "profile_invalid")
             self.assertEqual(target.read_bytes(), before)
+        for pname, bad in (
+            ("build-deep", "implement codex/gpt-6.1-sol/high on-refusal antigravity/gemini-4-neon/high"),
+            ("scout-fast", "investigate codex/gpt-6.1-sol/high on-refusal antigravity/gemini-4-neon/high"),
+        ):
+            with self.subTest(pname=pname), self.assertRaises(PodError) as caught:
+                edit.apply(profiles={pname: bad})
+            self.assertEqual(caught.exception.code, "profile_invalid")
+            self.assertIn("review profiles", str(caught.exception))
+            self.assertEqual(target.read_bytes(), before)
 
 
 if __name__ == "__main__":

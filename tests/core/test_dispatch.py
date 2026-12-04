@@ -2576,3 +2576,48 @@ class RefusalRoutingTests(CoreCase):
             "assignment": first["assignment"], "already": True, "decision": "refused",
             "void": True, "refusal": "provider_refusal",
         })
+
+    def test_live_unsettled_refusal_hop_keeps_refusal_in_force_until_settled(self):
+        self._author("antigravity/gemini-4-neon/high", {"src/a.py": "v1\n"})
+        pinned_cfg = self.CFG.replace("pinned: null", "pinned: codex/gpt-6.2-sol/high")
+        self.write_routes(pinned_cfg)
+        first = commands.dispatch(self.repo, None, profile="review-deep", title="pinned rev", spec="Review.")
+        self.assertEqual(first["route"], "codex/gpt-6.2-sol/high")
+        self._stop_and_refuse(first, why="Codex refused under Pin")
+        hop1 = commands.dispatch(self.repo, None, profile="review-deep", title="hop 1", spec="Review.")
+        self.assertEqual(hop1["route"], "claude/claude-opus-5-5/high")
+        self.assertEqual(hop1["refusal_of"]["assignment"], first["assignment"])
+        # While hop1 is still running (unsettled), Pin and later dispatches still honor the refusal.
+        dry_while_live = commands.dispatch(self.repo, None, profile="review-deep", dry_run=True)
+        self.assertEqual((dry_while_live["ok"], dry_while_live["route"]), (True, "claude/claude-opus-5-5/high"))
+        self.assertEqual(dry_while_live["refusal_of"]["assignment"], first["assignment"])
+        hop2 = commands.dispatch(self.repo, None, profile="review-deep", title="hop 2", spec="Review.")
+        self.assertEqual(hop2["route"], "claude/claude-opus-5-5/high")
+        self.assertEqual(hop2["refusal_of"]["assignment"], first["assignment"])
+        # Once a hop is settled with a result, Pin takes effect again with no refusal_of.
+        self.finish(hop1["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, hop1["assignment"])
+        after_settled = commands.dispatch(self.repo, None, profile="review-deep", dry_run=True)
+        self.assertEqual((after_settled["ok"], after_settled["route"]), (True, "codex/gpt-6.2-sol/high"))
+        self.assertNotIn("refusal_of", after_settled)
+
+    def test_refusal_hop_skips_model_suffix_alias_with_same_launch_identity(self):
+        self._author("antigravity/gemini-4-neon/high", {"src/a.py": "v1\n"})
+        alias_cfg = self.CFG.replace(
+            "  antigravity/claude-opus-5-5/high: enabled\n",
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "  antigravity/claude-opus-5-5-high/high: enabled\n",
+        ).replace(
+            "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high",
+            "on-refusal antigravity/claude-opus-5-5/high antigravity/claude-opus-5-5-high/high antigravity/gemini-4-neon/high",
+        )
+        self.write_routes(alias_cfg)
+        r1 = commands.dispatch(self.repo, None, profile="review-deep", title="r1", spec="Review.")
+        self.assertEqual(r1["route"], "codex/gpt-6.2-sol/high")
+        self._stop_and_refuse(r1)
+        r2 = commands.dispatch(self.repo, None, profile="review-deep", title="r2", spec="Review.")
+        self.assertEqual(r2["route"], "antigravity/claude-opus-5-5/high")
+        self._stop_and_refuse(r2)
+        r3 = commands.dispatch(self.repo, None, profile="review-deep", title="r3", spec="Review.")
+        self.assertEqual(r3["route"], "antigravity/gemini-4-neon/high")
+        self.assertEqual(r3["refusal_of"]["assignment"], r2["assignment"])

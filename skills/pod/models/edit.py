@@ -359,8 +359,13 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 try:
                     parsed_profiles[name] = routefile.parse_profile(name, spec)
                 except ValueError as exc:
-                    raise PodError("profile_invalid", str(exc),
-                                   fix="use '<role>[+mcp[:none|readonly|full]] <agent/model/effort> [...] [on-refusal <agent/model/effort> ...]'") from exc
+                    fix = (
+                        f"omit {routefile.REFUSAL_MARKER!r} on implement and investigate profiles; "
+                        f"only review profiles accept {routefile.REFUSAL_MARKER!r}"
+                        if "only allowed on review profiles" in str(exc) else
+                        "use '<role>[+mcp[:none|readonly|full]] <agent/model/effort> [...] [on-refusal <agent/model/effort> ...]'"
+                    )
+                    raise PodError("profile_invalid", str(exc), fix=fix) from exc
         if current.status == "ok":
             base_profiles = dict(current.profiles)
             base_defaults = dict(current.default_profiles)

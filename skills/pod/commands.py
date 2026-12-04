@@ -638,7 +638,7 @@ def _pending_refusal(
                 if isinstance(used, str) and used:
                     refused_routes.add(used)
             continue
-        if row.get("void"):
+        if row.get("void") or state.result(row["id"]) is None:
             continue
         break
     return latest, frozenset(refused_routes)
