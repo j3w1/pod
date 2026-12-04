@@ -69,9 +69,9 @@ workspace, a review reviews the plan in its task text, `pod accept` needs no com
 delivery command refuses. The objective closes when no criterion is open; a `--seat` objective
 (`pod open --no-delivery --seat`) requires `--words` with j3w1's or the Director's words to close
 its last open criterion (`pod record --met` or `--drop-criterion`) or to be dropped (`pod drop`).
-`pod status --objective ID` finds a folder objective by id from any terminal, and if its workspace
-was removed, `pod drop --objective ID --why …` works from any terminal once Orca no longer lists it
-(still requiring `--words` on a `--seat` objective).
+If its workspace was removed, `pod status --objective ID` and `pod drop --objective ID --why …`
+find a folder objective by id from any terminal once Orca no longer lists it (`pod drop` still
+requiring `--words` on a `--seat` objective).
 
 Repeating `pod accept` for an accepted assignment is idempotent: it returns the recorded
 decision without reading another result or changing the earlier facts and findings.

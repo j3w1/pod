@@ -435,14 +435,14 @@ _TAB_ROLE_MAX = 24
 
 
 def _validate_tab_role(value: str | None) -> str | None:
-    """Validate an explicit worker tab role: trimmed free text, 1-24 characters, no '│' or newline."""
+    """Validate an explicit worker tab role: trimmed free text, 1-24 characters, no '│' or line break."""
     if value is None:
         return None
     if not isinstance(value, str):
         raise PodError("tab_role_invalid", "Tab role must be a non-empty string.",
                        fix=f"pass --tab-role NAME (1-{_TAB_ROLE_MAX} characters, no '│' or newline)")
-    if "\n" in value or "\r" in value or "│" in value:
-        raise PodError("tab_role_invalid", f"Tab role {value!r} must not contain '│' or a newline.",
+    if "│" in value or (value and value.splitlines() != [value]):
+        raise PodError("tab_role_invalid", f"Tab role {value!r} must not contain '│' or a line break.",
                        fix=f"pass --tab-role NAME (1-{_TAB_ROLE_MAX} characters, no '│' or newline)")
     cleaned = value.strip()
     if not cleaned or len(cleaned) > _TAB_ROLE_MAX:
@@ -2054,6 +2054,10 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             entries.append(observed)
             done.append(f"check exit {observed['exit']}" + (
                 "" if observed.get("tree") else " (the tree was not one clean commit throughout: binds to no commit)"))
+        for text in given.get("add_criterion") or []:
+            ident = state.next_id("c", list(state.criteria) + [row["id"] for row in entries if row["kind"] == "criterion"])
+            entries.append({"kind": "criterion", "id": ident, "text": text, "state": "open"})
+            done.append(f"{ident} added")
         for ident in given.get("met") or []:
             criterion(ident)
             named = [str(value) for value in given.get("facts") or []]
@@ -2067,24 +2071,18 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 raise PodError("evidence_required", f"Criterion {ident} needs the facts that prove it.",
                                fix="pass --facts with fact numbers from `pod status`, or --why with what was observed")
             entries.append({"kind": "criterion", "id": ident, "state": "met", "facts": numbers,
-                            **({"why": given["why"]} if given.get("why") else {}),
-                            **_seat_words(given.get("words"))})
+                            **({"why": given["why"]} if given.get("why") else {})})
             done.append(f"{ident} met")
         for ident in given.get("drop_criterion") or []:
             criterion(ident)
             if not given.get("why"):
                 raise PodError("reason_required", "Dropping a criterion needs who decided and why.", fix="pass --why")
-            entries.append({"kind": "criterion", "id": ident, "state": "dropped", "why": given["why"],
-                            **_seat_words(given.get("words"))})
+            entries.append({"kind": "criterion", "id": ident, "state": "dropped", "why": given["why"]})
             done.append(f"{ident} dropped")
         for ident in given.get("after_merge") or []:
             criterion(ident)
             entries.append({"kind": "criterion", "id": ident, "after_merge": True})
             done.append(f"{ident} is proved after the merge")
-        for text in given.get("add_criterion") or []:
-            ident = state.next_id("c", list(state.criteria) + [row["id"] for row in entries if row["kind"] == "criterion"])
-            entries.append({"kind": "criterion", "id": ident, "text": text, "state": "open"})
-            done.append(f"{ident} added")
         if given.get("waive"):
             known = {row["id"] for row in proof.findings(root, state, gitio.commit(root))}
             if given["waive"] not in known or not given.get("why"):
@@ -2132,16 +2130,23 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         if not entries:
             raise PodError("nothing_to_record", "Nothing was named to record.", fix="run `pod record --help`")
         if state.seat and (given.get("met") or given.get("drop_criterion")):
-            criteria_after = dict(state.criteria)
+            open_ids = {cid for cid, row in state.criteria.items() if row["state"] == "open"}
+            seat_words = _seat_words(given.get("words"))
             for entry in entries:
-                if entry.get("kind") == "criterion":
-                    criteria_after[entry["id"]] = {**criteria_after.get(entry["id"], {}), **entry}
-            if not any(row["state"] == "open" for row in criteria_after.values()) and not _seat_words(given.get("words")):
-                raise PodError(
-                    "seat_words_required",
-                    f"Seat objective {state.id} cannot close its last open criterion without j3w1's or the Director's words.",
-                    fix=f'ask j3w1 or the Director, then repeat `pod record --objective {state.id} … --words "<j3w1\'s or the Director\'s words>"`',
-                )
+                if entry.get("kind") != "criterion":
+                    continue
+                if entry.get("state") == "open":
+                    open_ids.add(entry["id"])
+                elif entry.get("state") in ("met", "dropped"):
+                    open_ids.discard(entry["id"])
+                    if not open_ids:
+                        if not seat_words:
+                            raise PodError(
+                                "seat_words_required",
+                                f"Seat objective {state.id} cannot close its last open criterion without j3w1's or the Director's words.",
+                                fix=f'ask j3w1 or the Director, then repeat `pod record --objective {state.id} … --words "<j3w1\'s or the Director\'s words>"`',
+                            )
+                        entry.update(seat_words)
         writer.append(*entries)
         result = {"recorded": done, "entries": [row["n"] for row in writer.entries[-len(entries):]]}
         after = fold(writer.entries)
@@ -2164,7 +2169,10 @@ def _words(given: dict) -> dict:
 
 
 def _seat_words(words: object) -> dict:
-    return {"words": words[:1000]} if isinstance(words, str) and words.strip() else {}
+    if not isinstance(words, str):
+        return {}
+    cleaned = words.strip()
+    return {"words": cleaned[:1000]} if cleaned else {}
 
 
 def _may_decide(given: dict, what: str) -> None:
@@ -2328,10 +2336,8 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
     if not entries:
         raise PodError("objective_unknown", f"There is no objective {target.stem}.", fix="run `pod status --all`")
     folded = fold(entries)
-    if here is not None and not _same_workspace(folded.objective, here):
-        bound, instance = folded.objective.get("workspace_id"), folded.objective.get("workspace_instance_id")
-        if not (folder(folded) and bound and instance and orca.gone(bound, instance)):
-            guard(folded, here)
+    if _gone_workspace(folded, here, command="status") is None:
+        guard(folded, here)
     result = view(root, folded, target, remote=remote)
     if typed:                                  # the typed projection is for `--json` readers only
         result["assignment_records"], result["events"] = _assignment_records(folded)
@@ -2411,7 +2417,7 @@ def _folder_logs(objective: str, *, besides: Path | None = None) -> list[Path]:
 
 def _objective_target(cwd: Path, objective: str | None, *, command: str) -> tuple[Path, Path, dict | None]:
     """The log `pod status` or `pod drop` uses. Its own place's log comes first, as always; a folder
-    objective is found by id from anywhere, and an id that could mean either is refused."""
+    objective whose workspace may be gone is found by id from anywhere, and an id that could mean either is refused."""
     try:
         target, root, _, here = locate(cwd, objective)
     except PodError as exc:
@@ -2441,11 +2447,11 @@ def _drop_target(cwd: Path, objective: str | None) -> tuple[Path, Path, dict | N
     return _objective_target(cwd, objective, command="drop")
 
 
-def _gone_workspace(state: State, here: dict | None) -> dict | None:
+def _gone_workspace(state: State, here: dict | None, *, command: str = "drop") -> dict | None:
     """Proof, read from Orca now, that a folder objective's own workspace no longer exists.
 
     None when this terminal is in that workspace. A workspace that still exists is refused: the
-    objective is dropped from its own terminal."""
+    objective is acted on from its own terminal."""
     if not folder(state) or (here is not None and _same_workspace(state.objective, here)):
         return None
     bound, instance = state.objective.get("workspace_id"), state.objective.get("workspace_instance_id")
@@ -2453,7 +2459,7 @@ def _gone_workspace(state: State, here: dict | None) -> dict | None:
     if not proof:
         raise PodError("folder_binding_mismatch", f"Objective {state.id} is bound to workspace {bound} ({instance}), "
                        "which Orca still lists or cannot rule out.",
-                       fix="run `pod drop` from the Orca terminal of the objective's own folder workspace")
+                       fix=f"run `pod {command}` from the Orca terminal of the objective's own folder workspace")
     return {"workspace_id": bound, "instance_id": instance, "orca": proof}
 
 
@@ -2464,11 +2470,12 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
     that proof is recorded with the drop."""
     target, root, here = _drop_target(cwd, objective)
     with _write_objective(target) as (writer, state):
-        gone = _gone_workspace(state, here)
+        gone = _gone_workspace(state, here, command="drop")
         if gone is None:
             _require_owner(guard(state, here))
         if not state.dropped:
-            if state.seat and not _seat_words(words):
+            seat_words = _seat_words(words) if state.seat else {}
+            if state.seat and not seat_words:
                 raise PodError(
                     "seat_words_required",
                     f"Seat objective {state.id} cannot be dropped without j3w1's or the Director's words.",
@@ -2476,7 +2483,7 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
                 )
             writer.append({"kind": "objective", "dropped": True, "why": why,
                            **({"workspace_gone": gone} if gone else {}),
-                           **_seat_words(words)})
+                           **seat_words})
         state = fold(writer.entries)
         result = {"objective": state.id, "state": "dropped",
                   **cleanup.tidy(writer, root, state, target_head=_target_head(root, state),

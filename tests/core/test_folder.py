@@ -1,3 +1,4 @@
+import errno
 import os
 from unittest import mock
 
@@ -651,15 +652,165 @@ class FolderWorkspaceTests(CoreCase):
         self.assertEqual(self.orca()["titles"][follow_handle], "Challenger │ neon/med │ second challenge")
         self.assertEqual(commands.fold(self.folder_entries()).assignments[followed["assignment"]]["tab_role"], "Challenger")
 
+    def test_seat_wordless_record_writes_add_criterion_before_met_so_every_durable_prefix_stays_open(self):
+        commands.open_(self.folder, text="Seat prefix", objective="seat-prefix",
+                       criteria=["only one"], delivery=False, seat=True)
+        real_pwrite = os.pwrite
+        calls = []
+
+        def short_then_fail(fd, data, offset):
+            calls.append(bytes(data))
+            if len(calls) == 1:
+                cut = data.index(b"\n") + 1
+                return real_pwrite(fd, data[:cut], offset)
+            raise OSError(errno.EIO, "simulated short write I/O error")
+
+        with mock.patch("pod.log.os.pwrite", side_effect=short_then_fail):
+            with self.assertRaises(OSError):
+                commands.record(self.folder, "seat-prefix", met=["c1"], add_criterion=["keep open"], why="done")
+
+        entries = log.read(log.path(f"folder-{PROJECT}", "seat-prefix"))
+        folded = commands.fold(entries)
+        self.assertFalse(folded.closed)
+        self.assertEqual(folded.criteria["c1"]["state"], "open")
+        self.assertEqual(folded.criteria["c2"]["state"], "open")
+        self.assertEqual(folded.criteria["c2"]["text"], "keep open")
+
+        # Full write succeeds with add_criterion recorded before met and no words attached.
+        commands.open_(self.folder, text="Seat prefix ok", objective="seat-prefix-ok",
+                       criteria=["only one"], delivery=False, seat=True)
+        commands.record(self.folder, "seat-prefix-ok", met=["c1"], add_criterion=["keep open"], why="done")
+        ok_entries = log.read(log.path(f"folder-{PROJECT}", "seat-prefix-ok"))
+        self.assertEqual((ok_entries[-2]["id"], ok_entries[-2]["state"]), ("c2", "open"))
+        self.assertEqual((ok_entries[-1]["id"], ok_entries[-1]["state"]), ("c1", "met"))
+        self.assertNotIn("words", ok_entries[-1])
+        self.assertEqual(commands.status(self.folder, "seat-prefix-ok", remote=False)["state"], "open")
+
+    def test_seat_words_strip_before_truncation_and_refuse_whitespace(self):
+        commands.open_(self.folder, text="Seat padded record", objective="seat-pad-rec",
+                       criteria=["only one"], delivery=False, seat=True)
+        for blank in ("", "   ", "\t\n  ", " " * 1005):
+            with self.subTest(record_blank=repr(blank)):
+                self.refused("seat_words_required", commands.record, self.folder, "seat-pad-rec",
+                             met=["c1"], why="done", words=blank)
+        commands.record(self.folder, "seat-pad-rec", met=["c1"], why="done",
+                        words=(" " * 1000) + "j3w1: close this seat   ")
+        rec_entry = log.read(log.path(f"folder-{PROJECT}", "seat-pad-rec"))[-1]
+        self.assertEqual(rec_entry["words"], "j3w1: close this seat")
+
+        commands.open_(self.folder, text="Seat padded drop", objective="seat-pad-drop",
+                       criteria=["only one"], delivery=False, seat=True)
+        for blank in ("", "   ", "\t\n  ", " " * 1005):
+            with self.subTest(drop_blank=repr(blank)):
+                self.refused("seat_words_required", commands.drop, self.folder, "seat-pad-drop",
+                             why="retire", words=blank)
+        commands.drop(self.folder, "seat-pad-drop", why="retire",
+                      words=(" " * 1000) + "Director: retire seat   ")
+        drop_entry = log.read(log.path(f"folder-{PROJECT}", "seat-pad-drop"))[-1]
+        self.assertEqual(drop_entry["words"], "Director: retire seat")
+
+        commands.open_(self.folder, text="Seat long words", objective="seat-long",
+                       criteria=["only one"], delivery=False, seat=True)
+        commands.record(self.folder, "seat-long", met=["c1"], why="done",
+                        words="   " + ("x" * 1200) + "   ")
+        self.assertEqual(log.read(log.path(f"folder-{PROJECT}", "seat-long"))[-1]["words"], "x" * 1000)
+
+    def test_record_words_attach_only_to_seat_criterion_closing_last_open(self):
+        # Non-seat Git objective: words stay on the decision fact only, never on the criterion entry.
+        commands.open_(self.repo, text="Git work", objective="git-nonseat", criteria=["done"])
+        commands.record(self.repo, "git-nonseat", met=["c1"], decision="ship it",
+                        words="j3w1: approved", why="verified")
+        git_entries = self.entries("git-nonseat")
+        c1_entry = next(row for row in git_entries if row.get("kind") == "criterion" and row.get("state") == "met")
+        dec_entry = next(row for row in git_entries if row.get("fact") == "decision")
+        self.assertNotIn("words", c1_entry)
+        self.assertEqual(dec_entry["words"], "j3w1: approved")
+
+        # Non-seat folder objective: same rule.
+        commands.open_(self.folder, text="Folder work", objective="folder-nonseat",
+                       criteria=["done"], delivery=False)
+        commands.record(self.folder, "folder-nonseat", met=["c1"], decision="finished",
+                        words="j3w1: approved", why="verified")
+        folder_entries = log.read(log.path(f"folder-{PROJECT}", "folder-nonseat"))
+        fc1 = next(row for row in folder_entries if row.get("kind") == "criterion" and row.get("state") == "met")
+        fdec = next(row for row in folder_entries if row.get("fact") == "decision")
+        self.assertNotIn("words", fc1)
+        self.assertEqual(fdec["words"], "j3w1: approved")
+
+        # Seat objective: non-closing criterion gets no words; only the closing criterion gets words.
+        commands.open_(self.folder, text="Seat two", objective="seat-two",
+                       criteria=["first", "second"], delivery=False, seat=True)
+        commands.record(self.folder, "seat-two", met=["c1"], decision="keep going",
+                        words="j3w1: keep going", why="part 1")
+        two_entries = log.read(log.path(f"folder-{PROJECT}", "seat-two"))
+        s_c1 = next(row for row in two_entries if row.get("kind") == "criterion" and row.get("state") == "met")
+        s_dec = next(row for row in two_entries if row.get("fact") == "decision")
+        self.assertNotIn("words", s_c1)
+        self.assertEqual(s_dec["words"], "j3w1: keep going")
+        commands.record(self.folder, "seat-two", met=["c2"], why="part 2", words="j3w1: close seat")
+        self.assertEqual(log.read(log.path(f"folder-{PROJECT}", "seat-two"))[-1]["words"], "j3w1: close seat")
+
+        # Batched closure on a two-criterion seat attaches words only to the entry closing the last open criterion.
+        commands.open_(self.folder, text="Seat batch", objective="seat-batch",
+                       criteria=["first", "second"], delivery=False, seat=True)
+        commands.record(self.folder, "seat-batch", met=["c1"], drop_criterion=["c2"],
+                        why="done", words="j3w1: close batch")
+        batch_entries = log.read(log.path(f"folder-{PROJECT}", "seat-batch"))
+        self.assertNotIn("words", batch_entries[-2])
+        self.assertEqual(batch_entries[-1]["words"], "j3w1: close batch")
+
     def test_status_by_id_finds_folder_objective_from_outside_its_workspace(self):
         self.opened()
         worker = commands.dispatch(self.folder, "layout", profile="scout", title="look", spec="Look.")
         stray = self.tmp / "stray"
         stray.mkdir()
+        other_project = "22222222-3333-4444-5555-666666666666"
+        other_folder = (self.tmp / "other-folder").resolve()
+        other_folder.mkdir()
+        other_row = {"id": "folder:o-1", "repoId": other_project, "path": str(other_folder),
+                     "address": "folder:o-1", "instanceId": "io-1"}
+        self.set_orca(
+            folders=[self.row("f-1", "i-1"), self.row("f-2", "i-2"), other_row],
+            repos={PROJECT: "folder", other_project: "folder"},
+            terminals={**self.orca()["terminals"], "term_other": "folder:o-1"},
+        )
 
-        # From a Git worktree or a stray directory, status --objective finds the folder objective.
-        for cwd in (self.repo, stray):
-            with self.subTest(cwd=cwd):
+        # While the folder workspace still exists, status --objective from anywhere outside it refuses
+        # with folder_binding_mismatch, under the same rule as drop.
+        for label, cwd, handle in (
+            ("git", self.repo, "term_a"),
+            ("stray", stray, "term_a"),
+            ("sibling", self.folder, "term_b"),
+            ("other_folder", other_folder, "term_other"),
+        ):
+            with self.subTest(live_from=label):
+                self.terminal(handle)
+                refusal = self.refused("folder_binding_mismatch", commands.status, cwd, "layout", remote=False)
+                self.assertIn("pod status", refusal.fix)
+                self.refused("folder_binding_mismatch", commands.status, cwd, "layout", remote=True)
+
+        # If Orca cannot answer for the bound workspace, status refuses with orca_unknown (never bypasses).
+        real = orca.call
+
+        def silent(*args, **options):
+            if args[:4] == ("worktree", "show", "--worktree", self.address):
+                raise PodError("orca_unknown", "no answer", fix="repeat")
+            return real(*args, **options)
+
+        with mock.patch("pod.orca.call", side_effect=silent):
+            self.refused("orca_unknown", commands.status, stray, "layout", remote=False)
+            self.refused("orca_unknown", commands.status, self.repo, "layout", remote=False)
+
+        # Once Orca no longer lists the folder workspace, status finds it by id from anywhere.
+        self.set_orca(folders=[self.row("f-2", "i-2"), other_row])
+        for label, cwd, handle in (
+            ("git", self.repo, "term_b"),
+            ("stray", stray, "term_b"),
+            ("sibling", self.folder, "term_b"),
+            ("other_folder", other_folder, "term_other"),
+        ):
+            with self.subTest(orphaned_from=label):
+                self.terminal(handle)
                 shown = commands.status(cwd, "layout", remote=False, typed=True)
                 self.assertEqual(shown["objective"], "layout")
                 self.assertEqual(shown["workspace_id"], self.address)
@@ -668,15 +819,12 @@ class FolderWorkspaceTests(CoreCase):
                 live_shown = commands.status(cwd, "layout", remote=True)
                 self.assertIn("a1 investigate running", live_shown["assignments"][0])
 
-        # Once the folder workspace is removed (orphaned), status still finds it from anywhere,
-        # including a sibling workspace of the same folder project.
-        self.set_orca(folders=[self.row("f-2", "i-2")])
+        # A reused address with a different instance also proves the original workspace gone.
+        self.set_orca(folders=[self.row("f-1", "i-9"), self.row("f-2", "i-2"), other_row])
         self.terminal("term_b")
-        for cwd in (self.repo, stray, self.folder):
-            with self.subTest(orphaned_cwd=cwd):
-                shown = commands.status(cwd, "layout", remote=False)
-                self.assertEqual((shown["objective"], shown["workspace_id"], shown["state"]),
-                                 ("layout", self.address, "open"))
+        reused_shown = commands.status(stray, "layout", remote=False)
+        self.assertEqual((reused_shown["objective"], reused_shown["workspace_id"], reused_shown["state"]),
+                         ("layout", self.address, "open"))
 
         # Unknown id still refuses with objective_unknown.
         self.refused("objective_unknown", commands.status, stray, "nothing", remote=False)

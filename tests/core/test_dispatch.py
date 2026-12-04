@@ -272,7 +272,9 @@ class DispatchTests(CoreCase):
             "  ui-design: implement claude/claude-opus-5-5/high\n"
         )
         self.write_routes(cfg)
-        for bad in ("", "   ", "A" * 25, "Bad│Role", "Line\nBreak", "Carriage\rReturn", "Trail\n"):
+        for bad in ("", "   ", "A" * 25, "Bad│Role", "Line\nBreak", "Carriage\rReturn", "Trail\n",
+                    "Line\u2028Sep", "Trail\u2028", "Para\u2029Sep", "Next\u0085Line",
+                    "Vert\vTab", "Form\fFeed", "File\x1cSep", "Group\x1dSep", "Rec\x1eSep"):
             with self.subTest(bad=bad):
                 self.refused("tab_role_invalid", commands.dispatch, self.repo, None, profile="scout-deep",
                              title="t", spec="s", tab_role=bad)
