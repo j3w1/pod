@@ -339,7 +339,13 @@ class OverlayReplayTests(CoreCase):
         # Author the diff with Codex (OpenAI).
         self.dispatch_implement("build-fast", "codex change", "src/rf1.py", "codex/gpt-6.2-sol/medium")
 
-        # Without review-family overlay, review is refused with reviewer_same_family.
+        # Unpinned automatic review falls back to same-family without needing a review-family overlay.
+        auto_dry = commands.dispatch(self.repo, None, role="review", dry_run=True)
+        self.assertEqual((auto_dry["ok"], auto_dry["route"], auto_dry["review_independence"]),
+                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
+
+        # With a manual Pin on the author's family and no review-family overlay, review is refused with reviewer_same_family.
+        self.assertEqual(self.run_models("--pin", "codex/gpt-6.1-terra/high")[0], 0)
         dry_refused = commands.dispatch(self.repo, None, role="review", dry_run=True)
         self.assertEqual((dry_refused["ok"], dry_refused["refused"]["code"]), (False, "reviewer_same_family"))
         self.refused("reviewer_same_family", commands.dispatch, self.repo, None,
@@ -456,7 +462,7 @@ class OverlayReplayTests(CoreCase):
         # Merge authorization still requires the person's --words (person_decides) even with review-family overlay active.
         self.refused("person_decides", commands.record, self.repo, None, authorize=True)
         # Review cap (default 2) is unaffected: round 1 failed on first commit; fail round 2 on a second commit -> 3rd refuses with review_cap.
-        self.dispatch_implement("build-fast", "second commit", "src/rf2.py", "codex/gpt-6.2-sol/medium")
+        self.dispatch_implement("build-fast", "second commit", "src/rf2.py", "codex/gpt-6.1-terra/high")
         rev2 = commands.dispatch(self.repo, None, role="review", title="round 2 under overlay", spec="Review round 2.")
         self.assertEqual(rev2["review_family_overlay"], "codex-reviews")
         self.finish(rev2["task"], {
@@ -477,6 +483,7 @@ class OverlayReplayTests(CoreCase):
             "--words", "codex only",
         )[0], 0)
         self.dispatch_implement("build-fast", "codex change", "src/retry_rf.py", "codex/gpt-6.2-sol/medium")
+        self.assertEqual(self.run_models("--pin", "codex/gpt-6.1-terra/high")[0], 0)
         self.assertEqual(self.run_models(
             "overlay", "set", "codex-reviews",
             "--allow-same-family", "codex",
@@ -717,7 +724,7 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(json.loads(out)["overlay"]["until"], "closed:objective:obj-rf")
 
-        # Author Codex commits on both objectives.
+        # Author Codex commits on both objectives, then Pin Codex so review-family overlay governs same-family Pin.
         for obj_id, handle, path in (("obj-rf", "term_rf", "src/rf_a.py"), ("obj-other", "term_rf_b", "src/rf_b.py")):
             with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=handle):
                 w = commands.dispatch(self.repo, obj_id, profile="build-fast", title=f"impl {obj_id}",
@@ -725,6 +732,7 @@ class OverlayReplayTests(CoreCase):
                 commit = self.commit({path: f"{obj_id}\n"}, obj_id)
                 self.finish(w["task"], {"outcome": "succeeded", "commit": commit, "summary": "done"})
                 commands.accept(self.repo, obj_id, w["assignment"], integrated=commit)
+        self.assertEqual(self.run_models("--pin", "codex/gpt-6.1-terra/high")[0], 0)
 
         # obj-rf review passes without per-dispatch --words; obj-other review is refused with reviewer_same_family.
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_rf"):
