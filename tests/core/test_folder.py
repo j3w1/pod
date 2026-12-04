@@ -318,6 +318,50 @@ class FolderWorkspaceTests(CoreCase):
         self.refused("review_cap", commands.dispatch, self.folder, "layout", role="review", title="plan",
                      spec="Review plan C.", route="codex/sol/high", reason="r")
 
+    def test_folder_plan_review_refusal_matches_exact_plan_digest_only(self):
+        import json
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
+            "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
+        )
+        self.write_routes(cfg)
+        self.opened()
+        plan_a = commands.dispatch(self.folder, "layout", profile="review-deep", title="plan A", spec="Review Plan A.")
+        self.assertEqual(plan_a["route"], "codex/gpt-6.2-sol/high")
+        native = self.orca()
+        native["tasks"][plan_a["task"]]["status"] = "blocked"
+        native["workers"][plan_a["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(json.dumps(native))
+        commands.accept(self.folder, "layout", plan_a["assignment"], refused=True, why="Codex refused Plan A")
+
+        # Plan B (different spec digest) must NOT inherit Plan A's refusal or open Claude.
+        dry_b = commands.dispatch(self.folder, "layout", profile="review-deep", spec="Review Plan B.", dry_run=True)
+        self.assertEqual((dry_b["ok"], dry_b["route"]), (True, "codex/gpt-6.2-sol/high"))
+        self.assertNotIn("refusal_of", dry_b)
+        dry_none = commands.dispatch(self.folder, "layout", profile="review-deep", dry_run=True)
+        self.assertEqual((dry_none["ok"], dry_none["route"]), (True, "codex/gpt-6.2-sol/high"))
+        self.assertNotIn("refusal_of", dry_none)
+        plan_b = commands.dispatch(self.folder, "layout", profile="review-deep", title="plan B", spec="Review Plan B.")
+        self.assertEqual(plan_b["route"], "codex/gpt-6.2-sol/high")
+        self.assertNotIn("refusal_of", plan_b)
+
+        # Plan A (matching stripped spec digest) hops to Claude Opus high with refusal_of.
+        dry_a = commands.dispatch(self.folder, "layout", profile="review-deep", spec="  Review Plan A.\n", dry_run=True)
+        self.assertEqual((dry_a["ok"], dry_a["route"]), (True, "claude/claude-opus-5-5/high"))
+        self.assertEqual(dry_a["refusal_of"]["assignment"], plan_a["assignment"])
+        hop_a = commands.dispatch(self.folder, "layout", profile="review-deep", title="plan A retry", spec="  Review Plan A.\n")
+        self.assertEqual(hop_a["route"], "claude/claude-opus-5-5/high")
+        self.assertEqual(hop_a["refusal_of"], {
+            "assignment": plan_a["assignment"], "task": plan_a["task"], "dispatch": plan_a["dispatch"],
+        })
+
     def test_a_folder_objective_counts_alone_even_when_it_names_one_it_continues(self):
         self.write_routes(ROUTES + PROFILES + "review_agents: [codex]\n")
         self.opened()

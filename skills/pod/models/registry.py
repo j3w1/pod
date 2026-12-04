@@ -97,7 +97,8 @@ def load(path: Path = FILE) -> list[Model]:
         defaults_section = _validate_defaults(document.get("defaults"))
         known_routes = routes(models)
         for name, spec in (defaults_section.get("profiles") or {}).items():
-            for route in routefile.parse_profile(name, spec).routes:
+            parsed = routefile.parse_profile(name, spec)
+            for route in (*parsed.routes, *parsed.refusal_routes):
                 if route not in known_routes:
                     raise ValueError(f"defaults.profiles.{name} references unknown route {route}")
     except (OSError, ValueError, KeyError, TypeError) as exc:

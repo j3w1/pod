@@ -69,7 +69,9 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("assignment")
     one.add_argument("--integrated", metavar="COMMIT", help="the commit that now holds its work")
     one.add_argument("--discarded", action="store_true", help="its work is not used; also settles a worker Orca shows stopped")
-    one.add_argument("--why", help="reason, when discarding")
+    one.add_argument("--refused", action="store_true",
+                     help="provider refused the attempt without a report; marks it void for automatic refusal routing")
+    one.add_argument("--why", help="reason, when discarding or settling a refusal")
 
     one = command("record", "Record what only you know: a criterion met, a decision, a person's words, the note.")
     one.add_argument("--met", action="append", metavar="CRITERION")
@@ -168,7 +170,7 @@ def execute(args: argparse.Namespace, cwd: Path) -> dict:
                                  follow_up=args.follow_up)
     if name == "accept":
         return commands.accept(cwd, args.objective, args.assignment, integrated=args.integrated,
-                               discarded=args.discarded, why=args.why)
+                               discarded=args.discarded, refused=args.refused, why=args.why)
     if name == "record":
         given = {key: value for key, value in vars(args).items() if key not in ("command", "json", "objective")}
         return commands.record(cwd, args.objective, **given)

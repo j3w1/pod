@@ -233,7 +233,8 @@ class AcceptTests(CoreCase):
 
     def test_a_restart_abandoned_worker_is_refused_without_repeating_an_ineffective_stop(self):
         self.commit({"src/a.py": "candidate\n"})
-        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.")
+        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",
+                                    route="codex/sol/high", reason="test review")
         state = self.orca()
         state["tasks"][started["task"]]["status"] = "ready"
         state["workers"][started["dispatch"]].update(
@@ -258,3 +259,76 @@ class AcceptTests(CoreCase):
         self.assertEqual(commands.parse_result(text), {"outcome": "succeeded", "commit": None})
         self.assertEqual(commands.parse_result("no object here"), {})
         self.assertEqual(commands.parse_result(None), {})
+
+    def test_refused_settle_records_void_structured_fact_and_status_fields(self):
+        from pod import cli
+        self.implement({"src/a.py": "a\n"})
+        review = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",
+                                   route="codex/sol/high", reason="test review")
+        self.stop(review["task"])
+        # Cannot combine --refused with --integrated.
+        self.refused("accept_invalid", commands.accept, self.repo, None, review["assignment"],
+                     refused=True, integrated="HEAD")
+        args = cli.parser().parse_args(["accept", review["assignment"], "--refused", "--why", "Codex refused"])
+        before_settle = self.entries("widget")
+        output = cli.execute(args, self.repo)
+        self.assertEqual((output["decision"], output["void"], output["refusal"]), ("refused", True, "provider_refusal"))
+        # a2.7: refusal settle writes one single atomic result fact (no separate assignment update line).
+        added = self.entries("widget")[len(before_settle):]
+        self.assertEqual(len(added), 1)
+        self.assertEqual((added[0]["kind"], added[0]["fact"], added[0]["decision"], added[0]["refusal"]),
+                         ("fact", "result", "refused", "provider_refusal"))
+        self.assertEqual(self.facts("review"), [])
+        result_fact = self.facts("result")[-1]
+        self.assertEqual((result_fact["decision"], result_fact["refusal"], result_fact["why"]),
+                         ("refused", "provider_refusal", "Codex refused"))
+        # Repeating accept is idempotent and writes nothing more.
+        before = self.entries("widget")
+        repeat = commands.accept(self.repo, None, review["assignment"], refused=True)
+        self.assertEqual(repeat, {"assignment": review["assignment"], "already": True, "decision": "refused",
+                                  "void": True, "refusal": "provider_refusal"})
+        self.assertEqual(self.entries("widget"), before)
+        # pod status --json surfaces the refusal inside assignment_records[] and never at row or unaccepted level.
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        self.assertIn("a2 review void (refused): r", status_doc["assignments"])
+        rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == review["assignment"])
+        self.assertTrue(rec["void"])
+        self.assertEqual(rec["refusal"], {
+            "kind": "provider_refusal",
+            "task": review["task"],
+            "dispatch": review["dispatch"],
+            "why": "Codex refused",
+        })
+        self.assertEqual(rec["effective_route"]["agent"], "codex")
+        self.assertEqual(rec["review_independence"], rec["effective_route"]["fallback_tag"])
+        listing = commands.listing(typed=True)
+        row = listing["objectives"][0]
+        self.assertNotIn("refusal", row)
+        self.assertNotIn("refusal_of", row)
+        self.assertEqual(row["unaccepted"], [])
+
+    def test_refused_settle_allows_failed_task_without_report_and_refuses_any_reported_attempt(self):
+        self.implement({"src/a.py": "a\n"})
+        # Failed task with no report (Orca marked failed on refusal) settles cleanly.
+        r1 = commands.dispatch(self.repo, None, role="review", title="r1", spec="Review.",
+                               route="codex/sol/high", reason="test review")
+        native = self.orca()
+        native["tasks"][r1["task"]]["status"] = "failed"
+        native["tasks"][r1["task"]]["result"] = None
+        native["workers"][r1["dispatch"]].update(workerState="failed", dispatchStatus="failed")
+        self.orca_file.write_text(json.dumps(native))
+        settled = commands.accept(self.repo, None, r1["assignment"], refused=True)
+        self.assertEqual((settled["decision"], settled["void"], settled["refusal"]), ("refused", True, "provider_refusal"))
+        # Any attempt whose worker sent a report (verdict, partial finding, or plain failure text) is never void/refused.
+        for name, payload, outcome in (
+            ("verdict", {"outcome": "succeeded", "verdict": "fail", "findings": []}, "succeeded"),
+            ("failed_with_report", {"outcome": "failed", "summary": "could not finish"}, "failed"),
+            ("plain_text", None, "succeeded"),
+        ):
+            with self.subTest(name=name):
+                r = commands.dispatch(self.repo, None, role="review", title=name, spec="Review.",
+                                      route="codex/sol/high", reason="test review")
+                self.finish(r["task"], payload, outcome=outcome)
+                before = self.entries("widget")
+                self.refused("refusal_has_report", commands.accept, self.repo, None, r["assignment"], refused=True)
+                self.assertEqual(self.entries("widget"), before)

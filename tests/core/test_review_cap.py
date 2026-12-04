@@ -50,6 +50,26 @@ class ReviewCapTests(CoreCase):
         commands.accept(self.repo, None, started["assignment"])
         self.assertEqual(self.rounds()["failed"], 0)
 
+    def test_a_refused_review_is_void_and_never_counts_toward_the_review_cap(self):
+        import json
+        self.change("a\n")
+        for idx in range(3):
+            started = commands.dispatch(self.repo, None, role="review", title=f"refused {idx}", spec="Review.",
+                                        route="codex/sol/high", reason="r")
+            native = self.orca()
+            native["tasks"][started["task"]]["status"] = "blocked"
+            native["workers"][started["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+            self.orca_file.write_text(json.dumps(native))
+            settled = commands.accept(self.repo, None, started["assignment"], refused=True)
+            self.assertTrue(settled["void"])
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 1})
+        # Two real failed rounds still fit before hitting the cap.
+        self.failed_review()
+        self.change("b\n")
+        self.failed_review()
+        self.assertEqual(self.rounds()["failed"], 2)
+        self.refused("review_cap", self.review)
+
     def test_at_the_cap_a_review_waits_for_one_re_scope_then_only_for_j3w1s_words(self):
         for text in ("a\n", "b\n"):
             self.change(text)

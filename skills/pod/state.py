@@ -160,6 +160,14 @@ def apply(state: State, entry: dict) -> None:
         state.assignments[entry["id"]] = {**state.assignments.get(entry["id"], {}), **entry}
     elif kind == "fact":
         state.facts.append(entry)
+        if entry.get("fact") == "result" and entry.get("decision") == "refused" and entry.get("refusal"):
+            ident = entry.get("assignment")
+            if ident and ident in state.assignments:
+                state.assignments[ident] = {
+                    **state.assignments[ident],
+                    "void": True,
+                    "refusal": entry["refusal"],
+                }
     elif kind == "effect":
         slot = state.effects.setdefault(entry["id"], {"intent": None, "outcome": None})
         slot["outcome" if entry["phase"] == "outcome" else "intent"] = entry

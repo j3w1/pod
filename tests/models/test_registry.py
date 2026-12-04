@@ -58,6 +58,15 @@ class RegistryTests(unittest.TestCase):
         self.assertTrue(defaults["profiles"]["scout-deep"].startswith("investigate+mcp antigravity/gemini-4-neon/medium "))
         self.assertTrue(defaults["profiles"]["ui-light"].startswith("implement antigravity/claude-sonnet-5-5/high "))
         self.assertTrue(defaults["profiles"]["ui-design"].startswith("implement antigravity/claude-opus-5-5/high "))
+        from pod import routefile
+        rf = routefile.parse_profile("review-fast", defaults["profiles"]["review-fast"])
+        rd = routefile.parse_profile("review-deep", defaults["profiles"]["review-deep"])
+        self.assertEqual(rf.routes, ("codex/gpt-6.1-terra/high", "codex/gpt-6.2-sol/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(rf.refusal_routes, ("claude/claude-sonnet-5-5/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(rd.routes, ("codex/gpt-6.2-sol/high", "codex/gpt-6.2-astra/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(rd.refusal_routes, ("claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"))
+        for pname in ("scout-fast", "scout", "scout-deep", "build-fast", "build-deep", "ui-light", "ui-design"):
+            self.assertEqual(routefile.parse_profile(pname, defaults["profiles"][pname]).refusal_routes, ())
 
     def test_duplicate_slug_across_different_agents_loads_while_same_agent_duplicate_is_refused(self):
         import tempfile
@@ -133,6 +142,8 @@ class RegistryTests(unittest.TestCase):
                 json.dumps({"schema": "pod-registry/v1", "models": base_models,
                             "defaults": {"profiles": {"rev": "review codex/gpt-6.2-sol/high"},
                                          "default_profiles": {"implement": "rev"}}}),
+                json.dumps({"schema": "pod-registry/v1", "models": base_models,
+                            "defaults": {"profiles": {"rev": "review codex/gpt-6.2-sol/high on-refusal claude/missing/high"}}}),
             ):
                 path.write_text(text)
                 with self.assertRaises(PodError) as caught:

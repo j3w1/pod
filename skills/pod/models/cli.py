@@ -44,7 +44,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--ttl", metavar="DURATION",
                         help="optional TTL attached to --pause or --drain (seconds or s/m/h/d such as 30m, 2h)")
     parser.add_argument("--profile", action="append", default=[], metavar="NAME=SPEC",
-                        help="set or update a profile: NAME='<role>[+mcp[:none|readonly|full]] <route> ...' (repeatable)")
+                        help="set or update a profile: NAME='<role>[+mcp[:none|readonly|full]] <route> ... [on-refusal <route> ...]' (repeatable)")
     parser.add_argument("--delete-profile", action="append", default=[], metavar="NAME",
                         help="remove a profile from config.yaml (repeatable)")
     parser.add_argument("--default-profile", action="append", default=[], metavar="ROLE=NAME",
@@ -210,12 +210,12 @@ def _edit(args) -> list[str]:
         for item in args.profile:
             if "=" not in item:
                 raise PodError("profile_invalid", f"{item!r} must use NAME=SPEC format.",
-                               fix="pass --profile 'name=role[+mcp[:none|readonly|full]] agent/model/effort ...'")
+                               fix="pass --profile 'name=role[+mcp[:none|readonly|full]] agent/model/effort ... [on-refusal agent/model/effort ...]'")
             name, spec = item.split("=", 1)
             name, spec = name.strip(), spec.strip()
             if not name or not spec:
                 raise PodError("profile_invalid", f"{item!r} must name both a profile and its spec.",
-                               fix="pass --profile 'name=role[+mcp[:none|readonly|full]] agent/model/effort ...'")
+                               fix="pass --profile 'name=role[+mcp[:none|readonly|full]] agent/model/effort ... [on-refusal agent/model/effort ...]'")
             parsed_profiles[name] = spec
         overlap = set(parsed_profiles) & set(args.delete_profile)
         if overlap:
@@ -416,8 +416,13 @@ def _overlay_set(args) -> int:
             try:
                 parsed_profiles[pname] = routefile.parse_overlay_routes(pname, spec)
             except ValueError as exc:
-                raise PodError("profile_invalid", str(exc),
-                               fix="pass routes only as '<agent/model/effort> [...]'; the base profile controls role, MCP and browser scope") from exc
+                fix = (
+                    f"set {routefile.REFUSAL_MARKER} routes on a review base profile with `pod models --profile`, "
+                    "and pass only normal routes in an overlay"
+                    if routefile.REFUSAL_MARKER in str(exc) else
+                    "pass routes only as '<agent/model/effort> [...]'; the base profile controls role, MCP, browser scope and on-refusal routes"
+                )
+                raise PodError("profile_invalid", str(exc), fix=fix) from exc
         parsed_change = parsed_profiles
     else:
         if not args.allow_same_family:

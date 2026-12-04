@@ -221,7 +221,8 @@ class Workspace:
         if prof is None:
             self.message = "No profile selected."
             return
-        updated = routefile.Profile(prof.name, prof.role, not prof.mcp, prof.routes)   # on again: no scope until one is written
+        updated = routefile.Profile(prof.name, prof.role, not prof.mcp, prof.routes,
+                                    refusal_routes=prof.refusal_routes)   # on again: no scope until one is written
         self._apply(f"Profile {prof.name} mcp is now {'on' if updated.mcp else 'off'}.",
                     profiles={prof.name: routefile.format_profile(updated)})
 
