@@ -293,6 +293,8 @@ class AcceptTests(CoreCase):
         self.assertIn("a2 review void (refused): r", status_doc["assignments"])
         rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == review["assignment"])
         self.assertTrue(rec["void"])
+        self.assertNotIn("accepted", rec)
+        self.assertEqual([event["kind"] for event in rec["events"]], ["dispatched"])
         self.assertEqual(rec["refusal"], {
             "kind": "provider_refusal",
             "task": review["task"],
@@ -301,6 +303,9 @@ class AcceptTests(CoreCase):
         })
         self.assertEqual(rec["effective_route"]["agent"], "codex")
         self.assertEqual(rec["review_independence"], rec["effective_route"]["fallback_tag"])
+        impl_rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == "a1")
+        self.assertFalse(impl_rec["void"])
+        self.assertEqual([event["kind"] for event in impl_rec["events"]], ["dispatched", "accepted"])
         listing = commands.listing(typed=True)
         row = listing["objectives"][0]
         self.assertNotIn("refusal", row)

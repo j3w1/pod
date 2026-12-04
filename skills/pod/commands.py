@@ -2041,8 +2041,9 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
                 row["events"].append({"kind": "dispatched", "at": _epoch(entry.get("at")),
                                       "detail": str(state.assignments[entry["id"]].get("title", ""))[:80]})
         elif kind == "fact" and entry.get("fact") == "result" and entry.get("assignment") in rows:
-            rows[entry["assignment"]]["events"].append(
-                {"kind": "accepted", "at": _epoch(entry.get("at")), "detail": f"{entry.get('decision')}, {entry.get('outcome')}"})
+            if entry.get("decision") != "refused":
+                rows[entry["assignment"]]["events"].append(
+                    {"kind": "accepted", "at": _epoch(entry.get("at")), "detail": f"{entry.get('decision')}, {entry.get('outcome')}"})
         elif kind == "fact" and entry.get("fact") == "review" and entry.get("reviewer") in rows:
             rows[entry["reviewer"]]["events"].append(
                 {"kind": "review_verdict", "at": _epoch(entry.get("at")), "detail": str(entry.get("verdict"))})
