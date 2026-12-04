@@ -2304,20 +2304,27 @@ class RefusalRoutingTests(CoreCase):
         # pod status --json shows refusal on first and refusal_of + review_independence on hop, inside assignment_records[] only.
         status_doc = commands.status(self.repo, None, remote=False, typed=True)
         by_id = {rec["assignment"]: rec for rec in status_doc["assignment_records"]}
-        self.assertTrue(by_id[first["assignment"]]["void"])
-        self.assertEqual(by_id[first["assignment"]]["refusal"], {
+        first_rec = by_id[first["assignment"]]
+        self.assertTrue(first_rec["void"])
+        self.assertNotIn("accepted", first_rec)
+        self.assertEqual([event["kind"] for event in first_rec["events"]], ["dispatched"])
+        self.assertEqual(first_rec["refusal"], {
             "kind": "provider_refusal",
             "task": first["task"],
             "dispatch": first["dispatch"],
             "why": "Codex content refusal",
         })
-        self.assertEqual(by_id[hop["assignment"]]["refusal_of"], {
+        hop_rec = by_id[hop["assignment"]]
+        self.assertFalse(hop_rec["void"])
+        self.assertEqual(hop_rec["refusal_of"], {
             "assignment": first["assignment"],
             "task": first["task"],
             "dispatch": first["dispatch"],
         })
-        self.assertEqual(by_id[hop["assignment"]]["review_independence"], "cross_provider_fallback")
-        self.assertEqual(by_id[hop["assignment"]]["effective_route"]["fallback_tag"], "cross_provider_fallback")
+        self.assertEqual(hop_rec["review_independence"], "cross_provider_fallback")
+        self.assertEqual(hop_rec["effective_route"]["fallback_tag"], "cross_provider_fallback")
+        self.assertEqual([event["kind"] for event in hop_rec["events"]], ["dispatched", "accepted", "review_verdict"])
+        self.assertEqual([event["kind"] for event in by_id["a1"]["events"]], ["dispatched", "accepted"])
         listing = commands.listing(typed=True)
         row = listing["objectives"][0]
         self.assertNotIn("refusal", row)
