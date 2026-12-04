@@ -135,3 +135,10 @@ class OpenTests(CoreCase):
         takeover = self.entries("widget")[-1]
         self.assertEqual((takeover["fact"], takeover["generation"]), ("takeover", 2))
         self.assertIn("a1 investigate running", view["assignments"][0])
+
+    def test_seat_flag_requires_no_delivery(self):
+        refusal = self.refused("seat_requires_no_delivery", commands.open_, self.repo,
+                               text="Standing seat", objective="seat-bad", seat=True)
+        self.assertIn("--no-delivery", refusal.fix)
+        commands.open_(self.repo, text="Standing seat", objective="seat-ok", delivery=False, seat=True)
+        self.assertTrue(self.entries("seat-ok")[0]["seat"])

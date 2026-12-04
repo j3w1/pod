@@ -230,6 +230,78 @@ class DispatchTests(CoreCase):
         self.refused("profile_role_mismatch", commands.dispatch, self.repo, None,
                      role="review", profile="build-deep", title="mismatch", spec="Review.")
 
+    def test_explicit_tab_role_overrides_profile_and_rejects_invalid_names(self):
+        self.assertEqual(commands._tab_role("scout-deep", "investigate", tab_role="Challenger"), "Challenger")
+        self.assertEqual(commands._tab_role("ui-light", "implement", tab_role="Designer"), "Designer")
+        self.assertEqual(commands._tab_role("ui-design", "implement", tab_role="Designer"), "Designer")
+        self.assertEqual(commands._tab_role("scout-deep", "investigate"), "Scout (deep)")
+        self.assertEqual(
+            commands._tab_title("scout-deep", "investigate", "antigravity/gemini-4-neon/medium",
+                                "challenge plan", tab_role="Challenger"),
+            "Challenger │ neon/med │ challenge plan",
+        )
+        self.assertEqual(
+            commands._tab_title("ui-light", "implement", "claude/claude-sonnet-5-5/high",
+                                "sketch card", tab_role="Designer"),
+            "Designer │ sonnet/high │ sketch card",
+        )
+        self.assertEqual(
+            commands._tab_title("ui-design", "implement", "claude/claude-opus-5-5/high",
+                                "draw map", tab_role="Designer"),
+            "Designer │ opus/high │ draw map",
+        )
+        self.assertEqual(
+            commands._tab_title("scout-deep", "investigate", "antigravity/gemini-4-neon/medium",
+                                "challenge plan", flagged=True, tab_role="Challenger"),
+            "⚑ Challenger │ neon/med │ challenge plan",
+        )
+        self.assertEqual(
+            commands._tab_title("scout-deep", "investigate", "antigravity/gemini-4-neon/medium", "challenge plan"),
+            "Scout (deep) │ neon/med │ challenge plan",
+        )
+
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  claude/claude-sonnet-5-5/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "profiles:\n"
+            "  scout-deep: investigate antigravity/gemini-4-neon/medium\n"
+            "  ui-light: implement claude/claude-sonnet-5-5/high\n"
+            "  ui-design: implement claude/claude-opus-5-5/high\n"
+        )
+        self.write_routes(cfg)
+        for bad in ("", "   ", "A" * 25, "Bad│Role", "Line\nBreak", "Carriage\rReturn", "Trail\n"):
+            with self.subTest(bad=bad):
+                self.refused("tab_role_invalid", commands.dispatch, self.repo, None, profile="scout-deep",
+                             title="t", spec="s", tab_role=bad)
+                self.refused("tab_role_invalid", commands.dispatch, self.repo, None, profile="scout-deep",
+                             dry_run=True, tab_role=bad)
+
+        challenger = commands.dispatch(self.repo, None, profile="scout-deep", title="challenge plan",
+                                       spec="Check it.", tab_role="  Challenger  ")
+        ui_light = commands.dispatch(self.repo, None, profile="ui-light", title="sketch card",
+                                     spec="Style.", paths_=["ui/"], worktree="new-child", tab_role="Designer")
+        ui_design = commands.dispatch(self.repo, None, profile="ui-design", title="draw map",
+                                      spec="Design.", paths_=["map/"], worktree="new-child", tab_role="Designer")
+        exact_24 = commands.dispatch(self.repo, None, profile="scout-deep", title="max role",
+                                     spec="Check.", tab_role="X" * 24)
+        plain = commands.dispatch(self.repo, None, profile="scout-deep", title="plain scout", spec="Check.")
+        titles = self.orca()["titles"]
+        self.assertEqual(titles[f"term_{challenger['dispatch']}"], "Challenger │ neon/med │ challenge plan")
+        self.assertEqual(titles[f"term_{ui_light['dispatch']}"], "Designer │ sonnet/high │ sketch card")
+        self.assertEqual(titles[f"term_{ui_design['dispatch']}"], "Designer │ opus/high │ draw map")
+        self.assertEqual(titles[f"term_{exact_24['dispatch']}"], f"{'X' * 24} │ neon/med │ max role")
+        self.assertEqual(titles[f"term_{plain['dispatch']}"], "Scout (deep) │ neon/med │ plain scout")
+
+        folded = commands.fold(self.entries("widget"))
+        self.assertEqual(folded.assignments[challenger["assignment"]]["tab_role"], "Challenger")
+        self.assertNotIn("tab_role", folded.assignments[plain["assignment"]])
+        status_json = commands.status(self.repo, None, remote=False, typed=True)
+        for rec in status_json["assignment_records"]:
+            self.assertNotIn("tab_role", rec)
+
     def test_pre_named_tab_is_not_overwritten_and_empty_or_default_tab_is_renamed(self):
         cfg = (
             "schema: pod/v2\nroutes:\n"

@@ -144,6 +144,28 @@ class CliTests(CoreCase):
         text = cli.render({"objective": "x", "empty": [], "none": None, "criteria": ["c1 open: a"], "gate": {"needs": ["one"]}})
         self.assertEqual(text, "objective: x\ncriteria:\n  - c1 open: a\ngate:\n  needs:\n    - one")
 
+    def test_cli_flags_for_seat_tab_role_and_drop_words(self):
+        code, out, _ = self.run_pod("open", "--text", "Seat", "--objective", "seat-bad", "--seat", "--json")
+        self.assertEqual((code, json.loads(out)["refused"]["code"]), (2, "seat_requires_no_delivery"))
+        code, out, _ = self.run_pod("open", "--text", "Seat", "--objective", "seat-cli", "--no-delivery", "--seat",
+                                    "--criterion", "stay open")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_pod("status", "--objective", "seat-cli", "--local")
+        self.assertEqual(code, 0)
+        self.assertIn("seat: True", out)
+        code, out, _ = self.run_pod("status", "--objective", "seat-cli", "--local", "--json")
+        self.assertEqual(code, 0)
+        self.assertNotIn("seat", json.loads(out))
+        code, out, _ = self.run_pod("dispatch", "--objective", "seat-cli", "--role", "investigate",
+                                    "--title", "challenge", "--spec", "Check.", "--tab-role", "Challenger")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.orca()["titles"]["term_ctx_1"], "Challenger │ opus/high │ challenge")
+        code, out, _ = self.run_pod("drop", "--objective", "seat-cli", "--why", "retire", "--json")
+        self.assertEqual((code, json.loads(out)["refused"]["code"]), (2, "seat_words_required"))
+        code, out, _ = self.run_pod("drop", "--objective", "seat-cli", "--why", "retire", "--words", "j3w1: retire")
+        self.assertEqual(code, 0)
+        self.assertIn("state: dropped", out)
+
 
 class ArchitectureTests(CoreCase):
     GONE = ("obligations", "ledger", "governor", "governor_effects", "governance", "handoff", "succession", "window",

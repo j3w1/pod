@@ -66,6 +66,12 @@ when Orca proves that workspace gone: `orca worktree show` on its address answer
 `workspace_gone`; a workspace Orca still lists, or cannot answer for, is refused. The log of the caller's own place
 is used first, as for every drop; only folder objectives (by their folded kind, never an empty
 file) are found elsewhere, and an id that names more than one candidate is refused (`objective_unclear`).
+`pod status --objective ID` finds a folder objective by id the same way from outside its workspace.
+A standing seat objective (`pod open --no-delivery --seat`, recorded as `seat: true` on the
+objective and omitted from status JSON) refuses `pod record --met` or `--drop-criterion` of its
+last open criterion and `pod drop` (including an orphaned-workspace drop) with
+`seat_words_required` unless `--words` carries j3w1's or the Director's words, which are recorded
+on that entry.
 `pod config --json` reports `capabilities.folder_no_delivery: true`. Git repositories never
 consult Orca for this.
 
@@ -171,7 +177,7 @@ coordinator.
   the assignment title (unless `--name` is given). After a successful start it reads the worker's
   current tab title and, only when it is empty, matches `worker-<taskId>` for the observed task,
   matches the exact `--task-title` Pod passed, matches Orca's exact humanized form of that Task title, or is a daemon's `<Role> · <task title>` rename that begins the task title with this assignment's own `[<objective>:<ident>]` marker, renames it to
-  `<Role> │ <model>/<effort> │ <description>` (U+2502 bar with one space each side, effort `medium` shown as `med`, description cut to 34 characters with `…`, no marker, no assignment id, using profile role labels such
+  `<Role> │ <model>/<effort> │ <description>` (U+2502 bar with one space each side, effort `medium` shown as `med`, description cut to 34 characters with `…`, no marker, no assignment id, role first and never the raw profile name: an explicit `--tab-role NAME` (trimmed, 1–24 characters, no `│` or newline, kept across retries and follow-ups), else profile role labels such
   as `Builder`, `Builder (deep)`, `Builder (UI)` for `ui-*` (`Designer` for `ui-design` in a folder workspace objective), `Reviewer (fast)`, `Reviewer (deep)`,
   `Scout`, `Scout (deep)`, `Analyst` or `Challenger` and short model names); an unreadable title
   or failed rename is a `note`. Single-owner rule: Pod names only the workers it dispatches, once,

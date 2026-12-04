@@ -40,6 +40,8 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--run", help="existing Orca Run to continue")
     one.add_argument("--continues", metavar="REFERENCE", help="the earlier objective this one continues")
     one.add_argument("--no-delivery", action="store_true", help="it ends without a merge, such as an investigation")
+    one.add_argument("--seat", action="store_true",
+                     help="with --no-delivery: mark a standing seat objective that closes or drops only with --words")
 
     one = command("dispatch", "Start one supervised worker through Orca.")
     one.add_argument("--role", choices=("implement", "review", "investigate"))
@@ -58,6 +60,8 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--context", type=_list, metavar="A,B", help="review: paths whose later change lapses this review")
     one.add_argument("--worktree", help="Orca worktree selector (default: this worktree)")
     one.add_argument("--name", help="display name for the worker")
+    one.add_argument("--tab-role", metavar="NAME",
+                     help="explicit role label for the worker tab title (1-24 characters, no '│' or newline)")
     one.add_argument("--retry", metavar="ASSIGNMENT", help="after a lost reply: read from Orca whether it started")
     one.add_argument("--follow-up", metavar="ASSIGNMENT",
                      help="send the next step of the same investigation to that investigate worker")
@@ -85,7 +89,8 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--authorize", action="store_true", help="authorize merging the current commit")
     one.add_argument("--standing", action="store_true", help="with --authorize: cover every delivery of this objective")
     one.add_argument("--withdraw", action="store_true", help="withdraw the authorization")
-    one.add_argument("--words", help="the person's own words for a waiver, authorization, scope change or decision")
+    one.add_argument("--words",
+                     help="the person's own words for a waiver, authorization, scope change, decision or seat closure")
     one.add_argument("--carried", metavar="REFERENCE", help="a review carried from an earlier record")
     one.add_argument("--commit", help="with --carried: the reviewed commit")
     one.add_argument("--paths", type=_list, metavar="A,B", help="with --carried: the reviewed paths")
@@ -107,6 +112,7 @@ def parser() -> argparse.ArgumentParser:
     command("resume", "Continue an objective from this conversation.")
     one = command("drop", "Stop an objective. A dropped objective holds nothing.")
     one.add_argument("--why", required=True)
+    one.add_argument("--words", help="j3w1's or the Director's words (required to drop a --seat objective)")
 
     one = command("config", "Show the personal preference file, or open it in your editor.", objective=False)
     one.add_argument("action", nargs="?", choices=("edit",))
@@ -158,7 +164,7 @@ def execute(args: argparse.Namespace, cwd: Path) -> dict:
     if name == "open":
         return commands.open_(cwd, source=args.issue, text=args.text, objective=args.objective, target=args.target,
                               branch=args.branch, pr=args.pr, run=args.run, continues=args.continues, criteria=args.criterion,
-                              delivery=not args.no_delivery)
+                              delivery=not args.no_delivery, seat=args.seat)
     if name == "dispatch":
         spec = args.spec
         if args.spec_file:
@@ -166,8 +172,8 @@ def execute(args: argparse.Namespace, cwd: Path) -> dict:
         return commands.dispatch(cwd, args.objective, role=args.role, profile=args.profile, title=args.title, spec=spec,
                                  route=args.route, reason=args.reason, exclude_agents=args.exclude_agent, dry_run=args.dry_run,
                                  paths_=args.paths, commit=args.commit, context=args.context, worktree=args.worktree,
-                                 retry=args.retry, name=args.name, words=args.words, after=args.after, why=args.why,
-                                 follow_up=args.follow_up)
+                                 retry=args.retry, name=args.name, tab_role=args.tab_role, words=args.words,
+                                 after=args.after, why=args.why, follow_up=args.follow_up)
     if name == "accept":
         return commands.accept(cwd, args.objective, args.assignment, integrated=args.integrated,
                                discarded=args.discarded, refused=args.refused, why=args.why)
@@ -180,7 +186,7 @@ def execute(args: argparse.Namespace, cwd: Path) -> dict:
         return gate.deliver(cwd, args.objective, check=args.check, commit=args.commit)
     if name == "resume":
         return commands.resume(cwd, args.objective)
-    return commands.drop(cwd, args.objective, why=args.why)
+    return commands.drop(cwd, args.objective, why=args.why, words=args.words)
 
 
 def render(value, indent: int = 0) -> str:

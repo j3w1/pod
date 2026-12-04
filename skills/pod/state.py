@@ -47,6 +47,10 @@ class State:
         return bool(self.objective.get("dropped"))
 
     @property
+    def seat(self) -> bool:
+        return bool(self.objective.get("seat"))
+
+    @property
     def closed(self) -> bool:
         """Derived: no criterion is open and every delivery opened is merged. Nothing writes this.
 

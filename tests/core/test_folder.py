@@ -487,3 +487,215 @@ class FolderWorkspaceTests(CoreCase):
         self.assertTrue(self.folder_entries()[-1].get("dropped"))
         self.assertNotIn("workspace_gone", self.folder_entries()[-1])
         self.assertFalse(any(entry.get("dropped") for entry in log.read(log.path("folder-second", "layout"))))
+
+    def test_seat_objective_requires_words_to_close_last_criterion_or_drop(self):
+        # --seat requires --no-delivery.
+        self.refused("seat_requires_no_delivery", commands.open_, self.folder, text="Seat", objective="bad-seat", seat=True)
+
+        # Open a standing seat with two criteria.
+        commands.open_(self.folder, text="Analyst seat", objective="seat-met",
+                       criteria=["first check", "stay open"], delivery=False, seat=True)
+        entries = log.read(log.path(f"folder-{PROJECT}", "seat-met"))
+        self.assertTrue(entries[0]["seat"])
+
+        # Text status may show seat; JSON status and --all JSON must not carry seat.
+        self.assertTrue(commands.status(self.folder, "seat-met", remote=False).get("seat"))
+        status_json = commands.status(self.folder, "seat-met", remote=False, typed=True)
+        self.assertNotIn("seat", status_json)
+        listed = commands.listing(typed=True)["objectives"]
+        seat_row = next(row for row in listed if row["objective"] == "seat-met")
+        self.assertNotIn("seat", seat_row)
+
+        # Meeting a non-last criterion needs no --words.
+        commands.record(self.folder, "seat-met", met=["c1"], why="first done")
+        self.assertEqual(commands.status(self.folder, "seat-met", remote=False)["state"], "open")
+
+        # Meeting the last open criterion without --words (or blank --words) is refused.
+        before = log.read(log.path(f"folder-{PROJECT}", "seat-met"))
+        for bad_words in (None, "", "   "):
+            with self.subTest(bad_words=bad_words):
+                refusal = self.refused("seat_words_required", commands.record, self.folder, "seat-met",
+                                       met=["c2"], why="all done", words=bad_words)
+                self.assertIn("seat-met", str(refusal))
+                self.assertIn("--words", refusal.fix)
+        self.assertEqual(log.read(log.path(f"folder-{PROJECT}", "seat-met")), before)
+        self.assertEqual(commands.status(self.folder, "seat-met", remote=False)["state"], "open")
+
+        # With --words, closing succeeds and the ledger entry carries the words.
+        commands.record(self.folder, "seat-met", met=["c2"], why="all done", words="j3w1: close this seat")
+        after = log.read(log.path(f"folder-{PROJECT}", "seat-met"))
+        self.assertEqual(after[-1]["words"], "j3w1: close this seat")
+        self.assertEqual(commands.status(self.folder, "seat-met", remote=False)["state"], "closed")
+
+        # Dropping the last open criterion refuses without --words and succeeds with --words.
+        commands.open_(self.folder, text="Seat drop criterion", objective="seat-dc",
+                       criteria=["only one"], delivery=False, seat=True)
+        before_dc = log.read(log.path(f"folder-{PROJECT}", "seat-dc"))
+        refusal = self.refused("seat_words_required", commands.record, self.folder, "seat-dc",
+                               drop_criterion=["c1"], why="done")
+        self.assertIn("seat-dc", str(refusal))
+        self.assertIn("--words", refusal.fix)
+        self.assertEqual(log.read(log.path(f"folder-{PROJECT}", "seat-dc")), before_dc)
+        commands.record(self.folder, "seat-dc", drop_criterion=["c1"], why="done", words="Director: close seat")
+        self.assertEqual(log.read(log.path(f"folder-{PROJECT}", "seat-dc"))[-1]["words"], "Director: close seat")
+        self.assertEqual(commands.status(self.folder, "seat-dc", remote=False)["state"], "closed")
+
+        # Dropping a seat objective in its own workspace refuses without --words and succeeds with --words.
+        commands.open_(self.folder, text="Seat drop", objective="seat-drop",
+                       criteria=["keep alive"], delivery=False, seat=True)
+        before_drop = log.read(log.path(f"folder-{PROJECT}", "seat-drop"))
+        refusal = self.refused("seat_words_required", commands.drop, self.folder, "seat-drop", why="retire")
+        self.assertIn("seat-drop", str(refusal))
+        self.assertIn("--words", refusal.fix)
+        self.assertEqual(log.read(log.path(f"folder-{PROJECT}", "seat-drop")), before_drop)
+        commands.drop(self.folder, "seat-drop", why="retire", words="j3w1: drop seat")
+        drop_entry = log.read(log.path(f"folder-{PROJECT}", "seat-drop"))[-1]
+        self.assertTrue(drop_entry["dropped"])
+        self.assertEqual(drop_entry["words"], "j3w1: drop seat")
+
+        # Orphaned-workspace drop on a seat objective also refuses without --words and records both proof and words.
+        commands.open_(self.folder, text="Orphan seat", objective="seat-orphan",
+                       criteria=["keep alive"], delivery=False, seat=True)
+        self.set_orca(folders=[self.row("f-2", "i-2")])
+        stray = self.tmp / "stray"
+        stray.mkdir()
+        before_orphan = log.read(log.path(f"folder-{PROJECT}", "seat-orphan"))
+        refusal = self.refused("seat_words_required", commands.drop, stray, "seat-orphan", why="workspace gone")
+        self.assertIn("seat-orphan", str(refusal))
+        self.assertIn("--words", refusal.fix)
+        self.assertEqual(log.read(log.path(f"folder-{PROJECT}", "seat-orphan")), before_orphan)
+        done = commands.drop(self.repo, "seat-orphan", why="workspace gone", words="Director: drop orphan")
+        self.assertEqual(done["state"], "dropped")
+        orphan_entry = log.read(log.path(f"folder-{PROJECT}", "seat-orphan"))[-1]
+        self.assertEqual(orphan_entry["words"], "Director: drop orphan")
+        self.assertEqual(orphan_entry["workspace_gone"]["orca"], "selector_not_found")
+        # Repeating drop on an already-dropped seat objective (cleanup retry) does not refuse.
+        self.assertEqual(commands.drop(self.repo, "seat-orphan", why="retry cleanup")["state"], "dropped")
+
+        # Non-seat folder objectives behave unchanged: no --words needed, and passing --words is harmless.
+        self.set_orca(folders=[self.row("f-1", "i-1"), self.row("f-2", "i-2")])
+        commands.open_(self.folder, text="Regular", objective="reg-met", criteria=["one"], delivery=False)
+        commands.record(self.folder, "reg-met", met=["c1"], why="done")
+        self.assertEqual(commands.status(self.folder, "reg-met", remote=False)["state"], "closed")
+        commands.open_(self.folder, text="Regular drop crit", objective="reg-dc", criteria=["one"], delivery=False)
+        commands.record(self.folder, "reg-dc", drop_criterion=["c1"], why="done", words="harmless")
+        self.assertEqual(commands.status(self.folder, "reg-dc", remote=False)["state"], "closed")
+        commands.open_(self.folder, text="Regular drop", objective="reg-drop", criteria=["one"], delivery=False)
+        commands.drop(self.folder, "reg-drop", why="done")
+        self.assertEqual(commands.status(self.folder, "reg-drop", remote=False)["state"], "dropped")
+
+    def test_explicit_tab_role_in_folder_workspace_and_on_retry_and_follow_up(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  claude/claude-sonnet-5-5/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "profiles:\n"
+            "  scout-deep: investigate antigravity/gemini-4-neon/medium\n"
+            "  ui-light: implement claude/claude-sonnet-5-5/high\n"
+            "  ui-design: implement claude/claude-opus-5-5/high\n"
+        )
+        self.write_routes(cfg)
+        self.opened()
+
+        challenger = commands.dispatch(self.folder, "layout", profile="scout-deep", title="challenge plan",
+                                       spec="Challenge it.", tab_role="Challenger")
+        self.assertEqual(self.orca()["titles"][f"term_{challenger['dispatch']}"],
+                         "Challenger │ neon/med │ challenge plan")
+
+        default_scout = commands.dispatch(self.folder, "layout", profile="scout-deep", title="read notes", spec="Read.")
+        self.assertEqual(self.orca()["titles"][f"term_{default_scout['dispatch']}"],
+                         "Scout (deep) │ neon/med │ read notes")
+
+        ui_light = commands.dispatch(self.folder, "layout", profile="ui-light", title="sketch card",
+                                     spec="Sketch it.", tab_role="Designer")
+        self.assertEqual(self.orca()["titles"][f"term_{ui_light['dispatch']}"],
+                         "Designer │ sonnet/high │ sketch card")
+        self.finish(ui_light["task"], {"outcome": "succeeded", "commit": None, "summary": "sketched"})
+        commands.accept(self.folder, "layout", ui_light["assignment"])
+
+        ui_design = commands.dispatch(self.folder, "layout", profile="ui-design", title="draw the map",
+                                      spec="Draw it.", tab_role="Designer")
+        self.assertEqual(self.orca()["titles"][f"term_{ui_design['dispatch']}"],
+                         "Designer │ opus/high │ draw the map")
+
+        # Ledger stores tab_role, while status JSON and listing JSON omit it.
+        folded = commands.fold(self.folder_entries())
+        self.assertEqual(folded.assignments[challenger["assignment"]]["tab_role"], "Challenger")
+        status_json = commands.status(self.folder, "layout", remote=False, typed=True)
+        for rec in status_json["assignment_records"]:
+            self.assertNotIn("tab_role", rec)
+        for row in commands.listing(typed=True)["objectives"]:
+            for item in row["unaccepted"]:
+                self.assertNotIn("tab_role", item)
+
+        # Retry after a lost start reply keeps the stored tab_role.
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", commands.dispatch, self.folder, "layout", profile="scout-deep",
+                     title="retry challenge", spec="Retry.", tab_role="Challenger")
+        recovered = commands.dispatch(self.folder, "layout", retry="a5")
+        self.assertEqual(self.orca()["titles"][f"term_{recovered['dispatch']}"],
+                         "Challenger │ neon/med │ retry challenge")
+
+        # Follow-up keeps the parent's tab_role and refuses passing --tab-role.
+        self.finish(challenger["task"], {"outcome": "succeeded", "summary": "done"})
+        self.refused("follow_up_flags", commands.dispatch, self.folder, "layout",
+                     follow_up=challenger["assignment"], spec="Next.", tab_role="Other")
+        self.set_orca(delivery="reopened", follow_new_terminal=True,
+                      follow_title="Layout a6 scout deep gemini 4 neon",
+                      follow_effects=[{"kind": "terminal", "role": "agent", "action": "created", "id": "term_ctx_6"}])
+        followed = commands.dispatch(self.folder, "layout", follow_up=challenger["assignment"],
+                                     title="second challenge", spec="Check again.")
+        follow_handle = self.orca()["workers"][followed["dispatch"]]["agentTerminalHandle"]
+        self.assertEqual(self.orca()["titles"][follow_handle], "Challenger │ neon/med │ second challenge")
+        self.assertEqual(commands.fold(self.folder_entries()).assignments[followed["assignment"]]["tab_role"], "Challenger")
+
+    def test_status_by_id_finds_folder_objective_from_outside_its_workspace(self):
+        self.opened()
+        worker = commands.dispatch(self.folder, "layout", profile="scout", title="look", spec="Look.")
+        stray = self.tmp / "stray"
+        stray.mkdir()
+
+        # From a Git worktree or a stray directory, status --objective finds the folder objective.
+        for cwd in (self.repo, stray):
+            with self.subTest(cwd=cwd):
+                shown = commands.status(cwd, "layout", remote=False, typed=True)
+                self.assertEqual(shown["objective"], "layout")
+                self.assertEqual(shown["workspace_id"], self.address)
+                self.assertEqual(shown["state"], "open")
+                self.assertEqual(shown["assignment_records"][0]["assignment"], worker["assignment"])
+                live_shown = commands.status(cwd, "layout", remote=True)
+                self.assertIn("a1 investigate running", live_shown["assignments"][0])
+
+        # Once the folder workspace is removed (orphaned), status still finds it from anywhere,
+        # including a sibling workspace of the same folder project.
+        self.set_orca(folders=[self.row("f-2", "i-2")])
+        self.terminal("term_b")
+        for cwd in (self.repo, stray, self.folder):
+            with self.subTest(orphaned_cwd=cwd):
+                shown = commands.status(cwd, "layout", remote=False)
+                self.assertEqual((shown["objective"], shown["workspace_id"], shown["state"]),
+                                 ("layout", self.address, "open"))
+
+        # Unknown id still refuses with objective_unknown.
+        self.refused("objective_unknown", commands.status, stray, "nothing", remote=False)
+        self.refused("objective_unknown", commands.status, self.repo, "nothing", remote=False)
+
+        # Ambiguous id across two folder projects refuses with objective_unclear.
+        with log.writer(log.path("folder-second", "layout"), create=True) as writer:
+            writer.append({"kind": "objective", "id": "layout", "repository": "folder-second", "worktree": "/w",
+                           "source": {"kind": "text", "text": "other"}, "workspace_kind": "folder",
+                           "workspace_id": "folder:z", "workspace_instance_id": "i-z", "delivery": "none"})
+        self.refused("objective_unclear", commands.status, stray, "layout", remote=False)
+        self.refused("objective_unclear", commands.status, self.repo, "layout", remote=False)
+
+        # Caller's own Git objective still wins over a same-id folder objective.
+        repository, _ = commands.gitio.repository(self.repo)
+        with log.writer(log.path(repository, "layout"), create=True) as writer:
+            writer.append({"kind": "objective", "id": "layout", "repository": repository, "worktree": str(self.repo),
+                           "source": {"kind": "text", "text": "git layout"}, "target": "main", "branch": "work",
+                           "pr": None})
+        git_shown = commands.status(self.repo, "layout", remote=False)
+        self.assertEqual(git_shown["source"], "git layout")
+        self.assertNotIn("workspace_id", git_shown)
