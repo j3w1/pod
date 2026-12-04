@@ -2601,6 +2601,56 @@ class RefusalRoutingTests(CoreCase):
         self.assertEqual((after_settled["ok"], after_settled["route"]), (True, "codex/gpt-6.2-sol/high"))
         self.assertNotIn("refusal_of", after_settled)
 
+    def test_unrelated_settled_assignment_does_not_clear_pending_refusal_while_hop_is_live(self):
+        self._author("antigravity/gemini-4-neon/high", {"src/a.py": "v1\n"})
+        pinned_cfg = self.CFG.replace("pinned: null", "pinned: codex/gpt-6.2-sol/high")
+        self.write_routes(pinned_cfg)
+        first = commands.dispatch(self.repo, None, profile="review-deep", title="pinned rev 1", spec="Review.")
+        second = commands.dispatch(self.repo, None, profile="review-deep", title="pinned rev 2", spec="Review.")
+        self.assertEqual(first["route"], "codex/gpt-6.2-sol/high")
+        self.assertEqual(second["route"], "codex/gpt-6.2-sol/high")
+        self.assertNotIn("refusal_of", second)
+        self._stop_and_refuse(first, why="Codex refused under Pin")
+        hop = commands.dispatch(self.repo, None, profile="review-deep", title="claude hop", spec="Review.")
+        self.assertEqual(hop["route"], "claude/claude-opus-5-5/high")
+        self.assertEqual(hop["refusal_of"]["assignment"], first["assignment"])
+        # Accept the unrelated second assignment (started before the refusal, no refusal_of) while hop is live.
+        self.finish(second["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, second["assignment"])
+        # Dry-run and real dispatch must still honor the pending refusal rather than selecting the refused Codex Pin.
+        dry_after_unrelated = commands.dispatch(self.repo, None, profile="review-deep", dry_run=True)
+        self.assertEqual((dry_after_unrelated["ok"], dry_after_unrelated["route"]),
+                         (True, "claude/claude-opus-5-5/high"))
+        self.assertEqual(dry_after_unrelated["refusal_of"]["assignment"], first["assignment"])
+        hop2 = commands.dispatch(self.repo, None, profile="review-deep", title="claude hop 2", spec="Review.")
+        self.assertEqual(hop2["route"], "claude/claude-opus-5-5/high")
+        self.assertEqual(hop2["refusal_of"]["assignment"], first["assignment"])
+        # Only settling an assignment whose refusal_of names first clears the refusal.
+        self.finish(hop["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, hop["assignment"])
+        dry_after_hop = commands.dispatch(self.repo, None, profile="review-deep", dry_run=True)
+        self.assertEqual((dry_after_hop["ok"], dry_after_hop["route"]), (True, "codex/gpt-6.2-sol/high"))
+        self.assertNotIn("refusal_of", dry_after_hop)
+        after_hop = commands.dispatch(self.repo, None, profile="review-deep", title="pinned again", spec="Review.")
+        self.assertEqual(after_hop["route"], "codex/gpt-6.2-sol/high")
+        self.assertNotIn("refusal_of", after_hop)
+        # Chained refusals (r1 -> r2 -> h3): settling h3 clears both r2 and its ancestor r1.
+        self.commit({"src/b.py": "v2\n"})
+        r1 = commands.dispatch(self.repo, None, profile="review-deep", title="chain r1", spec="Review.")
+        self._stop_and_refuse(r1)
+        r2 = commands.dispatch(self.repo, None, profile="review-deep", title="chain r2", spec="Review.")
+        self.assertEqual(r2["route"], "claude/claude-opus-5-5/high")
+        self.assertEqual(r2["refusal_of"]["assignment"], r1["assignment"])
+        self._stop_and_refuse(r2)
+        h3 = commands.dispatch(self.repo, None, profile="review-deep", title="chain h3", spec="Review.")
+        self.assertEqual(h3["route"], "antigravity/gemini-4-neon/high")
+        self.assertEqual(h3["refusal_of"]["assignment"], r2["assignment"])
+        self.finish(h3["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, h3["assignment"])
+        dry_after_chain = commands.dispatch(self.repo, None, profile="review-deep", dry_run=True)
+        self.assertEqual((dry_after_chain["ok"], dry_after_chain["route"]), (True, "codex/gpt-6.2-sol/high"))
+        self.assertNotIn("refusal_of", dry_after_chain)
+
     def test_refusal_hop_skips_model_suffix_alias_with_same_launch_identity(self):
         self._author("antigravity/gemini-4-neon/high", {"src/a.py": "v1\n"})
         alias_cfg = self.CFG.replace(

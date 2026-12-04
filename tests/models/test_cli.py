@@ -466,6 +466,7 @@ class CliTests(CliCase):
         self.assertIn("on-refusal", doc["error"]["message"])
         self.assertIn("base profile only", doc["error"]["message"])
         self.assertIn("pod models --profile", doc["error"]["fix"])
+        self.assertIn("review base profile", doc["error"]["fix"])
         for pname, spec in (
             ("build-deep", "implement codex/gpt-6.2-sol/high on-refusal antigravity/gemini-4-neon/high"),
             ("scout-fast", "investigate codex/gpt-6.2-sol/high on-refusal antigravity/gemini-4-neon/high"),
@@ -476,6 +477,8 @@ class CliTests(CliCase):
                 doc = json.loads(out)
                 self.assertEqual(doc["error"]["code"], "profile_invalid")
                 self.assertIn("review profiles", doc["error"]["message"])
+                self.assertIn("implement and investigate", doc["error"]["fix"])
+                self.assertIn("only review profiles accept", doc["error"]["fix"])
         code, out, err = self.run_cli(
             "overlay", "set", "bad-build-refusal",
             "--profile", "build-deep=codex/gpt-6.2-sol/high on-refusal antigravity/gemini-4-neon/high",
@@ -486,6 +489,8 @@ class CliTests(CliCase):
         doc = json.loads(out)
         self.assertEqual(doc["error"]["code"], "profile_invalid")
         self.assertIn("review profiles only", doc["error"]["message"])
+        self.assertIn("review base profile", doc["error"]["fix"])
+        self.assertIn("pod models --profile", doc["error"]["fix"])
 
     def test_default_profile_against_absent_config_creates_file_even_when_matching_seed(self):
         target = routefile.load().path

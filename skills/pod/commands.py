@@ -588,7 +588,8 @@ def _pending_refusal(
     """Find unhandled settled provider refusal(s) for the exact same work (role, base, paths, plan, profile).
 
     Returns `(latest_refusal_row, refused_routes)`. A refusal only applies to the exact profile it was
-    recorded under (if that profile no longer exists or this dispatch resolves another profile, no hop).
+    recorded under (if that profile no longer exists or this dispatch resolves another profile, no hop),
+    and stays in force until an assignment whose `refusal_of` names it is settled with a result.
     """
     if state is None or preferences.status != "ok":
         return None, frozenset()
@@ -618,29 +619,36 @@ def _pending_refusal(
         return None, frozenset()
 
     target_paths = sorted(set(paths_))
+    same_work = [
+        row for row in state.assignments.values()
+        if row.get("role") == effective_role
+        and row.get("base") == base
+        and sorted(set(row.get("paths") or [])) == target_paths
+        and (not folder_review or row.get("plan") == plan)
+        and row.get("profile") == target_profile
+    ]
+    by_id = {row["id"]: row for row in same_work}
+    cleared: set[str] = set()
+    for row in same_work:
+        if row.get("void") or row.get("refusal") == PROVIDER_REFUSAL or state.result(row["id"]) is None:
+            continue
+        ref = row.get("refusal_of")
+        target = ref.get("assignment") if isinstance(ref, dict) else None
+        while isinstance(target, str) and target and target not in cleared:
+            cleared.add(target)
+            prior = by_id.get(target)
+            prior_ref = prior.get("refusal_of") if isinstance(prior, dict) else None
+            target = prior_ref.get("assignment") if isinstance(prior_ref, dict) else None
     latest: dict | None = None
     refused_routes: set[str] = set()
-    for row in reversed(list(state.assignments.values())):
-        if row.get("role") != effective_role:
+    for row in reversed(same_work):
+        if row.get("refusal") != PROVIDER_REFUSAL or row["id"] in cleared:
             continue
-        if row.get("base") != base:
-            continue
-        if sorted(set(row.get("paths") or [])) != target_paths:
-            continue
-        if folder_review and row.get("plan") != plan:
-            continue
-        if row.get("profile") != target_profile:
-            continue
-        if row.get("refusal") == PROVIDER_REFUSAL:
-            if latest is None:
-                latest = row
-            for used in (row.get("effective"), row.get("route")):
-                if isinstance(used, str) and used:
-                    refused_routes.add(used)
-            continue
-        if row.get("void") or state.result(row["id"]) is None:
-            continue
-        break
+        if latest is None:
+            latest = row
+        for used in (row.get("effective"), row.get("route")):
+            if isinstance(used, str) and used:
+                refused_routes.add(used)
     return latest, frozenset(refused_routes)
 
 
