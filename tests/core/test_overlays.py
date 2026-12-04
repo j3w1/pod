@@ -287,45 +287,46 @@ class OverlayReplayTests(CoreCase):
                          "implement claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/medium")
         self.dispatch_implement("build-fast", "unmasked", "src/m2.py", "claude/claude-sonnet-5-5/high")
 
-    def test_content_gate_fallback_under_overlay(self):
+    def test_refusal_routing_under_profile_overlay(self):
         # Author the diff with Google so OpenAI (Codex) is an independent primary reviewer.
         self.dispatch_implement("build-fast", "google change", "src/cg.py", "antigravity/gemini-4-neon/medium")
-        # Limit review_agents to [codex] and put an overlay on review-fast with codex first and claude fallback.
-        self.assertEqual(self.run_models("--review-agents", "codex")[0], 0)
+        # Limit review_agents to [codex, antigravity] and set a profile with on-refusal Claude + Gemini,
+        # then overlay review-fast's normal route to Codex Sol only (refusal_routes stay preserved from base).
+        self.assertEqual(self.run_models(
+            "--review-agents", "codex,antigravity",
+            "--profile", "review-fast=review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high "
+                         "on-refusal claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/high",
+        )[0], 0)
         self.assertEqual(self.run_models(
             "overlay", "set", "review-sol-first",
-            "--profile", "review-fast=codex/gpt-6.2-sol/high claude/claude-sonnet-5-5/high",
+            "--profile", "review-fast=codex/gpt-6.2-sol/high",
             "--words", "use sol first for reviews",
         )[0], 0)
         self.assertEqual([ov["name"] for ov in self.overlay_list_json()["overlays"]], ["review-sol-first"])
         self.assertEqual(self.models_json()["routing"]["profiles"]["review-fast"]["routes"],
-                         ["codex/gpt-6.2-sol/high", "claude/claude-sonnet-5-5/high"])
+                         ["codex/gpt-6.2-sol/high"])
+        self.assertEqual(self.models_json()["routing"]["profiles"]["review-fast"]["refusal_routes"],
+                         ["claude/claude-sonnet-5-5/high", "antigravity/gemini-4-neon/high"])
 
-        # First review dispatches on the overlay's first route (verified at fake Orca).
+        # First review dispatches on the overlay's normal route (verified at fake Orca).
         prior = commands.dispatch(self.repo, None, profile="review-fast", title="review 1", spec="Review it.")
         self.assertEqual(prior["route"], "codex/gpt-6.2-sol/high")
         self.assert_orca_received(prior["dispatch"], "codex/gpt-6.2-sol/high")
-        # Provider content gate stops the worker without a report; Pod discards it with provider_content_gate.
+        # Provider refuses without a report; Orca stops the worker and Pod settles with --refused.
         orca_state = self.orca()
-        orca_state["workers"][prior["dispatch"]]["workerState"] = "stopped"
+        orca_state["tasks"][prior["task"]]["status"] = "blocked"
+        orca_state["workers"][prior["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
         self.orca_file.write_text(json.dumps(orca_state))
-        commands.accept(self.repo, None, prior["assignment"], discarded=True, why="provider_content_gate")
+        settled = commands.accept(self.repo, None, prior["assignment"], refused=True)
+        self.assertEqual((settled["decision"], settled["void"], settled["refusal"]), ("refused", True, "provider_refusal"))
 
-        # Fallback review via --after --why with --exclude-agent codex picks the overlay's claude fallback route.
-        args = cli.parser().parse_args([
-            "dispatch", "--profile", "review-fast", "--exclude-agent", "codex",
-            "--title", "review 2", "--spec", "Review after content gate.",
-            "--after", prior["assignment"], "--why", "provider_content_gate",
-        ])
-        fallback = cli.execute(args, self.repo)
-        self.assertEqual(fallback["route"], "claude/claude-sonnet-5-5/high")
-        self.assert_orca_received(fallback["dispatch"], "claude/claude-sonnet-5-5/high")
-        # Verify the review_exception was recorded cleanly on the assignment.
-        entries = self.entries("widget")
-        row = next(e for e in entries if e.get("kind") == "assignment" and e.get("id") == fallback["assignment"]
-                   and "review_exception" in e)
-        self.assertEqual(row["review_exception"], {"kind": "after", "after": prior["assignment"],
-                                                   "why": "provider_content_gate"})
+        # Next dispatch of that review routes automatically to the preserved refusal route with no exception flags.
+        hop = commands.dispatch(self.repo, None, profile="review-fast", title="review 2", spec="Review after refusal.")
+        self.assertEqual(hop["route"], "claude/claude-sonnet-5-5/high")
+        self.assertEqual(hop["refusal_of"], {
+            "assignment": prior["assignment"], "task": prior["task"], "dispatch": prior["dispatch"],
+        })
+        self.assert_orca_received(hop["dispatch"], "claude/claude-sonnet-5-5/high")
 
     def test_slice_b_review_family_overlay_replay_through_fake_orca(self):
         # 1. Put builders and reviews on Codex (item 10's "builders and reviews should also be on codex" step).

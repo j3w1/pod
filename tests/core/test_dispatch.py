@@ -963,7 +963,11 @@ class DispatchTests(CoreCase):
 
     def test_after_exception_is_written_for_a_failed_allowed_review(self):
         self.commit({"src/a.py": "a\n"})
-        self.write_routes(ROUTES + "review_agents: [codex]\n")
+        self.write_routes(
+            ROUTES.replace("routes:\n", "routes:\n  antigravity/gemini-4-neon/high: enabled\n")
+            .replace("preferred: claude/opus/high", "preferred: antigravity/gemini-4-neon/high")
+            + "review_agents: [codex]\n"
+        )
         prior = self.start_review(route="codex/sol/high", reason="test review")
         self.finish(prior["task"], None, outcome="failed")
         started = self.start_review(after=prior["assignment"], why="The first worker failed.")
@@ -971,10 +975,19 @@ class DispatchTests(CoreCase):
         self.assertEqual(initial["id"], started["assignment"])
         self.assertEqual(initial["review_exception"], {"kind": "after", "after": prior["assignment"],
                                                        "why": "The first worker failed."})
+        # --after/--why never opens a Claude route; --words still can.
+        self.refused("review_exception_invalid", self.start_review, route="claude/opus/high", reason="test",
+                     after=prior["assignment"], why="The first worker failed.")
+        with_words = self.start_review(route="claude/opus/high", reason="test", words="Use Claude for this review.")
+        self.assertEqual(with_words["route"], "claude/opus/high")
 
     def test_after_exception_can_reference_a_void_allowed_review(self):
         self.commit({"src/a.py": "a\n"})
-        self.write_routes(ROUTES + "review_agents: [codex]\n")
+        self.write_routes(
+            ROUTES.replace("routes:\n", "routes:\n  antigravity/gemini-4-neon/high: enabled\n")
+            .replace("preferred: claude/opus/high", "preferred: antigravity/gemini-4-neon/high")
+            + "review_agents: [codex]\n"
+        )
         self.set_orca(start_fails="Could not launch")
         self.refused("start_failed", self.start_review, route="codex/sol/high", reason="test review")
         self.set_orca(start_fails=None)
@@ -985,14 +998,18 @@ class DispatchTests(CoreCase):
     def test_after_exception_can_reference_a_review_pod_discarded_without_a_verdict(self):
         import json
         self.commit({"src/a.py": "a\n"})
-        self.write_routes(ROUTES + "review_agents: [codex]\n")
+        self.write_routes(
+            ROUTES.replace("routes:\n", "routes:\n  antigravity/gemini-4-neon/high: enabled\n")
+            .replace("preferred: claude/opus/high", "preferred: antigravity/gemini-4-neon/high")
+            + "review_agents: [codex]\n"
+        )
         prior = self.start_review(route="codex/sol/high", reason="test review")
-        state = self.orca()                    # the provider's content gate refused; Orca stopped the worker
+        state = self.orca()                    # worker stopped before reporting; Pod discards it without a report
         state["workers"][prior["dispatch"]]["workerState"] = "stopped"
         self.orca_file.write_text(json.dumps(state))
-        commands.accept(self.repo, None, prior["assignment"], discarded=True, why="provider_content_gate")
+        commands.accept(self.repo, None, prior["assignment"], discarded=True, why="worker stalled")
         args = cli.parser().parse_args(["dispatch", "--role", "review", "--title", "review", "--spec", "Review.",
-                                       "--after", prior["assignment"], "--why", "Codex refused on its content gate."])
+                                       "--after", prior["assignment"], "--why", "First worker stalled before reporting."])
         self.assertEqual(cli.execute(args, self.repo)["assignment"], "a2")
 
     def test_after_exception_refuses_a_discarded_review_whose_worker_reported(self):
@@ -1126,11 +1143,11 @@ class DispatchTests(CoreCase):
             "  codex/gpt-6.1-terra/high: enabled\n"
             "  claude/claude-sonnet-5-5/high: enabled\n"
             "preferred: null\npinned: null\n"
-            "review_agents: [codex, claude, antigravity]\n"
+            "review_agents: [codex, antigravity]\n"
             "profiles:\n"
             "  scout: investigate+mcp antigravity/gemini-4-neon/medium claude/claude-sonnet-5-5/high\n"
             "  build-deep: implement antigravity/gemini-4-neon/high codex/gpt-6.1-terra/high\n"
-            "  review-fast: review codex/gpt-6.1-terra/high claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n"
+            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high on-refusal claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n"
         )
         self.write_routes(cfg)
         before_entries = self.entries("widget")
@@ -1146,16 +1163,16 @@ class DispatchTests(CoreCase):
         commit = self.commit({"src/a.py": "a\n"})
         self.finish(built["task"], {"outcome": "succeeded", "commit": commit})
         commands.accept(self.repo, None, built["assignment"], integrated=commit)
-        # Pause Codex -> review-fast falls back to Claude Sonnet with cross_provider_fallback
+        # Pause Codex -> normal review-fast never picks Claude; quota fallback uses Gemini (same_provider_fallback).
         self.write_routes(cfg + "paused_agents: [codex]\n")
         rev = commands.dispatch(self.repo, None, profile="review-fast", title="rev", spec="Review it.")
         self.assertEqual((rev["route"], rev["review_independence"]),
-                         ("claude/claude-sonnet-5-5/high", "cross_provider_fallback"))
+                         ("antigravity/gemini-4-neon/high", "same_provider_fallback"))
         self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         accepted = commands.accept(self.repo, None, rev["assignment"])
-        self.assertEqual(accepted["review_independence"], "cross_provider_fallback")
+        self.assertEqual(accepted["review_independence"], "same_provider_fallback")
         review_fact = [e for e in self.entries("widget") if e.get("fact") == "review"][-1]
-        self.assertEqual(review_fact["review_independence"], "cross_provider_fallback")
+        self.assertEqual(review_fact["review_independence"], "same_provider_fallback")
 
     def test_same_session_review_covers_nothing_and_never_persists_handles(self):
         from pod import proof
@@ -1189,10 +1206,10 @@ class DispatchTests(CoreCase):
             "  codex/gpt-6.1-terra/high: enabled\n"
             "  claude/claude-sonnet-5-5/high: enabled\n"
             "preferred: null\npinned: null\n"
-            "review_agents: [codex, claude, antigravity]\n"
+            "review_agents: [codex, antigravity]\n"
             "profiles:\n"
             "  build-deep: implement antigravity/gemini-4-neon/high codex/gpt-6.2-sol/high claude/claude-sonnet-5-5/high\n"
-            "  review-fast: review codex/gpt-6.1-terra/high claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n"
+            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high on-refusal claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n"
         )
         self.write_routes(cfg)
         # Step 1: Antigravity implements part 1 and integrates WIP.
@@ -1208,13 +1225,13 @@ class DispatchTests(CoreCase):
         c2 = self.commit({"src/b.py": "part2\n"})
         self.finish(b2["task"], {"outcome": "succeeded", "commit": c2})
         commands.accept(self.repo, None, b2["assignment"], integrated=c2)
-        # Step 3: Review under mixed authorship {Google, OpenAI} -> picks third family Anthropic (Claude)!
+        # Step 3: Review under mixed authorship {Google, OpenAI} -> normal chain stays off Claude and uses mixed_author_fallback.
         self.write_routes(cfg)
         rev1 = commands.dispatch(self.repo, None, profile="review-fast", title="rev1", spec="Review.")
         self.assertEqual((rev1["route"], rev1["review_independence"], rev1["author_families"]),
-                         ("claude/claude-sonnet-5-5/high", "cross_provider_fallback", ["Google", "OpenAI"]))
+                         ("codex/gpt-6.1-terra/high", "mixed_author_fallback", ["Google", "OpenAI"]))
         self.assertEqual(self.orca()["tasks"][rev1["task"]]["task_title"],
-                         "[widget:a3] review-fast · claude-sonnet-5-5/high · rev1")
+                         "[widget:a3] review-fast · gpt-6.1-terra/high · rev1")
         # Starved/interrupted Reviewer emits notes + partial finding without verdict -> persisted on result fact.
         self.finish(rev1["task"], {
             "outcome": "failed",
@@ -1248,6 +1265,7 @@ class DispatchTests(CoreCase):
         self.assertIn("Verified both files; fix src/a.py guard.", b3_spec)
 
     def test_agy_claude_review_of_neon_is_cross_provider_and_of_claude_is_same_provider(self):
+        import json as _json
         cfg = (
             "schema: pod/v2\nroutes:\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
@@ -1255,35 +1273,42 @@ class DispatchTests(CoreCase):
             "  claude/claude-opus-5-5/high: enabled\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
             "preferred: null\npinned: null\n"
-            "review_agents: [codex, antigravity, claude]\n"
+            "review_agents: [codex, antigravity]\n"
             "profiles:\n"
             "  build-deep: implement antigravity/gemini-4-neon/high claude/claude-opus-5-5/high\n"
-            "  review-deep: review codex/gpt-6.2-sol/high antigravity/claude-opus-5-5/high antigravity/gemini-4-neon/high claude/claude-opus-5-5/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
+            "on-refusal antigravity/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
         )
         self.write_routes(cfg)
         b1 = commands.dispatch(self.repo, None, profile="build-deep", title="neon work", spec="Build.")
         c1 = self.commit({"src/a.py": "neon\n"})
         self.finish(b1["task"], {"outcome": "succeeded", "commit": c1})
         commands.accept(self.repo, None, b1["assignment"], integrated=c1)
-        # Pause codex + agy-gemini: antigravity/claude-opus-5-5 (agy-claude pool) still reviews Neon as cross_provider_fallback.
-        self.write_routes(cfg + "paused_agents: [codex, agy-gemini]\n")
+        # First review runs on Codex and is refused; pause agy-gemini -> refusal hop picks antigravity/claude-opus-5-5 (agy-claude pool) as cross_provider_fallback.
+        prior = commands.dispatch(self.repo, None, profile="review-deep", title="codex review", spec="Review.")
+        native = self.orca()
+        native["tasks"][prior["task"]]["status"] = "blocked"
+        native["workers"][prior["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(_json.dumps(native))
+        commands.accept(self.repo, None, prior["assignment"], refused=True)
+        self.write_routes(cfg + "paused_agents: [agy-gemini]\n")
         rev = commands.dispatch(self.repo, None, profile="review-deep", title="opus review", spec="Review.")
         self.assertEqual((rev["route"], rev["review_independence"], rev["author_families"]),
                          ("antigravity/claude-opus-5-5/high", "cross_provider_fallback", ["Google"]))
         self.assertEqual(self.orca()["tasks"][rev["task"]]["task_title"],
-                         "[widget:a2] review-deep · claude-opus-5-5/high · opus review")
+                         "[widget:a3] review-deep · claude-opus-5-5/high · opus review")
         self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         acc = commands.accept(self.repo, None, rev["assignment"])
         self.assertEqual((acc["review_independence"], acc["author_families"]),
                          ("cross_provider_fallback", ["Google"]))
         # Now claude/claude-opus-5-5 also integrates -> authors = [Anthropic, Google];
-        # antigravity/claude-opus-5-5 reviewing Anthropic diff is same_provider (when no review_agents) / same_provider_fallback!
+        # antigravity/claude-opus-5-5 reviewing Anthropic diff is same_provider (when no review_agents)!
         b2 = commands.dispatch(self.repo, None, role="implement", route="claude/claude-opus-5-5/high",
                                title="claude work", spec="Edit.")
         c2 = self.commit({"src/b.py": "claude\n"})
         self.finish(b2["task"], {"outcome": "succeeded", "commit": c2})
         commands.accept(self.repo, None, b2["assignment"], integrated=c2)
-        self.write_routes(cfg.replace("review_agents: [codex, antigravity, claude]\n", ""))
+        self.write_routes(cfg.replace("review_agents: [codex, antigravity]\n", ""))
         rev2 = commands.dispatch(self.repo, None, role="review", route="antigravity/claude-opus-5-5/high",
                                  title="same family", spec="Review.")
         self.assertEqual(rev2["review_independence"], "same_provider")
@@ -2058,6 +2083,7 @@ class DryRunParityTests(CoreCase):
         "schema: pod/v2\nroutes:\n"
         "  codex/gpt-6.2-sol/high: enabled\n"
         "  claude/claude-opus-5-5/high: enabled\n"
+        "  antigravity/gemini-4-neon/medium: enabled\n"
         "preferred: null\npinned: null\n"
         "review_agents: [codex]\n"
         "profiles:\n"
@@ -2099,24 +2125,31 @@ class DryRunParityTests(CoreCase):
         prior = commands.dispatch(self.repo, "widget", role="review", title="r1", spec="Review.")
         self.finish(prior["task"], None, outcome="failed")
 
-        # 1. Exception whose route only becomes eligible once the exception applies (words & after/why).
+        # 1. Exception whose route only becomes eligible once the exception applies (words opens Claude; after/why opens non-Claude).
         for objective in (None, "widget"):
-            for flags in (
-                {"route": "claude/claude-opus-5-5/high", "reason": "need claude", "words": "Use Claude."},
-                {"route": "claude/claude-opus-5-5/high", "reason": "need claude",
-                 "after": prior["assignment"], "why": "first review failed"},
+            for expected_route, flags in (
+                ("claude/claude-opus-5-5/high", {"route": "claude/claude-opus-5-5/high", "reason": "need claude", "words": "Use Claude."}),
+                ("antigravity/gemini-4-neon/medium", {"route": "antigravity/gemini-4-neon/medium", "reason": "need gemini",
+                                                      "after": prior["assignment"], "why": "first review failed"}),
             ):
                 with self.subTest(case="accepted", objective=objective, flags=flags):
                     preview = self._dispatch_result(objective, dry_run=True, **flags)
                     real = self._dispatch_result(objective, dry_run=False, **flags)
-                    self.assertEqual(preview, ("ok", "claude/claude-opus-5-5/high"))
+                    self.assertEqual(preview, ("ok", expected_route))
                     self.assertEqual(preview, real)
+            # --after/--why cannot open a Claude route in either preview or real dispatch.
+            claude_after = {"route": "claude/claude-opus-5-5/high", "reason": "need claude",
+                            "after": prior["assignment"], "why": "first review failed"}
+            preview = self._dispatch_result(objective, dry_run=True, **claude_after)
+            real = self._dispatch_result(objective, dry_run=False, **claude_after)
+            self.assertEqual(preview, ("refused", "review_exception_invalid"))
+            self.assertEqual(preview, real)
 
         # 2. Route enabled by exception still fails resolution (missing --reason) BEFORE flag validation:
         # even with invalid exception flags, both preview and real dispatch refuse with route_outside_profiles.
         for objective in (None, "widget"):
             for flags in (
-                {"route": "claude/claude-opus-5-5/high", "after": "a999", "why": "missing"},
+                {"route": "antigravity/gemini-4-neon/medium", "after": "a999", "why": "missing"},
                 {"route": "claude/claude-opus-5-5/high", "words": "   "},
             ):
                 with self.subTest(case="route_before_flags", objective=objective, flags=flags):
@@ -2177,3 +2210,233 @@ class DryRunParityTests(CoreCase):
                         real = self._dispatch_result(objective, dry_run=False, cwd=folder, **flags)
                         self.assertEqual(preview, ("refused", "role_held"))
                         self.assertEqual(preview, real)
+
+
+class RefusalRoutingTests(CoreCase):
+    CFG = (
+        "schema: pod/v2\nroutes:\n"
+        "  codex/gpt-6.1-terra/low: enabled\n"
+        "  codex/gpt-6.1-terra/high: enabled\n"
+        "  codex/gpt-6.2-sol/high: enabled\n"
+        "  codex/gpt-6.2-astra/high: enabled\n"
+        "  codex/gpt-6-luna/low: enabled\n"
+        "  antigravity/gemini-4-neon/low: enabled\n"
+        "  antigravity/gemini-4-neon/high: enabled\n"
+        "  antigravity/claude-opus-5-5/high: enabled\n"
+        "  claude/claude-sonnet-5-5/high: enabled\n"
+        "  claude/claude-opus-5-5/high: enabled\n"
+        "preferred: null\npinned: null\n"
+        "review_agents: [codex, antigravity]\n"
+        "default_profiles:\n"
+        "  implement: build-deep\n"
+        "  review: review-fast\n"
+        "  investigate: scout-fast\n"
+        "profiles:\n"
+        "  scout-fast: investigate codex/gpt-6.1-terra/low codex/gpt-6-luna/low antigravity/gemini-4-neon/low\n"
+        "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+        "  review-fast: review codex/gpt-6.1-terra/high codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
+        "on-refusal claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n"
+        "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high "
+        "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.write_routes(self.CFG)
+        self.opened()
+
+    def _stop_and_refuse(self, started: dict, *, why: str | None = None) -> dict:
+        import json as _json
+        native = self.orca()
+        native["tasks"][started["task"]]["status"] = "blocked"
+        native["workers"][started["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(_json.dumps(native))
+        return commands.accept(self.repo, None, started["assignment"], refused=True, why=why)
+
+    def _author(self, route: str, files: dict) -> str:
+        built = commands.dispatch(self.repo, None, role="implement", route=route, reason="author",
+                                  title="author", spec="Write.", paths_=list(files))
+        commit = self.commit(files)
+        self.finish(built["task"], {"outcome": "succeeded", "commit": commit})
+        commands.accept(self.repo, None, built["assignment"], integrated=commit)
+        return commit
+
+    def test_pod1_refused_review_reroutes_automatically_by_depth_and_surfaces_in_status(self):
+        self._author("antigravity/gemini-4-neon/high", {"src/a.py": "v1\n"})
+        # review-deep Codex refused -> settle -> next `pod dispatch --role review` lands on Claude Opus high with no exception args.
+        first = commands.dispatch(self.repo, None, profile="review-deep", title="deep rev", spec="Review.")
+        self.assertEqual(first["route"], "codex/gpt-6.2-sol/high")
+        settled = self._stop_and_refuse(first, why="Codex content refusal")
+        self.assertEqual((settled["decision"], settled["void"], settled["refusal"]), ("refused", True, "provider_refusal"))
+        dry = commands.dispatch(self.repo, None, role="review", dry_run=True)
+        self.assertEqual((dry["ok"], dry["profile"], dry["route"], dry["review_independence"]),
+                         (True, "review-deep", "claude/claude-opus-5-5/high", "cross_provider_fallback"))
+        self.assertEqual(dry["refusal_of"], {
+            "assignment": first["assignment"], "task": first["task"], "dispatch": first["dispatch"],
+        })
+        hop = commands.dispatch(self.repo, None, role="review", title="deep rev retry", spec="Review.")
+        self.assertEqual((hop["profile"], hop["route"], hop["review_independence"]),
+                         ("review-deep", "claude/claude-opus-5-5/high", "cross_provider_fallback"))
+        self.assertEqual(hop["refusal_of"], {
+            "assignment": first["assignment"], "task": first["task"], "dispatch": first["dispatch"],
+        })
+        # Refusal hop is not a manual exception, so its worker tab does not carry the exception flag.
+        self.assertFalse(self.orca()["rename_calls"][-1]["title"].startswith("⚑"))
+        self.finish(hop["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc = commands.accept(self.repo, None, hop["assignment"])
+        self.assertEqual((acc["verdict"], acc["review_independence"]), ("pass", "cross_provider_fallback"))
+
+        # pod status --json shows refusal on first and refusal_of + review_independence on hop, inside assignment_records[] only.
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        by_id = {rec["assignment"]: rec for rec in status_doc["assignment_records"]}
+        self.assertTrue(by_id[first["assignment"]]["void"])
+        self.assertEqual(by_id[first["assignment"]]["refusal"], {
+            "kind": "provider_refusal",
+            "task": first["task"],
+            "dispatch": first["dispatch"],
+            "why": "Codex content refusal",
+        })
+        self.assertEqual(by_id[hop["assignment"]]["refusal_of"], {
+            "assignment": first["assignment"],
+            "task": first["task"],
+            "dispatch": first["dispatch"],
+        })
+        self.assertEqual(by_id[hop["assignment"]]["review_independence"], "cross_provider_fallback")
+        self.assertEqual(by_id[hop["assignment"]]["effective_route"]["fallback_tag"], "cross_provider_fallback")
+        listing = commands.listing(typed=True)
+        row = listing["objectives"][0]
+        self.assertNotIn("refusal", row)
+        self.assertNotIn("refusal_of", row)
+
+        # review-fast Codex refused -> settle -> next dispatch lands on Claude Sonnet high.
+        self.commit({"src/b.py": "v2\n"})
+        fast = commands.dispatch(self.repo, None, profile="review-fast", title="fast rev", spec="Review.")
+        self.assertEqual(fast["route"], "codex/gpt-6.1-terra/high")
+        self._stop_and_refuse(fast)
+        fast_hop = commands.dispatch(self.repo, None, role="review", title="fast rev retry", spec="Review.")
+        self.assertEqual((fast_hop["profile"], fast_hop["route"], fast_hop["review_independence"]),
+                         ("review-fast", "claude/claude-sonnet-5-5/high", "cross_provider_fallback"))
+        self.assertEqual(fast_hop["refusal_of"]["assignment"], fast["assignment"])
+
+    def test_pod2_fallbacks_inside_refusal_route_author_claude_and_holds(self):
+        # 1. Claude-authored diff (via claude/*) -> skips Claude on refusal hop -> lands on Gemini (cross_provider_fallback).
+        self._author("claude/claude-opus-5-5/high", {"src/c1.py": "claude\n"})
+        r1 = commands.dispatch(self.repo, None, profile="review-deep", title="r1", spec="Review.")
+        self.assertEqual(r1["route"], "codex/gpt-6.2-sol/high")
+        self._stop_and_refuse(r1)
+        h1 = commands.dispatch(self.repo, None, profile="review-deep", title="h1", spec="Review.")
+        self.assertEqual((h1["route"], h1["review_independence"]),
+                         ("antigravity/gemini-4-neon/high", "cross_provider_fallback"))
+        self.assertEqual(h1["refusal_of"]["assignment"], r1["assignment"])
+
+        # 2. Claude-authored diff via antigravity/claude-* (AGY Claude) -> also skips Claude -> lands on Gemini.
+        commands.drop(self.repo, None, why="fresh objective for AGY Claude test")
+        commands.open_(self.repo, text="AGY Claude test", objective="agy-claude", criteria=["done"])
+        self._author("antigravity/claude-opus-5-5/high", {"src/c2.py": "agy claude\n"})
+        r2 = commands.dispatch(self.repo, "agy-claude", profile="review-deep", title="r2", spec="Review.")
+        self.assertEqual(r2["route"], "codex/gpt-6.2-sol/high")
+        native = self.orca()
+        native["tasks"][r2["task"]]["status"] = "blocked"
+        native["workers"][r2["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        import json as _json
+        self.orca_file.write_text(_json.dumps(native))
+        commands.accept(self.repo, "agy-claude", r2["assignment"], refused=True)
+        h2 = commands.dispatch(self.repo, "agy-claude", profile="review-deep", title="h2", spec="Review.")
+        self.assertEqual((h2["route"], h2["review_independence"]),
+                         ("antigravity/gemini-4-neon/high", "cross_provider_fallback"))
+
+        # 3. Google-authored diff, Claude paused or soft-drained -> skips Claude -> lands on Gemini (same_provider_fallback, D1).
+        commands.drop(self.repo, "agy-claude", why="fresh objective for holds test")
+        commands.open_(self.repo, text="Holds test", objective="holds", criteria=["done"])
+        self._author("antigravity/gemini-4-neon/high", {"src/g1.py": "google\n"})
+        r3 = commands.dispatch(self.repo, "holds", profile="review-deep", title="r3", spec="Review.")
+        self.assertEqual(r3["route"], "codex/gpt-6.2-sol/high")
+        native = self.orca()
+        native["tasks"][r3["task"]]["status"] = "blocked"
+        native["workers"][r3["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(_json.dumps(native))
+        commands.accept(self.repo, "holds", r3["assignment"], refused=True)
+
+        for hold_cfg in ("paused_agents: [claude-max]\n", "soft_drained_agents: [claude]\n"):
+            with self.subTest(hold_cfg=hold_cfg.strip()):
+                self.write_routes(self.CFG + hold_cfg)
+                dry = commands.dispatch(self.repo, "holds", profile="review-deep", dry_run=True)
+                self.assertEqual((dry["ok"], dry["route"], dry["review_independence"]),
+                                 (True, "antigravity/gemini-4-neon/high", "same_provider_fallback"))
+
+        # 4. Both Claude and Gemini held -> no_eligible_route.
+        self.write_routes(self.CFG + "paused_agents: [claude-max, agy-gemini]\n")
+        self.refused("no_eligible_route", commands.dispatch, self.repo, "holds",
+                     profile="review-deep", title="both held", spec="Review.")
+
+        # 5. Chained refusal (Codex refused, then Claude refused) -> skips both -> lands on Gemini (same_provider_fallback).
+        self.write_routes(self.CFG)
+        h3 = commands.dispatch(self.repo, "holds", profile="review-deep", title="h3", spec="Review.")
+        self.assertEqual(h3["route"], "claude/claude-opus-5-5/high")
+        native = self.orca()
+        native["tasks"][h3["task"]]["status"] = "blocked"
+        native["workers"][h3["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(_json.dumps(native))
+        commands.accept(self.repo, "holds", h3["assignment"], refused=True)
+        h4 = commands.dispatch(self.repo, "holds", profile="review-deep", title="h4", spec="Review.")
+        self.assertEqual((h4["route"], h4["review_independence"]),
+                         ("antigravity/gemini-4-neon/high", "same_provider_fallback"))
+        self.assertEqual(h4["refusal_of"]["assignment"], h3["assignment"])
+
+    def test_pod2b_refused_build_or_scout_skips_every_route_of_refused_agent(self):
+        # Refused Codex build-deep (sol) -> skips BOTH codex/sol AND codex/astra -> lands on antigravity/gemini-4-neon/high.
+        b1 = commands.dispatch(self.repo, None, profile="build-deep", title="build", spec="Build.", paths_=["src/a.py"])
+        self.assertEqual(b1["route"], "codex/gpt-6.2-sol/high")
+        self._stop_and_refuse(b1)
+        # Unrelated paths do not inherit the refusal.
+        other = commands.dispatch(self.repo, None, profile="build-deep", paths_=["src/other.py"], dry_run=True)
+        self.assertEqual(other["route"], "codex/gpt-6.2-sol/high")
+        self.assertNotIn("refusal_of", other)
+        # Same paths skip every Codex route in build-deep.
+        b2 = commands.dispatch(self.repo, None, profile="build-deep", title="build retry", spec="Build.", paths_=["src/a.py"])
+        self.assertEqual(b2["route"], "antigravity/gemini-4-neon/high")
+        self.assertEqual(b2["refusal_of"], {
+            "assignment": b1["assignment"], "task": b1["task"], "dispatch": b1["dispatch"],
+        })
+        self.finish(b2["task"], {"outcome": "succeeded", "commit": self.commit({"src/a.py": "done\n"})})
+        commands.accept(self.repo, None, b2["assignment"], integrated="HEAD")
+
+        # Refused Codex scout-fast (terra) -> skips BOTH codex/terra AND codex/luna -> lands on antigravity/gemini-4-neon/low.
+        s1 = commands.dispatch(self.repo, None, profile="scout-fast", title="scout", spec="Look.")
+        self.assertEqual(s1["route"], "codex/gpt-6.1-terra/low")
+        self._stop_and_refuse(s1)
+        s2 = commands.dispatch(self.repo, None, profile="scout-fast", title="scout retry", spec="Look.")
+        self.assertEqual(s2["route"], "antigravity/gemini-4-neon/low")
+        self.assertEqual(s2["refusal_of"]["assignment"], s1["assignment"])
+        self.finish(s2["task"], {"outcome": "succeeded", "summary": "found"})
+        commands.accept(self.repo, None, s2["assignment"])
+        # Once s2 succeeded, a later fresh scout returns to the normal chain.
+        s3 = commands.dispatch(self.repo, None, profile="scout-fast", dry_run=True)
+        self.assertEqual(s3["route"], "codex/gpt-6.1-terra/low")
+        self.assertNotIn("refusal_of", s3)
+
+    def test_pod3_claude_stays_closed_on_quota_fallback_and_after_while_words_still_opens_it(self):
+        self._author("antigravity/gemini-4-neon/high", {"src/a.py": "google\n"})
+        # 1. Quota fallback on normal chain (no Claude in normal chain) never picks Claude.
+        self.write_routes(self.CFG + "paused_agents:\n  codex: quota\n")
+        quota_dry = commands.dispatch(self.repo, None, profile="review-deep", dry_run=True)
+        self.assertEqual((quota_dry["ok"], quota_dry["route"], quota_dry["review_independence"]),
+                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback"))
+        self.write_routes(self.CFG + "paused_agents:\n  codex: quota\n  agy-gemini: quota\n")
+        self.refused("no_eligible_route", commands.dispatch, self.repo, None,
+                     profile="review-deep", title="no claude on quota", spec="Review.")
+
+        # 2. --after/--why alone cannot open Claude (neither claude/* nor antigravity/claude-*).
+        self.write_routes(self.CFG)
+        prior = commands.dispatch(self.repo, None, profile="review-deep", title="r1", spec="Review.")
+        self.finish(prior["task"], None, outcome="failed")
+        for claude_route in ("claude/claude-opus-5-5/high", "antigravity/claude-opus-5-5/high"):
+            with self.subTest(claude_route=claude_route):
+                self.write_routes(self.CFG.replace("review_agents: [codex, antigravity]\n", "review_agents: [codex]\n"))
+                self.refused("review_exception_invalid", commands.dispatch, self.repo, None,
+                             role="review", route=claude_route, reason="try claude",
+                             title="r2", spec="Review.", after=prior["assignment"], why="Codex failed")
+                # 3. --words still opens Claude.
+                opened = commands.dispatch(self.repo, None, role="review", route=claude_route, reason="try claude",
+                                           title="r3", spec="Review.", words="Use Claude for this review.")
+                self.assertEqual(opened["route"], claude_route)

@@ -1621,3 +1621,52 @@ class RouteFileTests(PodCase):
         self.assertEqual(policy_prof["routes"], ["codex/gpt-6.2-sol/high"])
         self.assertEqual(policy_prof["refusal_routes"], ["claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"])
         self.assertIn("on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high", policy_prof["spec"])
+
+    def test_resolve_dispatch_refusal_hop_policy_and_claude_after_restriction(self):
+        cfg = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
+            "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        # Normal refusal hop skips review_agents and picks Claude Opus high in configured order.
+        hop = routefile.resolve_dispatch(prefs, profile="review-deep", author_families={"Google"},
+                                         refusal_hop=True, refused_agents={"codex"})
+        self.assertEqual((hop.ok, hop.route, hop.review_independence),
+                         (True, "claude/claude-opus-5-5/high", "cross_provider_fallback"))
+        # Claude-authored diff (Anthropic) skips Claude -> picks Gemini (cross_provider_fallback).
+        claude_auth = routefile.resolve_dispatch(prefs, profile="review-deep", author_families={"Anthropic"},
+                                                 refusal_hop=True, refused_agents={"codex"})
+        self.assertEqual((claude_auth.ok, claude_auth.route, claude_auth.review_independence),
+                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback"))
+        # Claude paused on Google-authored diff -> picks Gemini as same_provider_fallback.
+        paused_claude = routefile.load(self.write_routes(cfg + "paused_agents: [claude-max]\n"))
+        gem_fb = routefile.resolve_dispatch(paused_claude, profile="review-deep", author_families={"Google"},
+                                            refusal_hop=True, refused_agents={"codex"})
+        self.assertEqual((gem_fb.ok, gem_fb.route, gem_fb.review_independence),
+                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback"))
+        # Both refusal routes held -> no_eligible_route.
+        both_held = routefile.load(self.write_routes(cfg + "paused_agents: [claude-max, agy-gemini]\n"))
+        blocked = routefile.resolve_dispatch(both_held, profile="review-deep", author_families={"Google"},
+                                             refusal_hop=True, refused_agents={"codex"})
+        self.assertEqual((blocked.ok, blocked.error_code), (False, "no_eligible_route"))
+        # Profile without refusal_routes skips every route on the refused agent.
+        build_hop = routefile.resolve_dispatch(prefs, profile="build-deep", refusal_hop=True, refused_agents={"codex"})
+        self.assertEqual((build_hop.ok, build_hop.route), (True, "antigravity/gemini-4-neon/high"))
+        self.assertEqual([step.code for step in build_hop.trace], ["provider_refusal", "provider_refusal", "selected"])
+        # allow_claude_exception=False keeps Claude closed while opening non-Claude routes.
+        no_claude = routefile.resolve_dispatch(prefs, role="review", route="claude/claude-opus-5-5/high", reason="r",
+                                               allow_review_exception=True, allow_claude_exception=False)
+        self.assertEqual((no_claude.ok, no_claude.error_code), (False, "reviewer_agent_not_allowed"))
+        with_claude = routefile.resolve_dispatch(prefs, role="review", route="claude/claude-opus-5-5/high", reason="r",
+                                                 allow_review_exception=True, allow_claude_exception=True)
+        self.assertEqual((with_claude.ok, with_claude.route), (True, "claude/claude-opus-5-5/high"))

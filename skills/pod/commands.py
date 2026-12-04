@@ -352,8 +352,8 @@ def _failed_review(state: State, ident: str, base: str, agents: list[str]) -> bo
     if not task:
         return False
     if (state.result(ident) or {}).get("decision") == "discarded" and not task["report"]:
-        # Pod settled it as discarded and its worker never reported (a stopped worker, such as a provider
-        # content-gate refusal): nothing was reviewed, so it is a void attempt. Any report disqualifies it.
+        # Pod settled it as discarded and its worker never reported: nothing was reviewed, so it is a void attempt.
+        # Any report disqualifies it.
         return True
     if task["status"] != "failed":
         return False
@@ -547,6 +547,105 @@ def _validate_dry_run_review_exception(folded: State | None, root: Path | None, 
     return False, None
 
 
+def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, strict: bool = True) -> list[str]:
+    against = gitio.merge_base(root, base, f"origin/{state.objective['target']}") or gitio.merge_base(
+        root, base, state.objective["target"])
+    if not against:
+        if not strict:
+            return paths_
+        raise PodError("target_unknown", f"The target branch {state.objective['target']} is not in this repository.",
+                       fix="fetch it, then dispatch the review again")
+    changed = set(gitio.changed(root, against, base))
+    for review in state.of("review"):
+        locations = proof.finding_paths(root, review)
+        wanted = {locations[item["path"]] for item in review.get("findings", [])
+                  if item.get("required") and item.get("path")}
+        if wanted - {None}:
+            # A correction can have no net target diff, including an added file's removal.
+            changed.update(wanted.intersection(gitio.changed(root, review["commit"], base)))
+    resolved = [item for item in sorted(changed) if not paths_ or gitio.under(item, paths_)]
+    if not resolved and strict:
+        raise PodError("nothing_to_review", f"Commit {base[:12]} changes none of the named paths against the target.",
+                       fix="name the commit and paths that hold the change")
+    return resolved
+
+
+def _pending_refusal(
+    state: State | None,
+    preferences: routefile.Preferences,
+    *,
+    role: str | None,
+    profile: str | None,
+    base: str | None,
+    paths_: list[str],
+    objective: str | None = None,
+) -> tuple[dict | None, frozenset[str], str | None]:
+    """Find unhandled settled provider refusal(s) for the exact same work (role, base, paths, profile).
+
+    Returns `(latest_refusal_row, refused_agents, resolved_profile)`.
+    """
+    if state is None or preferences.status != "ok":
+        return None, frozenset(), profile
+    profiles = routefile.effective_profiles(preferences, objective=objective)
+    effective_role = role
+    if profile is not None:
+        prof = profiles.get(profile)
+        if prof is None:
+            return None, frozenset(), profile
+        if effective_role is not None and effective_role != prof.role:
+            return None, frozenset(), profile
+        effective_role = prof.role
+    if effective_role not in ROLES:
+        return None, frozenset(), profile
+
+    target_paths = sorted(set(paths_))
+
+    def _scan(match_profile: str | None) -> tuple[dict | None, frozenset[str], str | None]:
+        latest: dict | None = None
+        agents: set[str] = set()
+        chosen_profile = match_profile
+        for row in reversed(list(state.assignments.values())):
+            if row.get("role") != effective_role:
+                continue
+            if row.get("base") != base:
+                continue
+            if sorted(set(row.get("paths") or [])) != target_paths:
+                continue
+            row_profile = row.get("profile")
+            if match_profile is not None:
+                if row_profile != match_profile:
+                    continue
+            elif latest is not None and row_profile != chosen_profile:
+                continue
+            if row.get("refusal") == PROVIDER_REFUSAL:
+                if latest is None:
+                    latest = row
+                    chosen_profile = row_profile
+                route_used = row.get("effective") or row.get("route") or ""
+                if route_used:
+                    agents.add(route_used.partition("/")[0])
+                continue
+            if row.get("void"):
+                continue
+            break
+        return latest, frozenset(agents), chosen_profile
+
+    if profile is not None:
+        latest, agents, _ = _scan(profile)
+        return latest, agents, profile
+
+    default_name = routefile.effective_default_profiles(preferences).get(effective_role)
+    if default_name:
+        latest, agents, _ = _scan(default_name)
+        if latest is not None:
+            return latest, agents, default_name
+
+    latest, agents, found_profile = _scan(None)
+    if latest is not None and found_profile and found_profile in profiles and profiles[found_profile].role == effective_role:
+        return latest, agents, found_profile
+    return latest, agents, profile
+
+
 def _resolve_review_dispatch(
     preferences: routefile.Preferences,
     *,
@@ -565,21 +664,39 @@ def _resolve_review_dispatch(
     root: Path | None,
     commit: str | None,
     dry_run: bool,
+    paths_: list[str] = (),
     objective: str | None = None,
-) -> tuple[routefile.Resolution, dict | None, dict | None, str | None]:
-    """Single review-exception check point shared by `dispatch` and `--dry-run`.
+) -> tuple[routefile.Resolution, dict | None, dict | None, str | None, dict | None]:
+    """Single review-exception and refusal-hop check point shared by `dispatch` and `--dry-run`.
 
-    Returns `(resolution, exception_dict, refused_override, preview_note)`.
-    Per-dispatch `--words`/`--after`/`--why` behave as before; otherwise an active `review-family`
-    overlay supplies the person's `--words` for its named agents only when the base same-family rule
-    refuses with `reviewer_same_family`.
+    Returns `(resolution, exception_dict, refused_override, preview_note, refusal_of)`.
+    Per-dispatch `--words` behaves as before; `--after`/`--why` keeps its non-Claude failed-review
+    use and never opens a Claude route. When a prior attempt for the same work was settled with
+    `--refused`, the next dispatch routes automatically through the profile's refusal route (or
+    skips the refused agent on profiles without one) with no exception arguments.
     """
     scope_objective = objective if objective is not None else (state.id if state is not None else None)
     has_exception_flags = not (words is after is why is None)
+    refusal_of: dict | None = None
+    refused_agents: frozenset[str] = frozenset()
+    eff_profile = profile
+    if route is None and not has_exception_flags and not preferences.pinned:
+        prior_refusal, refused_agents, eff_profile = _pending_refusal(
+            state, preferences, role=role, profile=profile, base=commit, paths_=list(paths_),
+            objective=scope_objective,
+        )
+        if prior_refusal is not None:
+            refusal_of = {
+                "assignment": prior_refusal["id"],
+                "task": prior_refusal.get("task"),
+                "dispatch": prior_refusal.get("dispatch"),
+            }
     res = routefile.resolve_dispatch(
-        preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
+        preferences, role=role, profile=eff_profile, route=route, reason=reason, exclude_agents=exclude_agents,
         author_families=author_families, author_counts=author_counts, reviewer_notes=reviewer_notes,
         allow_review_exception=False,
+        refusal_hop=bool(refusal_of),
+        refused_agents=refused_agents,
         apply_review_family_overlays=not has_exception_flags,
         objective=scope_objective,
     )
@@ -590,28 +707,43 @@ def _resolve_review_dispatch(
                 "words": res.review_family_overlay_words,
                 "review_family_overlay": res.review_family_overlay,
             }
-            return res, exception, None, None
-        return res, None, None, None
+            return res, exception, None, None, refusal_of
+        return res, None, None, None, refusal_of
 
     if res.ok and not res.review_fallback_reason:
         return res, None, {
             "code": "review_exception_invalid",
             "message": "This dispatch needs no reviewer exception.",
             "fix": "omit --words, --after and --why",
-        }, None
+        }, None, None
     disallowed_seen = (bool(res.review_fallback_reason)
                        or res.error_code in ("reviewer_agent_not_allowed", "reviewer_same_family")
                        or any(step.code in ("reviewer_agent_not_allowed", "author_family") for step in res.trace))
     if not disallowed_seen:
-        return res, None, None, None
+        return res, None, None, None, None
+    allow_claude = (after is None and why is None)
     res = routefile.resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
         author_families=author_families, author_counts=author_counts, reviewer_notes=reviewer_notes,
         allow_review_exception=True,
+        allow_claude_exception=allow_claude,
         objective=scope_objective,
     )
     if not res.ok:
-        return res, None, None, None
+        if not allow_claude and res.error_code in ("reviewer_agent_not_allowed", "reviewer_same_family", "no_eligible_route"):
+            blocked_claude = [
+                step.route for step in res.trace
+                if step.code in ("reviewer_agent_not_allowed", "author_family")
+                and routefile._is_claude_route(step.route)
+            ]
+            if blocked_claude:
+                return res, None, {
+                    "code": "review_exception_invalid",
+                    "message": f"--after/--why cannot open a Claude review route ({blocked_claude[0]}).",
+                    "fix": ("pass the person's own --words, or settle a provider refusal with "
+                            "`pod accept <id> --refused` to use the profile's refusal route"),
+                }, None, None
+        return res, None, None, None, None
     if dry_run:
         valid_exc, preview_note = _validate_dry_run_review_exception(
             state, root, preferences.review_agents, commit=commit, words=words, after=after, why=why)
@@ -621,17 +753,17 @@ def _resolve_review_dispatch(
                 "message": "The review exception is incomplete or the prior review is ineligible.",
                 "fix": ("pass the person's own --words, or use --after with --why for a failed or void review "
                         "by an allowed agent on the same commit without a review result"),
-            }, None
-        return res, None, None, preview_note
+            }, None, None
+        return res, None, None, preview_note, None
     exception = _validate_review_exception(state, preferences.review_agents, commit,
                                            words=words, after=after, why=why)
-    return res, exception, None, None
+    return res, exception, None, None, None
 
 
 def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profile: str | None = None,
                       route: str | None = None, reason: str | None = None, exclude_agents: list[str] | None = None,
-                      commit: str | None = None, words: str | None = None, after: str | None = None,
-                      why: str | None = None, worktree: str = "current") -> dict:
+                      paths_: list[str] | None = None, commit: str | None = None, words: str | None = None,
+                      after: str | None = None, why: str | None = None, worktree: str = "current") -> dict:
     """Read-only route resolution and worker-cap admission."""
     authors: set[str] = set()
     counts: dict[str, int] = {}
@@ -667,9 +799,12 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         author_families=authors, reviewer_notes=notes, objective=scope_objective)
     refused_override: dict | None = None
     preview_note: str | None = None
+    refusal_of: dict | None = None
     if admission.error_code == "role_held":    # the admission decision comes before Git and folder checks
         res = admission
     else:
+        declared_paths = gitio.declared(paths_)
+        match_paths = declared_paths
         if folded is not None:
             if folder(folded):               # outside the swallow: a folder preview refuses like the start
                 _folder_after(folded, after)
@@ -677,11 +812,17 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
             else:
                 frozen = gitio.commit(root, commit or "HEAD")
                 counts = folded.author_counts(root, frozen)
-        res, _exception, refused_override, preview_note = _resolve_review_dispatch(
+                eff_role = role
+                if eff_role is None and profile:
+                    prof_obj = routefile.effective_profiles(preferences, objective=scope_objective).get(profile)
+                    eff_role = prof_obj.role if prof_obj else None
+                if eff_role == "review":
+                    match_paths = _review_paths(root, folded, frozen, declared_paths, strict=False)
+        res, _exception, refused_override, preview_note, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
             author_families=authors, author_counts=counts, reviewer_notes=notes,
             words=words, after=after, why=why, state=folded, root=root, commit=frozen, dry_run=True,
-            objective=scope_objective,
+            paths_=match_paths, objective=scope_objective,
         )
     if res.ok and refused_override is None:
         try:
@@ -704,6 +845,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         "review_independence": res.review_independence if ok else None,
         **({"review_fallback_reason": res.review_fallback_reason} if ok and res.review_fallback_reason else {}),
         **({"review_family_overlay": res.review_family_overlay} if ok and res.review_family_overlay else {}),
+        **({"refusal_of": refusal_of} if ok and refusal_of else {}),
         "paused_agents": list(active_paused),
         "soft_drained_agents": list(active_drained),
         "role_holds": sorted(preferences.role_holds),
@@ -779,8 +921,8 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
             except PodError as exc:
                 return {"dry_run": True, "pass": False, "ok": False, "follows": follow_up, "refused": exc.as_dict()}
         return _dry_run_dispatch(cwd, objective, role=role, profile=profile, route=route, reason=reason,
-                                 exclude_agents=exclude_agents, commit=commit, words=words, after=after, why=why,
-                                 worktree=worktree)
+                                 exclude_agents=exclude_agents, paths_=paths_, commit=commit, words=words,
+                                 after=after, why=why, worktree=worktree)
     target, root, _, here = locate(cwd, objective)
     with _write_objective(target) as (writer, state), ExitStack() as new_run_lock:
         guard(state, here)
@@ -810,10 +952,19 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         excluded = list(exclude_agents or ())
         paths_ = gitio.declared(paths_)
         context = gitio.declared(context, keep_root=True)
-        res, exception, refused_override, _preview_note = _resolve_review_dispatch(
+        match_paths = paths_
+        if not in_folder:
+            eff_role = role
+            if eff_role is None and profile:
+                prof_obj = routefile.effective_profiles(preferences, objective=state.id).get(profile)
+                eff_role = prof_obj.role if prof_obj else None
+            if eff_role == "review":
+                match_paths = _review_paths(root, state, base, paths_, strict=False)
+        res, exception, refused_override, _preview_note, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
             author_families=authors, author_counts=counts, reviewer_notes=notes,
             words=words, after=after, why=why, state=state, root=root, commit=base, dry_run=False,
+            paths_=match_paths,
         )
         if refused_override is not None:
             raise PodError(refused_override["code"], refused_override["message"], fix=refused_override.get("fix"))
@@ -828,23 +979,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         if role == "review" and in_folder:
             pass                    # a plan review reads the task text; there is no commit or change to bind it to
         elif role == "review":
-            against = gitio.merge_base(root, base, f"origin/{state.objective['target']}") or gitio.merge_base(
-                root, base, state.objective["target"])
-            if not against:
-                raise PodError("target_unknown", f"The target branch {state.objective['target']} is not in this repository.",
-                               fix="fetch it, then dispatch the review again")
-            changed = set(gitio.changed(root, against, base))
-            for review in state.of("review"):
-                locations = proof.finding_paths(root, review)
-                wanted = {locations[item["path"]] for item in review.get("findings", [])
-                          if item.get("required") and item.get("path")}
-                if wanted - {None}:
-                    # A correction can have no net target diff, including an added file's removal.
-                    changed.update(wanted.intersection(gitio.changed(root, review["commit"], base)))
-            paths_ = [item for item in sorted(changed) if not paths_ or gitio.under(item, paths_)]
-            if not paths_:
-                raise PodError("nothing_to_review", f"Commit {base[:12]} changes none of the named paths against the target.",
-                               fix="name the commit and paths that hold the change")
+            paths_ = _review_paths(root, state, base, paths_, strict=True)
         elif role == "implement":
             live = _live(state)
             target_wt = None if worktree.startswith("new-") else (str(root) if worktree in ("current", f"path:{root}") else worktree)
@@ -872,6 +1007,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                       **({"plan": hashlib.sha256(spec.strip().encode()).hexdigest()} if role == "review" and in_folder else {}),
                       **({"review_exception": exception} if exception else {}),
                       **({"review_family_overlay": res.review_family_overlay} if res.review_family_overlay else {}),
+                      **({"refusal_of": refusal_of} if refusal_of else {}),
                       **({"requested_review_fallback_reason": res.review_fallback_reason}
                          if res.review_fallback_reason else {})}
         text = packet(state, assignment, spec)
@@ -910,7 +1046,8 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                            "A review must run in a separate fresh session from the implementer.",
                            fix="dispatch the review in a fresh worker session")
         result = _started(writer, ident, started, route, resolution=res, authors=authors,
-                          primary_agent=preferences.review_agents[0] if preferences.review_agents else None)
+                          primary_agent=preferences.review_agents[0] if preferences.review_agents else None,
+                          refusal_of=refusal_of)
         capacity.wake(started=run, role=role, counts=counts, preferences=preferences)
         note = _rename_worker_tab(run, state, ident, started, profile=res.profile, role=role,
                                   requested_route=route,
@@ -1265,6 +1402,7 @@ def _effective_review_proof(
     fallback_reason: str | None,
     *,
     observed_effective: bool = True,
+    refusal_hop: bool = False,
 ) -> tuple[str | None, str | None]:
     if not observed_effective or not actual_route:
         if fallback_reason:
@@ -1274,7 +1412,7 @@ def _effective_review_proof(
     actual_family = routefile.route_family(actual_route)
     if fallback_reason:
         if actual_family not in normalized:
-            return routefile.review_tag(actual_route, normalized, primary_agent, fallback=False), None
+            return routefile.review_tag(actual_route, normalized, primary_agent, fallback=refusal_hop), None
         authorized_fallback = (
             actual_route == requested_route and not routefile._is_claude_route(actual_route)
         )
@@ -1282,12 +1420,13 @@ def _effective_review_proof(
             return routefile.review_tag(actual_route, normalized, primary_agent, fallback=True,
                                         mixed=fallback_reason.startswith(routefile.MIXED_PREFIX)), fallback_reason
         return "same_provider", None
-    return routefile.review_tag(actual_route, normalized, primary_agent, fallback=False), None
+    return routefile.review_tag(actual_route, normalized, primary_agent, fallback=refusal_hop), None
 
 
 def _started(writer, ident: str, started: dict, route: str, *, resolution: routefile.Resolution | None = None,
              role: str | None = None, authors: set[str] | None = None, primary_agent: str | None = None,
-             fallback_reason: str | None = None, review_family_overlay: str | None = None) -> dict:
+             fallback_reason: str | None = None, review_family_overlay: str | None = None,
+             refusal_of: dict | None = None) -> dict:
     effective = routefile.canonical_effective(started.get("effective"))
     actual_role = resolution.role if resolution else role
     req_fallback = resolution.review_fallback_reason if resolution else fallback_reason
@@ -1301,6 +1440,8 @@ def _started(writer, ident: str, started: dict, route: str, *, resolution: route
         result["mcp"] = resolution.mcp
     if resolution and resolution.reason:
         result["reason"] = resolution.reason
+    if refusal_of:
+        result["refusal_of"] = refusal_of
     if actual_role == "review":
         observed_effective = bool(effective)
         if not observed_effective and req_fallback:
@@ -1308,6 +1449,7 @@ def _started(writer, ident: str, started: dict, route: str, *, resolution: route
         tag, applied_reason = _effective_review_proof(
             route, effective or route, authors or set(), primary_agent, req_fallback,
             observed_effective=observed_effective,
+            refusal_hop=bool(refusal_of),
         )
         if tag is not None:
             update["review_independence"] = tag
@@ -1439,6 +1581,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
         primary_agent=primary_agent,
         fallback_reason=row.get("requested_review_fallback_reason"),
         review_family_overlay=row.get("review_family_overlay"),
+        refusal_of=row.get("refusal_of"),
     )
     capacity.wake(started=run, preferences=prefs)
     effective_canon = routefile.canonical_effective(effective_raw)
@@ -1619,6 +1762,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                         row["route"], reviewer_route, set(authors), primary_agent,
                         row.get("requested_review_fallback_reason") or row.get("review_fallback_reason"),
                         observed_effective=not row.get("effective_unknown"),
+                        refusal_hop=bool(row.get("refusal_of")),
                     )
                     rf_overlay = row.get("review_family_overlay")
                     facts.append({"kind": "fact", "fact": "review", "commit": row["base"],
