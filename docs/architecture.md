@@ -605,33 +605,39 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `mixed_author_fallback` with a `review_fallback_reason` beginning `mixed authors:`; if every
   such route is held, the review is refused.
   - **Provider refusal routing.** When a provider refuses an attempt (the worker stopped or failed
-    with no report), settle it with `pod accept aN --refused [--why "…"]`. Pod records the
-    structured `provider_refusal` fact and marks the attempt void (`void: true`); any attempt whose
+    with no report), settle it with `pod accept aN --refused [--why "…"]`. Pod appends one durable
+    `result` fact (`decision: "refused", refusal: "provider_refusal"`) from which routing,
+    idempotency and status derive the attempt's `void: true` and refusal metadata; any attempt whose
     worker sent a report is refused (`refusal_has_report`) and never becomes void, and a refused
     attempt never counts toward `review_cap`. On the coordinator's next `pod dispatch` for that
-    same work (same commit, paths and profile, with no explicit `--route`, Pin or exception flags;
-    Pod spawns nothing on its own):
+    same work (same commit and paths, or same folder-plan spec digest for folder-plan reviews, and
+    same profile, with no explicit `--route` or exception flags; Pod spawns nothing on its own), a
+    settled refusal takes precedence over manual `Pin` so Pin never relaunches a refused route:
     - If the profile defines `on-refusal` routes (shipped `review-fast` and `review-deep` keep
       Claude out of their normal chains and list Claude by depth then `antigravity/gemini-4-neon/high`
-      under `on-refusal`), Pod walks `on-refusal` in configured order, skipping `review_agents` and
-      any paused, soft-drained, excluded or already-refused agent while still skipping Claude (any
-      Anthropic model, on any agent) when Claude authored the reviewed diff. A non-Claude route
-      after a skipped Claude may be the author's own family. The refusal-hop assignment records
-      `review_independence` and `refusal_of: {assignment, task, dispatch}` (visible inside
-      `assignment_records[]` of `pod status --json`).
+      under `on-refusal`), Pod walks `on-refusal` in configured order, skipping `review_agents`,
+      any paused, soft-drained or excluded route, and each already-refused route (per-route skip,
+      not the whole agent, so `antigravity/gemini-4-neon/high` stays eligible after
+      `antigravity/claude-opus-5-5/high` refuses) while still skipping Claude (any Anthropic model,
+      on any agent) when Claude authored the reviewed diff; no `review-family` overlay lifts that
+      author-family exclusion for Claude. A non-Claude route after a skipped Claude may be the
+      author's own family. The refusal-hop assignment records `review_independence` and
+      `refusal_of: {assignment, task, dispatch}` (visible inside `assignment_records[]` of
+      `pod status --json`).
     - If the profile has no `on-refusal` routes (such as `implement` and `investigate` profiles),
       Pod walks its normal chain skipping every route on the refused agent(s) and records
       `refusal_of`.
   Reviews must run in a separate session from any implementer, and optional reviewer `notes` (or
   partial findings on an interrupted review) are persisted in the objective log and passed into
-  successor dispatches. Omit `review_agents` or use `[]` to allow any enabled agent. Outside a
-  settled provider refusal, a Claude review still needs the person's own `--words`. To use an
-  agent outside `review_agents`, or to override a `reviewer_same_family` refusal on automatic or
-  role-only review selection, give the person's own `--words`, set a `review-family` overlay for the
-  agent (which lifts only `reviewer_same_family` without per-dispatch `--words`), or use
-  `--after aN --why "…"` for a non-Claude route after an allowed review of the same commit failed,
-  was voided without a review result, or was accepted as `--discarded` after its worker sent no
-  report; `--after`/`--why` never opens a Claude route. An explicit
+  successor dispatches. Omit `review_agents` or use `[]` to allow any enabled non-Claude agent.
+  Outside a settled provider refusal, any Anthropic-family review route (on any agent, whether
+  picked by chain, fallback, `Pin` or explicit `--route`) requires the person's own `--words`. To
+  use a non-Claude agent outside `review_agents`, or to override a `reviewer_same_family` refusal on
+  automatic or role-only review selection, give the person's own `--words`, set a `review-family`
+  overlay for the agent (which lifts only `reviewer_same_family` without per-dispatch `--words`), or
+  use `--after aN --why "…"` for a non-Claude route after an allowed review of the same commit
+  failed, was voided without a review result, or was accepted as `--discarded` after its worker sent
+  no report; `--after`/`--why` never opens a Claude route. An explicit non-Claude
   `--route` on an allowed agent (with `--reason` when outside configured profiles) is not
   filtered by author family and records its factual `review_independence` tag.
 - **Antigravity wire format.** `routefile.wire_route()` translates model-suffix routes such as

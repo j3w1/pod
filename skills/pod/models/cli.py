@@ -416,8 +416,13 @@ def _overlay_set(args) -> int:
             try:
                 parsed_profiles[pname] = routefile.parse_overlay_routes(pname, spec)
             except ValueError as exc:
-                raise PodError("profile_invalid", str(exc),
-                               fix="pass routes only as '<agent/model/effort> [...]'; the base profile controls role, MCP and browser scope") from exc
+                fix = (
+                    f"set {routefile.REFUSAL_MARKER} routes on the base profile with `pod models --profile`, "
+                    "and pass only normal routes in an overlay"
+                    if routefile.REFUSAL_MARKER in str(exc) else
+                    "pass routes only as '<agent/model/effort> [...]'; the base profile controls role, MCP, browser scope and on-refusal routes"
+                )
+                raise PodError("profile_invalid", str(exc), fix=fix) from exc
         parsed_change = parsed_profiles
     else:
         if not args.allow_same_family:

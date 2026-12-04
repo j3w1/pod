@@ -233,7 +233,8 @@ class AcceptTests(CoreCase):
 
     def test_a_restart_abandoned_worker_is_refused_without_repeating_an_ineffective_stop(self):
         self.commit({"src/a.py": "candidate\n"})
-        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.")
+        started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",
+                                    route="codex/sol/high", reason="test review")
         state = self.orca()
         state["tasks"][started["task"]]["status"] = "ready"
         state["workers"][started["dispatch"]].update(
@@ -269,8 +270,14 @@ class AcceptTests(CoreCase):
         self.refused("accept_invalid", commands.accept, self.repo, None, review["assignment"],
                      refused=True, integrated="HEAD")
         args = cli.parser().parse_args(["accept", review["assignment"], "--refused", "--why", "Codex refused"])
+        before_settle = self.entries("widget")
         output = cli.execute(args, self.repo)
         self.assertEqual((output["decision"], output["void"], output["refusal"]), ("refused", True, "provider_refusal"))
+        # a2.7: refusal settle writes one single atomic result fact (no separate assignment update line).
+        added = self.entries("widget")[len(before_settle):]
+        self.assertEqual(len(added), 1)
+        self.assertEqual((added[0]["kind"], added[0]["fact"], added[0]["decision"], added[0]["refusal"]),
+                         ("fact", "result", "refused", "provider_refusal"))
         self.assertEqual(self.facts("review"), [])
         result_fact = self.facts("result")[-1]
         self.assertEqual((result_fact["decision"], result_fact["refusal"], result_fact["why"]),

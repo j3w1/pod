@@ -49,7 +49,7 @@ class WorkerCapWakeTests(CoreCase):
             with patch.object(capacity, "time", return_value=100):
                 self.refused("worker_cap", self.start, "waiter")
             with patch.object(capacity, "time", return_value=200):
-                self.refused("worker_cap", self.start, "waiter", "review")
+                self.refused("worker_cap", self.start, "waiter", "review", route="codex/sol/high", reason="test review")
         run = self.objective_run("waiter")
         self.assertEqual(len(self.orca()["runs"]), 2)
         self.assertEqual(list(self.waiting()), [run])

@@ -95,12 +95,14 @@ review by a worker that changed nothing.
 - On a provider refusal (the worker stopped or failed with no report), settle it with
   `pod accept aN --refused`; never rephrase, narrow or split the refused work to get past the
   refusal. A refused attempt is void, never counts toward `review_cap`, and requires no report.
-  Your next `pod dispatch` of that same work (same commit/paths, no exception flags) routes
-  automatically: reviews with an `on-refusal` list walk it in order (skipping `review_agents`,
-  paused/drained routes, and Claude when Claude authored the diff, falling through to the next
-  refusal route even if same-family); profiles without `on-refusal` (implement/investigate) skip
-  every route on the refused agent. Outside a settled provider refusal, a Claude review still needs
-  the person's own `--words`.
+  Your next `pod dispatch` of that same work (same commit/paths or folder plan spec and same
+  profile, with no explicit `--route` or exception flags) routes automatically, taking precedence
+  over `Pin`: reviews with an `on-refusal` list walk it in order (skipping `review_agents`,
+  paused/drained routes, already-refused routes per route, and Claude when Claude authored the diff
+  even under a `review-family` overlay, falling through to the next refusal route even if
+  same-family); profiles without `on-refusal` (implement/investigate) skip every route on the
+  refused agent. Outside a settled provider refusal, any Anthropic-family review route (on any
+  agent, whether by chain, fallback, `Pin` or `--route`) requires the person's own `--words`.
 - To use an agent outside `review_agents` or override a non-quota same-family refusal, pass the
   person's own `--words` for this review, set an active `review-family` overlay for the agent
   (which lifts only `reviewer_same_family` without per-dispatch `--words` and never changes

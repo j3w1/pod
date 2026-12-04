@@ -452,6 +452,21 @@ class CliTests(CliCase):
         self.assertEqual(set(prefs["paused_agents"]), set(prefs["paused_meta"]))
         self.assertEqual(set(prefs["soft_drained_agents"]), set(prefs["soft_drained_meta"]))
 
+    def test_overlay_set_rejects_on_refusal_with_base_profile_only_message(self):
+        self.write_routes(ROUTES)
+        code, out, err = self.run_cli(
+            "overlay", "set", "bad-refusal",
+            "--profile", "review-deep=codex/gpt-6.2-sol/high on-refusal claude/claude-opus-5-5/high",
+            "--words", "try on-refusal in overlay",
+            "--json",
+        )
+        self.assertEqual(code, 2, out + err)
+        doc = json.loads(out)
+        self.assertEqual(doc["error"]["code"], "profile_invalid")
+        self.assertIn("on-refusal", doc["error"]["message"])
+        self.assertIn("base profile only", doc["error"]["message"])
+        self.assertIn("pod models --profile", doc["error"]["fix"])
+
     def test_default_profile_against_absent_config_creates_file_even_when_matching_seed(self):
         target = routefile.load().path
         self.assertFalse(target.exists())
