@@ -33,7 +33,7 @@ flood your context. Do the rest yourself.
 | --- | --- | --- |
 | `pod open` | Reads the issue or sentence, returns criteria | The source; an existing `--branch`, `--pr`, `--run` when continuing earlier work |
 | `pod dispatch` | Starts one worker through Orca | `--role` (uses default profile) or `--profile`, `--title`, the task text, `--paths`, optionally `--route` (`--reason` if outside profiles) |
-| `pod accept A` | Reads the worker's result and the diff, records the facts | Only the decision: `--integrated COMMIT` or `--discarded` |
+| `pod accept A` | Reads the worker's result and the diff, records the facts | Only the decision: `--integrated COMMIT`, `--discarded`, or `--refused` |
 | `pod record` | Adds what only you know | A criterion met with its facts, the person's words, a scope change, the note |
 | `pod status` | The derived picture and what delivery still needs | Nothing |
 | `pod deliver` | Runs the gate and merges the exact candidate once | Nothing; `--check` only prints the verdict |
@@ -82,20 +82,31 @@ review by a worker that changed nothing.
   one pass; reviewers report, the writer corrects.
 - Follow the person's `review_agents` list. Pod picks an independent model family when one is
   available; if every other-family reviewer route in `review_agents` is paused or soft-drained for
-  quota, Pod falls back to an available non-Claude author-family route within `review_agents`
-  (never Claude-family routes) in a fresh session and records `same_provider_fallback` with the
-  reason, returning to cross-family once another family is available. When every non-Claude family
+  quota, Pod falls back along the profile's normal chain to an available non-Claude author-family
+  route within `review_agents` in a fresh session and records `same_provider_fallback` with the
+  reason, returning to cross-family once another family is available (quota fallback stays on the
+  normal chain and off Claude). When every non-Claude family
   authored part of the reviewed commit's history (at least two counted families covering every
   enabled non-Claude family), and no independent or quota fallback applies, review proceeds with the
-  least-authored enabled, unheld route's family as `mixed_author_fallback` (refused if every such
+  least-authored enabled, unheld non-Claude route's family as `mixed_author_fallback` (refused if every such
   route is held; an enabled, allowed independent route blocked for a non-quota reason, such as `--exclude-agent`, also prevents it). When neither applies, every candidate route's
   family authored part of the diff, and another non-Claude author family is held for quota, the
-  remaining author-family route reviews as `same_provider_fallback`. To use another agent outside
-  `review_agents` or override a non-quota same-family refusal, pass their own `--words` for this
-  review, set an active `review-family` overlay for the agent (which lifts only
-  `reviewer_same_family` without per-dispatch `--words` and never changes `review_agents`,
-  `review_cap`, waivers or merge authorization), or use `--after aN --why "…"` for a failed, void, or discarded-unreported allowed assignment on the same commit
-  without a review result.
+  remaining author-family route reviews as `same_provider_fallback`.
+- On a provider refusal (the worker stopped or failed with no report), settle it with
+  `pod accept aN --refused`; never rephrase, narrow or split the refused work to get past the
+  refusal. A refused attempt is void, never counts toward `review_cap`, and requires no report.
+  Your next `pod dispatch` of that same work (same commit/paths, no exception flags) routes
+  automatically: reviews with an `on-refusal` list walk it in order (skipping `review_agents`,
+  paused/drained routes, and Claude when Claude authored the diff, falling through to the next
+  refusal route even if same-family); profiles without `on-refusal` (implement/investigate) skip
+  every route on the refused agent. Outside a settled provider refusal, a Claude review still needs
+  the person's own `--words`.
+- To use an agent outside `review_agents` or override a non-quota same-family refusal, pass the
+  person's own `--words` for this review, set an active `review-family` overlay for the agent
+  (which lifts only `reviewer_same_family` without per-dispatch `--words` and never changes
+  `review_agents`, `review_cap`, waivers or merge authorization), or use `--after aN --why "…"` for
+  a non-Claude route after a failed, void, or discarded-unreported allowed assignment on the same
+  commit without a review result (`--after`/`--why` never opens a Claude route).
 - A review keeps covering a file while that file's content stays the same, and a review that
   fails still covers the files it raised nothing required on. After a correction, review only
   the changed paths (`--paths`); after merging the target branch, only files whose content
@@ -160,8 +171,8 @@ review by a worker that changed nothing.
 ## Routes and models
 
 Workers run only on routes the person enabled; the Pin, when set, is the only route used.
-`pod dispatch` accepts `--profile NAME` (which sets role, ordered fallback routes and optional
-`+mcp`, or `+mcp:none|readonly|full` to also give the worker that browser scope; nothing else gives one), `--route` (which requires `--reason TEXT` whenever the route is outside every configured
+`pod dispatch` accepts `--profile NAME` (which sets role, ordered fallback routes, optional
+`on-refusal` routes, and optional `+mcp` or `+mcp:none|readonly|full` to also give the worker that browser scope; nothing else gives one), `--route` (which requires `--reason TEXT` whenever the route is outside every configured
 profile), `--exclude-agent AGENT`, and `--dry-run` (read-only routing and worker-cap preview).
 Without `--profile` or `--route`, it uses the Pin, else the role's
 default profile (`default_profiles`, defaulting to `build-fast`, `review-fast` and `scout` when
