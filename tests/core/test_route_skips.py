@@ -546,11 +546,14 @@ class RouteSkipsTests(CoreCase):
             "routes:\n"
             "  antigravity/claude-sonnet-5-5/high: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/sonnet/high: enabled\n"
+            "  codex/gpt-6.1-terra/high: enabled\n"
             "preferred: null\n"
             "pinned: null\n"
             "review_agents: [codex, antigravity]\n"
             "profiles:\n"
             "  review-agy: review antigravity/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n"
+            "  review-disallowed: review claude/sonnet/high codex/gpt-6.1-terra/high\n"
             "default_profiles:\n"
             "  review: review-agy\n"
         )
@@ -564,11 +567,158 @@ class RouteSkipsTests(CoreCase):
             rec["route_skips"],
             [{
                 "route": "antigravity/claude-sonnet-5-5/high",
+                "code": "claude_last_deferred",
+                "detail": "Anthropic review route held for last fallback",
+            }],
+        )
+        self.assertNotIn("agent antigravity", rec["route_skips"][0]["detail"])
+
+        disallowed = commands.dispatch(
+            self.repo, None, profile="review-disallowed", title="disallowed review", spec="Review.",
+        )
+        self.assertEqual(disallowed["route"], "codex/gpt-6.1-terra/high")
+        disallowed_rec = self.record_by_id(disallowed["assignment"])
+        self.assertEqual(
+            disallowed_rec["route_skips"],
+            [{
+                "route": "claude/sonnet/high",
                 "code": "reviewer_agent_not_allowed",
                 "detail": "route not allowed as a reviewer",
             }],
         )
-        self.assertNotIn("agent antigravity", rec["route_skips"][0]["detail"])
+
+    def test_claude_last_deferred_code_and_detail_through_status(self):
+        cfg = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "preferred: null\n"
+            "pinned: null\n"
+            "review_agents: [codex, antigravity, claude]\n"
+            "profiles:\n"
+            "  review-agy-then-codex: review antigravity/claude-opus-5-5/high codex/gpt-6.2-sol/high\n"
+        )
+        self.write_routes(cfg)
+        self.commit({"src/app.py": "print('ok')\n"})
+
+        # Allowed AGY Claude first, usable Codex second -> Codex chosen, claude_last_deferred in status.
+        r1 = commands.dispatch(self.repo, None, profile="review-agy-then-codex", title="defer agy", spec="Review.")
+        self.assertEqual(r1["route"], "codex/gpt-6.2-sol/high")
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        self.assertEqual(
+            self.record_by_id(r1["assignment"], typed_status=status_doc)["route_skips"],
+            [{
+                "route": "antigravity/claude-opus-5-5/high",
+                "code": "claude_last_deferred",
+                "detail": "Anthropic review route held for last fallback",
+            }],
+        )
+
+    def test_claude_last_fallback_order_route_skips_in_status(self):
+        cfg = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  codex/gpt-6.1-terra/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "  claude/claude-opus-5-5/high: disabled\n"
+            "  claude/claude-sonnet-5-5/high: disabled\n"
+            "preferred: null\n"
+            "pinned: null\n"
+            "review_agents: [codex, antigravity, claude]\n"
+            "profiles:\n"
+            "  build-codex: implement codex/gpt-6.2-sol/high\n"
+            "  review-claude-only: review antigravity/claude-opus-5-5/high claude/claude-opus-5-5/high\n"
+            "  review-codex-then-claude: review codex/gpt-6.2-sol/high antigravity/claude-opus-5-5/high claude/claude-opus-5-5/high\n"
+            "  review-mixed-order: review claude/claude-sonnet-5-5/high codex/gpt-6.2-sol/high "
+            "antigravity/claude-opus-5-5/high claude/claude-opus-5-5/high\n"
+            "  review-same-family-tail: review antigravity/claude-opus-5-5/high codex/gpt-6.1-terra/high "
+            "antigravity/gemini-4-neon/high claude/claude-opus-5-5/high\n"
+        )
+        self.write_routes(cfg)
+        self.commit({"src/app.py": "print('ok')\n"})
+
+        # 1. Enabled AGY Claude first, disabled native Claude second (no non-Anthropic) -> AGY Claude chosen, route_skips: [].
+        r2 = commands.dispatch(self.repo, None, profile="review-claude-only", title="claude only", spec="Review.")
+        self.assertEqual((r2["route"], r2["review_independence"]),
+                         ("antigravity/claude-opus-5-5/high", "claude_last_fallback"))
+        self.finish(r2["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, r2["assignment"])
+
+        # 2. Paused Codex first, enabled AGY Claude second, disabled native Claude third -> AGY Claude chosen,
+        #    route_skips has only paused Codex (later disabled native Claude dropped).
+        self.write_routes(cfg + "paused_agents: [codex]\n")
+        r3 = commands.dispatch(self.repo, None, profile="review-codex-then-claude", title="paused codex", spec="Review.")
+        self.assertEqual((r3["route"], r3["review_independence"]),
+                         ("antigravity/claude-opus-5-5/high", "claude_last_fallback"))
+        self.finish(r3["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, r3["assignment"])
+
+        # 3. Disabled native Claude before paused Codex before enabled AGY Claude before disabled native Claude 2 ->
+        #    effective fallback order: non-Anthropic skip first, then earlier Anthropic skip; later Anthropic dropped.
+        r4 = commands.dispatch(self.repo, None, profile="review-mixed-order", title="mixed order", spec="Review.")
+        self.assertEqual((r4["route"], r4["review_independence"]),
+                         ("antigravity/claude-opus-5-5/high", "claude_last_fallback"))
+        self.finish(r4["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, r4["assignment"])
+
+        # 4. Same-family non-Anthropic fallback with earlier deferred AGY Claude and later disabled Anthropic candidate ->
+        #    keeps earlier claude_last_deferred and paused Gemini, drops selected Codex and later Anthropic candidate.
+        self.write_routes(cfg)
+        impl = commands.dispatch(self.repo, None, profile="build-codex", title="author openai", spec="Build.", paths_=["src/"])
+        commit = self.commit({"src/app.py": "print('v2')\n"})
+        self.finish(impl["task"], {"outcome": "succeeded", "commit": commit, "summary": "done"})
+        commands.accept(self.repo, None, impl["assignment"], integrated=commit)
+        self.write_routes(cfg + "paused_agents: [agy-gemini]\n")
+        r5 = commands.dispatch(self.repo, None, profile="review-same-family-tail", title="same family", spec="Review.")
+        self.assertEqual((r5["route"], r5["review_independence"]),
+                         ("codex/gpt-6.1-terra/high", "same_family_fallback"))
+
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        self.assertEqual(
+            self.record_by_id(r2["assignment"], typed_status=status_doc)["route_skips"],
+            [],
+        )
+        self.assertEqual(
+            self.record_by_id(r3["assignment"], typed_status=status_doc)["route_skips"],
+            [{
+                "route": "codex/gpt-6.2-sol/high",
+                "code": "paused_agent",
+                "detail": "route held: paused",
+            }],
+        )
+        self.assertEqual(
+            self.record_by_id(r4["assignment"], typed_status=status_doc)["route_skips"],
+            [
+                {
+                    "route": "codex/gpt-6.2-sol/high",
+                    "code": "paused_agent",
+                    "detail": "route held: paused",
+                },
+                {
+                    "route": "claude/claude-sonnet-5-5/high",
+                    "code": "route_not_enabled",
+                    "detail": "route not enabled",
+                },
+            ],
+        )
+        self.assertEqual(
+            self.record_by_id(r5["assignment"], typed_status=status_doc)["route_skips"],
+            [
+                {
+                    "route": "antigravity/claude-opus-5-5/high",
+                    "code": "claude_last_deferred",
+                    "detail": "Anthropic review route held for last fallback",
+                },
+                {
+                    "route": "antigravity/gemini-4-neon/high",
+                    "code": "paused_agent",
+                    "detail": "route held: paused",
+                },
+            ],
+        )
 
     def test_pool_pause_expiring_between_resolution_and_serialization_records_fixed_route_detail(self):
         self.write_routes(

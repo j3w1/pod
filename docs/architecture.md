@@ -611,8 +611,10 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   refusal hop on a review profile with `on-refusal`, or the normal chain otherwise — drops
   ineligible routes (held, excluded, disabled, unsupported effort, already-refused routes per
   resolved launch identity on review profiles with `on-refusal` or by agent on profiles without
-  `on-refusal`, routes disallowed by `review_agents` outside `on-refusal`, and the builder's own
-  session), holds back eligible normal-chain Anthropic routes without `--words`, and chooses the
+  `on-refusal`, routes disallowed by `review_agents` outside `on-refusal`, normal-chain Anthropic
+  routes without `--words` during a pending refusal hop, and the builder's own session), holds back
+  eligible normal-chain Anthropic routes without `--words` when no refusal hop is pending
+  (`claude_last_deferred`), and chooses the
   first remaining route whose model family did not author the candidate. Only when no
   different-family route is usable — because every other family authored the candidate, is paused
   or soft-drained (quota or otherwise), refused this work, or is not allowed — Pod chooses a
@@ -624,13 +626,13 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   and `detail`) bound to the observed effective launch identity on the assignment, `review` fact
   and inside `assignment_records[]` of `pod status --json` (never row-level or `unaccepted[]` keys),
   and still requires a fresh session (`same_session_review`); once an other-family reviewer is
-  usable again, new reviews return to cross-family. Only when no non-Anthropic route is usable at
-  all (neither different-family nor same-family), Pod picks the first held-back eligible Anthropic
-  route listed in the profile's normal chain and records `review_independence: claude_last_fallback`,
-  `review_fallback_reason` (noting same family when the work's authors include Anthropic) and
-  `claude_last_fallback: {reason, unusable_routes}` (listing each unusable non-Anthropic route in
-  the same shape), carried verbatim under the same observed-launch rules and surfaced only inside
-  `assignment_records[]`. Automatic route choice never returns
+  usable again, new reviews return to cross-family. Only when no refusal hop is pending and no
+  non-Anthropic route is usable at all (neither different-family nor same-family), Pod picks the
+  first held-back eligible Anthropic route listed in the profile's normal chain and records
+  `review_independence: claude_last_fallback`, `review_fallback_reason` (noting same family when
+  the work's authors include Anthropic) and `claude_last_fallback: {reason, unusable_routes}`
+  (listing each unusable non-Anthropic route in the same shape), carried verbatim under the same
+  observed-launch rules and surfaced only inside `assignment_records[]`. Automatic route choice never returns
   `reviewer_same_family`: `no_eligible_route` remains only when no route at all is usable. Manual
   `Pin` keeps its fail-closed `reviewer_same_family` check unless `--words`, non-Claude
   `--after`/`--why` or a matching `review-family` overlay is supplied. Explicit `--words` or
@@ -656,12 +658,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
       the refused agent(s) and record `refusal_of`.
   Reviews must run in a separate session from any implementer, and optional reviewer `notes` (or
   partial findings on an interrupted review) are persisted in the objective log and passed into
-  successor dispatches. Omit `review_agents` or use `[]` to allow any enabled non-Claude agent.
-  A manual `Pin` or explicit `--route` naming an Anthropic-family review route (on any agent), or
+  successor dispatches. Omit `review_agents` or use `[]` to allow any enabled non-Claude agent and
+  also let enabled Anthropic routes be considered under the `claude_last_fallback` rule above. A
+  manual `Pin` or explicit `--route` naming an Anthropic-family review route (on any agent), or
   using one ahead of a usable non-Anthropic route outside a settled provider refusal, requires the
-  person's own `--words`; in a profile's normal review chain without `Pin` or `--route`, an
-  eligible listed Anthropic route runs automatically only as the last fallback (`claude_last_fallback`)
-  once every non-Anthropic route in that chain is unusable. To
+  person's own `--words`. To
   use a non-Claude agent outside `review_agents`, or to override a `reviewer_same_family` refusal on
   a manual `Pin`, give the person's own `--words`, set a `review-family` overlay for the pinned
   agent (which lifts only `reviewer_same_family` without per-dispatch `--words`), or use

@@ -2354,6 +2354,7 @@ _ROUTE_SKIP_DETAILS: dict[str, str] = {
     "route_not_enabled": "route not enabled",
     "effort_not_supported": "effort not supported",
     "reviewer_agent_not_allowed": "route not allowed as a reviewer",
+    "claude_last_deferred": "Anthropic review route held for last fallback",
     "author_family": "same family as the work's authors",
     "route_outside_profiles": "route outside profiles",
     "route_not_pinned": "route does not match pin",

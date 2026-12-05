@@ -3579,3 +3579,39 @@ class RefusalRoutingTests(CoreCase):
         retried = commands.dispatch(self.repo, None, retry=pending_id)
         self.assertEqual(retried["review_independence"], "claude_last_fallback")
         self.assertEqual(retried["claude_last_fallback"], preview["claude_last_fallback"])
+
+    def test_claude_last_fallback_never_fires_during_pending_refusal_hop(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity, claude]\n"
+            "profiles:\n"
+            "  build-deep: implement antigravity/gemini-4-neon/high codex/gpt-6.2-sol/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
+            "antigravity/claude-opus-5-5/high "
+            "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
+        )
+        self.write_routes(cfg)
+        self._author("antigravity/gemini-4-neon/high", {"src/a.py": "google\n"})
+
+        # Initial review picks Codex; worker stops with no report and is settled as refused.
+        rev1 = commands.dispatch(self.repo, None, profile="review-deep", title="rev1", spec="Review.")
+        self.assertEqual(rev1["route"], "codex/gpt-6.2-sol/high")
+        self._stop_and_refuse(rev1, why="provider refused")
+
+        # Pause claude-max and agy-gemini so the on-refusal chain is exhausted; AGY Claude in the normal
+        # chain must NOT trigger claude_last_fallback during the pending refusal hop.
+        self.write_routes(cfg + "paused_agents: [claude-max, agy-gemini]\n")
+        dry = commands.dispatch(self.repo, None, profile="review-deep", title="hop", spec="Review.", dry_run=True)
+        self.assertFalse(dry["ok"])
+        self.assertEqual(dry["refused"]["code"], "no_eligible_route")
+        self.assertNotIn("claude_last_fallback", dry)
+        with self.assertRaises(PodError) as err:
+            commands.dispatch(self.repo, None, profile="review-deep", title="hop", spec="Review.")
+        self.assertEqual(err.exception.code, "no_eligible_route")
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        self.assertFalse(any("claude_last_fallback" in rec for rec in status_doc["assignment_records"]))

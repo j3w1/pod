@@ -1202,8 +1202,9 @@ def _review_route_block_reason(
     Outside the R3 refusal hop (`use_refusal_chain`), any Anthropic-family review route (on any agent)
     requires the person's `--words` (`allow_review_exception and allow_claude_exception`) for Pin,
     explicit `--route`, or running ahead of non-Anthropic routes. In a profile's normal review chain
-    (`allow_claude_last=True`), Anthropic routes allowed by `review_agents` are held back for the
-    last fallback instead of dropped. Non-Claude routes remain governed by `review_agents`.
+    when no refusal hop is pending (`allow_claude_last=True`), Anthropic routes allowed by
+    `review_agents` are held back for the last fallback instead of dropped. Non-Claude routes remain
+    governed by `review_agents`.
     """
     if use_refusal_chain:
         return None
@@ -1723,16 +1724,18 @@ def _resolve_dispatch_once(
     auto_review_family_check = (role == "review" and route is None and bool(normalized_authors)
                                 and not allow_review_exception)
     allow_claude_last = (role == "review" and route is None and prof is not None
-                         and not allow_review_exception)
+                         and not allow_review_exception and not refusal_hop)
     same_family_eligible: list[str] = []
     claude_last_eligible: list[str] = []
     evaluated_skips: list[dict] = []
     seen_candidates: set[str] = set()
+    cand_index: dict[str, int] = {}
 
     for cand, is_refusal_chain in candidate_entries:
         if cand in seen_candidates:
             continue
         seen_candidates.add(cand)
+        cand_index[cand] = len(cand_index)
         agent = split(cand)[0]
         family = route_family(cand)
         paused_hits = _matched_holds(cand, paused)
@@ -1830,8 +1833,8 @@ def _resolve_dispatch_once(
                     "detail": "Anthropic-family review route held for last fallback",
                 })
                 trace.append(TraceStep(
-                    cand, "skipped", "reviewer_agent_not_allowed",
-                    f"Skipped {cand}: Anthropic-family review route held for last fallback.",
+                    cand, "skipped", "claude_last_deferred",
+                    f"Skipped {cand}: Anthropic review route held for last fallback.",
                 ))
                 continue
         if auto_review_family_check and not cand_exception and family in normalized_authors:
@@ -1906,12 +1909,27 @@ def _resolve_dispatch_once(
             return _refuse_outside_profiles(chosen)
         if same_family_fallback is not None:
             trace = [step for step in trace if not (step.route == chosen and step.code == "author_family")]
-        if claude_last_fallback is not None:
-            held_claude = set(claude_last_eligible)
-            trace = [
-                step for step in trace
-                if not (step.route in held_claude and step.code == "reviewer_agent_not_allowed")
-            ]
+        if allow_claude_last and chosen in cand_index:
+            chosen_idx = cand_index[chosen]
+            if claude_last_fallback is not None:
+                trace = [
+                    step for step in trace
+                    if not _is_claude_route(step.route)
+                ] + [
+                    step for step in trace
+                    if _is_claude_route(step.route)
+                    and step.route != chosen
+                    and cand_index.get(step.route, chosen_idx) < chosen_idx
+                ]
+            else:
+                trace = [
+                    step for step in trace
+                    if step.route != chosen
+                    and not (
+                        _is_claude_route(step.route)
+                        and cand_index.get(step.route, chosen_idx) > chosen_idx
+                    )
+                ]
         primary_agent = preferences.review_agents[0] if preferences.review_agents else None
         tag = review_tag(
             chosen, normalized_authors, primary_agent,
