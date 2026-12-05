@@ -148,7 +148,8 @@ def _run_binding(result: object, *, expected: str | None = None) -> dict | None:
                     and (handle is None or isinstance(handle, str) and handle)
                     and type(generation) is int and generation >= 1):
                 return run
-    raise PodError("orca_unknown", "Orca did not report this conversation's Run binding.", fix=REPEAT)
+    what = f"a complete Run binding for {expected}" if expected else "this conversation's Run binding"
+    raise PodError("orca_unknown", f"Orca did not report {what}.", fix=REPEAT)
 
 
 def run_current(*, timeout: int | None = None) -> dict | None:
@@ -168,7 +169,8 @@ def run_use(run: str) -> dict:
 
 
 def run_show(run: str) -> dict:
-    return call("orchestration", "run-show", "--id", run)["run"]
+    """The full Run record Orca holds for `run`, validated as a complete binding."""
+    return _run_binding(call("orchestration", "run-show", "--id", run), expected=run)
 
 
 def capacity_recipient(run: str) -> str:

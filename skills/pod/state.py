@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 
 from .errors import PodError
 
-FACTS = ("result", "check", "review", "ci", "authorization", "waiver", "scope", "decision", "note", "takeover")
+FACTS = ("result", "check", "review", "ci", "authorization", "waiver", "scope", "decision", "note", "takeover",
+         "coordinator_refused")
 ROLES = ("implement", "review", "investigate")
 
 

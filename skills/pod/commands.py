@@ -2018,12 +2018,108 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
 
 # --- record ----------------------------------------------------------------------------------------
 
+_COORDINATOR_REFUSED_KEYS = frozenset({"coordinator_refused", "run", "terminal", "why"})
+
+
+def _record_coordinator_refused(writer, state: State, *, run_id: str, terminal: str, why: str) -> dict:
+    """Record a verified provider refusal of the objective's Run coordinator (exempt from `_require_owner`)."""
+    obj_run = state.objective.get("run")
+    not_holder = PodError(
+        "coordinator_not_holder",
+        f"Terminal {terminal} is not Orca's current coordinator for objective {state.id}'s Run {run_id}.",
+        fix=f"verify the objective's Run and current coordinator with `orca orchestration run-show --id {obj_run or run_id}`",
+    )
+    if obj_run and obj_run == run_id:
+        existing = next(
+            (fact for fact in state.of("coordinator_refused")
+             if fact.get("run") == run_id and fact.get("terminal") == terminal),
+            None,
+        )
+        if existing is not None:
+            return {
+                "recorded": [f"coordinator refusal already recorded ({run_id}, {terminal})"],
+                "entries": [existing["n"]],
+                "fact": existing["n"],
+                "run": run_id,
+                "terminal": terminal,
+                "already": True,
+            }
+    if state.closed:
+        raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
+    if not obj_run or obj_run != run_id:
+        raise PodError(
+            "coordinator_not_holder",
+            f"Run {run_id} (terminal {terminal}) is not objective {state.id}'s Run"
+            + (f" ({obj_run})." if obj_run else " (this objective has no Run)."),
+            fix=f"pass --run {obj_run} for objective {state.id}" if obj_run else "this objective has no Orca Run",
+        )
+    try:
+        bound = orca.run_show(run_id)
+    except PodError as exc:
+        if exc.code == "run_not_found":
+            raise not_holder from exc
+        if exc.code == "orca_unknown":
+            raise
+        raise PodError("orca_unknown", f"Orca could not verify the holder of Run {run_id} ({exc.code}).",
+                       fix=orca.REPEAT) from exc
+    if bound.get("coordinator_handle") != terminal:
+        raise not_holder
+    written = writer.append({"kind": "fact", "fact": "coordinator_refused",
+                             "run": run_id, "terminal": terminal, "why": why})[0]
+    return {
+        "recorded": [f"coordinator refusal recorded ({run_id}, {terminal})"],
+        "entries": [written["n"]],
+        "fact": written["n"],
+        "run": run_id,
+        "terminal": terminal,
+    }
+
+
 def record(cwd: Path, objective: str | None, **given) -> dict:
     """Add what only the coordinator knows: a criterion met, a decision, a person's words, the note."""
+    if given.get("coordinator_refused"):
+        extra = [key for key, value in given.items()
+                 if key not in _COORDINATOR_REFUSED_KEYS and value is not None and value is not False]
+        if extra:
+            raise PodError(
+                "coordinator_refused_exclusive",
+                "--coordinator-refused cannot be combined with other `pod record` actions.",
+                fix="run `pod record --coordinator-refused --run RUN --terminal HANDLE --why TEXT` on its own",
+            )
+        run_id = given.get("run").strip() if isinstance(given.get("run"), str) else ""
+        terminal = given.get("terminal").strip() if isinstance(given.get("terminal"), str) else ""
+        why = given.get("why").strip()[:600].rstrip() if isinstance(given.get("why"), str) else ""
+        if not run_id or not terminal or not why:
+            raise PodError(
+                "coordinator_refused_incomplete",
+                "Recording a coordinator refusal needs --run, --terminal and a non-empty --why.",
+                fix="pass --coordinator-refused --run RUN --terminal HANDLE --why 'reason'",
+            )
+        target, root, _, here = locate(cwd, objective)
+        with _write_objective(target) as (writer, state):
+            guard(state, here)
+            if folder(state):
+                if here is None:
+                    raise PodError("folder_binding_mismatch", f"Objective {state.id} belongs to an Orca folder workspace.",
+                                   fix="run Pod from the Orca terminal of its folder workspace")
+            elif state.objective.get("worktree") != str(root):
+                expected = state.objective.get("worktree")
+                raise PodError(
+                    "workspace_mismatch",
+                    f"Objective {state.id} belongs to worktree {expected}, not {root}.",
+                    fix=f"run Pod from {expected}" if expected else "run Pod from the objective's own worktree",
+                )
+            return _record_coordinator_refused(writer, state, run_id=run_id, terminal=terminal, why=why)
     target, root, slug, here = locate(cwd, objective)
     with _write_objective(target) as (writer, state):
         guard(state, here)
         _require_owner(state)
+        if given.get("run") is not None or given.get("terminal") is not None:
+            raise PodError(
+                "coordinator_refused_required",
+                "--run and --terminal are only valid with --coordinator-refused.",
+                fix="pass --coordinator-refused --run RUN --terminal HANDLE --why TEXT",
+            )
         entries, done = [], []
         for flag, what in (("check", "bind a check to a commit"), ("waive", "waive a finding before a delivery"),
                            ("authorize", "authorize a merge"), ("withdraw", "withdraw a merge authorization"),
@@ -2331,6 +2427,26 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     return result
 
 
+def _coordinator_refusals(state: State) -> list[dict]:
+    """Typed coordinator refusal records from the objective log, in log order."""
+    return [
+        {
+            "objective": state.id,
+            "run": fact.get("run"),
+            "terminal": fact.get("terminal"),
+            "fact": fact.get("n"),
+            "why": fact.get("why"),
+            "at": _epoch(fact.get("at")),
+        }
+        for fact in state.of("coordinator_refused")
+    ]
+
+
+def _format_coordinator_refusal(row: dict) -> str:
+    """One plain-text status line for a recorded coordinator refusal."""
+    return f"#{row['fact']} {row['objective']} {row['run']} {row['terminal']}: {_line(str(row.get('why') or ''), 160)}"
+
+
 def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool = False) -> dict:
     target, root, here = _objective_target(cwd, objective, command="status")
     entries = log.read(target)
@@ -2340,16 +2456,22 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
     if _gone_workspace(folded, here, command="status") is None:
         guard(folded, here)
     result = view(root, folded, target, remote=remote)
+    refusals = _coordinator_refusals(folded)
     if typed:                                  # the typed projection is for `--json` readers only
         result["assignment_records"], result["events"] = _assignment_records(folded)
-    elif folded.seat:
-        result["seat"] = True
+        result["coordinator_refusals"] = refusals
+    else:
+        if refusals:
+            result["coordinator_refusals"] = [_format_coordinator_refusal(row) for row in refusals]
+        if folded.seat:
+            result["seat"] = True
     return result
 
 
 def listing(*, typed: bool = False) -> dict:
     """The one read Pod offers other tools: open objectives and what they name. No provider is asked."""
     rows = []
+    refusals = []
     for target in log.every():
         try:
             state = fold(log.read(target))
@@ -2368,8 +2490,14 @@ def listing(*, typed: bool = False) -> dict:
                                     for row in state.assignments.values() if not row.get("void") and not state.result(row["id"])]}
         if typed:
             objective["assignment_records"], objective["events"] = _assignment_records(state)
+        refusals.extend(_coordinator_refusals(state))
         rows.append(objective)
-    return {"schema": "pod-objectives/v1", "objectives": rows}
+    result = {"schema": "pod-objectives/v1", "objectives": rows}
+    if typed:
+        result["coordinator_refusals"] = refusals
+    elif refusals:
+        result["coordinator_refusals"] = [_format_coordinator_refusal(row) for row in refusals]
+    return result
 
 
 def resume(cwd: Path, objective: str | None) -> dict:

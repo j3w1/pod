@@ -144,6 +144,25 @@ positively proves its bound workspace instance is gone. That proof, recorded wit
 lets the objective be stopped and safely tidied when its workspace can no longer host a
 coordinator.
 
+A non-owner (such as a repository lead) running from an open objective's own worktree or folder
+workspace may record that a provider refused the Run's coordinator with
+`pod record --coordinator-refused --run RUN --terminal HANDLE --why TEXT` (another Git worktree
+refuses with `workspace_mismatch`, another folder workspace with `folder_binding_mismatch`, and a
+closed or dropped objective with `objective_closed`). It is the only `record`
+action exempt from the current-owner check, cannot be combined with other `record` actions, and
+still takes the objective and Run locks. Pod requires `RUN` to be this objective's Run and calls
+`orca orchestration run-show --id RUN --json --full` to verify `HANDLE` matches Orca's current
+`coordinator_handle` (Orca exposes only the current holder, not earlier holders; a mismatch refuses
+with `coordinator_not_holder` naming Run and terminal, and an unreadable Orca reply refuses with
+`orca_unknown`). Repeating the same Run and terminal is idempotent and returns the existing fact
+number without appending. The appended `coordinator_refused` fact (`why` stripped, non-empty,
+≤600 characters) has no effect on worker routing, `review_cap`, the gate, pauses/drains or
+overlays. `pod status --json` and `pod status --all --json` surface recorded refusals in a
+top-level `coordinator_refusals: [{objective, run, terminal, fact, why, at}]` list (`fact` is the
+fact number, `at` is epoch seconds or null, always present and empty when none; plain-text status
+prints one line per refusal), leaving objective rows, `unaccepted[]`, `assignment_records[]` and
+event kinds unchanged.
+
 - `pod resume` takes the destination objective lock first, then the rebinding lock exclusively.
   `run-use` can unbind retained Runs beyond the one visible through `run-current`. The exclusive
   lock covers writes to every Run while Pod discovers the current Run and rebinds. Pod takes
