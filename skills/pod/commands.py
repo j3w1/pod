@@ -2029,6 +2029,23 @@ def _record_coordinator_refused(writer, state: State, *, run_id: str, terminal: 
         f"Terminal {terminal} is not Orca's current coordinator for objective {state.id}'s Run {run_id}.",
         fix=f"verify the objective's Run and current coordinator with `orca orchestration run-show --id {obj_run or run_id}`",
     )
+    if obj_run and obj_run == run_id:
+        existing = next(
+            (fact for fact in state.of("coordinator_refused")
+             if fact.get("run") == run_id and fact.get("terminal") == terminal),
+            None,
+        )
+        if existing is not None:
+            return {
+                "recorded": [f"coordinator refusal already recorded ({run_id}, {terminal})"],
+                "entries": [existing["n"]],
+                "fact": existing["n"],
+                "run": run_id,
+                "terminal": terminal,
+                "already": True,
+            }
+    if state.closed:
+        raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
     if not obj_run or obj_run != run_id:
         raise PodError(
             "coordinator_not_holder",
@@ -2036,20 +2053,6 @@ def _record_coordinator_refused(writer, state: State, *, run_id: str, terminal: 
             + (f" ({obj_run})." if obj_run else " (this objective has no Run)."),
             fix=f"pass --run {obj_run} for objective {state.id}" if obj_run else "this objective has no Orca Run",
         )
-    existing = next(
-        (fact for fact in state.of("coordinator_refused")
-         if fact.get("run") == run_id and fact.get("terminal") == terminal),
-        None,
-    )
-    if existing is not None:
-        return {
-            "recorded": [f"coordinator refusal already recorded ({run_id}, {terminal})"],
-            "entries": [existing["n"]],
-            "fact": existing["n"],
-            "run": run_id,
-            "terminal": terminal,
-            "already": True,
-        }
     try:
         bound = orca.run_show(run_id)
     except PodError as exc:
@@ -2092,9 +2095,20 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 "Recording a coordinator refusal needs --run, --terminal and a non-empty --why.",
                 fix="pass --coordinator-refused --run RUN --terminal HANDLE --why 'reason'",
             )
-        target, _, _, here = locate(cwd, objective)
+        target, root, _, here = locate(cwd, objective)
         with _write_objective(target) as (writer, state):
             guard(state, here)
+            if folder(state):
+                if here is None:
+                    raise PodError("folder_binding_mismatch", f"Objective {state.id} belongs to an Orca folder workspace.",
+                                   fix="run Pod from the Orca terminal of its folder workspace")
+            elif state.objective.get("worktree") != str(root):
+                expected = state.objective.get("worktree")
+                raise PodError(
+                    "workspace_mismatch",
+                    f"Objective {state.id} belongs to worktree {expected}, not {root}.",
+                    fix=f"run Pod from {expected}" if expected else "run Pod from the objective's own worktree",
+                )
             return _record_coordinator_refused(writer, state, run_id=run_id, terminal=terminal, why=why)
     target, root, slug, here = locate(cwd, objective)
     with _write_objective(target) as (writer, state):

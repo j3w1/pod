@@ -121,16 +121,49 @@ class CoordinatorRefusalTests(CoreCase):
         self.assertEqual([item["terminal"] for item in shown["coordinator_refusals"]], ["term_one", "term_two"])
 
     def test_pod1_folder_workspace_non_owner_records_coordinator_refusal(self):
-        folder = self.tmp / "desk"
+        folder = (self.tmp / "desk").resolve()
         folder.mkdir()
+        workspace_1 = {"id": "folder:desk-1", "repoId": "proj_desk", "path": str(folder),
+                       "address": "folder:desk-1", "instanceId": "inst_1"}
+        workspace_2 = {"id": "folder:desk-2", "repoId": "proj_desk", "path": str(folder),
+                       "address": "folder:desk-2", "instanceId": "inst_2"}
         self.set_orca(
             repos={"proj_desk": "folder"},
-            folders=[{"id": "proj_desk::" + str(folder), "repoId": "proj_desk", "path": str(folder),
-                      "address": "folder:desk", "instanceId": "inst_1"}],
-            terminals={"term_one": "proj_desk::" + str(folder), "term_lead": "proj_desk::" + str(folder)},
+            folders=[workspace_1, workspace_2],
+            terminals={"term_one": "folder:desk-1", "term_lead": "folder:desk-1", "term_sibling": "folder:desk-2"},
         )
         run = orca.run_create("Desk analysis")
         commands.open_(folder, text="Desk analysis", objective="desk-1", delivery=False, run=run)
+        desk_log = log.path("folder-proj_desk", "desk-1")
+        before = log.read(desk_log)
+
+        # Sibling folder workspace (same path, different workspace/instance) is refused and leaves log unchanged.
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_sibling"
+        self.refused(
+            "folder_binding_mismatch", commands.record, folder, "desk-1",
+            coordinator_refused=True, run=run, terminal="term_one", why="from sibling folder",
+        )
+        self.assertEqual(log.read(desk_log), before)
+
+        # Same address and path with a different instance id is also refused and leaves log unchanged.
+        self.set_orca(
+            repos={"proj_desk": "folder"},
+            folders=[{**workspace_1, "instanceId": "inst_recreated"}],
+            terminals={"term_one": "folder:desk-1", "term_lead": "folder:desk-1"},
+        )
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_lead"
+        self.refused(
+            "folder_binding_mismatch", commands.record, folder, "desk-1",
+            coordinator_refused=True, run=run, terminal="term_one", why="from recreated folder",
+        )
+        self.assertEqual(log.read(desk_log), before)
+
+        # Restore original workspace instance: non-owner in the objective's own folder workspace succeeds.
+        self.set_orca(
+            repos={"proj_desk": "folder"},
+            folders=[workspace_1, workspace_2],
+            terminals={"term_one": "folder:desk-1", "term_lead": "folder:desk-1", "term_sibling": "folder:desk-2"},
+        )
         os.environ["ORCA_TERMINAL_HANDLE"] = "term_lead"
         recorded = commands.record(
             folder, "desk-1",
@@ -140,6 +173,109 @@ class CoordinatorRefusalTests(CoreCase):
         self.assertEqual(len(shown["coordinator_refusals"]), 1)
         self.assertEqual(shown["coordinator_refusals"][0]["fact"], recorded["fact"])
         self.assertEqual(shown["coordinator_refusals"][0]["objective"], "desk-1")
+
+    def test_sibling_git_worktree_refused_with_workspace_mismatch(self):
+        run = self.open_with_run()
+        sibling = (self.tmp / "sibling-wt").resolve()
+        self.git(self.repo, "worktree", "add", "-q", "-b", "sibling-branch", str(sibling), "main")
+        before = self.entries("widget")
+
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_lead"
+        err = self.refused(
+            "workspace_mismatch", commands.record, sibling, "widget",
+            coordinator_refused=True, run=run, terminal="term_one", why="from sibling worktree",
+        )
+        self.assertIn(str(self.repo), str(err))
+        self.assertEqual(self.entries("widget"), before)
+
+        # Recording from a subdirectory of the objective's own worktree still works.
+        subdir = self.repo / "nested"
+        subdir.mkdir()
+        recorded = commands.record(
+            subdir, "widget",
+            coordinator_refused=True, run=run, terminal="term_one", why="from own worktree subdir",
+        )
+        self.assertEqual(recorded["terminal"], "term_one")
+        after = self.entries("widget")
+        self.assertEqual(len(after), len(before) + 1)
+
+        # Even an idempotent replay from the sibling worktree is refused.
+        self.refused(
+            "workspace_mismatch", commands.record, sibling, "widget",
+            coordinator_refused=True, run=run, terminal="term_one", why="replay from sibling",
+        )
+        self.assertEqual(self.entries("widget"), after)
+
+    def test_closed_and_dropped_objectives_refuse_new_refusal_preserving_implicit_selection(self):
+        ticks = iter(f"2026-01-01T00:00:{second:02d}Z" for second in range(1, 50))
+        with patch.object(log, "now", side_effect=lambda: next(ticks)):
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_alpha"
+            run_a = orca.run_create("Alpha task")
+            commands.open_(self.repo, text="Alpha task", objective="alpha", delivery=False, run=run_a)
+
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_beta"
+            run_b = orca.run_create("Beta task")
+            commands.open_(self.repo, text="Beta task", objective="beta", delivery=False, run=run_b)
+
+            # Close alpha first, then beta -> implicit default selection is beta.
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_alpha"
+            commands.record(self.repo, "alpha", met=["c1"], why="alpha done")
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_beta"
+            commands.record(self.repo, "beta", met=["c1"], why="beta done")
+            self.assertEqual(commands.locate(self.repo, None)[0].stem, "beta")
+            self.assertEqual(commands.status(self.repo, None, remote=False)["objective"], "beta")
+
+            alpha_before = self.entries("alpha")
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_lead"
+            self.refused(
+                "objective_closed", commands.record, self.repo, "alpha",
+                coordinator_refused=True, run=run_a, terminal="term_alpha", why="late refusal after close",
+            )
+            self.assertEqual(self.entries("alpha"), alpha_before)
+            self.assertEqual(commands.locate(self.repo, None)[0].stem, "beta")
+            self.assertEqual(commands.status(self.repo, None, remote=False)["objective"], "beta")
+
+            # A dropped objective also refuses a new coordinator refusal.
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_gamma"
+            run_g = orca.run_create("Gamma task")
+            commands.open_(self.repo, text="Gamma task", objective="gamma", criteria=["x"], run=run_g)
+            commands.drop(self.repo, "gamma", why="no longer needed")
+            gamma_before = self.entries("gamma")
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_lead"
+            self.refused(
+                "objective_closed", commands.record, self.repo, "gamma",
+                coordinator_refused=True, run=run_g, terminal="term_gamma", why="late refusal after drop",
+            )
+            self.assertEqual(self.entries("gamma"), gamma_before)
+
+            # An already-recorded refusal on a now-closed objective still replays idempotently without appending.
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_delta"
+            run_d = orca.run_create("Delta task")
+            commands.open_(self.repo, text="Delta task", objective="delta", delivery=False, run=run_d)
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_lead"
+            first = commands.record(
+                self.repo, "delta",
+                coordinator_refused=True, run=run_d, terminal="term_delta", why="refused while open",
+            )
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_delta"
+            commands.record(self.repo, "delta", met=["c1"], why="delta done")
+            delta_before = self.entries("delta")
+
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_lead"
+            replay = commands.record(
+                self.repo, "delta",
+                coordinator_refused=True, run=run_d, terminal="term_delta", why="idempotent replay",
+            )
+            self.assertTrue(replay["already"])
+            self.assertEqual(replay["fact"], first["fact"])
+            self.assertEqual(self.entries("delta"), delta_before)
+
+            # A new terminal on the closed objective is still refused.
+            self.refused(
+                "objective_closed", commands.record, self.repo, "delta",
+                coordinator_refused=True, run=run_d, terminal="term_delta_2", why="new terminal after close",
+            )
+            self.assertEqual(self.entries("delta"), delta_before)
 
     def test_pod2_wrong_terminal_wrong_run_unreadable_orca_and_other_record_kinds(self):
         # Objective with no Run refuses with coordinator_not_holder naming run and terminal.

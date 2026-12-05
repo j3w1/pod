@@ -160,10 +160,12 @@ review by a worker that changed nothing.
   `pod resume` in the conversation that should coordinate it. If Orca cannot report the binding,
   retry the command when Orca answers. An objective without a Run can do direct work until
   its first dispatch binds one.
-- When a provider refuses an objective's coordinator, a non-owner (such as a repository lead) in
-  the objective's worktree or folder workspace runs
+- When a provider refuses an open objective's coordinator, a non-owner (such as a repository lead)
+  running from the objective's own worktree or folder workspace runs
   `pod record --coordinator-refused --run RUN --terminal HANDLE --why "…"` on its own (the only
-  `record` action exempt from the current-owner check). Pod verifies that `RUN` is the objective's
+  `record` action exempt from the current-owner check; another Git worktree refuses with
+  `workspace_mismatch`, another folder workspace with `folder_binding_mismatch`, and a closed or
+  dropped objective with `objective_closed`). Pod verifies that `RUN` is the objective's
   Run and that Orca's `run-show` reports `HANDLE` as its current `coordinator_handle` (Orca exposes
   only the current holder; mismatch refuses with `coordinator_not_holder`, unreadable Orca with
   `orca_unknown`; repeating the same Run and terminal is idempotent). `pod status --json` and

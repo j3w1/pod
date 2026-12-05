@@ -144,9 +144,11 @@ positively proves its bound workspace instance is gone. That proof, recorded wit
 lets the objective be stopped and safely tidied when its workspace can no longer host a
 coordinator.
 
-A non-owner (such as a repository lead) in the objective's worktree or folder workspace may record
-that a provider refused the Run's coordinator with
-`pod record --coordinator-refused --run RUN --terminal HANDLE --why TEXT`. It is the only `record`
+A non-owner (such as a repository lead) running from an open objective's own worktree or folder
+workspace may record that a provider refused the Run's coordinator with
+`pod record --coordinator-refused --run RUN --terminal HANDLE --why TEXT` (another Git worktree
+refuses with `workspace_mismatch`, another folder workspace with `folder_binding_mismatch`, and a
+closed or dropped objective with `objective_closed`). It is the only `record`
 action exempt from the current-owner check, cannot be combined with other `record` actions, and
 still takes the objective and Run locks. Pod requires `RUN` to be this objective's Run and calls
 `orca orchestration run-show --id RUN --json --full` to verify `HANDLE` matches Orca's current
