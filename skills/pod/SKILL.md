@@ -71,7 +71,8 @@ delivery command refuses. The objective closes when no criterion is open; a `--s
 its last open criterion (`pod record --met` or `--drop-criterion`) or to be dropped (`pod drop`).
 If its workspace was removed, `pod status --objective ID` and `pod drop --objective ID --why …`
 find a folder objective by id from any terminal once Orca no longer lists it (`pod drop` still
-requiring `--words` on a `--seat` objective).
+requiring `--words` on a `--seat` objective); a workspace Orca still lists is refused with
+`folder_binding_mismatch`, and if Orca cannot answer, both commands stop with `orca_unknown`.
 
 Repeating `pod accept` for an accepted assignment is idempotent: it returns the recorded
 decision without reading another result or changing the earlier facts and findings.

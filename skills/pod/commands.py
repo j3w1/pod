@@ -2138,8 +2138,9 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 if entry.get("state") == "open":
                     open_ids.add(entry["id"])
                 elif entry.get("state") in ("met", "dropped"):
+                    was_open = len(open_ids)
                     open_ids.discard(entry["id"])
-                    if not open_ids:
+                    if was_open == 1 and not open_ids:
                         if not seat_words:
                             raise PodError(
                                 "seat_words_required",

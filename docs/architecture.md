@@ -67,8 +67,9 @@ when Orca proves that workspace gone: `orca worktree show` on its address answer
 is used first, as for every drop; only folder objectives (by their folded kind, never an empty
 file) are found elsewhere, and an id that names more than one candidate is refused (`objective_unclear`).
 `pod status --objective ID` finds a folder objective by id from anywhere outside its workspace once
-Orca no longer lists that workspace, under the same workspace-gone proof as `pod drop` (and
-otherwise refuses with `folder_binding_mismatch`).
+Orca no longer lists that workspace, under the same workspace-gone proof as `pod drop`: a workspace
+Orca still lists is refused with `folder_binding_mismatch`, and if Orca cannot answer, both commands
+stop with `orca_unknown`.
 A standing seat objective (`pod open --no-delivery --seat`, recorded as `seat: true` on the
 objective and omitted from status JSON) refuses `pod record --met` or `--drop-criterion` of its
 last open criterion and `pod drop` (including an orphaned-workspace drop) with

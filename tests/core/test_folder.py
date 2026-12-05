@@ -759,6 +759,44 @@ class FolderWorkspaceTests(CoreCase):
         self.assertNotIn("words", batch_entries[-2])
         self.assertEqual(batch_entries[-1]["words"], "j3w1: close batch")
 
+        # Trailing mixed or duplicate rows after the 1->0 closing entry carry no words.
+        commands.open_(self.folder, text="Seat trailing", objective="seat-trailing",
+                       criteria=["first", "second"], delivery=False, seat=True)
+        commands.record(self.folder, "seat-trailing", met=["c1"], drop_criterion=["c2", "c1"],
+                        why="done", words="authorized")
+        trailing_entries = log.read(log.path(f"folder-{PROJECT}", "seat-trailing"))[-3:]
+        self.assertEqual([(row["id"], row["state"]) for row in trailing_entries],
+                         [("c1", "met"), ("c2", "dropped"), ("c1", "dropped")])
+        self.assertNotIn("words", trailing_entries[0])
+        self.assertEqual(trailing_entries[1]["words"], "authorized")
+        self.assertNotIn("words", trailing_entries[2])
+
+        commands.open_(self.folder, text="Seat dup met", objective="seat-dup-met",
+                       criteria=["only"], delivery=False, seat=True)
+        commands.record(self.folder, "seat-dup-met", met=["c1", "c1"], why="done", words="authorized")
+        dup_entries = log.read(log.path(f"folder-{PROJECT}", "seat-dup-met"))[-2:]
+        self.assertEqual(dup_entries[0]["words"], "authorized")
+        self.assertNotIn("words", dup_entries[1])
+
+    def test_remet_closing_criterion_on_already_closed_seat_preserves_stored_words(self):
+        commands.open_(self.folder, text="Seat closed", objective="seat-closed",
+                       criteria=["only"], delivery=False, seat=True)
+        commands.record(self.folder, "seat-closed", met=["c1"], why="done", words="j3w1: close seat")
+        self.assertEqual(commands.status(self.folder, "seat-closed", remote=False)["state"], "closed")
+
+        # Re-meeting the closing criterion on an already-closed seat needs no words and preserves stored words.
+        commands.record(self.folder, "seat-closed", met=["c1"], why="re-verified without words")
+        after_wordless = log.read(log.path(f"folder-{PROJECT}", "seat-closed"))
+        self.assertNotIn("words", after_wordless[-1])
+        self.assertEqual(commands.fold(after_wordless).criteria["c1"]["words"], "j3w1: close seat")
+
+        # Passing different --words on a later re-met does not attach to the criterion or replace its stored words.
+        commands.record(self.folder, "seat-closed", met=["c1"], why="re-verified with words",
+                        words="replacement words")
+        after_words = log.read(log.path(f"folder-{PROJECT}", "seat-closed"))
+        self.assertNotIn("words", after_words[-1])
+        self.assertEqual(commands.fold(after_words).criteria["c1"]["words"], "j3w1: close seat")
+
     def test_status_by_id_finds_folder_objective_from_outside_its_workspace(self):
         self.opened()
         worker = commands.dispatch(self.folder, "layout", profile="scout", title="look", spec="Look.")

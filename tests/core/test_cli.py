@@ -166,6 +166,21 @@ class CliTests(CoreCase):
         self.assertEqual(code, 0)
         self.assertIn("state: dropped", out)
 
+    def test_cli_seat_record_attaches_words_only_to_closing_transition(self):
+        code, _, _ = self.run_pod("open", "--text", "Two-criterion seat", "--objective", "seat-close-cli",
+                                  "--no-delivery", "--seat", "--criterion", "first", "--criterion", "second")
+        self.assertEqual(code, 0)
+        code, _, _ = self.run_pod("record", "--objective", "seat-close-cli",
+                                  "--met", "c1", "--drop-criterion", "c2", "--drop-criterion", "c1",
+                                  "--why", "done", "--words", "authorized")
+        self.assertEqual(code, 0)
+        written = self.entries("seat-close-cli")[-3:]
+        self.assertEqual([(row["id"], row["state"]) for row in written],
+                         [("c1", "met"), ("c2", "dropped"), ("c1", "dropped")])
+        self.assertNotIn("words", written[0])
+        self.assertEqual(written[1]["words"], "authorized")
+        self.assertNotIn("words", written[2])
+
 
 class ArchitectureTests(CoreCase):
     GONE = ("obligations", "ledger", "governor", "governor_effects", "governance", "handoff", "succession", "window",
