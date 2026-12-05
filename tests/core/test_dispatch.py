@@ -3419,3 +3419,199 @@ class RefusalRoutingTests(CoreCase):
         self.assertIsNone(rec["effective_route"])
         self.assertNotIn("review_independence", rec)
         self.assertNotIn("same_family_fallback", rec)
+
+    def test_claude_last_fallback_dispatch_accept_status_and_observed_launch(self):
+        base_cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  codex/gpt-6.1-terra/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity, claude]\n"
+            "profiles:\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high "
+            "antigravity/claude-opus-5-5/high claude/claude-opus-5-5/high\n"
+        )
+        self.write_routes(base_cfg)
+        self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+
+        # Baseline normal review keys for PoD#4 key-set comparison.
+        normal_rev = commands.dispatch(self.repo, None, profile="review-deep", title="normal rev", spec="Review.")
+        self.assertEqual((normal_rev["route"], normal_rev["review_independence"]),
+                         ("antigravity/gemini-4-neon/high", "cross_provider_fallback"))
+        self.assertNotIn("claude_last_fallback", normal_rev)
+        baseline_status = commands.status(self.repo, None, remote=False, typed=True)
+        baseline_list = commands.listing(typed=True)
+        baseline_status_keys = set(baseline_status)
+        baseline_obj_keys = set(baseline_list["objectives"][0])
+        baseline_unaccepted_keys = set(baseline_list["objectives"][0]["unaccepted"][0])
+        self.finish(normal_rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, normal_rev["assignment"])
+
+        # Pause codex and drain agy-gemini -> PoD#1: review-deep chooses antigravity/claude-opus-5-5/high as claude_last_fallback.
+        held_cfg = (
+            base_cfg
+            + "paused_agents:\n  codex: scheduled maintenance\n"
+            + "soft_drained_agents:\n  agy-gemini: weekly_10pct\n"
+        )
+        self.write_routes(held_cfg)
+
+        preview = commands.dispatch(self.repo, None, profile="review-deep", title="dry", spec="Review.", dry_run=True)
+        self.assertTrue(preview["ok"])
+        self.assertEqual((preview["route"], preview["review_independence"]),
+                         ("antigravity/claude-opus-5-5/high", "claude_last_fallback"))
+        self.assertIsInstance(preview.get("claude_last_fallback"), dict)
+        self.assertNotIn("same_family_fallback", preview)
+        self.assertEqual(
+            [(u["route"], u["family"], u["reason"]) for u in preview["claude_last_fallback"]["unusable_routes"]],
+            [
+                ("codex/gpt-6.2-sol/high", "OpenAI", "paused"),
+                ("codex/gpt-6.1-terra/high", "OpenAI", "paused"),
+                ("antigravity/gemini-4-neon/high", "Google", "quota"),
+            ],
+        )
+
+        # Explicit --route Claude without --words is still refused even while non-Anthropic routes are held.
+        with self.assertRaises(PodError) as explicit_err:
+            commands.dispatch(self.repo, None, profile="review-deep", route="antigravity/claude-opus-5-5/high",
+                              title="explicit", spec="Review.")
+        self.assertEqual(explicit_err.exception.code, "reviewer_agent_not_allowed")
+
+        # Real dispatch records claude_last_fallback on observed launch and clean route_skips.
+        rev = commands.dispatch(self.repo, None, profile="review-deep", title="claude last", spec="Review.")
+        self.assertEqual((rev["route"], rev["review_independence"]),
+                         ("antigravity/claude-opus-5-5/high", "claude_last_fallback"))
+        self.assertEqual(rev["claude_last_fallback"], preview["claude_last_fallback"])
+        self.assertEqual(rev["review_fallback_reason"], preview["review_fallback_reason"])
+        self.assertNotIn("same_family_fallback", rev)
+
+        # PoD#4: status top-level keys, listing objective keys, and unaccepted[] item keys are unchanged;
+        # claude_last_fallback appears only inside assignment_records[].
+        pre_status = commands.status(self.repo, None, remote=False, typed=True)
+        pre_list = commands.listing(typed=True)
+        self.assertEqual(set(pre_status), baseline_status_keys)
+        self.assertEqual(set(pre_list["objectives"][0]), baseline_obj_keys)
+        self.assertEqual(set(pre_list["objectives"][0]["unaccepted"][0]), baseline_unaccepted_keys)
+        self.assertNotIn("claude_last_fallback", pre_status)
+        self.assertNotIn("claude_last_fallback", pre_list["objectives"][0])
+        rec = next(item for item in pre_status["assignment_records"] if item["assignment"] == rev["assignment"])
+        self.assertEqual(rec["review_independence"], "claude_last_fallback")
+        self.assertEqual(rec["claude_last_fallback"], rev["claude_last_fallback"])
+        self.assertEqual(rec["effective_route"]["fallback_tag"], "claude_last_fallback")
+        self.assertEqual(rec["effective_route"]["fallback_reason"], rev["review_fallback_reason"])
+        self.assertEqual(rec["requested_route"]["fallback_reason"], rev["review_fallback_reason"])
+        self.assertEqual(
+            [item["route"] for item in rec["route_skips"]],
+            ["codex/gpt-6.2-sol/high", "codex/gpt-6.1-terra/high", "antigravity/gemini-4-neon/high"],
+        )
+
+        # Clear all holds BEFORE accept: accept must copy the stored claude_last_fallback verbatim!
+        self.write_routes(base_cfg)
+        self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc = commands.accept(self.repo, None, rev["assignment"])
+        self.assertEqual(acc["review_independence"], "claude_last_fallback")
+        self.assertEqual(acc["review_fallback_reason"], rev["review_fallback_reason"])
+        self.assertEqual(acc["claude_last_fallback"], rev["claude_last_fallback"])
+        self.assertNotIn("same_family_fallback", acc)
+        review_fact = next(
+            e for e in self.entries("widget") if e.get("fact") == "review" and e.get("reviewer") == rev["assignment"]
+        )
+        self.assertEqual(review_fact["review_independence"], "claude_last_fallback")
+        self.assertEqual(review_fact["review_fallback_reason"], rev["review_fallback_reason"])
+        self.assertEqual(review_fact["claude_last_fallback"], rev["claude_last_fallback"])
+
+        # Once non-Anthropic route is usable again, next review returns to non-Anthropic (never Claude).
+        back = commands.dispatch(self.repo, None, profile="review-deep", title="back", spec="Review.")
+        self.assertEqual((back["route"], back["review_independence"]),
+                         ("antigravity/gemini-4-neon/high", "cross_provider_fallback"))
+        self.assertNotIn("claude_last_fallback", back)
+        self.finish(back["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, back["assignment"])
+
+        # Observed-launch rule: if Orca actually launched a different route, never record claude_last_fallback.
+        self.write_routes(held_cfg)
+        self.set_orca(effective={"agent": "antigravity", "model": "claude-opus-5-5-medium", "effort": None})
+        mismatch = commands.dispatch(self.repo, None, profile="review-deep", title="mismatch", spec="Review.")
+        self.assertNotEqual(mismatch.get("review_independence"), "claude_last_fallback")
+        self.assertNotIn("claude_last_fallback", mismatch)
+        self.assertNotIn("review_fallback_reason", mismatch)
+        self.finish(mismatch["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc_m = commands.accept(self.repo, None, mismatch["assignment"])
+        self.assertNotEqual(acc_m.get("review_independence"), "claude_last_fallback")
+        self.assertNotIn("claude_last_fallback", acc_m)
+
+        # Observed-launch rule: missing launch.effective at dispatch holds back claude_last_fallback until observed;
+        # when receipt has the matching launch, accept records it once; when receipt is unavailable, nothing is fabricated.
+        self.set_orca(effective=None, omit_start_launch=True)
+        deferred = commands.dispatch(self.repo, None, profile="review-deep", title="deferred launch", spec="Review.")
+        self.assertNotIn("review_independence", deferred)
+        self.assertNotIn("claude_last_fallback", deferred)
+        self.assertNotIn("review_fallback_reason", deferred)
+        self.finish(deferred["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc_d = commands.accept(self.repo, None, deferred["assignment"])
+        self.assertEqual(acc_d["review_independence"], "claude_last_fallback")
+        self.assertEqual(acc_d["claude_last_fallback"], preview["claude_last_fallback"])
+
+        self.set_orca(effective=None, omit_start_launch=True)
+        unknown = commands.dispatch(self.repo, None, profile="review-deep", title="unknown launch", spec="Review.")
+        self.assertNotIn("review_independence", unknown)
+        self.assertNotIn("claude_last_fallback", unknown)
+        self.finish(unknown["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        self.set_orca(fail="request-show")
+        acc_u = commands.accept(self.repo, None, unknown["assignment"])
+        self.assertNotIn("review_independence", acc_u)
+        self.assertNotIn("claude_last_fallback", acc_u)
+        post_status = commands.status(self.repo, None, remote=False, typed=True)
+        unk_rec = next(item for item in post_status["assignment_records"] if item["assignment"] == unknown["assignment"])
+        self.assertNotIn("review_independence", unk_rec)
+        self.assertNotIn("claude_last_fallback", unk_rec)
+        self.assertIsNone(unk_rec["effective_route"])
+
+        # --retry recovers claude_last_fallback from a lost start once Orca's receipt shows the matching launch.
+        self.set_orca(omit_start_launch=False, lose_reply=True)
+        with self.assertRaises(PodError) as lost:
+            commands.dispatch(self.repo, None, profile="review-deep", title="retry claude", spec="Review.")
+        self.assertEqual(lost.exception.code, "orca_unknown")
+        pending_id = [e["id"] for e in self.entries("widget") if e.get("kind") == "assignment" and e.get("title") == "retry claude"][-1]
+        retried = commands.dispatch(self.repo, None, retry=pending_id)
+        self.assertEqual(retried["review_independence"], "claude_last_fallback")
+        self.assertEqual(retried["claude_last_fallback"], preview["claude_last_fallback"])
+
+    def test_claude_last_fallback_never_fires_during_pending_refusal_hop(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/claude-opus-5-5/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity, claude]\n"
+            "profiles:\n"
+            "  build-deep: implement antigravity/gemini-4-neon/high codex/gpt-6.2-sol/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
+            "antigravity/claude-opus-5-5/high "
+            "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
+        )
+        self.write_routes(cfg)
+        self._author("antigravity/gemini-4-neon/high", {"src/a.py": "google\n"})
+
+        # Initial review picks Codex; worker stops with no report and is settled as refused.
+        rev1 = commands.dispatch(self.repo, None, profile="review-deep", title="rev1", spec="Review.")
+        self.assertEqual(rev1["route"], "codex/gpt-6.2-sol/high")
+        self._stop_and_refuse(rev1, why="provider refused")
+
+        # Pause claude-max and agy-gemini so the on-refusal chain is exhausted; AGY Claude in the normal
+        # chain must NOT trigger claude_last_fallback during the pending refusal hop.
+        self.write_routes(cfg + "paused_agents: [claude-max, agy-gemini]\n")
+        dry = commands.dispatch(self.repo, None, profile="review-deep", title="hop", spec="Review.", dry_run=True)
+        self.assertFalse(dry["ok"])
+        self.assertEqual(dry["refused"]["code"], "no_eligible_route")
+        self.assertNotIn("claude_last_fallback", dry)
+        with self.assertRaises(PodError) as err:
+            commands.dispatch(self.repo, None, profile="review-deep", title="hop", spec="Review.")
+        self.assertEqual(err.exception.code, "no_eligible_route")
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        self.assertFalse(any("claude_last_fallback" in rec for rec in status_doc["assignment_records"]))

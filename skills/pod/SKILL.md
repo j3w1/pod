@@ -90,15 +90,18 @@ review by a worker that changed nothing.
   untried normal chain during a pending refusal hop on a review profile with `on-refusal`, or the
   normal chain otherwise — drops ineligible routes (held, excluded, disabled, already-refused
   routes per route on review profiles with `on-refusal` or by agent without it, disallowed by
-  `review_agents` outside `on-refusal`, Anthropic without `--words` outside `on-refusal` during a
-  hop, and the builder's own session), and chooses the first route whose model family did not
-  author the candidate. Only when no different-family route is usable — every other family authored
-  the candidate, is paused/soft-drained or quota-held, refused this work, or is not allowed — Pod
-  selects a same-family route from the remaining eligible candidates (preferring a different
-  resolved model than the authoring route(s), then higher effort, then profile order, always in a
-  fresh session) and records `same_family_fallback` with the unusable different-family routes and
-  reasons. No `--words`, prompt or `review-family` overlay is needed for automatic same-family
-  fallback; once another family is usable again, new reviews return to cross-family.
+  `review_agents` outside `on-refusal`, and the builder's own session), holds back eligible
+  normal-chain Anthropic routes without `--words`, and chooses the first route whose model family
+  did not author the candidate. Only when no different-family route is usable — every other family
+  authored the candidate, is paused/soft-drained or quota-held, refused this work, or is not
+  allowed — Pod selects a same-family route from the remaining eligible candidates (preferring a
+  different resolved model than the authoring route(s), then higher effort, then profile order,
+  always in a fresh session) and records `same_family_fallback` with the unusable different-family
+  routes and reasons. Only when no non-Anthropic route is usable at all (neither different-family
+  nor same-family), Pod picks the first held-back eligible Anthropic route listed in the profile's
+  normal chain and records `claude_last_fallback` with the unusable non-Anthropic routes. No
+  `--words`, prompt or `review-family` overlay is needed for either automatic fallback; once
+  another family is usable again, new reviews return to cross-family.
 - On a provider refusal (the worker stopped or failed with no report), settle it with
   `pod accept aN --refused`; never rephrase, narrow or split the refused work to get past the
   refusal. A refused attempt is void, never counts toward `review_cap`, and requires no report.
@@ -106,7 +109,8 @@ review by a worker that changed nothing.
   profile, with no explicit `--route` or exception flags) routes automatically, taking precedence
   over `Pin`: review profiles follow the reviewer-selection rule above; `implement` and
   `investigate` profiles (which do not accept `on-refusal`) skip every route on the refused agent.
-- To use an Anthropic review route outside a refusal hop, an agent outside `review_agents`, or a
+- To use a manual `Pin` or explicit `--route` on an Anthropic review route (or to run one ahead of
+  a usable non-Anthropic route outside a refusal hop), an agent outside `review_agents`, or a
   same-family manual `Pin`, pass the person's own `--words` (or for a non-Claude route outside
   `review_agents` or a same-family `Pin`, `--after aN --why "…"` after a failed, void, or
   discarded-unreported allowed assignment on the same commit without a review result; `--after`/`--why`
