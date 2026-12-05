@@ -1066,6 +1066,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                    fix=f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
         run = _dispatch_run(writer, state, new_run_lock)
         ident = state.next_id("a", state.assignments)
+        route_skips = _route_skips(res.trace, repo_root=None if in_folder else root)
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                       **({"profile": res.profile, "mcp": res.mcp} if res.profile else {}),
@@ -1073,6 +1074,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                       "browser_scope": routefile.browser_scope(
                           routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
                           if res.profile else None),
+                      "route_skips": route_skips,
                       **({"reason": res.reason} if res.reason else {}),
                       **({"context": context} if context else {}),
                       **({"plan": plan_digest} if role == "review" and in_folder and plan_digest else {}),
@@ -1407,7 +1409,8 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
                   "follows": parent_id,
                   **({"profile": parent["profile"], "mcp": parent.get("mcp")} if parent.get("profile") else {}),
                   **({"tab_role": parent["tab_role"]} if parent.get("tab_role") else {}),
-                  "browser_scope": parent.get("browser_scope") or "none"}
+                  "browser_scope": parent.get("browser_scope") or "none",
+                  "route_skips": []}
     text = packet(state, assignment, spec)
     subject = _task_title(parent.get("profile"), role, route, state.id, ident, title)
     assignment["packet"] = hashlib.sha256(text.encode()).hexdigest()
@@ -2308,6 +2311,67 @@ def _epoch(stamp: str | None) -> int | None:
         return None
 
 
+_ROUTE_SKIP_DETAIL_LIMIT = 200
+_ABS_PATH = re.compile(
+    r"(?<![A-Za-z0-9._~:/-])/+[^\s'\"<>()\[\]{},;:/][^\s'\"<>()\[\]{},;:]*"
+    r"|(?<=:)/[^\s'\"<>()\[\]{},;:/][^\s'\"<>()\[\]{},;:]*"
+)
+
+
+def _sanitize_skip_detail(reason: object, *, repo_root: Path | None = None) -> str:
+    """Bounded, safe skip detail from a TraceStep reason: stripped, ≤200 chars, no absolute paths outside the repo."""
+    text = str(reason or "")
+    repo_resolved = repo_root.resolve(strict=False) if repo_root is not None else None
+
+    def _replace_path(match: re.Match[str]) -> str:
+        token = match.group(0)
+        trailing = ""
+        while token.endswith(".") and not token.endswith(("/.", "/..")):
+            token = token[:-1]
+            trailing = "." + trailing
+        if not token or not token.lstrip("/"):
+            return match.group(0)
+        if repo_resolved is not None:
+            try:
+                candidate = Path(token).resolve(strict=False)
+                if candidate != repo_resolved and candidate.is_relative_to(repo_resolved):
+                    return candidate.relative_to(repo_resolved).as_posix() + trailing
+            except (OSError, ValueError):
+                pass
+        return trailing
+
+    cleaned = _ABS_PATH.sub(_replace_path, text)
+    cleaned = " ".join(cleaned.split()).strip()
+    if len(cleaned) > _ROUTE_SKIP_DETAIL_LIMIT:
+        cleaned = cleaned[:_ROUTE_SKIP_DETAIL_LIMIT].rstrip()
+    return cleaned
+
+
+def _route_skips(trace: list[routefile.TraceStep] | tuple[routefile.TraceStep, ...],
+                 *, repo_root: Path | None = None) -> list[dict[str, str]]:
+    """Skipped or blocked trace steps preceding the selected route, as ledger records."""
+    skips: list[dict[str, str]] = []
+    for step in trace:
+        if step.status == "selected":
+            break
+        if step.status in ("skipped", "blocked"):
+            skips.append({
+                "route": step.route,
+                "code": step.code,
+                "detail": _sanitize_skip_detail(step.reason, repo_root=repo_root),
+            })
+    return skips
+
+
+def _format_route_skips(skips: object) -> str:
+    """Short assignment-line summary for non-empty recorded route_skips."""
+    if not isinstance(skips, list) or not skips:
+        return ""
+    parts = [f"{item['route']} ({item['code']})" for item in skips
+             if isinstance(item, dict) and item.get("route") and item.get("code")]
+    return f"; skipped: {', '.join(parts)}" if parts else ""
+
+
 def _route_record(route: str | None, tag: str | None = None, reason: str | None = None) -> dict | None:
     if not route:
         return None
@@ -2354,6 +2418,7 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
                 "why": (done or {}).get("why"),
             }
         review_ind, review_fb_reason, sff = _review_proof(row)
+        has_route_skips = "route_skips" in row and isinstance(row["route_skips"], list)
         records.append({"assignment": row["id"], "role": row.get("role"), "profile": row.get("profile"),
                         **({"follows": row["follows"]} if row.get("follows") else {}),
                         **({"review_family_overlay": row["review_family_overlay"]} if row.get("review_family_overlay") else {}),
@@ -2361,6 +2426,8 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
                         **({"same_family_fallback": sff} if sff else {}),
                         **({"refusal": refusal_obj} if refusal_obj else {}),
                         **({"refusal_of": row["refusal_of"]} if row.get("refusal_of") else {}),
+                        **({"route_skips": [dict(item) for item in row["route_skips"] if isinstance(item, dict)]}
+                           if has_route_skips else {}),
                         "title": row.get("title"), "void": bool(row.get("void")),
                         "requested_route": _route_record(row.get("route"), None, row.get("requested_review_fallback_reason")),
                         "effective_route": _route_record(effective, review_ind, review_fb_reason),
@@ -2402,7 +2469,8 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
                   else "start unknown" if not row.get("dispatch") else "running" if live.get(row["id"]) else
                   "finished, not accepted" if live.get(row["id"]) is False else "not read")
         follows = f" (follows {row['follows']})" if row.get("follows") else ""
-        rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}")
+        skipped = _format_route_skips(row.get("route_skips"))
+        rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}{skipped}")
     if rows:
         result["assignments"] = rows
     found = [] if folder(state) else [_format_finding(row, kind=False)

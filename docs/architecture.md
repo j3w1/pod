@@ -227,6 +227,10 @@ event kinds unchanged.
   `void: true` and `refusal: {kind, task, dispatch, why}`, and its refusal-hop assignment has
   `refusal_of: {assignment, task, dispatch}`), plus a
   top-level `events` list of `merged` events. All come from the objective log; Pod records no separate "reported" event.
+  Each dispatch also stores `route_skips` (`[{route, code, detail}]`, empty on a first-route pick,
+  omitted on earlier records without it) on its assignment for every route skipped or blocked before
+  the selected one, surfaced inside `assignment_records[]` and summarised on text `pod status`
+  assignment lines.
   `pod config edit` edits a copy and saves under the same `.config.lock` as `pod models`: it
   refuses a symlinked or non-regular file, a failed or missing editor and an editor output that is
   not a regular file; under the lock it first checks the live file is the same file with the same
