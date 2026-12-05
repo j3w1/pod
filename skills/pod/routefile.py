@@ -160,6 +160,7 @@ class Resolution:
     reason: str | None = None
     review_fallback_reason: str | None = None
     same_family_fallback: dict | None = None
+    claude_last_fallback: dict | None = None
     review_family_overlay: str | None = None
     review_family_overlay_words: str | None = None
 
@@ -1080,8 +1081,11 @@ def review_tag(
     *,
     fallback: bool = False,
     same_family_fallback: bool = False,
+    claude_last_fallback: bool = False,
 ) -> str:
     """Compute an honest factual proof tag for a review by comparing model families (providers)."""
+    if claude_last_fallback:
+        return "claude_last_fallback"
     reviewer_agent = _route_parts(reviewer)[0]
     reviewer_family = route_family(reviewer)
     normalized_authors = {route_family(item) for item in author_families if item}
@@ -1191,12 +1195,15 @@ def _review_route_block_reason(
     use_refusal_chain: bool,
     allow_review_exception: bool,
     allow_claude_exception: bool,
+    allow_claude_last: bool = False,
 ) -> tuple[str, str] | None:
     """Return `(trace_reason, error_message)` if a review candidate is disallowed, else None.
 
     Outside the R3 refusal hop (`use_refusal_chain`), any Anthropic-family review route (on any agent)
-    requires the person's `--words` (`allow_review_exception and allow_claude_exception`), whether picked
-    by chain, fallback, Pin or explicit `--route`. Non-Claude routes remain governed by `review_agents`.
+    requires the person's `--words` (`allow_review_exception and allow_claude_exception`) for Pin,
+    explicit `--route`, or running ahead of non-Anthropic routes. In a profile's normal review chain
+    (`allow_claude_last=True`), Anthropic routes allowed by `review_agents` are held back for the
+    last fallback instead of dropped. Non-Claude routes remain governed by `review_agents`.
     """
     if use_refusal_chain:
         return None
@@ -1209,6 +1216,8 @@ def _review_route_block_reason(
                 f"agent {agent} is outside review_agents ({', '.join(preferences.review_agents)})",
                 f"The review agent {agent} is outside review_agents.",
             )
+        if allow_claude_last:
+            return None
         return (
             "Anthropic-family review route requires --words outside a settled provider refusal",
             f"Anthropic-family review route {cand} requires the person's --words outside a settled provider refusal.",
@@ -1423,6 +1432,52 @@ def routing_policy(preferences: Preferences, *, now: datetime | None = None) -> 
             "soft_drained_agents": _hold_rows(preferences.soft_drained_agents, preferences.soft_drained_meta, active_drained),
         },
     }
+
+
+def _collect_unusable_routes(
+    evaluated_skips: list[dict],
+    chosen_family: str,
+    *,
+    refusal_hop: bool,
+    refused_route_set: frozenset[str],
+) -> list[dict]:
+    """Collect deduplicated unusable routes outside `chosen_family` for fallback proof records."""
+    unusable_routes: list[dict] = []
+    seen_unusable: set[str] = set()
+    seen_unusable_launches: set[tuple[str, str, str | None]] = set()
+    for item in evaluated_skips:
+        if item["family"] == chosen_family or item["route"] in seen_unusable:
+            continue
+        seen_unusable.add(item["route"])
+        if (launch_id := _launch_identity(item["route"])) is not None:
+            seen_unusable_launches.add(launch_id)
+        unusable_routes.append(dict(item))
+    if refusal_hop:
+        for refused_route in sorted(refused_route_set):
+            ref_family = route_family(refused_route)
+            ref_launch = _launch_identity(refused_route)
+            if (ref_family == chosen_family or refused_route in seen_unusable
+                    or (ref_launch is not None and ref_launch in seen_unusable_launches)):
+                continue
+            seen_unusable.add(refused_route)
+            if ref_launch is not None:
+                seen_unusable_launches.add(ref_launch)
+            unusable_routes.append({
+                "route": refused_route,
+                "family": ref_family,
+                "reason": "refused",
+                "detail": f"route {refused_route} refused a prior attempt",
+            })
+    return unusable_routes
+
+
+def _format_unusable_routes(unusable_routes: list[dict]) -> str:
+    return "; ".join(
+        f"{item['route']} ({item['reason']}: {item['detail']})"
+        if item["reason"] in ("quota", "paused", "drained")
+        else f"{item['route']} ({item['reason']})"
+        for item in unusable_routes
+    )
 
 
 def _resolve_dispatch_once(
@@ -1667,7 +1722,10 @@ def _resolve_dispatch_once(
     effort_errors: dict[str, PodError] = {}
     auto_review_family_check = (role == "review" and route is None and bool(normalized_authors)
                                 and not allow_review_exception)
+    allow_claude_last = (role == "review" and route is None and prof is not None
+                         and not allow_review_exception)
     same_family_eligible: list[str] = []
+    claude_last_eligible: list[str] = []
     evaluated_skips: list[dict] = []
     seen_candidates: set[str] = set()
 
@@ -1748,11 +1806,13 @@ def _resolve_dispatch_once(
             continue
         cand_exception = allow_review_exception and (allow_claude_exception or not _is_claude_route(cand))
         if role == "review":
+            hold_claude = allow_claude_last and not is_refusal_chain
             blocked = _review_route_block_reason(
                 preferences, cand,
                 use_refusal_chain=is_refusal_chain,
                 allow_review_exception=allow_review_exception,
                 allow_claude_exception=allow_claude_exception,
+                allow_claude_last=hold_claude,
             )
             if blocked is not None:
                 trace_why, _ = blocked
@@ -1762,6 +1822,17 @@ def _resolve_dispatch_once(
                 })
                 trace.append(TraceStep(cand, "skipped", "reviewer_agent_not_allowed",
                                        f"Skipped {cand}: {trace_why}."))
+                continue
+            if hold_claude and _is_claude_route(cand):
+                claude_last_eligible.append(cand)
+                evaluated_skips.append({
+                    "route": cand, "family": family, "reason": "not_allowed",
+                    "detail": "Anthropic-family review route held for last fallback",
+                })
+                trace.append(TraceStep(
+                    cand, "skipped", "reviewer_agent_not_allowed",
+                    f"Skipped {cand}: Anthropic-family review route held for last fallback.",
+                ))
                 continue
         if auto_review_family_check and not cand_exception and family in normalized_authors:
             same_family_eligible.append(cand)
@@ -1778,6 +1849,7 @@ def _resolve_dispatch_once(
 
     review_fallback_reason: str | None = None
     same_family_fallback: dict | None = None
+    claude_last_fallback: dict | None = None
     if eligible:
         if role == "review" and len(eligible) > 1 and normalized_authors:
             eligible = sorted(eligible, key=lambda item: route_family(item) in normalized_authors)
@@ -1792,45 +1864,38 @@ def _resolve_dispatch_once(
         chosen = ranked[0]
         eligible = [chosen]
         chosen_family = route_family(chosen)
-        unusable_routes: list[dict] = []
-        seen_unusable: set[str] = set()
-        seen_unusable_launches: set[tuple[str, str, str | None]] = set()
-        for item in evaluated_skips:
-            if item["family"] == chosen_family or item["route"] in seen_unusable:
-                continue
-            seen_unusable.add(item["route"])
-            if (launch_id := _launch_identity(item["route"])) is not None:
-                seen_unusable_launches.add(launch_id)
-            unusable_routes.append(dict(item))
-        if refusal_hop:
-            for refused_route in sorted(refused_route_set):
-                ref_family = route_family(refused_route)
-                ref_launch = _launch_identity(refused_route)
-                if (ref_family == chosen_family or refused_route in seen_unusable
-                        or (ref_launch is not None and ref_launch in seen_unusable_launches)):
-                    continue
-                seen_unusable.add(refused_route)
-                if ref_launch is not None:
-                    seen_unusable_launches.add(ref_launch)
-                unusable_routes.append({
-                    "route": refused_route,
-                    "family": ref_family,
-                    "reason": "refused",
-                    "detail": f"route {refused_route} refused a prior attempt",
-                })
+        unusable_routes = _collect_unusable_routes(
+            evaluated_skips, chosen_family,
+            refusal_hop=refusal_hop, refused_route_set=refused_route_set,
+        )
         if unusable_routes:
-            parts = [
-                f"{item['route']} ({item['reason']}: {item['detail']})"
-                if item["reason"] in ("quota", "paused", "drained")
-                else f"{item['route']} ({item['reason']})"
-                for item in unusable_routes
-            ]
-            review_fallback_reason = "no different-family review route usable: " + "; ".join(parts)
+            review_fallback_reason = "no different-family review route usable: " + _format_unusable_routes(unusable_routes)
         else:
             review_fallback_reason = (
                 f"no different-family review route in profile (authored: {', '.join(sorted_authors)})"
             )
         same_family_fallback = {
+            "reason": review_fallback_reason,
+            "unusable_routes": unusable_routes,
+        }
+    elif claude_last_eligible:
+        chosen = claude_last_eligible[0]
+        eligible = [chosen]
+        chosen_family = route_family(chosen)
+        unusable_routes = _collect_unusable_routes(
+            evaluated_skips, chosen_family,
+            refusal_hop=refusal_hop, refused_route_set=refused_route_set,
+        )
+        same_family_author = chosen_family in normalized_authors
+        same_family_note = f" (same family as author: {chosen_family})" if same_family_author else ""
+        if unusable_routes:
+            review_fallback_reason = (
+                f"no non-Anthropic review route usable{same_family_note}: "
+                + _format_unusable_routes(unusable_routes)
+            )
+        else:
+            review_fallback_reason = f"no non-Anthropic review route in profile{same_family_note}"
+        claude_last_fallback = {
             "reason": review_fallback_reason,
             "unusable_routes": unusable_routes,
         }
@@ -1841,11 +1906,18 @@ def _resolve_dispatch_once(
             return _refuse_outside_profiles(chosen)
         if same_family_fallback is not None:
             trace = [step for step in trace if not (step.route == chosen and step.code == "author_family")]
+        if claude_last_fallback is not None:
+            held_claude = set(claude_last_eligible)
+            trace = [
+                step for step in trace
+                if not (step.route in held_claude and step.code == "reviewer_agent_not_allowed")
+            ]
         primary_agent = preferences.review_agents[0] if preferences.review_agents else None
         tag = review_tag(
             chosen, normalized_authors, primary_agent,
-            fallback=bool(same_family_fallback) or use_refusal_chain,
+            fallback=bool(same_family_fallback or claude_last_fallback) or use_refusal_chain,
             same_family_fallback=bool(same_family_fallback),
+            claude_last_fallback=bool(claude_last_fallback),
         ) if role == "review" else None
         extra = ""
         if tag:
@@ -1859,7 +1931,8 @@ def _resolve_dispatch_once(
         return Resolution(True, role, chosen, wire_route(chosen), profile, mcp, tag, trace,
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
                           review_fallback_reason=review_fallback_reason,
-                          same_family_fallback=same_family_fallback)
+                          same_family_fallback=same_family_fallback,
+                          claude_last_fallback=claude_last_fallback)
 
     # Zero candidates remain: preserve exact refusal codes for single-route mode.
     if (prof is None or route is not None) and len(trace) == 1:
