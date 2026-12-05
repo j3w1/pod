@@ -403,6 +403,7 @@ SHORT_MODELS = {
     "claude-fable-5-1": "fable",
     "claude-fable-5-2": "fable",
     "gemini-4-neon": "neon",
+    "gemini-4-hydrogen": "hydrogen",
     "gpt-6.2-sol": "sol",
     "gpt-6.1-sol": "sol",
     "gpt-6.1-terra": "terra",

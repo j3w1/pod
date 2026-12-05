@@ -150,6 +150,9 @@ class DispatchTests(CoreCase):
             ("claude/claude-fable-5-2/high", "fable/high"),
             ("antigravity/gemini-4-neon/xhigh", "neon/xhigh"),
             ("antigravity/gemini-4-neon", "neon"),
+            ("antigravity/gemini-4-hydrogen/medium", "hydrogen/med"),
+            ("antigravity/gemini-4-hydrogen/xhigh", "hydrogen/xhigh"),
+            ("antigravity/gemini-4-hydrogen", "hydrogen"),
             ("codex/gpt-6.2-sol/medium", "sol/med"),
             ("codex/gpt-6.1-terra/low", "terra/low"),
             ("codex/gpt-6.2-astra/high", "astra/high"),
@@ -159,6 +162,7 @@ class DispatchTests(CoreCase):
             ("codex/1-2-3/low", "1-2-3/low"),
             ("codex/4.0-5.1/high", "4.0-5.1/high"),
         )
+        self.assertEqual(commands.SHORT_MODELS["gemini-4-hydrogen"], "hydrogen")
         for route, expected_tail in model_cases:
             with self.subTest(route=route):
                 self.assertEqual(commands._tab_title("build-fast", "implement", route, "topic"),
