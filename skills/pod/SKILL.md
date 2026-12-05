@@ -196,7 +196,10 @@ present), else `preferred` on pre-profile configs. Host-wide `paused_agents` and
 `soft_drained_agents` (by quota pool or agent, with optional reason and TTL) skip unavailable or
 draining pools automatically. `pod models --pause` and `--drain` can set a pool hold with
 `--owner NAME`. Wait for its TTL to expire or for its owner to clear it with `--unpause POOL
---owner NAME`. What-If and the routing trace show the owner. An owned `role_holds` entry for
+--owner NAME`. What-If and the routing trace show the owner. Each dispatch records routes passed
+over before the selected one on its assignment as `route_skips` (`[]` on a first-route pick;
+follow-ups and older records carry none), shown in `pod status --json` inside `assignment_records[]`
+and summarised on text status lines. An owned `role_holds` entry for
 `implement` or `review` refuses that role's new dispatches with `role_held` before any route is tried.
 `investigate` stays available. Wait for the role hold owner to release it with `pod models --release-role`.
 When a host or role worker cap is configured, new dispatches and follow-ups can refuse with

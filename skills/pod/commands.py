@@ -1066,6 +1066,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                    fix=f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
         run = _dispatch_run(writer, state, new_run_lock)
         ident = state.next_id("a", state.assignments)
+        route_skips = _route_skips(res.trace)
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                       **({"profile": res.profile, "mcp": res.mcp} if res.profile else {}),
@@ -1073,6 +1074,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                       "browser_scope": routefile.browser_scope(
                           routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
                           if res.profile else None),
+                      "route_skips": route_skips,
                       **({"reason": res.reason} if res.reason else {}),
                       **({"context": context} if context else {}),
                       **({"plan": plan_digest} if role == "review" and in_folder and plan_digest else {}),
@@ -2308,6 +2310,78 @@ def _epoch(stamp: str | None) -> int | None:
         return None
 
 
+_ROUTE_SKIP_DETAIL_LIMIT = 200
+_ROUTE_SKIP_TEXT_MAX_ITEMS = 3
+_ROUTE_SKIP_TEXT_MAX_CHARS = 160
+_SAFE_CODE = re.compile(r"[A-Za-z0-9_.-]+")
+_ROUTE_SKIP_DETAILS: dict[str, str] = {
+    "paused_agent": "route held: paused",
+    "soft_drained_agent": "route held: soft-drained",
+    "excluded_agent": "route excluded for this dispatch",
+    "provider_refusal": "route skipped after a provider refusal",
+    "route_not_enabled": "route not enabled",
+    "effort_not_supported": "effort not supported",
+    "reviewer_agent_not_allowed": "route not allowed as a reviewer",
+    "author_family": "same family as the work's authors",
+    "route_outside_profiles": "route outside profiles",
+    "route_not_pinned": "route does not match pin",
+    "pinned_agent_excluded": "pinned route unavailable",
+}
+
+
+def _skip_detail(step: routefile.TraceStep) -> str:
+    """Fixed route-level skip detail per code, with no inferred scope or post-routing lookup."""
+    code = step.code
+    detail = _ROUTE_SKIP_DETAILS.get(code)
+    if detail is None:
+        safe_code = code if isinstance(code, str) and _SAFE_CODE.fullmatch(code) else "unknown"
+        detail = f"skipped ({safe_code})"
+    if len(detail) > _ROUTE_SKIP_DETAIL_LIMIT:
+        detail = detail[:_ROUTE_SKIP_DETAIL_LIMIT].rstrip()
+    return detail
+
+
+def _route_skips(
+    trace: list[routefile.TraceStep] | tuple[routefile.TraceStep, ...],
+) -> list[dict[str, str]]:
+    """Skipped or blocked trace steps preceding the selected route, as ledger records."""
+    skips: list[dict[str, str]] = []
+    for step in trace:
+        if step.status == "selected":
+            break
+        if step.status in ("skipped", "blocked"):
+            skips.append({
+                "route": step.route,
+                "code": step.code,
+                "detail": _skip_detail(step),
+            })
+    return skips
+
+
+def _format_route_skips(skips: object) -> str:
+    """Short bounded assignment-line summary for non-empty recorded route_skips."""
+    if not isinstance(skips, list) or not skips:
+        return ""
+    parts = [f"{item['route']} ({item['code']})" for item in skips
+             if isinstance(item, dict) and item.get("route") and item.get("code")]
+    if not parts:
+        return ""
+    prefix = "; skipped: "
+    for count in range(min(len(parts), _ROUTE_SKIP_TEXT_MAX_ITEMS), 0, -1):
+        remaining = len(parts) - count
+        tail = f", +{remaining} more" if remaining > 0 else ""
+        candidate = f"{prefix}{', '.join(parts[:count])}{tail}"
+        if len(candidate) <= _ROUTE_SKIP_TEXT_MAX_CHARS:
+            return candidate
+    remaining = len(parts) - 1
+    tail = f", +{remaining} more" if remaining > 0 else ""
+    budget = _ROUTE_SKIP_TEXT_MAX_CHARS - len(prefix) - len(tail)
+    if budget > 1:
+        first = parts[0][:budget - 1].rstrip() + "…"
+        return f"{prefix}{first}{tail}"
+    return f"{prefix}+{len(parts)} routes"[:_ROUTE_SKIP_TEXT_MAX_CHARS]
+
+
 def _route_record(route: str | None, tag: str | None = None, reason: str | None = None) -> dict | None:
     if not route:
         return None
@@ -2354,6 +2428,7 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
                 "why": (done or {}).get("why"),
             }
         review_ind, review_fb_reason, sff = _review_proof(row)
+        has_route_skips = "route_skips" in row and isinstance(row["route_skips"], list)
         records.append({"assignment": row["id"], "role": row.get("role"), "profile": row.get("profile"),
                         **({"follows": row["follows"]} if row.get("follows") else {}),
                         **({"review_family_overlay": row["review_family_overlay"]} if row.get("review_family_overlay") else {}),
@@ -2361,6 +2436,8 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
                         **({"same_family_fallback": sff} if sff else {}),
                         **({"refusal": refusal_obj} if refusal_obj else {}),
                         **({"refusal_of": row["refusal_of"]} if row.get("refusal_of") else {}),
+                        **({"route_skips": [dict(item) for item in row["route_skips"] if isinstance(item, dict)]}
+                           if has_route_skips else {}),
                         "title": row.get("title"), "void": bool(row.get("void")),
                         "requested_route": _route_record(row.get("route"), None, row.get("requested_review_fallback_reason")),
                         "effective_route": _route_record(effective, review_ind, review_fb_reason),
@@ -2368,7 +2445,8 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
     return records, merged
 
 
-def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: bool = True) -> dict:
+def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: bool = True,
+         show_skips: bool = False) -> dict:
     """The derived picture of one objective. `open` shows it without the gate, which has nothing to say yet."""
     from . import gate as gates
     info = state.objective
@@ -2402,7 +2480,8 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
                   else "start unknown" if not row.get("dispatch") else "running" if live.get(row["id"]) else
                   "finished, not accepted" if live.get(row["id"]) is False else "not read")
         follows = f" (follows {row['follows']})" if row.get("follows") else ""
-        rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}")
+        skipped = _format_route_skips(row.get("route_skips")) if show_skips else ""
+        rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}{skipped}")
     if rows:
         result["assignments"] = rows
     found = [] if folder(state) else [_format_finding(row, kind=False)
@@ -2455,7 +2534,7 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
     folded = fold(entries)
     if _gone_workspace(folded, here, command="status") is None:
         guard(folded, here)
-    result = view(root, folded, target, remote=remote)
+    result = view(root, folded, target, remote=remote, show_skips=not typed)
     refusals = _coordinator_refusals(folded)
     if typed:                                  # the typed projection is for `--json` readers only
         result["assignment_records"], result["events"] = _assignment_records(folded)
