@@ -273,10 +273,24 @@ class CliTests(CliCase):
         self.assertIsNone(status["snapshot"])
         self.assertEqual(status["preferences"]["enabled"], 2)
         self.assertEqual(status["adapters"], {"antigravity": "no catalog", "codex": "no catalog", "claude": "no catalog"})
-        self.assertEqual(status["registry"]["routes"], 70)
+        self.assertEqual(status["registry"]["routes"], 74)
         self.refresh_from(page(HEADERS_WITH_UNKNOWN, ROWS_WITH_UNKNOWN))
         code, out, _err = self.run_cli("status")
         self.assertIn("Columns not known to Pod, not shown: Median Tokens/s", out)
+
+    def test_enable_antigravity_gemini_4_hydrogen_medium(self):
+        self.write_routes(ROUTES)
+        code, out, err = self.run_cli("--enable", "antigravity/gemini-4-hydrogen/medium")
+        self.assertEqual((code, err), (0, ""), out)
+        loaded = routefile.load()
+        self.assertEqual(loaded.routes["antigravity/gemini-4-hydrogen/medium"], "enabled")
+        self.assertEqual(routefile.route_family("antigravity/gemini-4-hydrogen/medium"), "Google")
+        self.assertEqual(routefile.route_pool("antigravity/gemini-4-hydrogen/medium"), "agy-gemini")
+        resolved = routefile.resolve_dispatch(
+            loaded, role="investigate", route="antigravity/gemini-4-hydrogen/medium",
+            reason="verify hydrogen route",
+        )
+        self.assertEqual(resolved.route, "antigravity/gemini-4-hydrogen/medium")
 
     def test_explicit_flags_are_the_only_way_the_command_writes(self):
         target = self.write_routes(ROUTES)

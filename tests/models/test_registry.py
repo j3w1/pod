@@ -33,6 +33,41 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual((neon.id, neon.agent, neon.provider, neon.pool, neon.wire),
                          ("gemini-4-neon", "antigravity", "Google", "agy-gemini", "model-suffix"))
         self.assertEqual(neon.efforts, ("low", "medium", "high", "xhigh"))
+        hydrogen = registry.find(models, "Gemini 4 Hydrogen", agent="antigravity")
+        self.assertIsNotNone(hydrogen)
+        self.assertEqual((hydrogen.id, hydrogen.agent, hydrogen.provider, hydrogen.pool, hydrogen.wire),
+                         ("gemini-4-hydrogen", "antigravity", "Google", "agy-gemini", "model-suffix"))
+        self.assertEqual(hydrogen.efforts, ("low", "medium", "high", "xhigh"))
+        routes = registry.routes(models)
+        for effort in ("low", "medium", "high", "xhigh"):
+            self.assertIn(f"antigravity/gemini-4-hydrogen/{effort}", routes)
+        from pod import routefile
+        self.assertEqual(routefile.route_family("antigravity/gemini-4-hydrogen/medium"), "Google")
+        self.assertEqual(routefile.route_pool("antigravity/gemini-4-hydrogen/medium"), "agy-gemini")
+        self.assertEqual(routefile.wire_route("antigravity/gemini-4-hydrogen/medium"),
+                         ("antigravity", "gemini-4-hydrogen-medium", None))
+        self.assertEqual(routefile.canonical_effective({"agent": "antigravity", "model": "gemini-4-hydrogen-medium"}),
+                         "antigravity/gemini-4-hydrogen/medium")
+        self.assertEqual(
+            [(m.agent, m.id) for m in models],
+            [
+                ("claude", "claude-opus-5-5"),
+                ("claude", "claude-fable-5-1"),
+                ("claude", "claude-fable-5-2"),
+                ("claude", "claude-sonnet-5-5"),
+                ("claude", "claude-haiku-5-5"),
+                ("antigravity", "gemini-4-neon"),
+                ("antigravity", "gemini-4-hydrogen"),
+                ("antigravity", "claude-opus-5-5"),
+                ("antigravity", "claude-sonnet-5-5"),
+                ("codex", "gpt-6-astra"),
+                ("codex", "gpt-6.2-astra"),
+                ("codex", "gpt-6.2-sol"),
+                ("codex", "gpt-6.1-sol"),
+                ("codex", "gpt-6.1-terra"),
+                ("codex", "gpt-6-luna"),
+            ],
+        )
         agy_opus = registry.find_by_id(models, "antigravity", "claude-opus-5-5")
         agy_sonnet = registry.find_by_id(models, "antigravity", "claude-sonnet-5-5")
         claude_opus = registry.find_by_id(models, "claude", "claude-opus-5-5")
