@@ -100,6 +100,10 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--note", metavar="TEXT", help="the continuation note: what a fresh conversation needs to go on")
     one.add_argument("--pr", type=int, help="the pull request that delivers this objective")
     one.add_argument("--branch")
+    one.add_argument("--coordinator-refused", action="store_true",
+                     help="record that a provider refused the Run's coordinator (non-owner allowed)")
+    one.add_argument("--run", metavar="RUN", help="with --coordinator-refused: the objective's Orca Run")
+    one.add_argument("--terminal", metavar="HANDLE", help="with --coordinator-refused: the refused coordinator's terminal")
 
     one = command("status", "Show the objective: criteria, workers, findings and what delivery still needs.")
     one.add_argument("--all", action="store_true", help="list every open objective on this host (reads no provider)")

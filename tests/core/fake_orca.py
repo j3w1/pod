@@ -61,6 +61,8 @@ def main():
         state["bound"][ME] = run
         reply(True, {"run": state["runs"][run]}, state)
     if command in ("run-use", "run-show"):
+        if command == "run-show" and "run_show_reply" in state:
+            reply(True, state["run_show_reply"])
         run = state["runs"].get(option(args, "--id"))
         if not run:
             reply(False, {"code": "run_not_found", "message": "no such Run"})
