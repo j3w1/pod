@@ -181,7 +181,11 @@ def _folder_worktree(state: State, worktree: str, commit: str | None) -> str:
 
 def open_(cwd: Path, *, source: str | None = None, text: str | None = None, objective: str | None = None,
           target: str = "main", branch: str | None = None, pr: int | None = None, run: str | None = None,
-          continues: str | None = None, criteria: list[str] | None = None, delivery: bool = True) -> dict:
+          continues: str | None = None, criteria: list[str] | None = None, delivery: bool = True,
+          seat: bool = False) -> dict:
+    if seat and delivery:
+        raise PodError("seat_requires_no_delivery", "--seat is only valid with --no-delivery.",
+                       fix="pass --no-delivery with --seat")
     root, repository, slug, workspace = place(cwd)
     if workspace and (delivery or branch or pr or target != "main"):
         raise PodError("folder_no_delivery", "An Orca folder workspace has no Git checkout, so its objective has no branch, "
@@ -210,8 +214,11 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
                 raise PodError("folder_binding_mismatch", f"Objective {objective} belongs to an Orca folder workspace.",
                                fix="run Pod from the Orca terminal of its folder workspace")
             _require_owner(state)
-            if state.objective.get("source") != described:
-                raise PodError("objective_exists", f"Objective {objective} already exists with a different source.",
+            if state.objective.get("source") != described or (seat and not state.seat):
+                raise PodError("objective_exists",
+                               f"Objective {objective} already exists with a different source."
+                               if state.objective.get("source") != described
+                               else f"Objective {objective} already exists and is not marked as a seat.",
                                fix="choose another --objective id, or continue it with `pod resume`")
             return view(root, state, where, remote=False, gate=False)
         if run:
@@ -230,7 +237,8 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
                      "pr": pr, **({} if delivery else {"delivery": "none"}),
                      "base": gitio.merge_base(root, head, f"origin/{target}") or head}
         writer.append(
-            {"kind": "objective", "id": objective, "source": described, **bound, "run": run, "continues": continues},
+            {"kind": "objective", "id": objective, "source": described, **bound, "run": run, "continues": continues,
+             **({"seat": True} if seat else {})},
             *({"kind": "criterion", "id": f"c{index}", "text": row["text"], "state": "open",
                **({"line": row["line"]} if "line" in row else {})} for index, row in enumerate(rows, 1)))
         return view(root, fold(writer.entries), where, remote=False, gate=False)
@@ -423,10 +431,35 @@ def _worktree_slug(display: str, ident: str) -> str:
     return slug or ident
 
 
-def _tab_role(profile: str | None, role: str, *, in_folder: bool = False) -> str:
+_TAB_ROLE_MAX = 24
+
+
+def _validate_tab_role(value: str | None) -> str | None:
+    """Validate an explicit worker tab role: trimmed free text, 1-24 characters, no '│' or line break."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise PodError("tab_role_invalid", "Tab role must be a non-empty string.",
+                       fix=f"pass --tab-role NAME (1-{_TAB_ROLE_MAX} characters, no '│' or newline)")
+    if "│" in value or (value and value.splitlines() != [value]):
+        raise PodError("tab_role_invalid", f"Tab role {value!r} must not contain '│' or a line break.",
+                       fix=f"pass --tab-role NAME (1-{_TAB_ROLE_MAX} characters, no '│' or newline)")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > _TAB_ROLE_MAX:
+        raise PodError("tab_role_invalid",
+                       f"Tab role must be 1 to {_TAB_ROLE_MAX} characters after trimming (got {len(cleaned)}).",
+                       fix=f"pass --tab-role NAME (1-{_TAB_ROLE_MAX} characters, no '│' or newline)")
+    return cleaned
+
+
+def _tab_role(profile: str | None, role: str, *, in_folder: bool = False, tab_role: str | None = None) -> str:
     """CE Dev role word for a worker tab, never the raw profile name or kind.
 
-    A `ui-design` worker in a folder workspace objective is the Analyst's Designer; elsewhere it builds UI."""
+    An explicit `tab_role` comes first. Otherwise a `ui-design` worker in a folder workspace objective
+    is the Analyst's Designer; elsewhere it builds UI."""
+    explicit = (tab_role or "").strip()
+    if explicit:
+        return explicit
     name = (profile or "").strip().lower()
     if name == "ui-design" and in_folder:
         return "Designer"
@@ -469,7 +502,7 @@ _TAB_DESCRIPTION_MAX = 34
 
 
 def _tab_title(profile: str | None, role: str, route: str, title: str, requested: str | None = None, *,
-               in_folder: bool = False, flagged: bool = False) -> str:
+               in_folder: bool = False, flagged: bool = False, tab_role: str | None = None) -> str:
     """`<Role> │ <model>/<effort> │ <description>` (U+2502 bar, one space each side); the description is cut to 34 characters.
     A review that runs under a recorded reviewer exception starts with `⚑ `, so the exception shows on its tab."""
     segments = route.split("/")
@@ -485,7 +518,7 @@ def _tab_title(profile: str | None, role: str, route: str, title: str, requested
     short = _clean_topic(bare) or " ".join(bare.split())
     if len(short) > _TAB_DESCRIPTION_MAX:
         short = short[:_TAB_DESCRIPTION_MAX - 1].rstrip() + "…"
-    role_part = ("⚑ " if flagged else "") + _tab_role(profile, role, in_folder=in_folder)
+    role_part = ("⚑ " if flagged else "") + _tab_role(profile, role, in_folder=in_folder, tab_role=tab_role)
     return " │ ".join(part for part in (role_part, model_part, short) if part)
 
 
@@ -501,7 +534,7 @@ def _task_title(profile: str | None, role: str, route: str, objective: str, iden
 def _rename_worker_tab(run: str, state: State, ident: str, started: dict, *, profile: str | None, role: str,
                        requested_route: str, effective_route: str, title: str,
                        flagged: bool = False, v0232: bool = False,
-                       exclude_dispatch: str | None = None) -> str | None:
+                       exclude_dispatch: str | None = None, tab_role: str | None = None) -> str | None:
     """Apply the guarded tab rename for a started worker; returns a note string on failure, or None."""
     in_folder = folder(state)
     title_args = (profile, role, requested_route, state.id, ident, title)
@@ -509,7 +542,7 @@ def _rename_worker_tab(run: str, state: State, ident: str, started: dict, *, pro
         failed = orca.rename(
             run, started,
             _tab_title(profile, role, effective_route, title, requested_route,
-                       in_folder=in_folder, flagged=flagged),
+                       in_folder=in_folder, flagged=flagged, tab_role=tab_role),
             task_title=_task_title(*title_args), marker=f"[{state.id}:{ident}]",
             workspace=state.objective.get("workspace_id") if in_folder else None,
             v0232_task_title=_task_title(*title_args, v0232=True) if v0232 else None,
@@ -927,17 +960,18 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
              reason: str | None = None, exclude_agents: list[str] | None = None, dry_run: bool = False,
              paths_: list[str] | None = None, commit: str | None = None,
              context: list[str] | None = None, worktree: str | None = None, retry: str | None = None,
-             name: str | None = None, words: str | None = None, after: str | None = None, why: str | None = None,
-             follow_up: str | None = None) -> dict:
+             name: str | None = None, tab_role: str | None = None, words: str | None = None, after: str | None = None,
+             why: str | None = None, follow_up: str | None = None) -> dict:
     if follow_up:
         others = {"--role": role, "--profile": profile, "--route": route, "--reason": reason, "--exclude-agent": exclude_agents,
-                  "--paths": paths_, "--context": context, "--retry": retry, "--name": name,
+                  "--paths": paths_, "--context": context, "--retry": retry, "--name": name, "--tab-role": tab_role,
                   "--words": words, "--after": after, "--why": why, "--worktree": worktree}
         given = [flag for flag, value in others.items() if value is not None and value is not False]
         if given:
             raise PodError("follow_up_flags", f"A follow-up keeps {follow_up}'s role, profile, route, worktree and paths; "
                            f"{', '.join(given)} cannot change them.",
                            fix="drop those flags, or dispatch fresh work when the job or profile changes")
+    tab_role = _validate_tab_role(tab_role)
     if worktree is not None and not worktree.strip():
         raise PodError("worktree_invalid", "--worktree was given an empty selector.",
                        fix="omit --worktree for this worktree, or name a selector such as new-child or path:<dir>")
@@ -1035,6 +1069,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                       **({"profile": res.profile, "mcp": res.mcp} if res.profile else {}),
+                      **({"tab_role": tab_role} if tab_role else {}),
                       "browser_scope": routefile.browser_scope(
                           routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
                           if res.profile else None),
@@ -1091,7 +1126,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         note = _rename_worker_tab(run, state, ident, started, profile=res.profile, role=role,
                                   requested_route=route,
                                   effective_route=routefile.canonical_effective(started.get("effective")) or route,
-                                  title=title, flagged=bool(exception))
+                                  title=title, flagged=bool(exception), tab_role=tab_role)
         if note:
             result["note"] = note
         return result
@@ -1371,6 +1406,7 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
                   "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                   "follows": parent_id,
                   **({"profile": parent["profile"], "mcp": parent.get("mcp")} if parent.get("profile") else {}),
+                  **({"tab_role": parent["tab_role"]} if parent.get("tab_role") else {}),
                   "browser_scope": parent.get("browser_scope") or "none"}
     text = packet(state, assignment, spec)
     subject = _task_title(parent.get("profile"), role, route, state.id, ident, title)
@@ -1425,6 +1461,7 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict, *, counts=Non
             effective_route=routefile.canonical_effective(started.get("effective")) or row["route"],
             title=row["title"],
             exclude_dispatch=parent["dispatch"],
+            tab_role=row.get("tab_role"),
         )
         if rename_note:
             notes.append(rename_note)
@@ -1730,6 +1767,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
             run, state, ident, started_info, profile=row.get("profile"), role=row["role"],
             requested_route=row["route"], effective_route=effective_canon, title=row["title"],
             flagged=bool(row.get("review_exception")), v0232=True,
+            tab_role=row.get("tab_role"),
         )
         if rename_note:
             result["note"] = rename_note
@@ -2016,6 +2054,10 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             entries.append(observed)
             done.append(f"check exit {observed['exit']}" + (
                 "" if observed.get("tree") else " (the tree was not one clean commit throughout: binds to no commit)"))
+        for text in given.get("add_criterion") or []:
+            ident = state.next_id("c", list(state.criteria) + [row["id"] for row in entries if row["kind"] == "criterion"])
+            entries.append({"kind": "criterion", "id": ident, "text": text, "state": "open"})
+            done.append(f"{ident} added")
         for ident in given.get("met") or []:
             criterion(ident)
             named = [str(value) for value in given.get("facts") or []]
@@ -2041,10 +2083,6 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             criterion(ident)
             entries.append({"kind": "criterion", "id": ident, "after_merge": True})
             done.append(f"{ident} is proved after the merge")
-        for text in given.get("add_criterion") or []:
-            ident = state.next_id("c", list(state.criteria) + [row["id"] for row in entries if row["kind"] == "criterion"])
-            entries.append({"kind": "criterion", "id": ident, "text": text, "state": "open"})
-            done.append(f"{ident} added")
         if given.get("waive"):
             known = {row["id"] for row in proof.findings(root, state, gitio.commit(root))}
             if given["waive"] not in known or not given.get("why"):
@@ -2091,6 +2129,25 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             done.append(", ".join(fields) + " updated")
         if not entries:
             raise PodError("nothing_to_record", "Nothing was named to record.", fix="run `pod record --help`")
+        if state.seat and (given.get("met") or given.get("drop_criterion")):
+            open_ids = {cid for cid, row in state.criteria.items() if row["state"] == "open"}
+            seat_words = _seat_words(given.get("words"))
+            for entry in entries:
+                if entry.get("kind") != "criterion":
+                    continue
+                if entry.get("state") == "open":
+                    open_ids.add(entry["id"])
+                elif entry.get("state") in ("met", "dropped"):
+                    was_open = len(open_ids)
+                    open_ids.discard(entry["id"])
+                    if was_open == 1 and not open_ids:
+                        if not seat_words:
+                            raise PodError(
+                                "seat_words_required",
+                                f"Seat objective {state.id} cannot close its last open criterion without j3w1's or the Director's words.",
+                                fix=f'ask j3w1 or the Director, then repeat `pod record --objective {state.id} … --words "<j3w1\'s or the Director\'s words>"`',
+                            )
+                        entry.update(seat_words)
         writer.append(*entries)
         result = {"recorded": done, "entries": [row["n"] for row in writer.entries[-len(entries):]]}
         after = fold(writer.entries)
@@ -2110,6 +2167,13 @@ def _line(text: str, limit: int = 160) -> str:
 
 def _words(given: dict) -> dict:
     return {"words": given["words"][:1000]} if given.get("words") else {}
+
+
+def _seat_words(words: object) -> dict:
+    if not isinstance(words, str):
+        return {}
+    cleaned = words.strip()
+    return {"words": cleaned[:1000]} if cleaned else {}
 
 
 def _may_decide(given: dict, what: str) -> None:
@@ -2268,14 +2332,18 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
 
 
 def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool = False) -> dict:
-    target, root, _, here = locate(cwd, objective)
+    target, root, here = _objective_target(cwd, objective, command="status")
     entries = log.read(target)
     if not entries:
         raise PodError("objective_unknown", f"There is no objective {target.stem}.", fix="run `pod status --all`")
-    folded = guard(fold(entries), here)
+    folded = fold(entries)
+    if _gone_workspace(folded, here, command="status") is None:
+        guard(folded, here)
     result = view(root, folded, target, remote=remote)
     if typed:                                  # the typed projection is for `--json` readers only
         result["assignment_records"], result["events"] = _assignment_records(folded)
+    elif folded.seat:
+        result["seat"] = True
     return result
 
 
@@ -2348,9 +2416,9 @@ def _folder_logs(objective: str, *, besides: Path | None = None) -> list[Path]:
     return found
 
 
-def _drop_target(cwd: Path, objective: str | None) -> tuple[Path, Path, dict | None]:
-    """The log `pod drop` changes. Its own place's log comes first, as always; a folder objective
-    whose workspace may be gone is found by id from anywhere, and an id that could mean either is refused."""
+def _objective_target(cwd: Path, objective: str | None, *, command: str) -> tuple[Path, Path, dict | None]:
+    """The log `pod status` or `pod drop` uses. Its own place's log comes first, as always; a folder
+    objective whose workspace may be gone is found by id from anywhere, and an id that could mean either is refused."""
     try:
         target, root, _, here = locate(cwd, objective)
     except PodError as exc:
@@ -2367,7 +2435,7 @@ def _drop_target(cwd: Path, objective: str | None) -> tuple[Path, Path, dict | N
     if len(others) + local > 1:
         raise PodError("objective_unclear", f"More than one objective is called {objective}: "
                        + ", ".join(str(path.parent.name) for path in ([target] if local else []) + others) + ".",
-                       fix="run `pod drop` from the objective's own worktree or folder workspace")
+                       fix=f"run `pod {command}` from the objective's own worktree or folder workspace")
     if local:
         return target, root, here
     if not others:
@@ -2376,11 +2444,15 @@ def _drop_target(cwd: Path, objective: str | None) -> tuple[Path, Path, dict | N
     return others[0], Path(fold(log.read(others[0])).objective.get("worktree") or cwd), None
 
 
-def _gone_workspace(state: State, here: dict | None) -> dict | None:
+def _drop_target(cwd: Path, objective: str | None) -> tuple[Path, Path, dict | None]:
+    return _objective_target(cwd, objective, command="drop")
+
+
+def _gone_workspace(state: State, here: dict | None, *, command: str = "drop") -> dict | None:
     """Proof, read from Orca now, that a folder objective's own workspace no longer exists.
 
     None when this terminal is in that workspace. A workspace that still exists is refused: the
-    objective is dropped from its own terminal."""
+    objective is acted on from its own terminal."""
     if not folder(state) or (here is not None and _same_workspace(state.objective, here)):
         return None
     bound, instance = state.objective.get("workspace_id"), state.objective.get("workspace_instance_id")
@@ -2388,22 +2460,31 @@ def _gone_workspace(state: State, here: dict | None) -> dict | None:
     if not proof:
         raise PodError("folder_binding_mismatch", f"Objective {state.id} is bound to workspace {bound} ({instance}), "
                        "which Orca still lists or cannot rule out.",
-                       fix="run `pod drop` from the Orca terminal of the objective's own folder workspace")
+                       fix=f"run `pod {command}` from the Orca terminal of the objective's own folder workspace")
     return {"workspace_id": bound, "instance_id": instance, "orca": proof}
 
 
-def drop(cwd: Path, objective: str | None, *, why: str) -> dict:
+def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None) -> dict:
     """Stop an objective. Its settled workers are released; unfinished or unmerged work is left where it is.
 
     A folder objective whose workspace Orca no longer lists can be dropped by id from any terminal;
     that proof is recorded with the drop."""
     target, root, here = _drop_target(cwd, objective)
     with _write_objective(target) as (writer, state):
-        gone = _gone_workspace(state, here)
+        gone = _gone_workspace(state, here, command="drop")
         if gone is None:
             _require_owner(guard(state, here))
         if not state.dropped:
-            writer.append({"kind": "objective", "dropped": True, "why": why, **({"workspace_gone": gone} if gone else {})})
+            seat_words = _seat_words(words) if state.seat else {}
+            if state.seat and not seat_words:
+                raise PodError(
+                    "seat_words_required",
+                    f"Seat objective {state.id} cannot be dropped without j3w1's or the Director's words.",
+                    fix=f'ask j3w1 or the Director, then run `pod drop --objective {state.id} --why "…" --words "<j3w1\'s or the Director\'s words>"`',
+                )
+            writer.append({"kind": "objective", "dropped": True, "why": why,
+                           **({"workspace_gone": gone} if gone else {}),
+                           **seat_words})
         state = fold(writer.entries)
         result = {"objective": state.id, "state": "dropped",
                   **cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
