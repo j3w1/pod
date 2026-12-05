@@ -1,7 +1,9 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
-import os
+import re
 
-from pod import commands, log, routefile
+from pod import cli, commands, log, routefile
 from tests.core.support import CoreCase
 
 
@@ -90,8 +92,10 @@ class RouteSkipsTests(CoreCase):
                 ("codex/gpt-6.1-terra/high", "soft_drained_agent"),
             ],
         )
-        self.assertIn("quota exhausted", impl_rec["route_skips"][0]["detail"])
-        self.assertIn("soft drain window", impl_rec["route_skips"][1]["detail"])
+        self.assertEqual(impl_rec["route_skips"][0]["detail"], "pool agy-gemini paused")
+        self.assertEqual(impl_rec["route_skips"][1]["detail"], "agent codex soft-drained")
+        self.assertNotIn("quota exhausted", impl_rec["route_skips"][0]["detail"])
+        self.assertNotIn("soft drain window", impl_rec["route_skips"][1]["detail"])
 
         self.assertEqual(
             [(s["route"], s["code"]) for s in inv_rec["route_skips"]],
@@ -302,12 +306,17 @@ class RouteSkipsTests(CoreCase):
             [("antigravity/gemini-4-neon/medium", "paused_agent")],
         )
 
-        # 2. Follow-up on a1 records its own resolution (route_skips: []), never copying a1's skips.
+        # 2. Follow-up on a1 creates no Resolution, so it stores no route_skips key (follows is retained).
         self.finish(retried["task"], {"outcome": "succeeded", "summary": "part one"})
         follow = commands.dispatch(self.repo, None, follow_up="a1", title="follow step", spec="Check more.")
         self.assertEqual(follow["follows"], "a1")
         a2_rec = self.record_by_id(follow["assignment"])
-        self.assertEqual(a2_rec["route_skips"], [])
+        self.assertEqual(a2_rec["follows"], "a1")
+        self.assertNotIn("route_skips", a2_rec)
+        raw_follow = next(e for e in self.entries("widget")
+                          if e.get("kind") == "assignment" and e.get("id") == follow["assignment"])
+        self.assertEqual(raw_follow["follows"], "a1")
+        self.assertNotIn("route_skips", raw_follow)
 
         # 3. Retrying work as a fresh dispatch after holds change records the new resolution's skips.
         self.write_profile_config()  # clear pause
@@ -316,49 +325,158 @@ class RouteSkipsTests(CoreCase):
         a3_rec = self.record_by_id(fresh["assignment"])
         self.assertEqual(a3_rec["route_skips"], [])
 
-    def test_detail_sanitization_bounds_length_strips_outside_paths_and_excludes_env_and_blocked_steps(self):
-        outside_path = "/var/log/quota-monitor/secret.log"
-        inside_path = str(self.repo / "src" / "inside.py")
-        traversal_path = str(self.repo / ".." / "outside-secret.txt")
-        os.environ["POD_TEST_SECRET_ENV"] = "SUPER_SECRET_ENV_VALUE_XYZ"
-        try:
-            long_reason = f"quota hit see {outside_path} and {inside_path} and {traversal_path} " + ("detail " * 40)
-            self.write_profile_config(paused=f"  agy-gemini: {long_reason}\n")
-            dispatched = commands.dispatch(self.repo, None, role="investigate", title="sanitize", spec="Inspect.")
-            rec = self.record_by_id(dispatched["assignment"])
-            self.assertEqual(len(rec["route_skips"]), 1)
-            detail = rec["route_skips"][0]["detail"]
-            self.assertLessEqual(len(detail), 200)
-            self.assertEqual(detail, detail.strip())
-            self.assertNotIn(outside_path, detail)
-            self.assertNotIn("/var/log", detail)
-            self.assertNotIn(str(self.repo), detail)
-            self.assertIn("src/inside.py", detail)
-            self.assertNotIn("outside-secret.txt", detail)
-            self.assertNotIn("SUPER_SECRET_ENV_VALUE_XYZ", detail)
-            self.assertIn("antigravity/gemini-4-neon/medium", detail)
-        finally:
-            os.environ.pop("POD_TEST_SECRET_ENV", None)
+    def test_safe_detail_by_construction_excludes_hold_reason_free_text_and_unknown_codes_bounded(self):
+        self.assertFalse(hasattr(commands, "_ABS_PATH"))
+        synth_env = "POD_SYNTH_ENV=demo_val_99"
+        file_uri = "file:///opt/sample/note.txt"
+        win_path = r"C:\Users\sample\secret.txt"
+        bracket_path = "/[sample]"
+        reason = f"{synth_env} {file_uri} {win_path} {bracket_path}"
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cli.main(["models", "--pause", "agy-gemini", "--reason", reason, "--ttl", "30m"])
+        self.assertEqual(rc, 0, err.getvalue())
 
-        # Trace extraction keeps skipped and blocked steps before selected, and stops at selected.
+        dispatched = commands.dispatch(self.repo, None, role="investigate", title="safe detail", spec="Inspect.")
+        self.assertEqual(dispatched["route"], "codex/gpt-6.1-terra/high")
+        rec = self.record_by_id(dispatched["assignment"])
+        self.assertEqual(len(rec["route_skips"]), 1)
+        detail = rec["route_skips"][0]["detail"]
+        self.assertLessEqual(len(detail), 200)
+        self.assertRegex(detail, r"^pool agy-gemini paused until \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        for forbidden in (synth_env, "demo_val_99", file_uri, win_path, bracket_path):
+            self.assertNotIn(forbidden, detail)
+
+        # Trace extraction keeps skipped and blocked steps before selected, never copies TraceStep.reason
+        # or exception text, and bounds unknown codes to a fixed generic text <=200 chars.
+        long_unknown_code = "custom_" + ("x" * 240)
         steps = [
-            routefile.TraceStep("r1/m/high", "skipped", "paused_agent", "  Skipped r1/m/high: see /etc/hosts.  "),
-            routefile.TraceStep("r2/m/high", "blocked", "author_family", "Blocked r2/m/high: same family."),
-            routefile.TraceStep("r3/m/high", "selected", "selected", "Selected r3/m/high."),
-            routefile.TraceStep("r4/m/high", "skipped", "excluded_agent", "After selected must be ignored."),
+            routefile.TraceStep("antigravity/gemini-4-neon/medium", "skipped", "paused_agent",
+                                f"Skipped: {reason}"),
+            routefile.TraceStep("codex/gpt-6.1-terra/high", "blocked", "author_family",
+                                f"Blocked: {win_path} secret overlay reason"),
+            routefile.TraceStep("claude/opus/high", "skipped", "effort_not_supported",
+                                f"Exception text: {file_uri} /[sample]"),
+            routefile.TraceStep("claude/sonnet/high", "skipped", "custom_code",
+                                f"Free text {synth_env}"),
+            routefile.TraceStep("claude/sonnet/high", "skipped", long_unknown_code,
+                                f"Free text {bracket_path}"),
+            routefile.TraceStep("claude/opus/high", "selected", "selected", "Selected."),
+            routefile.TraceStep("codex/gpt-6.1-terra/high", "skipped", "excluded_agent",
+                                "After selected must be ignored."),
         ]
-        extracted = commands._route_skips(steps, repo_root=self.repo)
+        extracted = commands._route_skips(steps)
+        self.assertEqual(len(extracted), 5)
         self.assertEqual(
-            extracted,
+            extracted[:4],
             [
-                {"route": "r1/m/high", "code": "paused_agent", "detail": "Skipped r1/m/high: see ."},
-                {"route": "r2/m/high", "code": "author_family", "detail": "Blocked r2/m/high: same family."},
+                {"route": "antigravity/gemini-4-neon/medium", "code": "paused_agent",
+                 "detail": "agent antigravity paused"},
+                {"route": "codex/gpt-6.1-terra/high", "code": "author_family",
+                 "detail": "author family (OpenAI)"},
+                {"route": "claude/opus/high", "code": "effort_not_supported",
+                 "detail": "effort not supported"},
+                {"route": "claude/sonnet/high", "code": "custom_code",
+                 "detail": "skipped (custom_code)"},
             ],
         )
-        # Without a repo root (e.g. folder workspace), every absolute path is stripped.
-        no_repo = commands._route_skips(
-            [routefile.TraceStep("r1/m/high", "skipped", "paused_agent", f"Skipped r1/m/high: at {inside_path}")],
-            repo_root=None,
+        self.assertTrue(extracted[4]["detail"].startswith("skipped (custom_"))
+        self.assertLessEqual(len(extracted[4]["detail"]), 200)
+        for item in extracted:
+            for forbidden in (synth_env, file_uri, win_path, bracket_path, "secret overlay reason"):
+                self.assertNotIn(forbidden, item["detail"])
+
+    def test_typed_status_assignments_strings_unchanged_with_and_without_skips(self):
+        # Dispatch with skips, accept it.
+        self.write_profile_config(paused="  agy-gemini: quota hit\n")
+        with_skips = commands.dispatch(self.repo, None, role="investigate", title="same title", spec="Look.")
+        self.finish(with_skips["task"], {"outcome": "succeeded", "summary": "done"})
+        commands.accept(self.repo, None, with_skips["assignment"])
+
+        # Clear pause and dispatch without skips, accept it with the exact same role/title/outcome.
+        self.write_profile_config()
+        without_skips = commands.dispatch(self.repo, None, role="investigate", title="same title", spec="Look.")
+        self.finish(without_skips["task"], {"outcome": "succeeded", "summary": "done"})
+        commands.accept(self.repo, None, without_skips["assignment"])
+
+        typed = commands.status(self.repo, None, remote=False, typed=True)
+        typed_with = next(line for line in typed["assignments"] if line.startswith(f"{with_skips['assignment']} "))
+        typed_without = next(line for line in typed["assignments"] if line.startswith(f"{without_skips['assignment']} "))
+        # Typed status assignments[] keeps the exact d6ff3dd0 format whether skips exist or not.
+        self.assertEqual(typed_with.split(" ", 1)[1], typed_without.split(" ", 1)[1])
+        self.assertEqual(typed_with, f"{with_skips['assignment']} investigate accepted (read, succeeded): same title")
+        self.assertNotIn("skipped:", typed_with)
+        self.assertNotIn("skipped:", typed_without)
+        # Typed record still carries the full skips list.
+        self.assertEqual(
+            [(s["route"], s["code"]) for s in self.record_by_id(with_skips["assignment"], typed_status=typed)["route_skips"]],
+            [("antigravity/gemini-4-neon/medium", "paused_agent")],
         )
-        self.assertNotIn(str(self.repo), no_repo[0]["detail"])
-        self.assertNotIn("src/inside.py", no_repo[0]["detail"])
+        self.assertEqual(self.record_by_id(without_skips["assignment"], typed_status=typed)["route_skips"], [])
+
+        # Text status renders "; skipped: ..." only for the assignment that skipped routes.
+        plain = commands.status(self.repo, None, remote=False, typed=False)
+        plain_with = next(line for line in plain["assignments"] if line.startswith(f"{with_skips['assignment']} "))
+        plain_without = next(line for line in plain["assignments"] if line.startswith(f"{without_skips['assignment']} "))
+        self.assertIn("; skipped: antigravity/gemini-4-neon/medium (paused_agent)", plain_with)
+        self.assertEqual(plain_without, typed_without)
+
+        # pod status --all --json (listing) keeps its schema unchanged and does not gain an assignments list.
+        listing_json = commands.listing(typed=True)
+        self.assertNotIn("assignments", listing_json["objectives"][0])
+
+    def test_text_status_skip_suffix_bounded_with_25_skipped_candidates(self):
+        disabled_routes = [f"codex/model-{i:02d}/high" for i in range(1, 26)]
+        selected_route = "claude/opus/high"
+        route_lines = "".join(f"  {r}: disabled\n" for r in disabled_routes)
+        route_lines += f"  {selected_route}: enabled\n"
+        profile_routes = " ".join([*disabled_routes, selected_route])
+        self.write_routes(
+            "schema: pod/v2\n"
+            f"routes:\n{route_lines}"
+            "preferred: null\n"
+            "pinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            f"  scout: investigate {profile_routes}\n"
+            "default_profiles:\n"
+            "  investigate: scout\n"
+        )
+        dispatched = commands.dispatch(self.repo, None, role="investigate", title="many skips", spec="Inspect.")
+        self.assertEqual(dispatched["route"], selected_route)
+
+        # Typed record preserves all 25 skips; typed assignments[] string stays suffix-free.
+        typed = commands.status(self.repo, None, remote=False, typed=True)
+        rec = self.record_by_id(dispatched["assignment"], typed_status=typed)
+        self.assertEqual(len(rec["route_skips"]), 25)
+        self.assertEqual([s["route"] for s in rec["route_skips"]], disabled_routes)
+        self.assertTrue(all(s["code"] == "route_not_enabled" for s in rec["route_skips"]))
+        self.assertNotIn("skipped:", typed["assignments"][0])
+
+        # Text status caps the suffix to <=160 chars, at most 3 routes, and "+N more".
+        plain = commands.status(self.repo, None, remote=False, typed=False)
+        line = plain["assignments"][0]
+        self.assertIn("; skipped: ", line)
+        suffix = line[line.index("; skipped: "):]
+        self.assertLessEqual(len(suffix), 160)
+        match = re.search(r", \+(\d+) more$", suffix)
+        self.assertIsNotNone(match, suffix)
+        more_count = int(match.group(1))
+        shown_body = suffix[len("; skipped: "):match.start()]
+        shown_items = [part.strip() for part in shown_body.split(",") if part.strip()]
+        self.assertGreaterEqual(len(shown_items), 1)
+        self.assertLessEqual(len(shown_items), 3)
+        self.assertEqual(len(shown_items) + more_count, 25)
+        for hidden_route in disabled_routes[len(shown_items):]:
+            self.assertNotIn(hidden_route, suffix)
+
+        # Direct bounds checks: 4 short skips cap at 3 + "+1 more"; an oversized single route stays <=160 chars.
+        short_skips = [{"route": f"r{i}/m/high", "code": "paused_agent", "detail": "agent paused"} for i in range(1, 5)]
+        self.assertEqual(
+            commands._format_route_skips(short_skips),
+            "; skipped: r1/m/high (paused_agent), r2/m/high (paused_agent), r3/m/high (paused_agent), +1 more",
+        )
+        oversized = [{"route": f"agent/{'m' * 170}/high", "code": "route_not_enabled", "detail": "route not enabled"}]
+        oversized_suffix = commands._format_route_skips(oversized)
+        self.assertLessEqual(len(oversized_suffix), 160)
+        self.assertTrue(oversized_suffix.startswith("; skipped: "))
