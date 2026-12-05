@@ -1,7 +1,9 @@
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import io
 import json
 import re
+from unittest import mock
 
 from pod import cli, commands, log, routefile
 from tests.core.support import CoreCase
@@ -92,8 +94,8 @@ class RouteSkipsTests(CoreCase):
                 ("codex/gpt-6.1-terra/high", "soft_drained_agent"),
             ],
         )
-        self.assertEqual(impl_rec["route_skips"][0]["detail"], "pool agy-gemini paused")
-        self.assertEqual(impl_rec["route_skips"][1]["detail"], "agent codex soft-drained")
+        self.assertEqual(impl_rec["route_skips"][0]["detail"], "route held: paused")
+        self.assertEqual(impl_rec["route_skips"][1]["detail"], "route held: soft-drained")
         self.assertNotIn("quota exhausted", impl_rec["route_skips"][0]["detail"])
         self.assertNotIn("soft drain window", impl_rec["route_skips"][1]["detail"])
 
@@ -161,27 +163,49 @@ class RouteSkipsTests(CoreCase):
         self.assertEqual(rev3["review_independence"], "same_family_fallback")
 
         status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        impl2_skips = self.record_by_id(impl2["assignment"], typed_status=status_doc)["route_skips"]
         self.assertEqual(
-            [(s["route"], s["code"]) for s in self.record_by_id(impl2["assignment"], typed_status=status_doc)["route_skips"]],
-            [("antigravity/gemini-4-neon/medium", "provider_refusal")],
+            impl2_skips,
+            [{
+                "route": "antigravity/gemini-4-neon/medium",
+                "code": "provider_refusal",
+                "detail": "route skipped after a provider refusal",
+            }],
         )
+        inv2_skips = self.record_by_id(inv2["assignment"], typed_status=status_doc)["route_skips"]
         self.assertEqual(
-            [(s["route"], s["code"]) for s in self.record_by_id(inv2["assignment"], typed_status=status_doc)["route_skips"]],
-            [("antigravity/gemini-4-neon/medium", "provider_refusal")],
+            inv2_skips,
+            [{
+                "route": "antigravity/gemini-4-neon/medium",
+                "code": "provider_refusal",
+                "detail": "route skipped after a provider refusal",
+            }],
         )
         rev1_rec = self.record_by_id(rev1["assignment"], typed_status=status_doc)
         self.assertEqual(
-            [(s["route"], s["code"]) for s in rev1_rec["route_skips"]],
-            [("codex/gpt-6.1-terra/high", "author_family")],
+            rev1_rec["route_skips"],
+            [{
+                "route": "codex/gpt-6.1-terra/high",
+                "code": "author_family",
+                "detail": "same family as the work's authors",
+            }],
         )
         self.assertEqual(rev1_rec["refusal"]["kind"], "provider_refusal")
 
         rev3_rec = self.record_by_id(rev3["assignment"], typed_status=status_doc)
         self.assertEqual(
-            [(s["route"], s["code"]) for s in rev3_rec["route_skips"]],
+            rev3_rec["route_skips"],
             [
-                ("claude/sonnet/high", "provider_refusal"),
-                ("antigravity/gemini-4-neon/high", "provider_refusal"),
+                {
+                    "route": "claude/sonnet/high",
+                    "code": "provider_refusal",
+                    "detail": "route skipped after a provider refusal",
+                },
+                {
+                    "route": "antigravity/gemini-4-neon/high",
+                    "code": "provider_refusal",
+                    "detail": "route skipped after a provider refusal",
+                },
             ],
         )
         # Existing review fields and refusal records stay intact.
@@ -326,7 +350,8 @@ class RouteSkipsTests(CoreCase):
         self.assertEqual(a3_rec["route_skips"], [])
 
     def test_safe_detail_by_construction_excludes_hold_reason_free_text_and_unknown_codes_bounded(self):
-        self.assertFalse(hasattr(commands, "_ABS_PATH"))
+        for removed in ("_ABS_PATH", "_hold_skip_detail", "_safe_until", "_safe_agent", "_safe_family"):
+            self.assertFalse(hasattr(commands, removed))
         synth_env = "POD_SYNTH_ENV=demo_val_99"
         file_uri = "file:///opt/sample/note.txt"
         win_path = r"C:\Users\sample\secret.txt"
@@ -343,8 +368,8 @@ class RouteSkipsTests(CoreCase):
         self.assertEqual(len(rec["route_skips"]), 1)
         detail = rec["route_skips"][0]["detail"]
         self.assertLessEqual(len(detail), 200)
-        self.assertRegex(detail, r"^pool agy-gemini paused until \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-        for forbidden in (synth_env, "demo_val_99", file_uri, win_path, bracket_path):
+        self.assertEqual(detail, "route held: paused")
+        for forbidden in (synth_env, "demo_val_99", file_uri, win_path, bracket_path, "agy-gemini", "until"):
             self.assertNotIn(forbidden, detail)
 
         # Trace extraction keeps skipped and blocked steps before selected, never copies TraceStep.reason
@@ -357,6 +382,8 @@ class RouteSkipsTests(CoreCase):
                                 f"Blocked: {win_path} secret overlay reason"),
             routefile.TraceStep("claude/opus/high", "skipped", "effort_not_supported",
                                 f"Exception text: {file_uri} /[sample]"),
+            routefile.TraceStep("antigravity/gemini-4-neon/medium", "blocked", "pinned_agent_excluded",
+                                f"Blocked Pin: {reason}"),
             routefile.TraceStep("claude/sonnet/high", "skipped", "custom_code",
                                 f"Free text {synth_env}"),
             routefile.TraceStep("claude/sonnet/high", "skipped", long_unknown_code,
@@ -366,22 +393,24 @@ class RouteSkipsTests(CoreCase):
                                 "After selected must be ignored."),
         ]
         extracted = commands._route_skips(steps)
-        self.assertEqual(len(extracted), 5)
+        self.assertEqual(len(extracted), 6)
         self.assertEqual(
-            extracted[:4],
+            extracted[:5],
             [
                 {"route": "antigravity/gemini-4-neon/medium", "code": "paused_agent",
-                 "detail": "agent antigravity paused"},
+                 "detail": "route held: paused"},
                 {"route": "codex/gpt-6.1-terra/high", "code": "author_family",
-                 "detail": "author family (OpenAI)"},
+                 "detail": "same family as the work's authors"},
                 {"route": "claude/opus/high", "code": "effort_not_supported",
                  "detail": "effort not supported"},
+                {"route": "antigravity/gemini-4-neon/medium", "code": "pinned_agent_excluded",
+                 "detail": "pinned route unavailable"},
                 {"route": "claude/sonnet/high", "code": "custom_code",
                  "detail": "skipped (custom_code)"},
             ],
         )
-        self.assertTrue(extracted[4]["detail"].startswith("skipped (custom_"))
-        self.assertLessEqual(len(extracted[4]["detail"]), 200)
+        self.assertTrue(extracted[5]["detail"].startswith("skipped (custom_"))
+        self.assertLessEqual(len(extracted[5]["detail"]), 200)
         for item in extracted:
             for forbidden in (synth_env, file_uri, win_path, bracket_path, "secret overlay reason"):
                 self.assertNotIn(forbidden, item["detail"])
@@ -480,3 +509,123 @@ class RouteSkipsTests(CoreCase):
         oversized_suffix = commands._format_route_skips(oversized)
         self.assertLessEqual(len(oversized_suffix), 160)
         self.assertTrue(oversized_suffix.startswith("; skipped: "))
+
+    def test_pool_exclude_on_antigravity_gemini_then_claude_records_fixed_route_detail(self):
+        self.write_routes(
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  antigravity/claude-sonnet-5-5/high: enabled\n"
+            "preferred: null\n"
+            "pinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  scout-agy: investigate antigravity/gemini-4-neon/medium antigravity/claude-sonnet-5-5/high\n"
+            "default_profiles:\n"
+            "  investigate: scout-agy\n"
+        )
+        dispatched = commands.dispatch(
+            self.repo, None, profile="scout-agy", title="pool exclude", spec="Inspect.",
+            exclude_agents=["agy-gemini"],
+        )
+        self.assertEqual(dispatched["route"], "antigravity/claude-sonnet-5-5/high")
+        rec = self.record_by_id(dispatched["assignment"])
+        self.assertEqual(
+            rec["route_skips"],
+            [{
+                "route": "antigravity/gemini-4-neon/medium",
+                "code": "excluded_agent",
+                "detail": "route excluded for this dispatch",
+            }],
+        )
+        self.assertNotIn("agent antigravity", rec["route_skips"][0]["detail"])
+
+    def test_review_profile_antigravity_claude_then_gemini_on_allowed_agent_records_fixed_route_detail(self):
+        self.write_routes(
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  antigravity/claude-sonnet-5-5/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "preferred: null\n"
+            "pinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  review-agy: review antigravity/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n"
+            "default_profiles:\n"
+            "  review: review-agy\n"
+        )
+        self.commit({"src/app.py": "print('ok')\n"})
+        dispatched = commands.dispatch(
+            self.repo, None, profile="review-agy", title="agy review", spec="Review.",
+        )
+        self.assertEqual(dispatched["route"], "antigravity/gemini-4-neon/high")
+        rec = self.record_by_id(dispatched["assignment"])
+        self.assertEqual(
+            rec["route_skips"],
+            [{
+                "route": "antigravity/claude-sonnet-5-5/high",
+                "code": "reviewer_agent_not_allowed",
+                "detail": "route not allowed as a reviewer",
+            }],
+        )
+        self.assertNotIn("agent antigravity", rec["route_skips"][0]["detail"])
+
+    def test_pool_pause_expiring_between_resolution_and_serialization_records_fixed_route_detail(self):
+        self.write_routes(
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  antigravity/gemini-4-neon/medium: enabled\n"
+            "  antigravity/claude-sonnet-5-5/high: enabled\n"
+            "preferred: null\n"
+            "pinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  scout-agy: investigate antigravity/gemini-4-neon/medium antigravity/claude-sonnet-5-5/high\n"
+            "default_profiles:\n"
+            "  investigate: scout-agy\n"
+            "paused_agents:\n"
+            "  agy-gemini: until=2099-01-01T00:00:10Z quota hit\n"
+        )
+        before_expiry = datetime(2099, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        after_expiry = datetime(2099, 1, 1, 0, 0, 20, tzinfo=timezone.utc)
+        real_active_holds = routefile.active_holds
+        real_resolve = commands._resolve_review_dispatch
+        after_resolution = False
+        post_resolution_lookups = 0
+
+        def fake_active_holds(holds, *, agents=(), now=None):
+            nonlocal post_resolution_lookups
+            if after_resolution:
+                post_resolution_lookups += 1
+                return real_active_holds(holds, agents=agents, now=after_expiry)
+            return real_active_holds(holds, agents=agents, now=before_expiry)
+
+        def wrapped_resolve(*args, **kwargs):
+            nonlocal after_resolution
+            result = real_resolve(*args, **kwargs)
+            after_resolution = True
+            return result
+
+        with (
+            mock.patch.object(routefile, "active_holds", side_effect=fake_active_holds),
+            mock.patch.object(commands, "_resolve_review_dispatch", side_effect=wrapped_resolve),
+        ):
+            dispatched = commands.dispatch(
+                self.repo, None, profile="scout-agy", title="expiring pool pause", spec="Inspect.",
+            )
+
+        self.assertEqual(dispatched["route"], "antigravity/claude-sonnet-5-5/high")
+        rec = self.record_by_id(dispatched["assignment"])
+        self.assertEqual(
+            rec["route_skips"],
+            [{
+                "route": "antigravity/gemini-4-neon/medium",
+                "code": "paused_agent",
+                "detail": "route held: paused",
+            }],
+        )
+        detail = rec["route_skips"][0]["detail"]
+        self.assertNotIn("agent antigravity", detail)
+        self.assertNotIn("agy-gemini", detail)
+        self.assertNotIn("until", detail)
+        self.assertEqual(post_resolution_lookups, 0)

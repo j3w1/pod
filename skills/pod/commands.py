@@ -1066,7 +1066,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                    fix=f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
         run = _dispatch_run(writer, state, new_run_lock)
         ident = state.next_id("a", state.assignments)
-        route_skips = _route_skips(res.trace, preferences=preferences)
+        route_skips = _route_skips(res.trace)
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                       **({"profile": res.profile, "mcp": res.mcp} if res.profile else {}),
@@ -2314,82 +2314,26 @@ _ROUTE_SKIP_DETAIL_LIMIT = 200
 _ROUTE_SKIP_TEXT_MAX_ITEMS = 3
 _ROUTE_SKIP_TEXT_MAX_CHARS = 160
 _SAFE_CODE = re.compile(r"[A-Za-z0-9_.-]+")
-_SAFE_FAMILY = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?")
+_ROUTE_SKIP_DETAILS: dict[str, str] = {
+    "paused_agent": "route held: paused",
+    "soft_drained_agent": "route held: soft-drained",
+    "excluded_agent": "route excluded for this dispatch",
+    "provider_refusal": "route skipped after a provider refusal",
+    "route_not_enabled": "route not enabled",
+    "effort_not_supported": "effort not supported",
+    "reviewer_agent_not_allowed": "route not allowed as a reviewer",
+    "author_family": "same family as the work's authors",
+    "route_outside_profiles": "route outside profiles",
+    "route_not_pinned": "route does not match pin",
+    "pinned_agent_excluded": "pinned route unavailable",
+}
 
 
-def _safe_agent(route: object) -> str | None:
-    if not isinstance(route, str):
-        return None
-    agent = route.split("/", 1)[0]
-    return agent if routefile.AGENT.fullmatch(agent) else None
-
-
-def _safe_family(route: object) -> str | None:
-    if not isinstance(route, str) or not routefile.ROUTE.fullmatch(route):
-        return None
-    family = routefile.route_family(route)
-    return family if family and _SAFE_FAMILY.fullmatch(family) else None
-
-
-def _safe_until(hold: routefile.AgentHold) -> str | None:
-    if not isinstance(hold.until, str) or not hold.until.strip():
-        return None
-    try:
-        parsed = routefile._parse_iso_utc(hold.until)
-    except ValueError:
-        return None
-    return parsed.isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def _hold_skip_detail(
-    route: str,
-    agent: str | None,
-    holds: dict[str, routefile.AgentHold] | None,
-    state_word: str,
-) -> str:
-    if holds and isinstance(route, str) and routefile.ROUTE.fullmatch(route):
-        hit = routefile._matched_hold(route, holds)
-        if hit is not None:
-            kind, key, hold = hit
-            if kind in ("agent", "pool") and routefile.AGENT.fullmatch(key):
-                until = _safe_until(hold)
-                return f"{kind} {key} {state_word}" + (f" until {until}" if until else "")
-    return f"agent {agent} {state_word}" if agent else f"agent {state_word}"
-
-
-def _skip_detail(
-    step: routefile.TraceStep,
-    *,
-    paused: dict[str, routefile.AgentHold] | None = None,
-    drained: dict[str, routefile.AgentHold] | None = None,
-) -> str:
-    """Safe, bounded skip detail built only from fixed templates and structured Pod values."""
+def _skip_detail(step: routefile.TraceStep) -> str:
+    """Fixed route-level skip detail per code, with no inferred scope or post-routing lookup."""
     code = step.code
-    agent = _safe_agent(step.route)
-    if code == "paused_agent":
-        detail = _hold_skip_detail(step.route, agent, paused, "paused")
-    elif code == "soft_drained_agent":
-        detail = _hold_skip_detail(step.route, agent, drained, "soft-drained")
-    elif code == "excluded_agent":
-        detail = f"agent {agent} excluded" if agent else "agent excluded"
-    elif code == "provider_refusal":
-        detail = f"prior provider refusal ({agent})" if agent else "prior provider refusal"
-    elif code == "route_not_enabled":
-        detail = "route not enabled"
-    elif code == "effort_not_supported":
-        detail = "effort not supported"
-    elif code == "reviewer_agent_not_allowed":
-        detail = f"reviewer agent {agent} not allowed" if agent else "reviewer agent not allowed"
-    elif code == "author_family":
-        family = _safe_family(step.route)
-        detail = f"author family ({family})" if family else "author family"
-    elif code == "route_outside_profiles":
-        detail = "route outside profiles"
-    elif code == "route_not_pinned":
-        detail = "route does not match pin"
-    elif code == "pinned_agent_excluded":
-        detail = f"pinned agent {agent} unavailable" if agent else "pinned agent unavailable"
-    else:
+    detail = _ROUTE_SKIP_DETAILS.get(code)
+    if detail is None:
         safe_code = code if isinstance(code, str) and _SAFE_CODE.fullmatch(code) else "unknown"
         detail = f"skipped ({safe_code})"
     if len(detail) > _ROUTE_SKIP_DETAIL_LIMIT:
@@ -2399,14 +2343,8 @@ def _skip_detail(
 
 def _route_skips(
     trace: list[routefile.TraceStep] | tuple[routefile.TraceStep, ...],
-    *,
-    preferences: routefile.Preferences | None = None,
 ) -> list[dict[str, str]]:
     """Skipped or blocked trace steps preceding the selected route, as ledger records."""
-    paused = (routefile.active_holds(preferences.paused_meta, agents=preferences.paused_agents)
-              if preferences is not None else None)
-    drained = (routefile.active_holds(preferences.soft_drained_meta, agents=preferences.soft_drained_agents)
-               if preferences is not None else None)
     skips: list[dict[str, str]] = []
     for step in trace:
         if step.status == "selected":
@@ -2415,7 +2353,7 @@ def _route_skips(
             skips.append({
                 "route": step.route,
                 "code": step.code,
-                "detail": _skip_detail(step, paused=paused, drained=drained),
+                "detail": _skip_detail(step),
             })
     return skips
 
