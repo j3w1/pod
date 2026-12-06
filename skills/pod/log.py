@@ -112,6 +112,17 @@ def run_lock(run: str | None):
 
 
 @contextmanager
+def lineage_lock(root: str | None):
+    """Serialize lineage-wide automatic-round writes. Acquire after the objective and Run locks."""
+    if not root:
+        yield
+        return
+    key = hashlib.sha256(root.encode()).hexdigest()
+    with locked(paths.state_home() / "run-locks" / f"lineage-{key}.lock"):
+        yield
+
+
+@contextmanager
 def rebind_lock(*, shared: bool = False):
     """Exclude Run writers during rebinding. Acquire after the objective lock and before Run locks."""
     with locked(paths.state_home() / "run-locks" / "rebind.lock", shared=shared):

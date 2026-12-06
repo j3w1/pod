@@ -573,7 +573,7 @@ class AutoRoundTests(CoreCase):
         self.assertIn("pod record --auto-round", second_hit.fix)
         self.assertIn("--words", second_hit.fix)
 
-        # Record --auto-round once: appends exact fact shape and allows one extra review dispatch.
+        # Record --auto-round once: appends exact fact shape (no `prior`) and allows one extra review assignment.
         recorded = commands.record(self.repo, None, auto_round=True, why="  Narrow error-text fix; no external risk.  ")
         self.assertEqual(len(recorded["entries"]), 1)
         fact = self.entries("widget")[recorded["entries"][0]]
@@ -581,6 +581,7 @@ class AutoRoundTests(CoreCase):
         self.assertEqual(fact["fact"], "auto_round")
         self.assertEqual(fact["why"], "Narrow error-text fix; no external risk.")
         self.assertEqual(fact["authority"], "review_auto_round preference")
+        self.assertNotIn("prior", fact)
         self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
 
         # A second --auto-round is refused immediately.
@@ -630,6 +631,300 @@ class AutoRoundTests(CoreCase):
         # Even if preference is turned off afterwards, the recorded auto_round keeps its meaning for its one round.
         self.write_routes(ROUTES + "review_auto_round: false\n")
         self.assertEqual(self.review()["verdict"], "pass")
+        # Once the bound assignment settles with a counting verdict (even pass), the allowance is spent.
+        after_pass = self.refused("review_cap", self.review)
+        self.assertIn("only j3w1", after_pass.fix)
+        self.assertNotIn("--auto-round", after_pass.fix)
+
+    def test_auto_round_binds_one_assignment_blocks_while_pending_and_frees_on_void_or_no_verdict(self):
+        import json
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.reach_person_decides()
+        recorded = commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+        fact_key = f"acme--widgets/widget#{recorded['entries'][0]}"
+
+        # 1) Start failed voids the assignment -> allowance stays free for retry.
+        self.change("e1\n")
+        self.set_orca(start_fails="provider unavailable")
+        self.refused("start_failed", commands.dispatch, self.repo, None, role="review", title="start fail",
+                     spec="Review.", route="codex/sol/high", reason="r")
+        self.set_orca(start_fails=None)
+        entries = self.entries("widget")
+        failed_start = next(e for e in entries if e.get("kind") == "assignment" and e.get("title") == "start fail")
+        self.assertEqual(failed_start.get("auto_round"), fact_key)
+
+        # 2) Next dispatch claims the allowance; while pending, another review dispatch is refused as still running.
+        started = commands.dispatch(self.repo, None, role="review", title="bound 1", spec="Review.",
+                                    route="codex/sol/high", reason="r")
+        bound_entry = next(e for e in self.entries("widget")
+                           if e.get("kind") == "assignment" and e.get("id") == started["assignment"]
+                           and "auto_round" in e)
+        self.assertEqual(bound_entry["auto_round"], fact_key)
+        pending_refusal = self.refused("review_cap", commands.dispatch, self.repo, None, role="review",
+                                       title="concurrent", spec="Review.", route="codex/sol/high", reason="r")
+        self.assertIn("still running", pending_refusal.fix)
+        self.assertIn(started["assignment"], pending_refusal.fix)
+
+        # 3) Provider refusal frees the allowance for a retry.
+        native = self.orca()
+        native["tasks"][started["task"]]["status"] = "blocked"
+        native["workers"][started["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(json.dumps(native))
+        commands.accept(self.repo, None, started["assignment"], refused=True)
+
+        # 4) Discarded without a verdict frees the allowance for a retry.
+        discarded_run = commands.dispatch(self.repo, None, role="review", title="bound 2", spec="Review.",
+                                          route="codex/sol/high", reason="r")
+        self.refused("review_cap", commands.dispatch, self.repo, None, role="review",
+                     title="while bound 2 runs", spec="Review.", route="codex/sol/high", reason="r")
+        self.finish(discarded_run["task"], {"outcome": "succeeded", "verdict": "fail", "findings": []})
+        commands.accept(self.repo, None, discarded_run["assignment"], discarded=True)
+
+        # 5) Accepted with no verdict frees the allowance for a retry.
+        no_verdict = commands.dispatch(self.repo, None, role="review", title="bound 3", spec="Review.",
+                                       route="codex/sol/high", reason="r")
+        self.finish(no_verdict["task"], {"outcome": "succeeded", "summary": "no verdict"})
+        commands.accept(self.repo, None, no_verdict["assignment"])
+
+        # 6) Non-counting review (did not complete) frees the allowance for a retry.
+        incomplete = commands.dispatch(self.repo, None, role="review", title="bound 4", spec="Review.",
+                                       route="codex/sol/high", reason="r")
+        self.finish(incomplete["task"], {"outcome": "failed", "verdict": "fail", "findings": []}, outcome="failed")
+        commands.accept(self.repo, None, incomplete["assignment"])
+
+        # 7) Settling with a counting pass spends the allowance; normal counting applies with no automatic round left.
+        final_run = commands.dispatch(self.repo, None, role="review", title="bound 5", spec="Review.",
+                                      route="codex/sol/high", reason="r")
+        self.finish(final_run["task"], {"outcome": "succeeded", "verdict": "pass", "findings": [], "summary": "clean"})
+        commands.accept(self.repo, None, final_run["assignment"])
+        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        spent_refusal = self.refused("review_cap", commands.dispatch, self.repo, None, role="review",
+                                     title="after pass", spec="Review.", route="codex/sol/high", reason="r")
+        self.assertNotIn("still running", spent_refusal.fix)
+        self.assertIn("only j3w1", spent_refusal.fix)
+
+    def test_late_failure_from_pre_grant_review_never_spends_or_blocks_auto_round(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, None, scope="Cut it to the smallest fix.")
+        self.change("c\n")
+        self.failed_review()
+        self.assertEqual(self.rounds()["failed"], 1)
+
+        # Reviewer sequence: review A starts below the cap, review B of the same commit hits the cap,
+        # --auto-round is recorded, then A's late failure is accepted -> first post-grant dispatch is still allowed.
+        self.change("d\n")
+        review_a = commands.dispatch(self.repo, None, role="review", title="review A", spec="Review.",
+                                     route="codex/sol/high", reason="r")
+        review_b = commands.dispatch(self.repo, None, role="review", title="review B", spec="Review.",
+                                     route="codex/sol/high", reason="r")
+        self.finish(review_b["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "bad",
+                                       "findings": [{"path": "a.py", "required": True, "text": "no"}]})
+        commands.accept(self.repo, None, review_b["assignment"])
+        self.assertEqual(self.rounds()["failed"], 2)
+
+        recorded = commands.record(self.repo, None, auto_round=True, why="Narrow fix after B.")
+        fact_key = f"acme--widgets/widget#{recorded['entries'][0]}"
+
+        # Late failure from A (dispatched before auto_round) counts ordinarily and never spends the allowance.
+        self.finish(review_a["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "late bad",
+                                       "findings": [{"path": "a.py", "required": True, "text": "late"}]})
+        commands.accept(self.repo, None, review_a["assignment"])
+        self.assertEqual(self.rounds()["failed"], 2)
+
+        # First post-grant dispatch is allowed and bound to auto_round.
+        self.change("e\n")
+        post_grant = commands.dispatch(self.repo, None, role="review", title="post-grant", spec="Review.",
+                                       route="codex/sol/high", reason="r")
+        bound = next(e for e in self.entries("widget")
+                     if e.get("kind") == "assignment" and e.get("id") == post_grant["assignment"] and "auto_round" in e)
+        self.assertEqual(bound["auto_round"], fact_key)
+        # While post-grant is pending, a second review is refused.
+        pending = self.refused("review_cap", commands.dispatch, self.repo, None, role="review", title="extra",
+                               spec="Review.", route="codex/sol/high", reason="r")
+        self.assertIn("still running", pending.fix)
+        # Once post-grant settles with fail, the allowance is spent.
+        self.finish(post_grant["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "still bad",
+                                         "findings": [{"path": "a.py", "required": True, "text": "no"}]})
+        commands.accept(self.repo, None, post_grant["assignment"])
+        self.assertEqual(self.rounds()["failed"], 3)
+        spent = self.refused("review_cap", self.review)
+        self.assertIn("only j3w1", spent.fix)
+
+    def test_late_failure_on_distinct_commit_raises_count_without_spending_auto_round(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, None, scope="Cut it.")
+        self.change("c\n")
+        self.failed_review()
+
+        # Review A starts below cap on commit d1; review B on commit d2 hits cap; --auto-round; A fails late (failed=3).
+        self.change("d1\n")
+        review_a = commands.dispatch(self.repo, None, role="review", title="review A", spec="Review.",
+                                     route="codex/sol/high", reason="r")
+        self.change("d2\n")
+        review_b = commands.dispatch(self.repo, None, role="review", title="review B", spec="Review.",
+                                     route="codex/sol/high", reason="r")
+        self.finish(review_b["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "bad",
+                                       "findings": [{"path": "a.py", "required": True, "text": "no"}]})
+        commands.accept(self.repo, None, review_b["assignment"])
+        commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+
+        self.finish(review_a["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "late bad",
+                                       "findings": [{"path": "a.py", "required": True, "text": "late"}]})
+        commands.accept(self.repo, None, review_a["assignment"])
+        self.assertEqual(self.rounds()["failed"], 3)
+
+        # First post-grant dispatch is still allowed even though failed rose to 3.
+        self.change("e\n")
+        self.assertEqual(self.review("pass")["verdict"], "pass")
+        self.refused("review_cap", self.review)
+
+    def test_auto_round_serializes_once_only_across_linked_open_objectives_in_different_runs(self):
+        import fcntl
+        import os
+        import threading
+        from unittest.mock import patch
+        from pod import log, orca, routefile
+        from pod.errors import PodError
+
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        commands.drop(self.repo, None, why="switch to linked runs")
+
+        # Part A: deterministic lock-held proof across two linked open objectives in different Runs.
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_one"):
+            run_a = orca.run_create("Parent work")
+            commands.open_(self.repo, text="Linked work", objective="parent", run=run_a, criteria=["it works"])
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+            run_b = orca.run_create("Child work")
+            commands.open_(self.repo, text="Linked child", objective="child", continues="parent",
+                           run=run_b, criteria=["it works"])
+
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_one"):
+            for text in ("a\n", "b\n"):
+                self.change(text)
+                started = commands.dispatch(self.repo, "parent", role="review", title="r", spec="Review.",
+                                            route="codex/sol/high", reason="r")
+                self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "no",
+                                              "findings": [{"path": "a.py", "required": True, "text": "no"}]})
+                commands.accept(self.repo, "parent", started["assignment"])
+            commands.record(self.repo, "parent", scope="Cut it.")
+            for text in ("c\n", "d\n"):
+                self.change(text)
+                started = commands.dispatch(self.repo, "parent", role="review", title="r", spec="Review.",
+                                            route="codex/sol/high", reason="r")
+                self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "no",
+                                              "findings": [{"path": "a.py", "required": True, "text": "no"}]})
+                commands.accept(self.repo, "parent", started["assignment"])
+
+        real_flock, real_append = fcntl.flock, log.Writer.append
+
+        def nonblocking(fd, operation):
+            real_flock(fd, operation | fcntl.LOCK_NB)
+
+        child_blocked = []
+
+        def contend_before_append(writer, *entries):
+            if entries and entries[0].get("fact") == "auto_round" and not child_blocked:
+                child_blocked.append(True)
+                with (patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"),
+                      patch.object(fcntl, "flock", side_effect=nonblocking)):
+                    with self.assertRaises(BlockingIOError):
+                        commands.record(self.repo, "child", auto_round=True, why="from child")
+            return real_append(writer, *entries)
+
+        with (patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_one"),
+              patch.object(log.Writer, "append", autospec=True, side_effect=contend_before_append)):
+            commands.record(self.repo, "parent", auto_round=True, why="from parent")
+
+        self.assertEqual(child_blocked, [True])
+        auto_facts = [e for obj in ("parent", "child") for e in self.entries(obj) if e.get("fact") == "auto_round"]
+        self.assertEqual(len(auto_facts), 1)
+        self.assertEqual(auto_facts[0]["why"], "from parent")
+
+        # While parent's bound review is pending, child in run_b is refused with review_cap ("still running").
+        self.change("e\n")
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_one"):
+            bound = commands.dispatch(self.repo, "parent", role="review", title="auto", spec="Review.",
+                                      route="codex/sol/high", reason="r")
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+            pending = self.refused("review_cap", commands.dispatch, self.repo, "child", role="review",
+                                   title="from child", spec="Review.", route="codex/sol/high", reason="r")
+            self.assertIn("still running", pending.fix)
+            self.assertIn(bound["assignment"], pending.fix)
+
+        # Part B: real two-thread concurrent race across two linked open objectives in different Runs.
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_one"):
+            run_c = orca.run_create("Parent 2")
+            commands.open_(self.repo, text="Linked work 2", objective="parent2", run=run_c, criteria=["it works"])
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+            run_d = orca.run_create("Child 2")
+            commands.open_(self.repo, text="Linked child 2", objective="child2", continues="parent2",
+                           run=run_d, criteria=["it works"])
+
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_one"):
+            for text in ("p1\n", "p2\n"):
+                self.change(text)
+                started = commands.dispatch(self.repo, "parent2", role="review", title="r", spec="Review.",
+                                            route="codex/sol/high", reason="r")
+                self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "no",
+                                              "findings": [{"path": "a.py", "required": True, "text": "no"}]})
+                commands.accept(self.repo, "parent2", started["assignment"])
+            commands.record(self.repo, "parent2", scope="Cut it.")
+            for text in ("p3\n", "p4\n"):
+                self.change(text)
+                started = commands.dispatch(self.repo, "parent2", role="review", title="r", spec="Review.",
+                                            route="codex/sol/high", reason="r")
+                self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "no",
+                                              "findings": [{"path": "a.py", "required": True, "text": "no"}]})
+                commands.accept(self.repo, "parent2", started["assignment"])
+
+        tls = threading.local()
+        barrier = threading.Barrier(2)
+        real_load = routefile.load
+        succeeded, refused_codes, unexpected = [], [], []
+        lock = threading.Lock()
+
+        def thread_run_current():
+            return {"id": tls.run, "consumer_generation": 1, "coordinator_handle": tls.term}
+
+        def synced_load(path=None):
+            res = real_load(path)
+            barrier.wait(timeout=5)
+            return res
+
+        def worker(obj_id, run_id, term):
+            tls.run, tls.term = run_id, term
+            try:
+                out = commands.record(self.repo, obj_id, auto_round=True, why=f"from {obj_id}")
+                with lock:
+                    succeeded.append((obj_id, out))
+            except PodError as exc:
+                with lock:
+                    refused_codes.append((obj_id, exc.code))
+            except BaseException as exc:
+                with lock:
+                    unexpected.append(exc)
+
+        with (patch.object(orca, "run_current", side_effect=thread_run_current),
+              patch.object(routefile, "load", side_effect=synced_load)):
+            t1 = threading.Thread(target=worker, args=("parent2", run_c, "term_one"))
+            t2 = threading.Thread(target=worker, args=("child2", run_d, "term_two"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+        self.assertEqual(unexpected, [])
+        self.assertEqual(len(succeeded), 1)
+        self.assertEqual(len(refused_codes), 1)
+        self.assertEqual(refused_codes[0][1], "auto_round_unavailable")
+        auto_facts_2 = [e for obj in ("parent2", "child2") for e in self.entries(obj) if e.get("fact") == "auto_round"]
+        self.assertEqual(len(auto_facts_2), 1)
 
     def test_auto_round_same_commit_failure_still_consumes_the_extra_round(self):
         self.write_routes(ROUTES + "review_auto_round: true\n")
