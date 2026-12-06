@@ -100,6 +100,10 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--auto-round", action="store_true",
                      help="use the one automatic extra review round when review_auto_round is enabled")
     one.add_argument("--note", metavar="TEXT", help="the continuation note: what a fresh conversation needs to go on")
+    one.add_argument("--wait", action="append", metavar="TYPE:VALUE",
+                     help="record a structured wait (repeatable; types: release, owner, designer, issue, parked)")
+    one.add_argument("--clear-wait", action="append", metavar="TYPE:VALUE",
+                     help="clear a recorded wait (repeatable)")
     one.add_argument("--pr", type=int, help="the pull request that delivers this objective")
     one.add_argument("--branch")
     one.add_argument("--coordinator-refused", action="store_true",

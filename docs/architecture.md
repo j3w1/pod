@@ -163,6 +163,25 @@ fact number, `at` is epoch seconds or null, always present and empty when none; 
 prints one line per refusal), leaving objective rows, `unaccepted[]`, `assignment_records[]` and
 event kinds unchanged.
 
+Structured waits on an open objective are recorded with repeatable `pod record --wait TYPE:VALUE`
+and cleared with repeatable `pod record --clear-wait TYPE:VALUE` under the folder/worktree guard
+(refusing another Git worktree with `workspace_mismatch`) and usual owner check (combinable only
+with each other; combining a wait flag with another `record` action is refused before anything is
+written, with `wait_exclusive` or the other action's own exclusivity code for
+`--coordinator-refused` / `--auto-round`; closed or dropped
+objectives refuse with `objective_closed` while keeping their stored waits readable). `TYPE` must be one of `release`, `owner`, `designer`, `issue` or `parked`, and `VALUE`
+must be non-empty, at most 120 characters, with no whitespace, control characters or invalid UTF-8; anything else
+refuses with `wait_invalid`. Clearing a wait that is not currently set refuses with `wait_not_set`,
+and setting one already set is idempotent without appending a new fact. Pod appends `wait` and
+`wait_cleared` facts (`{"kind": "fact", "fact": "wait" | "wait_cleared", "type", "value"}`), derives
+the active set in log order (exact `TYPE:VALUE` match; re-setting re-adds with the new fact's
+timestamp), and stores and shows waits without interpreting them. Single-objective
+`pod status --json` exposes top-level `waits: [{type, value, at}]` (always present, `[]` when none;
+plain-text status shows one line `waits: TYPE:VALUE …`), and `pod status --all --json` exposes
+top-level `waits: [{objective, type, value, at}]` beside `coordinator_refusals` only when at least
+one listed objective has an active wait (`at` is epoch seconds of the setting fact), leaving
+objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged.
+
 - `pod resume` takes the destination objective lock first, then the rebinding lock exclusively.
   `run-use` can unbind retained Runs beyond the one visible through `run-current`. The exclusive
   lock covers writes to every Run while Pod discovers the current Run and rebinds. Pod takes

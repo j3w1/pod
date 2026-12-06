@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import unicodedata
 
 from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, proof, routefile
 from .errors import PodError
@@ -2112,7 +2113,83 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
 
 _COORDINATOR_REFUSED_KEYS = frozenset({"coordinator_refused", "run", "terminal", "why"})
 _AUTO_ROUND_KEYS = frozenset({"auto_round", "why"})
+_WAIT_KEYS = frozenset({"wait", "clear_wait"})
 _AUTO_ROUND_AUTHORITY = "review_auto_round preference"
+WAIT_TYPES = ("release", "owner", "designer", "issue", "parked")
+_WAIT_VALUE_LIMIT = 120
+
+
+def _wait_invalid(raw: object) -> PodError:
+    allowed = ", ".join(WAIT_TYPES)
+    return PodError(
+        "wait_invalid",
+        f"Invalid wait {raw!r}: expected TYPE:VALUE with TYPE in {allowed} "
+        f"and a non-empty VALUE of at most {_WAIT_VALUE_LIMIT} characters with no whitespace or control characters.",
+        fix=f"pass TYPE:VALUE where TYPE is one of {allowed} (for example release:0.23.45 or owner:oq-1)",
+    )
+
+
+def _parse_wait(raw: object) -> tuple[str, str]:
+    if not isinstance(raw, str) or ":" not in raw:
+        raise _wait_invalid(raw)
+    wait_type, value = raw.split(":", 1)
+    if (
+        wait_type not in WAIT_TYPES
+        or not value
+        or len(value) > _WAIT_VALUE_LIMIT
+        or value.splitlines() != [value]
+        or any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in value)
+    ):
+        raise _wait_invalid(raw)
+    return wait_type, value
+
+
+def _record_wait(writer, state: State, root: Path, *, given: dict) -> dict:
+    """Record or clear structured waits on an open objective (exclusive of other `pod record` actions)."""
+    if not folder(state) and state.objective.get("worktree") != str(root):
+        expected = state.objective.get("worktree")
+        raise PodError(
+            "workspace_mismatch",
+            f"Objective {state.id} belongs to worktree {expected}, not {root}.",
+            fix=f"run Pod from {expected}" if expected else "run Pod from the objective's own worktree",
+        )
+    _require_owner(state)
+    extra = [key for key, value in given.items()
+             if key not in _WAIT_KEYS and value is not None and value is not False]
+    if extra:
+        raise PodError(
+            "wait_exclusive",
+            "--wait and --clear-wait cannot be combined with other `pod record` actions.",
+            fix="run `pod record --wait TYPE:VALUE` or `pod record --clear-wait TYPE:VALUE` on its own (or together)",
+        )
+    if state.closed:
+        raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
+    parsed_clear = [_parse_wait(item) for item in (given.get("clear_wait") or [])]
+    parsed_add = [_parse_wait(item) for item in (given.get("wait") or [])]
+    active_waits = {(fact["type"], fact["value"]) for fact in state.active_waits()}
+    entries: list[dict] = []
+    done: list[str] = []
+    for wait_type, value in parsed_clear:
+        if (wait_type, value) not in active_waits:
+            raise PodError(
+                "wait_not_set",
+                f"Wait {wait_type}:{value} is not set on objective {state.id}.",
+                fix=f"run `pod status --objective {state.id}` to see active waits",
+            )
+        active_waits.remove((wait_type, value))
+        entries.append({"kind": "fact", "fact": "wait_cleared", "type": wait_type, "value": value})
+        done.append(f"wait cleared ({wait_type}:{value})")
+    for wait_type, value in parsed_add:
+        if (wait_type, value) in active_waits:
+            done.append(f"wait already set ({wait_type}:{value})")
+            continue
+        active_waits.add((wait_type, value))
+        entries.append({"kind": "fact", "fact": "wait", "type": wait_type, "value": value})
+        done.append(f"wait set ({wait_type}:{value})")
+    if not entries:
+        return {"recorded": done, "entries": []}
+    written = writer.append(*entries)
+    return {"recorded": done, "entries": [row["n"] for row in written]}
 
 
 def _record_auto_round(writer, state: State, target: Path, *, given: dict) -> dict:
@@ -2262,9 +2339,12 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
     target, root, slug, here = locate(cwd, objective)
     with _write_objective(target) as (writer, state):
         guard(state, here)
-        _require_owner(state)
         if given.get("auto_round"):
+            _require_owner(state)
             return _record_auto_round(writer, state, target, given=given)
+        if given.get("wait") or given.get("clear_wait"):
+            return _record_wait(writer, state, root, given=given)
+        _require_owner(state)
         if given.get("run") is not None or given.get("terminal") is not None:
             raise PodError(
                 "coordinator_refused_required",
@@ -2678,6 +2758,32 @@ def _format_coordinator_refusal(row: dict) -> str:
     return f"#{row['fact']} {row['objective']} {row['run']} {row['terminal']}: {_line(str(row.get('why') or ''), 160)}"
 
 
+def _waits(state: State, *, with_objective: bool = False) -> list[dict]:
+    """Derived active waits from the objective log, in log order."""
+    return [
+        {
+            **({"objective": state.id} if with_objective else {}),
+            "type": fact["type"],
+            "value": fact["value"],
+            "at": _epoch(fact.get("at")),
+        }
+        for fact in state.active_waits()
+    ]
+
+
+def _format_waits(rows: list[dict]) -> str:
+    """One plain-text status line for active waits."""
+    return " ".join(f"{row['type']}:{row['value']}" for row in rows)
+
+
+def _format_listing_waits(rows: list[dict]) -> list[str]:
+    """Plain-text status lines for active waits across open objectives."""
+    grouped: dict[str, list[str]] = {}
+    for row in rows:
+        grouped.setdefault(row["objective"], []).append(f"{row['type']}:{row['value']}")
+    return [f"{objective}: {' '.join(items)}" for objective, items in grouped.items()]
+
+
 def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool = False) -> dict:
     target, root, here = _objective_target(cwd, objective, command="status")
     entries = log.read(target)
@@ -2688,10 +2794,14 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
         guard(folded, here)
     result = view(root, folded, target, remote=remote, show_skips=not typed)
     refusals = _coordinator_refusals(folded)
+    waits = _waits(folded)
     if typed:                                  # the typed projection is for `--json` readers only
         result["assignment_records"], result["events"] = _assignment_records(folded)
         result["coordinator_refusals"] = refusals
+        result["waits"] = waits
     else:
+        if waits:
+            result["waits"] = _format_waits(waits)
         if refusals:
             result["coordinator_refusals"] = [_format_coordinator_refusal(row) for row in refusals]
         auto_rounds = folded.of("auto_round")
@@ -2710,6 +2820,7 @@ def listing(*, typed: bool = False) -> dict:
     """The one read Pod offers other tools: open objectives and what they name. No provider is asked."""
     rows = []
     refusals = []
+    waits = []
     for target in log.every():
         try:
             state = fold(log.read(target))
@@ -2729,12 +2840,18 @@ def listing(*, typed: bool = False) -> dict:
         if typed:
             objective["assignment_records"], objective["events"] = _assignment_records(state)
         refusals.extend(_coordinator_refusals(state))
+        waits.extend(_waits(state, with_objective=True))
         rows.append(objective)
     result = {"schema": "pod-objectives/v1", "objectives": rows}
     if typed:
         result["coordinator_refusals"] = refusals
-    elif refusals:
-        result["coordinator_refusals"] = [_format_coordinator_refusal(row) for row in refusals]
+        if waits:
+            result["waits"] = waits
+    else:
+        if refusals:
+            result["coordinator_refusals"] = [_format_coordinator_refusal(row) for row in refusals]
+        if waits:
+            result["waits"] = _format_listing_waits(waits)
     return result
 
 
