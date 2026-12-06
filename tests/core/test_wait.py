@@ -164,6 +164,15 @@ class WaitTests(CoreCase):
         commands.record(self.repo, "widget", wait=[f"release:{max_val}"])
         self.assertEqual(commands.status(self.repo, "widget", remote=False, typed=True)["waits"][0]["value"], max_val)
         commands.record(self.repo, "widget", clear_wait=[f"release:{max_val}"])
+
+        # Private-use (Unicode category Co) and other printable characters are allowed.
+        pua_wait = "parked:a\ue000b"
+        commands.record(self.repo, "widget", wait=[pua_wait])
+        self.assertEqual(
+            [(w["type"], w["value"]) for w in commands.status(self.repo, "widget", remote=False, typed=True)["waits"]],
+            [("parked", "a\ue000b")],
+        )
+        commands.record(self.repo, "widget", clear_wait=[pua_wait])
         after_max = self.entries("widget")
 
         bad_inputs = [
@@ -231,11 +240,8 @@ class WaitTests(CoreCase):
         # Closed (--no-delivery) objective.
         commands.open_(self.repo, text="Done task", objective="done-obj", delivery=False)
         commands.record(self.repo, "done-obj", wait=["release:0.23.45", "owner:oq-1"])
-        # Cannot set a new wait in the same call that closes the objective.
-        self.refused("objective_closed", commands.record, self.repo, "done-obj",
-                     met=["c1"], why="finished", wait=["parked:card-1"])
-        # Clearing a wait while closing is allowed; leave one wait stored on the closed objective.
-        commands.record(self.repo, "done-obj", met=["c1"], why="finished", clear_wait=["owner:oq-1"])
+        commands.record(self.repo, "done-obj", clear_wait=["owner:oq-1"])
+        commands.record(self.repo, "done-obj", met=["c1"], why="finished")
         closed_entries = self.entries("done-obj")
 
         self.refused("objective_closed", commands.record, self.repo, "done-obj", wait=["issue:419"])
@@ -310,22 +316,67 @@ class WaitTests(CoreCase):
         self.refused("folder_binding_mismatch", commands.record, folder, "desk-1", clear_wait=["designer:r1"])
         self.assertEqual(log.read(desk_log), desk_before)
 
-    def test_combinable_with_other_record_actions_and_exclusive_with_special_modes(self):
+    def test_sibling_git_worktree_refused_with_workspace_mismatch(self):
         self.opened()
-        # Combine --wait with --note, and --clear-wait with --wait and --check + --met.
-        commands.record(self.repo, "widget", wait=["owner:oq-1"], note="waiting on j3w1")
-        commands.record(self.repo, "widget", clear_wait=["owner:oq-1"], wait=["release:0.23.45"],
-                        check="true", met=["c1"])
-        shown = commands.status(self.repo, "widget", remote=False, typed=True)
-        self.assertEqual(shown["note"], "waiting on j3w1")
-        self.assertEqual([(w["type"], w["value"]) for w in shown["waits"]], [("release", "0.23.45")])
-        self.assertTrue(shown["criteria"][0].startswith("c1 met:"))
+        commands.record(self.repo, "widget", wait=["release:0.23.45"])
+        sibling = (self.tmp / "sibling-wt").resolve()
+        self.git(self.repo, "worktree", "add", "-q", "-b", "sibling-branch", str(sibling), "main")
+        before = self.entries("widget")
 
-        # Idempotent --wait combined with --note still writes only the note.
-        before_combo = len(self.entries("widget"))
-        combo = commands.record(self.repo, "widget", wait=["release:0.23.45"], note="still waiting")
-        self.assertEqual(len(combo["entries"]), 1)
-        self.assertEqual(len(self.entries("widget")), before_combo + 1)
+        # Both --wait and --clear-wait from a sibling linked worktree with --objective ID are refused.
+        for argv in (
+            ("record", "--objective", "widget", "--wait", "owner:oq-1", "--json"),
+            ("record", "--objective", "widget", "--clear-wait", "release:0.23.45", "--json"),
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_pod(*argv, cwd=sibling)
+                self.assertEqual((code, err), (2, ""))
+                refused = json.loads(out)["refused"]
+                self.assertEqual(refused["code"], "workspace_mismatch")
+                self.assertIn(str(self.repo), refused["message"])
+                self.assertEqual(self.entries("widget"), before)
+
+        # Recording from a subdirectory of the objective's own worktree still works.
+        subdir = self.repo / "nested"
+        subdir.mkdir()
+        commands.record(subdir, "widget", clear_wait=["release:0.23.45"], wait=["owner:oq-1"])
+        shown = commands.status(self.repo, "widget", remote=False, typed=True)
+        self.assertEqual([(w["type"], w["value"]) for w in shown["waits"]], [("owner", "oq-1")])
+
+    def test_wait_exclusive_of_other_record_actions_and_no_partial_writes(self):
+        self.opened()
+        # --wait and --clear-wait combine with each other.
+        commands.record(self.repo, "widget", wait=["owner:oq-1"])
+        commands.record(self.repo, "widget", clear_wait=["owner:oq-1"], wait=["release:0.23.45"])
+        shown = commands.status(self.repo, "widget", remote=False, typed=True)
+        self.assertEqual([(w["type"], w["value"]) for w in shown["waits"]], [("release", "0.23.45")])
+        before = self.entries("widget")
+
+        # Failing-check path: --wait + --check (exit != 0) + --met refuses up front without writing anything.
+        self.refused(
+            "wait_exclusive", commands.record, self.repo, "widget",
+            wait=["owner:oq-2"], check="false", met=["c1"],
+        )
+        self.assertEqual(self.entries("widget"), before)
+
+        # Unbound-check path: dirty worktree + --wait + --check + --met refuses up front without writing anything.
+        dirty = self.repo / "untracked.tmp"
+        dirty.write_text("dirty\n", encoding="utf-8")
+        try:
+            self.refused(
+                "wait_exclusive", commands.record, self.repo, "widget",
+                wait=["owner:oq-2"], check="true", met=["c1"],
+            )
+            self.assertEqual(self.entries("widget"), before)
+        finally:
+            dirty.unlink()
+
+        # Other combinations are also refused with wait_exclusive and leave the log unchanged.
+        self.refused("wait_exclusive", commands.record, self.repo, "widget",
+                     wait=["owner:oq-2"], note="waiting on j3w1")
+        self.refused("wait_exclusive", commands.record, self.repo, "widget",
+                     clear_wait=["release:0.23.45"], note="done waiting")
+        self.assertEqual(self.entries("widget"), before)
 
         # Exclusive with --coordinator-refused and --auto-round.
         run = orca.run_create("Excl task")

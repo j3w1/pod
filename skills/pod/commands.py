@@ -2113,6 +2113,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
 
 _COORDINATOR_REFUSED_KEYS = frozenset({"coordinator_refused", "run", "terminal", "why"})
 _AUTO_ROUND_KEYS = frozenset({"auto_round", "why"})
+_WAIT_KEYS = frozenset({"wait", "clear_wait"})
 _AUTO_ROUND_AUTHORITY = "review_auto_round preference"
 WAIT_TYPES = ("release", "owner", "designer", "issue", "parked")
 _WAIT_VALUE_LIMIT = 120
@@ -2136,10 +2137,58 @@ def _parse_wait(raw: object) -> tuple[str, str]:
         wait_type not in WAIT_TYPES
         or not value
         or len(value) > _WAIT_VALUE_LIMIT
-        or any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in value)
+        or value.splitlines() != [value]
+        or any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf") for ch in value)
     ):
         raise _wait_invalid(raw)
     return wait_type, value
+
+
+def _record_wait(writer, state: State, root: Path, *, given: dict) -> dict:
+    """Record or clear structured waits on an open objective (exclusive of other `pod record` actions)."""
+    extra = [key for key, value in given.items()
+             if key not in _WAIT_KEYS and value is not None and value is not False and value != []]
+    if extra:
+        raise PodError(
+            "wait_exclusive",
+            "--wait and --clear-wait cannot be combined with other `pod record` actions.",
+            fix="run `pod record --wait TYPE:VALUE` or `pod record --clear-wait TYPE:VALUE` on its own (or together)",
+        )
+    if not folder(state) and state.objective.get("worktree") != str(root):
+        expected = state.objective.get("worktree")
+        raise PodError(
+            "workspace_mismatch",
+            f"Objective {state.id} belongs to worktree {expected}, not {root}.",
+            fix=f"run Pod from {expected}" if expected else "run Pod from the objective's own worktree",
+        )
+    if state.closed:
+        raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
+    parsed_clear = [_parse_wait(item) for item in (given.get("clear_wait") or [])]
+    parsed_add = [_parse_wait(item) for item in (given.get("wait") or [])]
+    active_waits = {(fact["type"], fact["value"]) for fact in state.active_waits()}
+    entries: list[dict] = []
+    done: list[str] = []
+    for wait_type, value in parsed_clear:
+        if (wait_type, value) not in active_waits:
+            raise PodError(
+                "wait_not_set",
+                f"Wait {wait_type}:{value} is not set on objective {state.id}.",
+                fix=f"run `pod status --objective {state.id}` to see active waits",
+            )
+        active_waits.remove((wait_type, value))
+        entries.append({"kind": "fact", "fact": "wait_cleared", "type": wait_type, "value": value})
+        done.append(f"wait cleared ({wait_type}:{value})")
+    for wait_type, value in parsed_add:
+        if (wait_type, value) in active_waits:
+            done.append(f"wait already set ({wait_type}:{value})")
+            continue
+        active_waits.add((wait_type, value))
+        entries.append({"kind": "fact", "fact": "wait", "type": wait_type, "value": value})
+        done.append(f"wait set ({wait_type}:{value})")
+    if not entries:
+        return {"recorded": done, "entries": []}
+    written = writer.append(*entries)
+    return {"recorded": done, "entries": [row["n"] for row in written]}
 
 
 def _record_auto_round(writer, state: State, target: Path, *, given: dict) -> dict:
@@ -2292,6 +2341,8 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         _require_owner(state)
         if given.get("auto_round"):
             return _record_auto_round(writer, state, target, given=given)
+        if given.get("wait") or given.get("clear_wait"):
+            return _record_wait(writer, state, root, given=given)
         if given.get("run") is not None or given.get("terminal") is not None:
             raise PodError(
                 "coordinator_refused_required",
@@ -2313,36 +2364,6 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 raise PodError("criterion_unknown", f"There is no criterion {ident}.",
                                fix="use one of: " + ", ".join(state.criteria))
             return state.criteria[ident]
-
-        waits_add = given.get("wait") or []
-        waits_clear = given.get("clear_wait") or []
-        wait_entries: list[dict] = []
-        wait_done: list[str] = []
-        wait_noop = False
-        if waits_add or waits_clear:
-            if state.closed:
-                raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
-            parsed_clear = [_parse_wait(item) for item in waits_clear]
-            parsed_add = [_parse_wait(item) for item in waits_add]
-            active_waits = {(fact["type"], fact["value"]) for fact in state.active_waits()}
-            for wait_type, value in parsed_clear:
-                if (wait_type, value) not in active_waits:
-                    raise PodError(
-                        "wait_not_set",
-                        f"Wait {wait_type}:{value} is not set on objective {state.id}.",
-                        fix=f"run `pod status --objective {state.id}` to see active waits",
-                    )
-                active_waits.remove((wait_type, value))
-                wait_entries.append({"kind": "fact", "fact": "wait_cleared", "type": wait_type, "value": value})
-                wait_done.append(f"wait cleared ({wait_type}:{value})")
-            for wait_type, value in parsed_add:
-                if (wait_type, value) in active_waits:
-                    wait_noop = True
-                    wait_done.append(f"wait already set ({wait_type}:{value})")
-                    continue
-                active_waits.add((wait_type, value))
-                wait_entries.append({"kind": "fact", "fact": "wait", "type": wait_type, "value": value})
-                wait_done.append(f"wait set ({wait_type}:{value})")
 
         observed = None
         if given.get("check"):
@@ -2431,11 +2452,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         if fields:
             entries.append({"kind": "objective", **fields})
             done.append(", ".join(fields) + " updated")
-        entries.extend(wait_entries)
-        done.extend(wait_done)
         if not entries:
-            if wait_noop:
-                return {"recorded": done, "entries": []}
             raise PodError("nothing_to_record", "Nothing was named to record.", fix="run `pod record --help`")
         if state.seat and (given.get("met") or given.get("drop_criterion")):
             open_ids = {cid for cid, row in state.criteria.items() if row["state"] == "open"}
@@ -2456,12 +2473,6 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                                 fix=f'ask j3w1 or the Director, then repeat `pod record --objective {state.id} … --words "<j3w1\'s or the Director\'s words>"`',
                             )
                         entry.update(seat_words)
-        if any(entry.get("kind") == "fact" and entry.get("fact") == "wait" for entry in wait_entries):
-            preview = fold(writer.entries)
-            for entry in entries:
-                apply(preview, {"at": "", **entry})
-            if preview.closed:
-                raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
         writer.append(*entries)
         result = {"recorded": done, "entries": [row["n"] for row in writer.entries[-len(entries):]]}
         after = fold(writer.entries)

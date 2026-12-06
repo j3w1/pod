@@ -165,9 +165,9 @@ event kinds unchanged.
 
 Structured waits on an open objective are recorded with repeatable `pod record --wait TYPE:VALUE`
 and cleared with repeatable `pod record --clear-wait TYPE:VALUE` under the usual owner check and
-folder/worktree guard (combinable with each other and with other ordinary `record` actions;
-closed or dropped objectives refuse with `objective_closed` while keeping their stored waits
-readable). `TYPE` must be one of `release`, `owner`, `designer`, `issue` or `parked`, and `VALUE`
+folder/worktree guard (refusing another Git worktree with `workspace_mismatch`; combinable only
+with each other, refusing other `record` actions with `wait_exclusive`; closed or dropped
+objectives refuse with `objective_closed` while keeping their stored waits readable). `TYPE` must be one of `release`, `owner`, `designer`, `issue` or `parked`, and `VALUE`
 must be non-empty, at most 120 characters, with no whitespace or control characters; anything else
 refuses with `wait_invalid`. Clearing a wait that is not currently set refuses with `wait_not_set`,
 and setting one already set is idempotent without appending a new fact. Pod appends `wait` and
