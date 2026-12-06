@@ -97,6 +97,8 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--verdict", choices=("pass", "fail"), help="with --carried")
     one.add_argument("--scope", metavar="TEXT", help="a change of scope")
     one.add_argument("--decision", metavar="TEXT")
+    one.add_argument("--auto-round", action="store_true",
+                     help="use the one automatic extra review round when review_auto_round is enabled")
     one.add_argument("--note", metavar="TEXT", help="the continuation note: what a fresh conversation needs to go on")
     one.add_argument("--pr", type=int, help="the pull request that delivers this objective")
     one.add_argument("--branch")
@@ -141,6 +143,7 @@ def _config(edit: bool) -> dict:
     return {"path": str(target), "capabilities": {"folder_no_delivery": True}, "status": found.status, **({"problem": found.problem} if found.problem else {}),
             "enabled": found.enabled(), "preferred": found.preferred, "pinned": found.pinned,
             "merge_authorization": found.merge_authorization, "review_cap": found.review_cap,
+            "review_auto_round": found.review_auto_round,
             "review_agents": found.review_agents,
             "paused_agents": found.paused_agents,
             **({"paused_meta": {k: routefile.hold_as_dict(v) for k, v in found.paused_meta.items() if v.has_metadata}}

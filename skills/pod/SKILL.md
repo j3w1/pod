@@ -131,6 +131,10 @@ review by a worker that changed nothing.
   smallest change that still meets the person's existing words and record
   `pod record --scope "<what was cut>"`. After that only the person's decision resets
   the count: send it as a decision with options and record `pod record --decision "…" --words "…"`.
+  When the person has enabled `review_auto_round: true`, once per line of work at that
+  person-decides cap hit you may take one automatic extra review round for a narrow, risk-free fix
+  with `pod record --auto-round --why "<why the fix is narrow and risk-free>"` (on its own); if
+  that extra round fails, only `--decision --words` allows another round.
 - For a correction review, commit the fixes, use `pod dispatch --role review --paths …` on
   the corrected paths, then `pod accept` the new assignment when Orca reports completion.
   The review must cover applicable corrected content and the reviewer must have changed nothing.

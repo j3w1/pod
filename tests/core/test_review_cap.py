@@ -21,7 +21,7 @@ class ReviewCapTests(CoreCase):
         self.commit({"a.py": text})
 
     def test_distinct_failed_targets_count_and_a_pass_does_not_reset(self):
-        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 1})
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
         self.change("a\n")
         self.failed_review()
         self.failed_review()                                  # a second reviewer failing the same commit is the same round
@@ -31,7 +31,7 @@ class ReviewCapTests(CoreCase):
         self.assertEqual(self.rounds()["failed"], 1)
         self.change("c\n")
         self.failed_review()
-        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 1})
+        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
 
     def test_reviews_that_cover_nothing_never_count(self):
         self.change("a\n")
@@ -62,7 +62,7 @@ class ReviewCapTests(CoreCase):
             self.orca_file.write_text(json.dumps(native))
             settled = commands.accept(self.repo, None, started["assignment"], refused=True)
             self.assertTrue(settled["void"])
-        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 1})
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
         # Two real failed rounds still fit before hitting the cap.
         self.failed_review()
         self.change("b\n")
@@ -80,7 +80,7 @@ class ReviewCapTests(CoreCase):
         self.assertIn("--words", refusal.fix)
         self.assertEqual(self.entries("widget"), before)
         commands.record(self.repo, None, scope="Cut it to the parser change.")
-        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0})
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
         for text in ("c\n", "d\n"):
             self.change(text)
             self.failed_review()
@@ -90,14 +90,14 @@ class ReviewCapTests(CoreCase):
         self.assertNotIn("--scope", refusal.fix)
         self.assertIn("only j3w1", refusal.fix)
         commands.record(self.repo, None, decision="Ship the smaller cut.", words=WORDS)
-        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0})
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
         self.assertEqual(self.review()["verdict"], "pass")
 
     def test_a_scope_before_the_cap_neither_resets_nor_uses_the_re_scope(self):
         self.change("a\n")
         self.failed_review()
         commands.record(self.repo, None, scope="Narrower.")
-        self.assertEqual(self.rounds(), {"failed": 1, "cap": 2, "rescope_left": 1})
+        self.assertEqual(self.rounds(), {"failed": 1, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
 
     def test_the_count_follows_the_source_issue_across_objectives(self):
         self.issue(5, "Make the widget", "## Done when\n- it works\n")
@@ -145,7 +145,7 @@ class ReviewCapTests(CoreCase):
                 commands.drop(self.repo, second, why="next case")                # closing both keeps the reset
                 commands.open_(self.repo, source=str(number), objective=f"{first}-third")
                 self.assertEqual(commands.status(self.repo, f"{first}-third", remote=False)["review_rounds"],
-                                 {"failed": 0, "cap": 2, "rescope_left": 0})
+                                 {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
                 commands.drop(self.repo, f"{first}-third", why="next case")
 
     def test_a_decision_recorded_before_cleared_lists_clears_what_came_before_it(self):
@@ -197,7 +197,7 @@ class ReviewCapTests(CoreCase):
                 commands.record(where, "first", scope="Cut it.")          # clears upstream's two only
                 commands.drop(where, "first", why="carried on in the fork")
         self.assertEqual(commands.status(fork, "first", remote=False)["review_rounds"],
-                         {"failed": 2, "cap": 2, "rescope_left": 0})
+                         {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
 
     def test_an_objective_keeps_its_reset_when_the_host_listing_cannot_see_its_log(self):
         from unittest import mock
@@ -211,7 +211,7 @@ class ReviewCapTests(CoreCase):
         commands.record(self.repo, "first", scope="Cut it.")
         with mock.patch.object(log, "every", return_value=[]):          # its directory cannot be listed
             self.assertEqual(commands.status(self.repo, "first", remote=False)["review_rounds"],
-                             {"failed": 0, "cap": 2, "rescope_left": 0})
+                             {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
 
     def test_a_host_listing_that_cannot_be_read_never_breaks_a_count(self):
         from unittest import mock
@@ -227,7 +227,7 @@ class ReviewCapTests(CoreCase):
         two = self.commit({"a.py": "b\n"})
         commands.record(self.repo, None, carried="an earlier review", commit=two, paths=["a.py"], verdict="fail",
                         scope="Cut it.")
-        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0})
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
 
     def test_a_scope_keeps_the_meaning_it_had_when_recorded(self):
         self.write_routes(ROUTES + "review_cap: 3\n")
@@ -236,7 +236,7 @@ class ReviewCapTests(CoreCase):
             self.failed_review()
         commands.record(self.repo, None, scope="Narrower.")                     # 2 of 3: no reset
         self.write_routes(ROUTES)                                                # the cap goes back to 2
-        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 1})
+        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
 
     def test_a_configured_cap_refuses_at_its_own_limit(self):
         self.write_routes(ROUTES + "review_cap: 3\n")
@@ -306,13 +306,13 @@ class LineageTests(CoreCase):
             self.reviewed("item-a", "fail", text)
         self.reviewed("item-b", "fail", "c\n")
         self.assertEqual(self.rounds("item-a")["failed"], 2)
-        self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1})
+        self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
         commands.resume(self.repo, "item-a")
         commands.record(self.repo, "item-a", scope="Cut it.")                 # item-a's own re-scope
-        self.assertEqual(self.rounds("item-a"), {"failed": 0, "cap": 2, "rescope_left": 0})
-        self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1})
+        self.assertEqual(self.rounds("item-a"), {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
         commands.drop(self.repo, "item-a", why="done")                          # ended after item-b opened: not its past
-        self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1})
+        self.assertEqual(self.rounds("item-b"), {"failed": 1, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
 
     def test_a_decision_in_one_line_of_work_leaves_another_alone_with_or_without_cleared(self):
         from pod import log
@@ -477,3 +477,346 @@ class ExceptionMarkerTests(CoreCase):
         self.assertTrue(self.orca()["rename_calls"][-1]["title"].startswith("⚑ Reviewer"))
         commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.")
         self.assertFalse(self.orca()["rename_calls"][-1]["title"].startswith("⚑"))
+
+
+class AutoRoundTests(CoreCase):
+    """pod#417: one automatic extra review round at the first person-decides cap hit under a person-set preference."""
+
+    def setUp(self):
+        super().setUp()
+        self.opened()
+
+    def rounds(self, objective=None):
+        return commands.status(self.repo, objective, remote=False)["review_rounds"]
+
+    def failed_review(self, **result):
+        return self.review("fail", [{"path": "a.py", "required": True, "text": "no"}], **result)
+
+    def change(self, text):
+        return self.commit({"a.py": text})
+
+    def run_pod(self, *argv):
+        import contextlib
+        import io
+        import os
+        out, err = io.StringIO(), io.StringIO()
+        here = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(list(argv))
+        finally:
+            os.chdir(here)
+        return code, out.getvalue(), err.getvalue()
+
+    def reach_person_decides(self):
+        for text in ("a\n", "b\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, None, scope="Cut it to the smallest fix.")
+        for text in ("c\n", "d\n"):
+            self.change(text)
+            self.failed_review()
+
+    def test_preference_parsing_valid_and_invalid_and_config_surface(self):
+        from pod import routefile
+        self.assertFalse(routefile.load().review_auto_round)
+        self.assertFalse(cli._config(False)["review_auto_round"])
+
+        for setting, expected in (("true", True), ("True", True), ("false", False), ("False", False)):
+            with self.subTest(setting=setting):
+                self.write_routes(ROUTES + f"review_auto_round: {setting}\n")
+                loaded = routefile.load()
+                self.assertEqual((loaded.status, loaded.review_auto_round), ("ok", expected))
+                self.assertIs(cli._config(False)["review_auto_round"], expected)
+
+        for bad in ("1", "0", '"true"', '"false"', "yes", "no", "null", "[true]", "\n  - true"):
+            with self.subTest(bad=bad):
+                self.write_routes(ROUTES + f"review_auto_round: {bad}\n")
+                loaded = routefile.load()
+                self.assertEqual((loaded.status, loaded.review_auto_round), ("invalid", False))
+                self.assertIn("review_auto_round", loaded.problem)
+                cfg = cli._config(False)
+                self.assertEqual((cfg["status"], cfg["review_auto_round"]), ("invalid", False))
+
+    def test_pod1_and_pod2_auto_round_allows_strictly_one_extra_round_then_requires_words(self):
+        from pod import state
+        self.assertIn("auto_round", state.FACTS)
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
+
+        # Not at person-decides point yet: 0 failures, 1 failure, 2 failures before re-scope.
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="too early")
+        self.change("a\n")
+        self.failed_review()
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="still 1 of 2")
+        self.change("b\n")
+        self.failed_review()
+        first_hit = self.refused("review_cap", self.review)
+        self.assertIn("--scope", first_hit.fix)
+        self.assertNotIn("--auto-round", first_hit.fix)
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="rescope left")
+
+        # After re-scope, still below cap -> refused.
+        commands.record(self.repo, None, scope="Cut it.")
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="0 after rescope")
+        self.change("c\n")
+        self.failed_review()
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="1 after rescope")
+
+        # Second cap hit (person-decides point): refusal fix mentions pod record --auto-round.
+        self.change("d\n")
+        self.failed_review()
+        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 1})
+        second_hit = self.refused("review_cap", self.review)
+        self.assertNotIn("--scope", second_hit.fix)
+        self.assertIn("pod record --auto-round", second_hit.fix)
+        self.assertIn("--words", second_hit.fix)
+
+        # Record --auto-round once: appends exact fact shape and allows one extra review dispatch.
+        recorded = commands.record(self.repo, None, auto_round=True, why="  Narrow error-text fix; no external risk.  ")
+        self.assertEqual(len(recorded["entries"]), 1)
+        fact = self.entries("widget")[recorded["entries"][0]]
+        self.assertEqual(fact["kind"], "fact")
+        self.assertEqual(fact["fact"], "auto_round")
+        self.assertEqual(fact["why"], "Narrow error-text fix; no external risk.")
+        self.assertEqual(fact["authority"], "review_auto_round preference")
+        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+
+        # A second --auto-round is refused immediately.
+        before = self.entries("widget")
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="second try")
+        self.assertEqual(self.entries("widget"), before)
+
+        # One extra review dispatch is allowed; if it fails, the VERY NEXT review hits review_cap (strictly 1 round).
+        self.change("e\n")
+        self.failed_review()
+        self.assertEqual(self.rounds(), {"failed": 3, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        after_auto = self.refused("review_cap", self.review)
+        self.assertNotIn("--auto-round", after_auto.fix)
+        self.assertNotIn("--scope", after_auto.fix)
+        self.assertIn("only j3w1", after_auto.fix)
+        self.assertIn("--words", after_auto.fix)
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="after fail")
+
+        # Person's --decision --words resets count to 0; next cap hit still refuses at cap (2, not 3).
+        commands.record(self.repo, None, decision="Try one more fix.", words=WORDS)
+        self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        self.change("f\n")
+        self.failed_review()
+        self.change("g\n")
+        self.failed_review()
+        third_hit = self.refused("review_cap", self.review)
+        self.assertNotIn("--auto-round", third_hit.fix)
+        self.assertIn("only j3w1", third_hit.fix)
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="still spent")
+
+    def test_auto_round_passing_review_and_void_review_handling(self):
+        import json
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.reach_person_decides()
+        commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+
+        # A provider-refused (void) review does not burn the one automatic extra round.
+        self.change("e\n")
+        started = commands.dispatch(self.repo, None, role="review", title="refused", spec="Review.",
+                                    route="codex/sol/high", reason="r")
+        native = self.orca()
+        native["tasks"][started["task"]]["status"] = "blocked"
+        native["workers"][started["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(json.dumps(native))
+        commands.accept(self.repo, None, started["assignment"], refused=True)
+
+        # Even if preference is turned off afterwards, the recorded auto_round keeps its meaning for its one round.
+        self.write_routes(ROUTES + "review_auto_round: false\n")
+        self.assertEqual(self.review()["verdict"], "pass")
+
+    def test_auto_round_same_commit_failure_still_consumes_the_extra_round(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.reach_person_decides()
+        commands.record(self.repo, None, auto_round=True, why="Re-check fix.")
+        # Failing again without even advancing the commit consumes the one extra round.
+        self.failed_review()
+        self.refused("review_cap", self.review)
+
+    def test_preference_false_or_absent_leaves_behaviour_unchanged(self):
+        for suffix in ("", "review_auto_round: false\n"):
+            with self.subTest(suffix=suffix):
+                self.write_routes(ROUTES + suffix)
+                commands.drop(self.repo, None, why="fresh")
+                commands.open_(self.repo, text="Make widget", objective=f"obj-{len(suffix)}", criteria=["it works"])
+                self.reach_person_decides()
+                self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+                refusal = self.refused("review_cap", self.review)
+                self.assertNotIn("--auto-round", refusal.fix)
+                self.assertIn("only j3w1", refusal.fix)
+                self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True,
+                             why="disabled")
+
+    def test_pod3_status_text_and_json_and_all_json_contracts(self):
+        import json
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.reach_person_decides()
+
+        # Before --auto-round: plain text does not show auto_round used; JSON review_rounds has auto_round_left=1.
+        code, text_before, err = self.run_pod("status", "--local")
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("auto_round:", text_before)
+        code, json_before, err = self.run_pod("status", "--local", "--json")
+        self.assertEqual((code, err), (0, ""))
+        parsed_before = json.loads(json_before)
+        self.assertEqual(parsed_before["review_rounds"],
+                         {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 1})
+        self.assertNotIn("auto_round", parsed_before)
+        before_json_keys = set(parsed_before.keys())
+
+        # Capture --all --json row keys before using --auto-round.
+        started = commands.dispatch(self.repo, None, role="investigate", title="check", spec="Check.")
+        code, all_before_out, err = self.run_pod("status", "--all", "--json")
+        self.assertEqual((code, err), (0, ""))
+        all_before = json.loads(all_before_out)
+        row_before = all_before["objectives"][0]
+        row_keys_before = set(row_before.keys())
+        unaccepted_keys_before = set(row_before["unaccepted"][0].keys())
+
+        # Record via CLI `pod record --auto-round --why ...`.
+        code, out, err = self.run_pod("record", "--auto-round", "--why", "Narrow typo fix, no risk.")
+        self.assertEqual((code, err), (0, ""), out + err)
+
+        # Plain-text status shows auto_round used and its why.
+        code, text_after, err = self.run_pod("status", "--local")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("auto_round: used (review_auto_round preference): Narrow typo fix, no risk.", text_after)
+
+        # --json top-level keys are unchanged; only review_rounds.auto_round_left flips 1 -> 0.
+        code, json_after, err = self.run_pod("status", "--local", "--json")
+        self.assertEqual((code, err), (0, ""))
+        parsed_after = json.loads(json_after)
+        self.assertEqual(set(parsed_after.keys()), before_json_keys)
+        self.assertNotIn("auto_round", parsed_after)
+        self.assertEqual(parsed_after["review_rounds"],
+                         {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+
+        # --all --json objective rows and unaccepted[] keys are unchanged.
+        code, all_after_out, err = self.run_pod("status", "--all", "--json")
+        self.assertEqual((code, err), (0, ""))
+        row_after = json.loads(all_after_out)["objectives"][0]
+        self.assertEqual(set(row_after.keys()), row_keys_before)
+        self.assertEqual(set(row_after["unaccepted"][0].keys()), unaccepted_keys_before)
+        self.assertEqual(row_after["unaccepted"][0]["assignment"], started["assignment"])
+
+    def test_record_auto_round_exclusivity_why_bounds_owner_and_closed(self):
+        import os
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.reach_person_decides()
+        before = self.entries("widget")
+
+        # Non-owner refused with not_current_owner.
+        prev = os.environ.get("ORCA_TERMINAL_HANDLE")
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_other"
+        try:
+            self.refused("not_current_owner", commands.record, self.repo, None, auto_round=True, why="nope")
+        finally:
+            if prev is None:
+                os.environ.pop("ORCA_TERMINAL_HANDLE", None)
+            else:
+                os.environ["ORCA_TERMINAL_HANDLE"] = prev
+        self.assertEqual(self.entries("widget"), before)
+
+        # Cannot combine --auto-round with any other record action.
+        for extra in (
+            {"note": "hi"},
+            {"scope": "cut"},
+            {"decision": "go"},
+            {"words": "yes"},
+            {"met": ["c1"]},
+            {"authorize": True},
+            {"pr": 0},
+            {"branch": ""},
+            {"run": "run_1"},
+        ):
+            with self.subTest(extra=extra):
+                self.refused("auto_round_exclusive", commands.record, self.repo, None,
+                             auto_round=True, why="narrow fix", **extra)
+                self.assertEqual(self.entries("widget"), before)
+
+        # Missing or blank --why refused.
+        for bad_why in (None, "", "   \n\t  "):
+            with self.subTest(bad_why=bad_why):
+                self.refused("reason_required", commands.record, self.repo, None, auto_round=True, why=bad_why)
+                self.assertEqual(self.entries("widget"), before)
+
+        # Long --why is stripped and capped at 600 chars.
+        long_why = "  " + ("x" * 700) + "  "
+        recorded = commands.record(self.repo, None, auto_round=True, why=long_why)
+        stored = self.entries("widget")[recorded["entries"][0]]
+        self.assertEqual(stored["why"], "x" * 600)
+
+        # Closed/dropped objective refuses --auto-round.
+        commands.drop(self.repo, None, why="done")
+        self.refused("objective_closed", commands.record, self.repo, "widget", auto_round=True, why="after drop")
+
+    def test_auto_round_follows_lineage_across_reopen_and_continuation(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.issue(12, "Make the widget", "## Done when\n- it works\n")
+        commands.drop(self.repo, None, why="switch to issue")
+        commands.open_(self.repo, source="12", objective="first")
+        self.reach_person_decides()
+        commands.record(self.repo, "first", auto_round=True, why="Narrow fix in parent.")
+        self.change("e\n")
+        self.failed_review()
+        commands.drop(self.repo, "first", why="reopen")
+
+        # Reopened objective inherits the spent auto round and cannot take a second one.
+        commands.open_(self.repo, source="12", objective="second")
+        self.assertEqual(self.rounds("second"), {"failed": 3, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        self.refused("auto_round_unavailable", commands.record, self.repo, "second", auto_round=True, why="again")
+        refusal = self.refused("review_cap", commands.dispatch, self.repo, "second", role="review", title="r",
+                               spec="Review.", route="codex/sol/high", reason="r")
+        self.assertNotIn("--auto-round", refusal.fix)
+        self.assertIn("only j3w1", refusal.fix)
+
+        # Plain-text status on child shows the lineage auto_round why.
+        plain = commands.status(self.repo, "second", remote=False, typed=False)
+        self.assertIn("Narrow fix in parent.", plain["auto_round"])
+
+    def test_auto_round_unused_failure_in_parent_carries_the_one_round_to_continuation(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        commands.drop(self.repo, None, why="switch")
+        commands.open_(self.repo, text="Make widget", objective="parent", criteria=["it works"])
+        self.reach_person_decides()
+        commands.record(self.repo, "parent", auto_round=True, why="Narrow fix before reopen.")
+        commands.drop(self.repo, "parent", why="reopen")
+
+        # Continuation sees auto_round_left=0 (already recorded) AND still gets that 1 extra round.
+        commands.open_(self.repo, text="Continue widget", objective="child", continues="parent", criteria=["it works"])
+        self.assertEqual(self.rounds("child"), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="second")
+        self.change("e\n")
+        self.failed_review()
+        self.refused("review_cap", self.review)
+
+    def test_overlay_auto_end_preserves_review_auto_round(self):
+        from pod import overlays, routefile
+        self.write_routes(
+            ROUTES
+            + "review_auto_round: true\n"
+            + "profiles:\n"
+            + "  build-fast: implement codex/sol/high\n"
+            + "overlays:\n"
+            + "  - name: temp-ov\n"
+            + "    kind: profile\n"
+            + "    scope: objective:widget\n"
+            + "    until: closed:objective:widget\n"
+            + "    words: j3w1 temporary route\n"
+            + "    set_by: tester\n"
+            + "    set_at: 2026-12-01T00:00:00Z\n"
+            + "    change:\n"
+            + "      build-fast: claude/opus/high\n"
+        )
+        commands.drop(self.repo, None, why="close objective to auto-end overlay")
+        prefs = overlays.evaluate()
+        self.assertEqual(prefs.status, "ok")
+        self.assertTrue(prefs.review_auto_round)
+        self.assertEqual(prefs.overlays, [])
+        self.assertTrue(routefile.load().review_auto_round)

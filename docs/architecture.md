@@ -417,7 +417,7 @@ No file means no rule. A file this version cannot read requires review and says 
 `<config home>/config.yaml` (`schema: pod/v2`) is the only authority for enabled routes,
 Preferred, Pin, `profiles`, `overlays`, `ended_overlays`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
 `role_holds`, `merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20,
-default 2), `max_active_workers`, `max_active_workers_by_role` and the verifier command. The
+default 2), `review_auto_round` (`false` by default), `max_active_workers`, `max_active_workers_by_role` and the verifier command. The
 person changes it through `pod models` or an editor and can name an
 owner to manage a pool or role hold, for example a quota monitor.
 Coordination reads it with `skills/pod/routefile.py` and loads nothing else about models.
@@ -454,13 +454,21 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   cap keeps that meaning even if the cap changes later. After that only a `decision` carrying the
   person's nonblank `--words` clears what is counted when it is recorded; a decision recorded
   before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
-  strictly before it. Before 0.23.18 the count followed the whole source issue. Known limit: two
+  strictly before it. When `review_auto_round: true` is set by the person, once per line of work
+  at that person-decides cap hit (re-scope used and `failed >= review_cap`) the coordinator may
+  run `pod record --auto-round --why "<why>"` on its own (`why` stripped, non-empty, ≤600
+  characters, appending an `auto_round` fact with `authority: "review_auto_round preference"` and
+  `prior` naming the uncounted failures it saw) to allow strictly one further review round; a
+  single further failed review reaches the cap again and requires `--decision --words`, and any
+  second `--auto-round` on the line (or calling it when the preference is false or outside that
+  cap hit) is refused with `auto_round_unavailable`. Before 0.23.18 the count followed the whole source issue. Known limit: two
   objectives open at once that continue the same line each fold under their own lock, so a
   `scope` recorded in both at the same moment can each take the one re-scope (pod#364). A folder review's plan hash covers the text the reviewer
   receives; folder reviews recorded before 0.23.17 have no hash, so each failed one counts as its
   own round in the bootstrap count. `pod status` (open, closed or dropped) shows `review_rounds: {failed, cap,
-  rescope_left}`; the `pod status --all` listing does not. At the cap a review dispatch is
-  refused with `review_cap`, and its fix says whether a re-scope is still available. A review
+  rescope_left, auto_round_left}` (plain-text status also prints the `auto_round` why when used);
+  the `pod status --all` listing does not. At the cap a review dispatch is
+  refused with `review_cap`, and its fix says whether a re-scope or `--auto-round` is available. A review
   dispatched under a recorded reviewer exception gets `⚑ ` before the role in its tab title.
 
 - **Profiles and role defaults.** An optional flat `profiles:` map defines one line per profile:
