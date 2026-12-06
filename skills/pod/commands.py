@@ -2138,7 +2138,7 @@ def _parse_wait(raw: object) -> tuple[str, str]:
         or not value
         or len(value) > _WAIT_VALUE_LIMIT
         or value.splitlines() != [value]
-        or any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf") for ch in value)
+        or any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in value)
     ):
         raise _wait_invalid(raw)
     return wait_type, value
@@ -2146,20 +2146,21 @@ def _parse_wait(raw: object) -> tuple[str, str]:
 
 def _record_wait(writer, state: State, root: Path, *, given: dict) -> dict:
     """Record or clear structured waits on an open objective (exclusive of other `pod record` actions)."""
-    extra = [key for key, value in given.items()
-             if key not in _WAIT_KEYS and value is not None and value is not False and value != []]
-    if extra:
-        raise PodError(
-            "wait_exclusive",
-            "--wait and --clear-wait cannot be combined with other `pod record` actions.",
-            fix="run `pod record --wait TYPE:VALUE` or `pod record --clear-wait TYPE:VALUE` on its own (or together)",
-        )
     if not folder(state) and state.objective.get("worktree") != str(root):
         expected = state.objective.get("worktree")
         raise PodError(
             "workspace_mismatch",
             f"Objective {state.id} belongs to worktree {expected}, not {root}.",
             fix=f"run Pod from {expected}" if expected else "run Pod from the objective's own worktree",
+        )
+    _require_owner(state)
+    extra = [key for key, value in given.items()
+             if key not in _WAIT_KEYS and value is not None and value is not False]
+    if extra:
+        raise PodError(
+            "wait_exclusive",
+            "--wait and --clear-wait cannot be combined with other `pod record` actions.",
+            fix="run `pod record --wait TYPE:VALUE` or `pod record --clear-wait TYPE:VALUE` on its own (or together)",
         )
     if state.closed:
         raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
@@ -2338,11 +2339,12 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
     target, root, slug, here = locate(cwd, objective)
     with _write_objective(target) as (writer, state):
         guard(state, here)
-        _require_owner(state)
         if given.get("auto_round"):
+            _require_owner(state)
             return _record_auto_round(writer, state, target, given=given)
         if given.get("wait") or given.get("clear_wait"):
             return _record_wait(writer, state, root, given=given)
+        _require_owner(state)
         if given.get("run") is not None or given.get("terminal") is not None:
             raise PodError(
                 "coordinator_refused_required",

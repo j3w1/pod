@@ -164,11 +164,11 @@ prints one line per refusal), leaving objective rows, `unaccepted[]`, `assignmen
 event kinds unchanged.
 
 Structured waits on an open objective are recorded with repeatable `pod record --wait TYPE:VALUE`
-and cleared with repeatable `pod record --clear-wait TYPE:VALUE` under the usual owner check and
-folder/worktree guard (refusing another Git worktree with `workspace_mismatch`; combinable only
+and cleared with repeatable `pod record --clear-wait TYPE:VALUE` under the folder/worktree guard
+(refusing another Git worktree with `workspace_mismatch`) and usual owner check (combinable only
 with each other, refusing other `record` actions with `wait_exclusive`; closed or dropped
 objectives refuse with `objective_closed` while keeping their stored waits readable). `TYPE` must be one of `release`, `owner`, `designer`, `issue` or `parked`, and `VALUE`
-must be non-empty, at most 120 characters, with no whitespace or control characters; anything else
+must be non-empty, at most 120 characters, with no whitespace, control characters or invalid UTF-8; anything else
 refuses with `wait_invalid`. Clearing a wait that is not currently set refuses with `wait_not_set`,
 and setting one already set is idempotent without appending a new fact. Pod appends `wait` and
 `wait_cleared` facts (`{"kind": "fact", "fact": "wait" | "wait_cleared", "type", "value"}`), derives

@@ -2,10 +2,15 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import patch
 
 from pod import cli, commands, log, orca, state
 from tests.core.support import CoreCase, ROUTES
+
+SKILLS = str(Path(__file__).resolve().parents[2] / "skills")
 
 
 class WaitTests(CoreCase):
@@ -211,6 +216,28 @@ class WaitTests(CoreCase):
         self.assertEqual(self.entries("widget"), after_max)
         self.assertGreater(len(after_max), len(before))
 
+    def test_surrogate_escaped_bytes_refused_via_cli_leaving_incomplete_tail_untouched(self):
+        self.opened()
+        target, _, _, _ = commands.locate(self.repo, "widget")
+        with target.open("ab") as fh:
+            fh.write(b'{"partial":true')
+        raw_before = target.read_bytes()
+
+        env = {**os.environ, "PYTHONPATH": SKILLS}
+        for flag in ("--wait", "--clear-wait"):
+            with self.subTest(flag=flag):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pod", "record", flag, b"parked:a\xffb", "--json"],
+                    cwd=self.repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual((proc.returncode, proc.stderr), (2, ""))
+                refused = json.loads(proc.stdout)["refused"]
+                self.assertEqual(refused["code"], "wait_invalid")
+                self.assertEqual(target.read_bytes(), raw_before)
+
     def test_clear_not_set_refused_atomically(self):
         self.opened()
         commands.record(self.repo, "widget", wait=["release:0.23.45"])
@@ -336,6 +363,27 @@ class WaitTests(CoreCase):
                 self.assertIn(str(self.repo), refused["message"])
                 self.assertEqual(self.entries("widget"), before)
 
+        # Sibling worktree with an objective that HAS a Run owned by another terminal still gets
+        # workspace_mismatch (stored-worktree check runs before the owner check).
+        run = orca.run_create("Owned sibling task")
+        commands.open_(self.repo, text="Owned sibling task", objective="owned-wt", criteria=["it works"], run=run)
+        commands.record(self.repo, "owned-wt", wait=["release:0.23.45"])
+        owned_before = self.entries("owned-wt")
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_other"
+        try:
+            for argv in (
+                ("record", "--objective", "owned-wt", "--wait", "owner:oq-1", "--json"),
+                ("record", "--objective", "owned-wt", "--clear-wait", "release:0.23.45", "--json"),
+            ):
+                with self.subTest(non_owner_sibling=argv):
+                    code, out, err = self.run_pod(*argv, cwd=sibling)
+                    self.assertEqual((code, err), (2, ""))
+                    refused = json.loads(out)["refused"]
+                    self.assertEqual(refused["code"], "workspace_mismatch")
+                    self.assertEqual(self.entries("owned-wt"), owned_before)
+        finally:
+            os.environ["ORCA_TERMINAL_HANDLE"] = "term_one"
+
         # Recording from a subdirectory of the objective's own worktree still works.
         subdir = self.repo / "nested"
         subdir.mkdir()
@@ -377,6 +425,22 @@ class WaitTests(CoreCase):
         self.refused("wait_exclusive", commands.record, self.repo, "widget",
                      clear_wait=["release:0.23.45"], note="done waiting")
         self.assertEqual(self.entries("widget"), before)
+
+        # Explicitly supplied empty non-wait options (e.g. --facts '') are still refused before any write.
+        commands.record(self.repo, "widget", wait=["parked:x"])
+        before_empty = self.entries("widget")
+        for argv in (
+            ("record", "--clear-wait", "parked:x", "--facts", "", "--json"),
+            ("record", "--wait", "owner:oq-2", "--paths", "", "--json"),
+            ("record", "--wait", "owner:oq-2", "--note", "", "--json"),
+        ):
+            with self.subTest(empty_opt=argv):
+                code, out, err = self.run_pod(*argv)
+                self.assertEqual((code, err), (2, ""))
+                self.assertEqual(json.loads(out)["refused"]["code"], "wait_exclusive")
+                self.assertEqual(self.entries("widget"), before_empty)
+        active = [(w["type"], w["value"]) for w in commands.status(self.repo, "widget", remote=False, typed=True)["waits"]]
+        self.assertIn(("parked", "x"), active)
 
         # Exclusive with --coordinator-refused and --auto-round.
         run = orca.run_create("Excl task")
