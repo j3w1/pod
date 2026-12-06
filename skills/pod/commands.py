@@ -1046,8 +1046,10 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         role = res.role
         route = res.route
         counts = _check_worker_cap(preferences, role, target, state, writer=writer, new_run_lock=new_run_lock)
+        auto_round_claim = None
         if role == "review":
-            _refuse_at_cap(state, target, preferences.review_cap)
+            auto_round_claim = _refuse_at_cap(state, target, preferences.review_cap,
+                                              auto_round=preferences.review_auto_round)
         if role == "review" and in_folder:
             pass                    # a plan review reads the task text; there is no commit or change to bind it to
         elif role == "review":
@@ -1081,6 +1083,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                       **({"context": context} if context else {}),
                       **({"plan": plan_digest} if role == "review" and in_folder and plan_digest else {}),
                       **({"author_families": sorted(authors)} if role == "review" else {}),
+                      **({"auto_round": auto_round_claim} if auto_round_claim else {}),
                       **({"review_exception": exception} if exception else {}),
                       **({"review_family_overlay": res.review_family_overlay} if res.review_family_overlay else {}),
                       **({"refusal_of": refusal_of} if refusal_of else {}),
@@ -1320,7 +1323,34 @@ def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> 
     return {key: row[0] for key, row in failures.items() if key not in cleared}, rescoped
 
 
-def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tuple = ()) -> dict:
+def _auto_round_allowance(state: State, target: Path) -> tuple[list[dict], dict | None]:
+    """This objective's own `auto_round` facts and allowance state (`free`, `pending`, or `spent`)."""
+    auto_rounds = state.of("auto_round")
+    if not auto_rounds:
+        return [], None
+    grant = auto_rounds[-1]
+    fact_key = f"{_log_name(target)}#{grant['n']}"
+    pending_ident: str | None = None
+    for row in state.assignments.values():
+        if row.get("role") != "review" or row.get("auto_round") != fact_key:
+            continue
+        if row.get("void"):
+            continue
+        done = state.result(row["id"])
+        if done is None:
+            if pending_ident is None:
+                pending_ident = row["id"]
+            continue
+        if done.get("decision") in ("discarded", "refused"):
+            continue
+        return auto_rounds, {"status": "spent", "fact": fact_key}
+    if pending_ident is not None:
+        return auto_rounds, {"status": "pending", "fact": fact_key, "assignment": pending_ident}
+    return auto_rounds, {"status": "free", "fact": fact_key}
+
+
+def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tuple = (), *,
+                  auto_round: bool = False) -> dict:
     """j3w1's two-round rule, derived from recorded facts only.
 
     A round is a distinct reviewed target (a commit, or a folder review's plan) that a review failed; two
@@ -1328,22 +1358,50 @@ def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tu
     the implementer's session or did not complete) never counts, and neither does one with no verdict, which
     has no review fact at all. A reset names the failed reviews it cleared, so the count never depends on the
     order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per line of
-    work (`_lineage`); after that only a `decision` carrying the person's own words clears them.
+    work (`_lineage`); after that an `auto_round` fact (when enabled by the person, once per objective) allows
+    one review assignment at the cap (re-usable only if void, discarded or a provider refusal; spent by any
+    other recorded result), and only a `decision` carrying the person's own words clears them.
     """
     uncounted, rescoped = _uncounted(state, target, pending)
-    return {"failed": len(set(uncounted.values())), "cap": cap, "rescope_left": 0 if rescoped else 1}
+    return {
+        "failed": len(set(uncounted.values())),
+        "cap": cap,
+        "rescope_left": 0 if rescoped else 1,
+        "auto_round_left": 1 if (auto_round and not state.of("auto_round")) else 0,
+    }
 
 
-def _refuse_at_cap(state: State, target: Path, cap: int) -> None:
-    rounds = review_rounds(state, target, cap)
-    if rounds["failed"] < cap:
-        return
+def _refuse_at_cap(state: State, target: Path, cap: int, *, auto_round: bool = False) -> str | None:
+    uncounted, rescoped = _uncounted(state, target)
+    failed = len(set(uncounted.values()))
+    if failed < cap:
+        return None
+    auto_rounds, allowance = _auto_round_allowance(state, target)
+    if allowance is not None:
+        if allowance["status"] == "free":
+            return allowance["fact"]
+        if allowance["status"] == "pending":
+            ident = allowance["assignment"]
+            raise PodError(
+                "review_cap",
+                f"Reviews failed {failed} rounds on this work (cap {cap}); the automatic round's review "
+                f"({ident}) is still running.",
+                fix=f"the automatic round's review ({ident}) is still running; wait for it to finish and "
+                    f"accept it (`pod accept {ident}`), or settle it as void before retrying",
+            )
     decide = "send it to j3w1 as a decision with options and record `pod record --decision \"…\" --words \"<j3w1's words>\"`"
-    raise PodError("review_cap", f"Reviews failed {rounds['failed']} rounds on this work (cap {cap}); a further round waits "
-                   "for a re-scope or j3w1's decision.",
-                   fix=(f"cut it to the smallest change that meets j3w1's words and record `pod record --scope \"<what was cut>\"` "
-                        f"(the one re-scope left), or {decide}") if rounds["rescope_left"] else
-                   f"the re-scope was used, so only j3w1 decides: {decide}")
+    if not rescoped:
+        fix = (f"cut it to the smallest change that meets j3w1's words and record `pod record --scope \"<what was cut>\"` "
+               f"(the one re-scope left), or {decide}")
+    elif auto_round and not auto_rounds:
+        fix = (f"the re-scope was used, so only j3w1 decides ({decide}), or for a narrow, risk-free fix use the one "
+               'automatic extra round: `pod record --auto-round --why "<why the fix is narrow and risk-free>"`')
+    elif auto_rounds:
+        fix = f"the re-scope and automatic extra round were used, so only j3w1 decides: {decide}"
+    else:
+        fix = f"the re-scope was used, so only j3w1 decides: {decide}"
+    raise PodError("review_cap", f"Reviews failed {failed} rounds on this work (cap {cap}); a further round waits "
+                   "for a re-scope or j3w1's decision.", fix=fix)
 
 
 FRESH = "dispatch the next step as fresh work (`pod dispatch --role …` or `--profile …`)"
@@ -2053,6 +2111,63 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
 # --- record ----------------------------------------------------------------------------------------
 
 _COORDINATOR_REFUSED_KEYS = frozenset({"coordinator_refused", "run", "terminal", "why"})
+_AUTO_ROUND_KEYS = frozenset({"auto_round", "why"})
+_AUTO_ROUND_AUTHORITY = "review_auto_round preference"
+
+
+def _record_auto_round(writer, state: State, target: Path, *, given: dict) -> dict:
+    """Record the one automatic extra review round at the person-decides cap hit."""
+    extra = [key for key, value in given.items()
+             if key not in _AUTO_ROUND_KEYS and value is not None and value is not False and value != []]
+    if extra:
+        raise PodError(
+            "auto_round_exclusive",
+            "--auto-round cannot be combined with other `pod record` actions.",
+            fix='run `pod record --auto-round --why "<why the fix is narrow and risk-free>"` on its own',
+        )
+    why = given.get("why").strip()[:600].rstrip() if isinstance(given.get("why"), str) else ""
+    if not why:
+        raise PodError(
+            "reason_required",
+            "Using the automatic extra review round needs a non-empty --why.",
+            fix='pass --auto-round --why "<why the fix is narrow and has no send, money, data or security risk>"',
+        )
+    if state.closed:
+        raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
+    preferences = routefile.load()
+    if preferences.status != "ok" or not preferences.review_auto_round:
+        raise PodError(
+            "auto_round_unavailable",
+            "The automatic extra review round is disabled (review_auto_round is not true).",
+            fix='send it to j3w1 as a decision with options and record `pod record --decision "…" --words "<j3w1\'s words>"`',
+        )
+    if state.of("auto_round"):
+        raise PodError(
+            "auto_round_unavailable",
+            "The one automatic extra review round has already been used on this objective.",
+            fix='send it to j3w1 as a decision with options and record `pod record --decision "…" --words "<j3w1\'s words>"`',
+        )
+    uncounted, rescoped = _uncounted(state, target)
+    failed = len(set(uncounted.values()))
+    if not rescoped or failed < preferences.review_cap:
+        reason = ("the one re-scope is still available" if not rescoped
+                  else f"reviews have failed {failed} of {preferences.review_cap} rounds")
+        raise PodError(
+            "auto_round_unavailable",
+            f"The objective is not at the person-decides review cap point ({reason}).",
+            fix=('cut the work and record `pod record --scope "<what was cut>"` once the cap is reached'
+                 if not rescoped else "dispatch the next review normally"),
+        )
+    written = writer.append({
+        "kind": "fact",
+        "fact": "auto_round",
+        "why": why,
+        "authority": _AUTO_ROUND_AUTHORITY,
+    })[0]
+    return {
+        "recorded": ["auto_round recorded (one extra review round allowed)"],
+        "entries": [written["n"]],
+    }
 
 
 def _record_coordinator_refused(writer, state: State, *, run_id: str, terminal: str, why: str) -> dict:
@@ -2148,6 +2263,8 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
     with _write_objective(target) as (writer, state):
         guard(state, here)
         _require_owner(state)
+        if given.get("auto_round"):
+            return _record_auto_round(writer, state, target, given=given)
         if given.get("run") is not None or given.get("terminal") is not None:
             raise PodError(
                 "coordinator_refused_required",
@@ -2500,7 +2617,8 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     result["criteria"] = [f"{row['id']} {row['state']}{' (after merge)' if row.get('after_merge') else ''}: {row['text'][:160]}"
                           for row in state.criteria.values()]
     preferences = overlays.evaluate()
-    result["review_rounds"] = review_rounds(state, target, preferences.review_cap)
+    result["review_rounds"] = review_rounds(state, target, preferences.review_cap,
+                                            auto_round=preferences.review_auto_round)
     if preferences.role_holds:
         result["role_holds"] = routefile.role_holds_view(preferences)
     if state.closed:
@@ -2576,6 +2694,13 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
     else:
         if refusals:
             result["coordinator_refusals"] = [_format_coordinator_refusal(row) for row in refusals]
+        auto_rounds = folded.of("auto_round")
+        if auto_rounds:
+            used = auto_rounds[-1]
+            result["auto_round"] = (
+                f"used ({used.get('authority') or _AUTO_ROUND_AUTHORITY}): "
+                f"{_line(str(used.get('why') or ''), 600)}"
+            )
         if folded.seat:
             result["seat"] = True
     return result
