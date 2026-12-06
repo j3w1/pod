@@ -2,6 +2,7 @@ import json
 import unittest
 
 from pod.models import registry
+from tests.support import PodCase
 
 
 class RegistryTests(unittest.TestCase):
@@ -90,10 +91,23 @@ class RegistryTests(unittest.TestCase):
                           "ui-light", "ui-design", "review-fast", "review-deep"})
         self.assertTrue(defaults["profiles"]["scout-fast"].startswith("investigate codex/gpt-6.1-terra/low "))
         self.assertTrue(defaults["profiles"]["scout"].startswith("investigate+mcp antigravity/gemini-4-neon/low "))
-        self.assertTrue(defaults["profiles"]["scout-deep"].startswith("investigate+mcp antigravity/gemini-4-neon/medium "))
+        self.assertTrue(defaults["profiles"]["scout-deep"].startswith("investigate+mcp antigravity/claude-opus-5-5/medium "))
         self.assertTrue(defaults["profiles"]["ui-light"].startswith("implement antigravity/claude-sonnet-5-5/high "))
         self.assertTrue(defaults["profiles"]["ui-design"].startswith("implement antigravity/claude-opus-5-5/high "))
         from pod import routefile
+        sd = routefile.parse_profile("scout-deep", defaults["profiles"]["scout-deep"])
+        self.assertEqual(sd.role, "investigate")
+        self.assertTrue(sd.mcp)
+        self.assertIsNone(sd.browser_scope)
+        self.assertEqual(
+            sd.routes,
+            (
+                "antigravity/claude-opus-5-5/medium",
+                "antigravity/gemini-4-hydrogen/high",
+                "codex/gpt-6.2-sol/medium",
+                "claude/claude-opus-5-5/medium",
+            ),
+        )
         rf = routefile.parse_profile("review-fast", defaults["profiles"]["review-fast"])
         rd = routefile.parse_profile("review-deep", defaults["profiles"]["review-deep"])
         self.assertEqual(rf.routes, ("codex/gpt-6.1-terra/high", "codex/gpt-6.2-sol/high", "antigravity/gemini-4-neon/high"))
@@ -184,6 +198,43 @@ class RegistryTests(unittest.TestCase):
                 with self.assertRaises(PodError) as caught:
                     registry.load(path)
                 self.assertEqual(caught.exception.code, "registry_invalid")
+
+
+class FreshConfigScoutDeepTests(PodCase):
+    def test_fresh_config_resolves_scout_deep_chain_in_order(self):
+        from pod import installer, routefile
+        from pod.models import edit
+
+        self.write_routes(installer.default_preferences(registry.FILE.parent.parent).decode("utf-8"))
+        prefs = routefile.load()
+        self.assertEqual(prefs.status, "ok", prefs.problem)
+        expected_chain = (
+            "antigravity/claude-opus-5-5/medium",
+            "antigravity/gemini-4-hydrogen/high",
+            "codex/gpt-6.2-sol/medium",
+            "claude/claude-opus-5-5/medium",
+        )
+        for route in expected_chain:
+            self.assertIn(route, prefs.enabled())
+
+        first = routefile.resolve_dispatch(prefs, profile="scout-deep")
+        self.assertTrue(first.ok, first.error_message)
+        self.assertEqual((first.role, first.mcp, first.route), ("investigate", True, expected_chain[0]))
+
+        prefs = edit.apply(paused_agents=["agy-claude"])
+        second = routefile.resolve_dispatch(prefs, profile="scout-deep")
+        self.assertTrue(second.ok, second.error_message)
+        self.assertEqual(second.route, expected_chain[1])
+
+        prefs = edit.apply(paused_agents=["agy-claude", "agy-gemini"])
+        third = routefile.resolve_dispatch(prefs, profile="scout-deep")
+        self.assertTrue(third.ok, third.error_message)
+        self.assertEqual(third.route, expected_chain[2])
+
+        prefs = edit.apply(paused_agents=["agy-claude", "agy-gemini", "codex"])
+        fourth = routefile.resolve_dispatch(prefs, profile="scout-deep")
+        self.assertTrue(fourth.ok, fourth.error_message)
+        self.assertEqual(fourth.route, expected_chain[3])
 
 
 if __name__ == "__main__":
