@@ -110,9 +110,7 @@ target branch reopens only files whose content changed in the candidate.
 Orca owns the coordinator binding. Run-bound writers take the objective lock first, then the
 shared rebinding lock, then a local file lock keyed by the Run id under `<state home>/run-locks/`.
 Pod holds these through the ownership check and mutation, including across objectives in
-different repositories that share a Run. Lineage-wide automatic-round writes (`pod record --auto-round`
-and claiming that allowance on a review dispatch) then take a local file lock keyed by the lineage
-root id under `<state home>/run-locks/`, so linked open objectives in different Runs serialize once-only.
+different repositories that share a Run.
 `open`, `dispatch` (including retries and follow-ups), `accept`,
 `record`, `deliver` and `drop` make one `orca orchestration run-current --json --full`
 ownership read when the objective has a Run. `open --run` on a new objective requires that
@@ -456,25 +454,28 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   cap keeps that meaning even if the cap changes later. After that only a `decision` carrying the
   person's nonblank `--words` clears what is counted when it is recorded; a decision recorded
   before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
-  strictly before it. When `review_auto_round: true` is set by the person, once per line of work
-  at that person-decides cap hit (re-scope used and `failed >= review_cap`) the coordinator may
-  run `pod record --auto-round --why "<why>"` on its own (`why` stripped, non-empty, ≤600
-  characters, appending an `auto_round` fact with `authority: "review_auto_round preference"`,
-  serialized across linked open objectives under a lineage-root lock in `<state home>/run-locks/`
-  taken after the objective and Run locks) to allow one review assignment at the cap. The next
-  review dispatch at the cap on that line is marked on its assignment record with `auto_round`
-  naming that fact (`<log>#<n>`): while that assignment is pending, any other review dispatch at
-  the cap is refused with `review_cap` (saying the automatic round's review is still running); if
-  it ends void or without a counting verdict (start failed, provider refusal, discarded, or
-  non-counting review), the allowance is free again for a retry; once it settles with a counting
-  verdict (`pass` or `fail`), the allowance is spent and normal counting applies with no automatic
-  round left (a pass leaves the count unchanged as today; a fail leaves the work at the
-  person-decides point, so only `--decision --words` resets). Only that bound assignment's verdict
-  uses the allowance; a late failure from a review dispatched before `auto_round` counts as an
-  ordinary failure without spending or blocking it. Any second `--auto-round` on the line (or
-  calling it when the preference is false or outside that cap hit) is refused with
-  `auto_round_unavailable`. Raising `review_cap` in `config.yaml` is the person's explicit edit
-  and allows further rounds up to the new cap as usual. Before 0.23.18 the count followed the whole source issue. Known limit: two
+  strictly before it. When `review_auto_round: true` is set by the person, once per objective
+  at that person-decides cap hit (re-scope used and `failed >= review_cap`, using lineage counting)
+  the coordinator may run `pod record --auto-round --why "<why>"` on its own (`why` stripped,
+  non-empty, ≤600 characters, appending an `auto_round` fact with
+  `authority: "review_auto_round preference"`) to allow one review assignment at the cap.
+  Eligibility, the `auto_round` append and the binding read only that objective's own log under
+  that objective's own lock (plus the Run lock); a continuation is a new objective and may use its
+  own automatic round, and a dropped objective's pending bound review does not affect any other
+  objective. The next review dispatch at the cap on that objective is marked on its assignment
+  record with `auto_round` naming that fact (`<log>#<n>`): while that assignment is pending, any
+  other review dispatch at the cap is refused with `review_cap` (saying the automatic round's
+  review is still running); it frees the allowance only when void (start failed, unresolved start
+  discarded, or same-session void), discarded (`--discarded`), or a provider refusal (`--refused`);
+  any other recorded `result` fact for that assignment (even without a `review` fact) spends the
+  allowance and normal counting applies with no automatic round left (a pass leaves the count
+  unchanged as today; a fail leaves the work at the person-decides point, so only
+  `--decision --words` resets). Only that bound assignment's result uses the allowance; a late
+  failure from a review dispatched before `auto_round` counts as an ordinary failure without
+  spending or blocking it. Any second `--auto-round` on the objective (or calling it when the
+  preference is false or outside that cap hit) is refused with `auto_round_unavailable`. Raising
+  `review_cap` in `config.yaml` is the person's explicit edit and allows further rounds up to the
+  new cap as usual. Before 0.23.18 the count followed the whole source issue. Known limit: two
   objectives open at once that continue the same line each fold under their own lock, so a
   `scope` recorded in both at the same moment can each take the one re-scope (pod#364). A folder review's plan hash covers the text the reviewer
   receives; folder reviews recorded before 0.23.17 have no hash, so each failed one counts as its

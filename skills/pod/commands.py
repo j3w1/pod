@@ -5,7 +5,7 @@ coordinator only for what software cannot know: the plan, a decision, a person's
 Everything else is read from Orca, Git and GitHub at the moment it is needed.
 """
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -1071,35 +1071,31 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         run = _dispatch_run(writer, state, new_run_lock)
         ident = state.next_id("a", state.assignments)
         route_skips = _route_skips(res.trace)
-        with (log.lineage_lock(_lineage_root(state, target)) if auto_round_claim else nullcontext()):
-            if auto_round_claim:
-                auto_round_claim = _refuse_at_cap(state, target, preferences.review_cap,
-                                                  auto_round=preferences.review_auto_round)
-            assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
-                          "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
-                          **({"profile": res.profile, "mcp": res.mcp} if res.profile else {}),
-                          **({"tab_role": tab_role} if tab_role else {}),
-                          "browser_scope": routefile.browser_scope(
-                              routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
-                              if res.profile else None),
-                          "route_skips": route_skips,
-                          **({"reason": res.reason} if res.reason else {}),
-                          **({"context": context} if context else {}),
-                          **({"plan": plan_digest} if role == "review" and in_folder and plan_digest else {}),
-                          **({"author_families": sorted(authors)} if role == "review" else {}),
-                          **({"auto_round": auto_round_claim} if auto_round_claim else {}),
-                          **({"review_exception": exception} if exception else {}),
-                          **({"review_family_overlay": res.review_family_overlay} if res.review_family_overlay else {}),
-                          **({"refusal_of": refusal_of} if refusal_of else {}),
-                          **({"requested_review_fallback_reason": res.review_fallback_reason}
-                             if res.review_fallback_reason else {}),
-                          **({"requested_same_family_fallback": res.same_family_fallback}
-                             if res.same_family_fallback else {}),
-                          **({"requested_claude_last_fallback": res.claude_last_fallback}
-                             if res.claude_last_fallback else {})}
-            text = packet(state, assignment, spec)
-            assignment["packet"] = hashlib.sha256(text.encode()).hexdigest()
-            writer.append(assignment)
+        assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
+                      "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
+                      **({"profile": res.profile, "mcp": res.mcp} if res.profile else {}),
+                      **({"tab_role": tab_role} if tab_role else {}),
+                      "browser_scope": routefile.browser_scope(
+                          routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
+                          if res.profile else None),
+                      "route_skips": route_skips,
+                      **({"reason": res.reason} if res.reason else {}),
+                      **({"context": context} if context else {}),
+                      **({"plan": plan_digest} if role == "review" and in_folder and plan_digest else {}),
+                      **({"author_families": sorted(authors)} if role == "review" else {}),
+                      **({"auto_round": auto_round_claim} if auto_round_claim else {}),
+                      **({"review_exception": exception} if exception else {}),
+                      **({"review_family_overlay": res.review_family_overlay} if res.review_family_overlay else {}),
+                      **({"refusal_of": refusal_of} if refusal_of else {}),
+                      **({"requested_review_fallback_reason": res.review_fallback_reason}
+                         if res.review_fallback_reason else {}),
+                      **({"requested_same_family_fallback": res.same_family_fallback}
+                         if res.same_family_fallback else {}),
+                      **({"requested_claude_last_fallback": res.claude_last_fallback}
+                         if res.claude_last_fallback else {})}
+        text = packet(state, assignment, spec)
+        assignment["packet"] = hashlib.sha256(text.encode()).hexdigest()
+        writer.append(assignment)
         selector = (state.objective["workspace_id"] if in_folder else f"path:{root}") if worktree == "current" else worktree
         task_title = _task_title(res.profile, role, route, state.id, ident, title)
         new_from = (str(gitio.main_checkout(root)), state.objective.get("branch") or gitio.branch(root) or base) if worktree.startswith("new-") else None
@@ -1193,8 +1189,8 @@ def _issue_key(source: dict) -> tuple[str, object] | None:
     return str(source.get("repository") or "").lower(), source.get("number")     # GitHub names ignore case
 
 
-def _lineage_info(state: State, target: Path) -> tuple[str, list[tuple[str, State]]]:
-    """The lineage root id and every objective on this line of work, itself first, each with its log name.
+def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
+    """The line of work this objective is on, itself first, each with its log name.
 
     An objective continues the one it names with `--continues` (an objective id in its own log namespace; a name
     with no log there joins nothing, and nothing is inferred for it). One that names none continues its issue's
@@ -1204,16 +1200,15 @@ def _lineage_info(state: State, target: Path) -> tuple[str, list[tuple[str, Stat
     continues one that continues it. A line is every objective joined by continuing, upstream and downstream, so
     each objective of it sees the same count. Objectives open at the same time on one issue and not joined are
     separate items, a folder objective is only itself, and a log that cannot be listed or read joins nothing."""
-    self_name = _log_name(target)
-    found = [(self_name, state)]
+    found = [(_log_name(target), state)]
     if folder(state):
-        return self_name, found
+        return found
     logs, histories = {target: state}, {}
     if _issue_key(state.objective.get("source") or {}) is not None:
         try:
             histories[target] = _history(state.entries)
         except Exception:                        # its own history cannot be replayed: it counts alone
-            return self_name, found
+            return found
     try:
         every = log.every()
     except OSError:
@@ -1292,50 +1287,28 @@ def _lineage_info(state: State, target: Path) -> tuple[str, list[tuple[str, Stat
         for near in joined[todo.pop()] - line:
             line.add(near)
             todo.append(near)
-    cur: Path | None = target
-    trail: list[Path] = []
-    while cur is not None and cur not in trail:
-        trail.append(cur)
-        cur = parent.get(cur)
-    root_path = min(trail[trail.index(cur):], key=_log_name) if cur is not None else trail[-1]
-    return _log_name(root_path), found + [(_log_name(path), logs[path]) for path in sorted(line - {target})]
+    return found + [(_log_name(path), logs[path]) for path in sorted(line - {target})]
 
 
-def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
-    return _lineage_info(state, target)[1]
-
-
-def _lineage_root(state: State, target: Path) -> str:
-    return _lineage_info(state, target)[0]
-
-
-def _uncounted(state: State, target: Path,
-               pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool, list[dict], dict | None]:
-    """Failed reviews no reset cleared, whether re-scope was used, auto_round facts, and auto_round allowance state.
+def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool]:
+    """Failed reviews no reset cleared, as {identity: reviewed target}, and whether the re-scope was used.
 
     `pending` are entries this call is about to append; they get the numbers the log will give them."""
-    members = _lineage(state, target)
     failures: dict[str, tuple[str, str, int, str]] = {}
     cleared: set[str] = set()
     unnamed: list[tuple[str, dict]] = []
-    auto_rounds: list[tuple[str, dict]] = []
-    counting_by_log: dict[str, set[str]] = {}
     rescoped = False
-    for name, one in members:
+    for name, one in _lineage(state, target):
         entries = list(one.entries)
         if one is state:
             entries += [{**entry, "n": len(one.entries) + offset, "at": "~"} for offset, entry in enumerate(pending)]
-        counted = counting_by_log.setdefault(name, set())
         for entry in entries:
             if entry.get("kind") != "fact":
                 continue
-            if _counts(entry):
-                if entry.get("reviewer"):
-                    counted.add(entry["reviewer"])
-                if entry["verdict"] == "fail":
-                    plan = (one.assignments.get(entry.get("reviewer")) or {}).get("plan")
-                    failures[f"{name}#{entry['n']}"] = (entry.get("commit") or plan or f"{name}:{entry.get('reviewer')}",
-                                                        name, entry["n"], entry.get("at") or "")
+            if _counts(entry) and entry["verdict"] == "fail":
+                plan = (one.assignments.get(entry.get("reviewer")) or {}).get("plan")
+                failures[f"{name}#{entry['n']}"] = (entry.get("commit") or plan or f"{name}:{entry.get('reviewer')}",
+                                                    name, entry["n"], entry.get("at") or "")
             elif entry.get("fact") == "scope" and entry.get("review_reset"):
                 rescoped = True
                 cleared.update(entry.get("cleared") or ())
@@ -1344,44 +1317,36 @@ def _uncounted(state: State, target: Path,
                     cleared.update(entry["cleared"])
                 else:
                     unnamed.append((name, entry))
-            elif entry.get("fact") == "auto_round":
-                auto_rounds.append((name, entry))
     for ident, entry in unnamed:         # recorded before decisions named what they cleared: what came strictly before
         cleared.update(key for key, (_, owner, n, at) in failures.items()
                        if (n < entry["n"] if owner == ident else at < (entry.get("at") or "")))
-    uncounted = {key: row[0] for key, row in failures.items() if key not in cleared}
-    auto_rounds.sort(key=lambda item: (item[1].get("at") or "", item[0], item[1]["n"]))
-    allowance: dict | None = None
-    if auto_rounds:
-        owner, grant = auto_rounds[-1]
-        fact_key = f"{owner}#{grant['n']}"
-        spent = False
-        pending_bound: tuple[str, str, str] | None = None
-        for name, one in members:
-            counted = counting_by_log.get(name, set())
-            for row in one.assignments.values():
-                if row.get("role") != "review" or row.get("auto_round") != fact_key:
-                    continue
-                if row["id"] in counted:
-                    spent = True
-                    break
-                if not row.get("void") and one.result(row["id"]) is None and pending_bound is None:
-                    pending_bound = (name, one.id, row["id"])
-            if spent:
-                break
-        if spent:
-            allowance = {"status": "spent", "fact": fact_key}
-        elif pending_bound is not None:
-            allowance = {
-                "status": "pending",
-                "fact": fact_key,
-                "log": pending_bound[0],
-                "objective": pending_bound[1],
-                "assignment": pending_bound[2],
-            }
-        else:
-            allowance = {"status": "free", "fact": fact_key}
-    return uncounted, rescoped, [entry for _, entry in auto_rounds], allowance
+    return {key: row[0] for key, row in failures.items() if key not in cleared}, rescoped
+
+
+def _auto_round_allowance(state: State, target: Path) -> tuple[list[dict], dict | None]:
+    """This objective's own `auto_round` facts and allowance state (`free`, `pending`, or `spent`)."""
+    auto_rounds = state.of("auto_round")
+    if not auto_rounds:
+        return [], None
+    grant = auto_rounds[-1]
+    fact_key = f"{_log_name(target)}#{grant['n']}"
+    pending_ident: str | None = None
+    for row in state.assignments.values():
+        if row.get("role") != "review" or row.get("auto_round") != fact_key:
+            continue
+        if row.get("void"):
+            continue
+        done = state.result(row["id"])
+        if done is None:
+            if pending_ident is None:
+                pending_ident = row["id"]
+            continue
+        if done.get("decision") in ("discarded", "refused"):
+            continue
+        return auto_rounds, {"status": "spent", "fact": fact_key}
+    if pending_ident is not None:
+        return auto_rounds, {"status": "pending", "fact": fact_key, "assignment": pending_ident}
+    return auto_rounds, {"status": "free", "fact": fact_key}
 
 
 def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tuple = (), *,
@@ -1393,38 +1358,36 @@ def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tu
     the implementer's session or did not complete) never counts, and neither does one with no verdict, which
     has no review fact at all. A reset names the failed reviews it cleared, so the count never depends on the
     order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per line of
-    work (`_lineage`); after that an `auto_round` fact (when enabled by the person, once per line of work) allows
-    one review assignment at the cap (re-usable if void or unsettled without a counting verdict, spent once that
-    assignment settles with a counting verdict), and only a `decision` carrying the person's own words clears them.
+    work (`_lineage`); after that an `auto_round` fact (when enabled by the person, once per objective) allows
+    one review assignment at the cap (re-usable only if void, discarded or a provider refusal; spent by any
+    other recorded result), and only a `decision` carrying the person's own words clears them.
     """
-    uncounted, rescoped, auto_rounds, _ = _uncounted(state, target, pending)
+    uncounted, rescoped = _uncounted(state, target, pending)
     return {
         "failed": len(set(uncounted.values())),
         "cap": cap,
         "rescope_left": 0 if rescoped else 1,
-        "auto_round_left": 1 if (auto_round and not auto_rounds) else 0,
+        "auto_round_left": 1 if (auto_round and not state.of("auto_round")) else 0,
     }
 
 
 def _refuse_at_cap(state: State, target: Path, cap: int, *, auto_round: bool = False) -> str | None:
-    uncounted, rescoped, auto_rounds, allowance = _uncounted(state, target)
+    uncounted, rescoped = _uncounted(state, target)
     failed = len(set(uncounted.values()))
     if failed < cap:
         return None
+    auto_rounds, allowance = _auto_round_allowance(state, target)
     if allowance is not None:
         if allowance["status"] == "free":
             return allowance["fact"]
         if allowance["status"] == "pending":
             ident = allowance["assignment"]
-            same = allowance["objective"] == state.id
-            where = "" if same else f" on {allowance['objective']}"
-            accept_cmd = f"pod accept {ident}" if same else f"pod accept {ident} --objective {allowance['objective']}"
             raise PodError(
                 "review_cap",
                 f"Reviews failed {failed} rounds on this work (cap {cap}); the automatic round's review "
-                f"({ident}{where}) is still running.",
-                fix=f"the automatic round's review ({ident}{where}) is still running; wait for it to finish and "
-                    f"accept it (`{accept_cmd}`), or settle it as void before retrying",
+                f"({ident}) is still running.",
+                fix=f"the automatic round's review ({ident}) is still running; wait for it to finish and "
+                    f"accept it (`pod accept {ident}`), or settle it as void before retrying",
             )
     decide = "send it to j3w1 as a decision with options and record `pod record --decision \"…\" --words \"<j3w1's words>\"`"
     if not rescoped:
@@ -2178,30 +2141,29 @@ def _record_auto_round(writer, state: State, target: Path, *, given: dict) -> di
             "The automatic extra review round is disabled (review_auto_round is not true).",
             fix='send it to j3w1 as a decision with options and record `pod record --decision "…" --words "<j3w1\'s words>"`',
         )
-    with log.lineage_lock(_lineage_root(state, target)):
-        uncounted, rescoped, auto_rounds, _ = _uncounted(state, target)
-        if auto_rounds:
-            raise PodError(
-                "auto_round_unavailable",
-                "The one automatic extra review round has already been used on this work.",
-                fix='send it to j3w1 as a decision with options and record `pod record --decision "…" --words "<j3w1\'s words>"`',
-            )
-        failed = len(set(uncounted.values()))
-        if not rescoped or failed < preferences.review_cap:
-            reason = ("the one re-scope is still available" if not rescoped
-                      else f"reviews have failed {failed} of {preferences.review_cap} rounds")
-            raise PodError(
-                "auto_round_unavailable",
-                f"The objective is not at the person-decides review cap point ({reason}).",
-                fix=('cut the work and record `pod record --scope "<what was cut>"` once the cap is reached'
-                     if not rescoped else "dispatch the next review normally"),
-            )
-        written = writer.append({
-            "kind": "fact",
-            "fact": "auto_round",
-            "why": why,
-            "authority": _AUTO_ROUND_AUTHORITY,
-        })[0]
+    if state.of("auto_round"):
+        raise PodError(
+            "auto_round_unavailable",
+            "The one automatic extra review round has already been used on this objective.",
+            fix='send it to j3w1 as a decision with options and record `pod record --decision "…" --words "<j3w1\'s words>"`',
+        )
+    uncounted, rescoped = _uncounted(state, target)
+    failed = len(set(uncounted.values()))
+    if not rescoped or failed < preferences.review_cap:
+        reason = ("the one re-scope is still available" if not rescoped
+                  else f"reviews have failed {failed} of {preferences.review_cap} rounds")
+        raise PodError(
+            "auto_round_unavailable",
+            f"The objective is not at the person-decides review cap point ({reason}).",
+            fix=('cut the work and record `pod record --scope "<what was cut>"` once the cap is reached'
+                 if not rescoped else "dispatch the next review normally"),
+        )
+    written = writer.append({
+        "kind": "fact",
+        "fact": "auto_round",
+        "why": why,
+        "authority": _AUTO_ROUND_AUTHORITY,
+    })[0]
     return {
         "recorded": ["auto_round recorded (one extra review round allowed)"],
         "entries": [written["n"]],
@@ -2400,7 +2362,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         for kind in ("scope", "decision"):
             if given.get(kind):
                 reset = {}
-                uncounted, rescoped, _, _ = _uncounted(state, target, pending=entries)
+                uncounted, rescoped = _uncounted(state, target, pending=entries)
                 if kind == "scope":            # a re-scope at the cap is the one self-service reset of the review count
                     if len(set(uncounted.values())) >= routefile.load().review_cap and not rescoped:
                         reset = {"review_reset": True, "cleared": sorted(uncounted)}
@@ -2732,7 +2694,7 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
     else:
         if refusals:
             result["coordinator_refusals"] = [_format_coordinator_refusal(row) for row in refusals]
-        _, _, auto_rounds, _ = _uncounted(folded, target)
+        auto_rounds = folded.of("auto_round")
         if auto_rounds:
             used = auto_rounds[-1]
             result["auto_round"] = (
