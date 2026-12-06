@@ -95,7 +95,7 @@ class CliTests(CoreCase):
                                "browser_scope": "none"}]}
         plain = {"schema": "pod-objectives/v1", "objectives": [row]}
         typed = {**plain, "objectives": [{**row, "assignment_records": status["assignment_records"], "events": status["events"]}],
-                 "coordinator_refusals": [], "waits": []}
+                 "coordinator_refusals": []}
         with patch("subprocess.run", side_effect=AssertionError("the list read only uses local log files")):
             for flags in ((), ("--local",)):
                 with self.subTest(flags=flags):

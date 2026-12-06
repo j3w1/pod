@@ -461,17 +461,31 @@ class WaitTests(CoreCase):
         os.environ["ORCA_TERMINAL_HANDLE"] = "term_closed"
         commands.open_(self.repo, text="Gamma", objective="gamma", delivery=False)
 
-        before_all = commands.listing(typed=True)
-        self.assertEqual(before_all["waits"], [])
+        code, before_out, err = self.run_pod("status", "--all", "--json")
+        self.assertEqual((code, err), (0, ""))
+        before_all = json.loads(before_out)
+        self.assertEqual(set(before_all), {"schema", "objectives", "coordinator_refusals"})
+        self.assertNotIn("waits", before_all)
         before_alpha = next(row for row in before_all["objectives"] if row["objective"] == "alpha")
         before_row_keys = set(before_alpha)
         before_unaccepted_keys = set(before_alpha["unaccepted"][0])
         before_assignment_records = before_alpha["assignment_records"]
         before_events = before_alpha["events"]
 
-        # Record waits on alpha, beta, and gamma (then close gamma so --all omits gamma's wait).
+        # With one active wait, `--all --json` carries top-level `waits`.
         os.environ["ORCA_TERMINAL_HANDLE"] = "term_one"
-        commands.record(self.repo, "alpha", wait=["release:0.23.45", "owner:oq-1"])
+        commands.record(self.repo, "alpha", wait=["release:0.23.45"])
+        code, one_out, err = self.run_pod("status", "--all", "--json")
+        self.assertEqual((code, err), (0, ""))
+        one_all = json.loads(one_out)
+        self.assertEqual(set(one_all), {"schema", "objectives", "coordinator_refusals", "waits"})
+        self.assertEqual(
+            [(item["objective"], item["type"], item["value"]) for item in one_all["waits"]],
+            [("alpha", "release", "0.23.45")],
+        )
+
+        # Record additional waits on alpha, beta, and gamma (then close gamma so --all omits gamma's wait).
+        commands.record(self.repo, "alpha", wait=["owner:oq-1"])
         os.environ["ORCA_TERMINAL_HANDLE"] = "term_beta"
         commands.record(self.repo, "beta", wait=["issue:419"])
         os.environ["ORCA_TERMINAL_HANDLE"] = "term_closed"

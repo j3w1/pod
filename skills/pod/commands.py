@@ -2845,7 +2845,8 @@ def listing(*, typed: bool = False) -> dict:
     result = {"schema": "pod-objectives/v1", "objectives": rows}
     if typed:
         result["coordinator_refusals"] = refusals
-        result["waits"] = waits
+        if waits:
+            result["waits"] = waits
     else:
         if refusals:
             result["coordinator_refusals"] = [_format_coordinator_refusal(row) for row in refusals]
