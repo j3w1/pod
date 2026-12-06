@@ -165,6 +165,14 @@ review by a worker that changed nothing.
 
 - Before your context runs short, `pod record --note "…"` with what a fresh conversation needs:
   the plan, what is waiting, what to do next. Keep it current; it replaces the previous note.
+- Record structured waits on an open objective with repeatable `pod record --wait TYPE:VALUE` and
+  remove them with `--clear-wait TYPE:VALUE` (`TYPE` in `release`, `owner`, `designer`, `issue`,
+  `parked`; `VALUE` non-empty, ≤120 characters, no whitespace or control characters; setting an
+  active wait is idempotent, clearing an unset wait refuses with `wait_not_set`, and closed or
+  dropped objectives refuse with `objective_closed`). Pod stores and surfaces them without
+  interpreting them: `pod status --json` carries top-level `waits: [{type, value, at}]`,
+  `pod status --all --json` carries top-level `waits: [{objective, type, value, at}]`, and plain
+  `pod status` prints one `waits: TYPE:VALUE …` line.
 - A new conversation runs `pod resume` in the objective's worktree or folder workspace to
   take over its Orca Run and see its status. Only the current Run coordinator can change a
   Run-bound objective, including when retrying cleanup. If Pod returns `not_current_owner`, run

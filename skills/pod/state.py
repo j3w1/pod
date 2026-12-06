@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from .errors import PodError
 
 FACTS = ("result", "check", "review", "ci", "authorization", "waiver", "scope", "decision", "note", "takeover",
-         "coordinator_refused", "auto_round")
+         "coordinator_refused", "auto_round", "wait", "wait_cleared")
 ROLES = ("implement", "review", "investigate")
 
 
@@ -117,6 +117,23 @@ class State:
                     "partial_findings": list(fact.get("partial_findings") or []),
                 })
         return notes
+
+    def active_waits(self) -> list[dict]:
+        """Derived active wait facts in log order (set minus cleared; re-setting re-adds at its new position)."""
+        active: dict[tuple[str, str], dict] = {}
+        for fact in self.facts:
+            kind = fact.get("fact")
+            if kind not in ("wait", "wait_cleared"):
+                continue
+            wait_type, value = fact.get("type"), fact.get("value")
+            if not (isinstance(wait_type, str) and isinstance(value, str)):
+                continue
+            key = (wait_type, value)
+            if kind == "wait":
+                active.setdefault(key, fact)
+            else:
+                active.pop(key, None)
+        return list(active.values())
 
 
 def fold(entries: list[dict]) -> State:

@@ -48,7 +48,8 @@ class CliTests(CoreCase):
         self.opened()
         code, out, _ = self.run_pod("status", "--local", "--json")
         data = json.loads(out)
-        self.assertEqual((code, data["assignment_records"], data["events"], data["coordinator_refusals"]), (0, [], [], []))
+        self.assertEqual((code, data["assignment_records"], data["events"], data["coordinator_refusals"], data["waits"]),
+                         (0, [], [], [], []))
         commands.dispatch(self.repo, None, role="implement", title="typed gate", spec="Do.", paths_=["a/"])
         code, out, _ = self.run_pod("status", "--local")
         self.assertIn("a1 implement", out)
@@ -94,7 +95,7 @@ class CliTests(CoreCase):
                                "browser_scope": "none"}]}
         plain = {"schema": "pod-objectives/v1", "objectives": [row]}
         typed = {**plain, "objectives": [{**row, "assignment_records": status["assignment_records"], "events": status["events"]}],
-                 "coordinator_refusals": []}
+                 "coordinator_refusals": [], "waits": []}
         with patch("subprocess.run", side_effect=AssertionError("the list read only uses local log files")):
             for flags in ((), ("--local",)):
                 with self.subTest(flags=flags):
