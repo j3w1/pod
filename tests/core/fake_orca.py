@@ -13,7 +13,8 @@ def _load(state_path):
         with open(state_path) as stream:
             return json.load(stream)
     except FileNotFoundError:
-        return {"runs": {}, "tasks": {}, "workers": {}, "requests": {}, "bound": {}, "starts": 0, "fail": None}
+        return {"runs": {}, "tasks": {}, "workers": {}, "requests": {}, "bound": {}, "starts": 0, "fail": None,
+                "runtime_id": "rt-1"}
 
 
 def option(args, name, default=None):
@@ -23,19 +24,26 @@ def option(args, name, default=None):
 def dispatch(argv, env, read_stdin):
     state_path = env["FAKE_ORCA_STATE"]
     me = env.get("ORCA_TERMINAL_HANDLE")
-
-    def reply(ok, value, state=None):
-        if state is not None:
-            with open(state_path, "w") as stream:
-                json.dump(state, stream)
-        return (0 if ok else 1), json.dumps({"ok": True, "result": value} if ok else {"ok": False, "error": value}) + "\n", ""
+    unset = object()
 
     if "--full" in argv and argv[:1] != ["orchestration"]:
         return 1, json.dumps({"ok": False, "error": {"code": "invalid_argument", "message": "Unknown flag --full"}}) + "\n", ""
     args = [item for item in argv if item not in ("--json", "--full")]
     state = _load(state_path)
+    default_runtime_id = state.get("runtime_id")
+
+    def reply(ok, value, new_state=None, *, runtime_id=unset):
+        if new_state is not None:
+            with open(state_path, "w") as stream:
+                json.dump(new_state, stream)
+        body = {"ok": True, "result": value} if ok else {"ok": False, "error": value}
+        meta_rt = default_runtime_id if runtime_id is unset else runtime_id
+        if isinstance(meta_rt, str) and meta_rt:
+            body["_meta"] = {"runtimeId": meta_rt}
+        return (0 if ok else 1), json.dumps(body) + "\n", ""
     command = args[1] if args[:1] == ["orchestration"] else None
-    if command and state.get("fail") == command:
+    subcommand = f"{args[0]}-{args[1]}" if len(args) >= 2 else None
+    if state.get("fail") and state.get("fail") in (command, subcommand):
         state["fail"] = None
         with open(state_path, "w") as stream:
             json.dump(state, stream)
@@ -102,9 +110,13 @@ def dispatch(argv, env, read_stdin):
             place = folders.get(where) or where[len("path:"):]
         folders = {row["address"]: row["path"] for row in state.get("folders", [])}
         handle = f"term_{dispatch_id}"
+        rt_id = state.get("runtime_id")
         state["workers"][dispatch_id] = {"dispatchId": dispatch_id, "taskId": task, "runId": run["id"], "workerState": "running",
                                          "dispatchStatus": "dispatched", "terminalState": "active",
                                          "agentTerminalHandle": handle, "ownWorktree": where.startswith("new-"),
+                                         "hostScope": {"kind": "local"},
+                                         **({"runtimeEpoch": rt_id, "endpointId": rt_id,
+                                             "processIncarnation": f"repo::{place}@@pty:{dispatch_id}"} if rt_id else {}),
                                          "resource": {"ownershipState": "owned", "retainedReason": None,
                                                       "worktreeId": f"repo::{place}",
                                                       **({"workspace": where} if where in folders else {})}}
@@ -288,9 +300,32 @@ def dispatch(argv, env, read_stdin):
                  else [item for items in state.get("open_terminals", {}).values() for item in items])
         return reply(True, {"terminals": own + extra})
     if command == "worker-show":
+        if state.get("worker_show_error"):
+            return reply(False, state["worker_show_error"])
+        if "worker_show_reply" in state:
+            return reply(True, state["worker_show_reply"])
         row = state["workers"].get(option(args, "--dispatch"), {})
-        return reply(True, {"dispatch": {"id": row.get("dispatchId"), "status": row.get("dispatchStatus"),
-                                         "lastFailure": row.get("lastFailure")}})
+        if not row:
+            return reply(True, {"dispatch": {"id": None, "status": None, "lastFailure": None}})
+        dispatch_payload = {"id": row.get("dispatchId"), "status": row.get("dispatchStatus"),
+                            "lastFailure": row.get("lastFailure"),
+                            **({"processIncarnation": row["processIncarnation"]} if row.get("processIncarnation") else {}),
+                            **({"hostScope": row["hostScope"]} if "hostScope" in row else {})}
+        worker = {"dispatchId": row.get("dispatchId"), "state": row.get("workerState"),
+                  "agentTerminalHandle": row.get("agentTerminalHandle"),
+                  **({"stage": row["stage"]} if row.get("stage") else {}),
+                  **({"runtimeEpoch": row["runtimeEpoch"]} if row.get("runtimeEpoch") else {})}
+        payload = {"dispatch": dispatch_payload, "worker": worker}
+        if row.get("endpointId") is not None or row.get("terminalResourceHandle") is not None:
+            payload["terminalResource"] = {
+                "terminalHandle": row.get("terminalResourceHandle", row.get("agentTerminalHandle")),
+                **({"endpointId": row["endpointId"]} if row.get("endpointId") else {}),
+            }
+        if row.get("projection") is not None:
+            payload["projection"] = row["projection"]
+        if "liveTerminal" in row:
+            payload["terminal"] = row["liveTerminal"]
+        return reply(True, payload)
     if command == "request-show":
         request = option(args, "--request")
         known = state["requests"].get(request)
@@ -333,12 +368,18 @@ def dispatch(argv, env, read_stdin):
     if args[:2] == ["terminal", "show"]:            # the workspace Orca started this terminal in
         if state.get("terminal_show_unavailable"):
             return reply(False, {"code": "runtime_unavailable", "message": "terminal lookup unavailable"})
-        held = state.get("terminals", {}).get(option(args, "--terminal"))
+        handle = option(args, "--terminal")
+        term_rt = state["terminal_show_runtime_id"] if "terminal_show_runtime_id" in state else unset
+        if handle in state.get("stale_terminals", []):
+            return reply(False, {"code": "terminal_handle_stale", "message": "terminal_handle_stale"}, runtime_id=term_rt)
+        if handle in state.get("live_terminals", []):
+            return reply(True, {"terminal": {"handle": handle, "connected": True}}, runtime_id=term_rt)
+        held = state.get("terminals", {}).get(handle)
         if held is None:
-            return reply(False, {"code": "terminal_not_found", "message": "no such terminal"})
+            return reply(False, {"code": "terminal_not_found", "message": "no such terminal"}, runtime_id=term_rt)
         rows = [row for row in state.get("folders", []) if row["id"] == held]
-        return reply(True, {"terminal": {"handle": option(args, "--terminal"), "worktreeId": held,
-                                         "worktreePath": rows[0]["path"] if rows else None}})
+        return reply(True, {"terminal": {"handle": handle, "worktreeId": held,
+                                         "worktreePath": rows[0]["path"] if rows else None}}, runtime_id=term_rt)
     if args[:2] == ["worktree", "show"]:            # folder workspaces only; Git repositories never ask
         state["shows"] = state.get("shows", 0) + 1
         wanted = option(args, "--worktree")

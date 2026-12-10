@@ -322,6 +322,18 @@ normalised to absent, and `basis` is stored on the finding row only when given).
 coverage and review-round count never decide from `basis`.
 Without a verdict no review is recorded; without a commit nothing about content is recorded.
 
+**Settling an unfinished worker.** `pod accept A --discarded` (or `--refused`, never `--integrated`)
+settles an assignment whose Task Orca has not marked completed or failed only when Orca positively
+proves the worker can no longer change files: either Orca shows the worker `stopped`, or live Orca
+proves the worker's launching runtime ended (`_meta.runtimeId` differs from the local worker's
+launching runtime — `terminalResource.endpointId`, which survives abandonment overwriting
+`worker.runtimeEpoch`, or `worker.runtimeEpoch` when absent — and `orca terminal show` refuses its
+agent terminal handle as `terminal_handle_stale` under that same live runtime). That proof is
+recorded on the `result` fact as `runtime_ended` (`live_runtime`, `launching_runtime`,
+`launching_field`, `handle`, `terminal_error`, and `process_incarnation` when present). Without
+both observations — same runtime, a live or non-stale terminal, a remote worker or missing fields —
+`pod accept` refuses with `not_finished` (and with `orca_unknown` if Orca cannot be read).
+
 ## The gate
 
 `pod deliver` (`skills/pod/gate.py`) is deterministic and makes no model call.
