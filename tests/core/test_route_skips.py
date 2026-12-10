@@ -357,10 +357,7 @@ class RouteSkipsTests(CoreCase):
         win_path = r"C:\Users\sample\secret.txt"
         bracket_path = "/[sample]"
         reason = f"{synth_env} {file_uri} {win_path} {bracket_path}"
-        out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            rc = cli.main(["models", "--pause", "agy-gemini", "--reason", reason, "--ttl", "30m"])
-        self.assertEqual(rc, 0, err.getvalue())
+        self.write_profile_config(paused=f'  agy-gemini: "{reason} ttl=1800"\n')
 
         dispatched = commands.dispatch(self.repo, None, role="investigate", title="safe detail", spec="Inspect.")
         self.assertEqual(dispatched["route"], "codex/gpt-6.1-terra/high")

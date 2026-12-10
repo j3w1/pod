@@ -441,10 +441,30 @@ def parse_agent_hold(agent: str, spec: object) -> AgentHold:
 
 HOLDABLE_ROLES = ("implement", "review")
 OWNER = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+HOLD_REASON = re.compile(r"[A-Za-z0-9 .,:;_/%()-]*", re.ASCII)
+HOLD_REASON_ALLOWED = "ASCII letters, digits, spaces, and . , : ; - _ / % ( )"
+HOLD_REASON_FIX = f"use only {HOLD_REASON_ALLOWED}"
+
+
+def hold_reason(text: str | None) -> str | None:
+    """Validate and normalize a hold reason shared by role holds and pool holds."""
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        raise ValueError("a hold reason must be text")
+    if not HOLD_REASON.fullmatch(text):
+        raise ValueError(f"a hold reason may use only {HOLD_REASON_ALLOWED}")
+    cleaned = " ".join(text.split())
+    return cleaned or None
 
 
 def role_hold_reason(text: str | None) -> str | None:
-    """A role hold's reason as stored: one line of plain words, kept literally when written back."""
+    """Validate and normalize a role hold's reason using the shared hold-reason rule."""
+    return hold_reason(text)
+
+
+def _read_role_hold_reason(text: str | None) -> str | None:
+    """Read an existing on-disk role hold's reason without rejecting already-saved characters."""
     if text is None or not text.strip():
         return None
     cleaned = " ".join(text.split())
@@ -467,7 +487,7 @@ def parse_role_hold(role: str, spec: object) -> RoleHold:
     owner = first[len("owner="):] if first.startswith("owner=") else None
     if owner is None or not OWNER.fullmatch(owner):
         raise ValueError(f"role_holds.{role} must start with its owner as owner=NAME (lowercase letters, digits, . _ -)")
-    return RoleHold(role=role, owner=owner, reason=role_hold_reason(rest))
+    return RoleHold(role=role, owner=owner, reason=_read_role_hold_reason(rest))
 
 
 def load_role_holds(block: yamlsubset.Block) -> dict[str, RoleHold]:
@@ -478,11 +498,23 @@ def load_role_holds(block: yamlsubset.Block) -> dict[str, RoleHold]:
     return {role: parse_role_hold(role, spec) for role, spec in yamlsubset.mapping(block).items()}
 
 
+def _format_hold_value(parts: list[str], *, label: str = "hold") -> str:
+    """Serialize role or pool hold parts as one YAML scalar, or null when empty."""
+    if not parts:
+        return "null"
+    try:
+        return yamlsubset.format_scalar(" ".join(parts))
+    except ValueError as exc:
+        raise ValueError(f"cannot serialize {label}'s reason: {exc}") from exc
+
+
 def format_role_hold(hold: RoleHold) -> str:
-    text = f"owner={hold.owner}" + (f" {hold.reason}" if hold.reason else "")
-    if not any(char in text for char in "#'\""):
-        return text
-    return f"'{text}'" if '"' in text else f'"{text}"'
+    parts = [f"owner={hold.owner}"]
+    if hold.reason:
+        cleaned = " ".join(hold.reason.split())
+        if cleaned:
+            parts.append(cleaned)
+    return _format_hold_value(parts, label="role hold")
 
 
 def role_holds_view(preferences: "Preferences") -> list[dict]:
@@ -515,12 +547,14 @@ def format_agent_hold(hold: AgentHold) -> str:
     if hold.owner is not None:
         parts.append(f"owner={hold.owner}")
     if hold.reason:
-        parts.append(" ".join(hold.reason.split()))
+        cleaned = " ".join(hold.reason.split())
+        if cleaned:
+            parts.append(cleaned)
     if hold.ttl is not None:
         parts.append(f"ttl={hold.ttl}")
     if hold.until:
         parts.append(f"until={hold.until}")
-    return " ".join(parts) if parts else "null"
+    return _format_hold_value(parts, label="pool hold")
 
 
 def hold_summary(hold: AgentHold) -> str:

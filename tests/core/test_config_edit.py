@@ -236,3 +236,338 @@ class ConfigEditLockTests(CoreCase):
         self.assertEqual(len(kept), 1)
         self.assertIn(str(kept[0]), str(caught.exception))
         os.chmod(kept[0], 0o600)
+
+    def test_staged_edit_refuses_disallowed_hold_reasons_for_role_and_pool_holds(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        before = target.read_bytes()
+        role_cases = (
+            "role_holds:\n  implement: owner=alice ref#369\n",
+            'role_holds:\n  implement: "owner=alice see #369"\n',
+            "role_holds:\n  implement: 'owner=alice note:\"until=1h\"'\n",
+            "role_holds:\n  implement: owner=alice [quota,ttl=1h]\n",
+            "role_holds:\n  implement: 'owner=bob \"owner=alice\"'\n",
+            "role_holds:\n  implement: owner=alice it's out\n",
+            "role_holds:\n  implement: 'owner=alice say \"hi\"'\n",
+            "role_holds:\n  implement: owner=alice café\n",
+            'role_holds:\n  implement: "owner=alice quota\tlow"\n',
+        )
+        pool_entries = (
+            ("codex: ref#369", True),
+            ('codex: "see #369"', True),
+            ("codex: 'note:\"until=1h\"'", True),
+            ('codex: "[quota,ttl=1h]"', True),
+            ("codex: [quota,ttl=1h]", False),
+            ("codex: '\"owner=alice\"'", True),
+            ("codex: 'owner=bob \"owner=alice\"'", True),
+            ("codex: until=2026-01-01T00:00:00Z owner=alice", True),
+            ("codex: it's out", True),
+            ("codex: 'say \"hi\"'", True),
+            ("codex: café", True),
+            ('codex: "quota\tlow"', True),
+        )
+        for snippet in role_cases:
+            with self.subTest(kind="role", snippet=snippet):
+                with self.editor(text=snippet):
+                    with self.assertRaises(PodError) as caught:
+                        edit.edit_in_editor(target, ["ed"])
+                self.assertEqual(caught.exception.code, "preferences_invalid")
+                self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+                self.assertEqual(target.read_bytes(), before)
+                for leftover in self.kept():
+                    leftover.unlink()
+        for key in ("paused_agents", "soft_drained_agents"):
+            for entry, expect_allowed_fix in pool_entries:
+                snippet = f"{key}:\n  {entry}\n"
+                with self.subTest(kind=key, entry=entry):
+                    with self.editor(text=snippet):
+                        with self.assertRaises(PodError) as caught:
+                            edit.edit_in_editor(target, ["ed"])
+                    self.assertEqual(caught.exception.code, "preferences_invalid")
+                    if expect_allowed_fix:
+                        self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+                    self.assertEqual(target.read_bytes(), before)
+                    for leftover in self.kept():
+                        leftover.unlink()
+
+    def test_staged_edit_allows_every_allowed_character_and_keeps_untouched_existing_holds(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        existing = (
+            target.read_text()
+            + 'paused_agents:\n  claude-max: "weekly quota #369, it\'s out"\n'
+            + 'role_holds:\n  review: "owner=alice see #369"\n'
+        )
+        target.write_text(existing)
+        # Unrelated hand edit preserves existing on-disk holds with disallowed characters.
+        with self.editor(text="# unrelated comment\n"):
+            edit.edit_in_editor(target, ["ed"])
+        loaded = routefile.load(target)
+        self.assertEqual(loaded.status, "ok", loaded.problem)
+        self.assertEqual(loaded.paused_meta["claude-max"].reason, "weekly quota #369, it's out")
+        self.assertEqual(loaded.role_holds["review"].reason, "see #369")
+
+        # Changing an existing hold to another disallowed reason is refused.
+        before = target.read_bytes()
+        with self.editor(mutate=lambda copy: Path(copy).write_text(
+            Path(copy).read_text().replace('see #369', 'ref#369')
+        )):
+            with self.assertRaises(PodError) as caught:
+                edit.edit_in_editor(target, ["ed"])
+        self.assertEqual(caught.exception.code, "preferences_invalid")
+        self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+        self.assertEqual(target.read_bytes(), before)
+        for leftover in self.kept():
+            leftover.unlink()
+
+        # Adding holds using every allowed character succeeds and round-trips.
+        all_allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 .,:;-_/%()"
+        with self.editor(mutate=lambda copy: Path(copy).write_text(
+            Path(copy).read_text().replace(
+                "paused_agents:\n",
+                f'paused_agents:\n  codex: "{all_allowed}"\n',
+            ).replace(
+                "role_holds:\n",
+                f'role_holds:\n  implement: "owner=bob {all_allowed}"\n',
+            )
+        )):
+            edit.edit_in_editor(target, ["ed"])
+        loaded = routefile.load(target)
+        self.assertEqual(loaded.paused_meta["codex"].reason, all_allowed)
+        self.assertEqual(loaded.role_holds["implement"].reason, all_allowed)
+        self.assertEqual(loaded.paused_meta["claude-max"].reason, "weekly quota #369, it's out")
+        self.assertEqual(loaded.role_holds["review"].reason, "see #369")
+
+    def test_repairing_invalid_original_still_refuses_disallowed_hold_reasons(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        valid_base = target.read_text()
+        broken = "\t: not: [yaml\n"
+        target.write_text(broken)
+        before = target.read_bytes()
+        bad_repairs = (
+            ("role-quoted", valid_base + 'role_holds:\n  implement: "owner=alice see #369"\n'),
+            ("role-unquoted", valid_base + "role_holds:\n  implement: owner=alice see #369\n"),
+            ("pause-quoted", valid_base + 'paused_agents:\n  codex: "see #369"\n'),
+            ("pause-unquoted", valid_base + "paused_agents:\n  codex: see #369\n"),
+            ("drain-quoted", valid_base + 'soft_drained_agents:\n  codex: "see #369"\n'),
+            ("drain-unquoted", valid_base + "soft_drained_agents:\n  codex: see #369\n"),
+        )
+        for label, repaired in bad_repairs:
+            with self.subTest(label=label):
+                with self.editor(mutate=lambda copy, content=repaired: Path(copy).write_text(content)):
+                    with self.assertRaises(PodError) as caught:
+                        edit.edit_in_editor(target, ["ed"])
+                self.assertEqual(caught.exception.code, "preferences_invalid")
+                self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+                self.assertEqual(target.read_bytes(), before)
+                for leftover in self.kept():
+                    leftover.unlink()
+        good_repair = (
+            valid_base
+            + "role_holds:\n  implement: owner=alice quota low\n"
+            + "paused_agents:\n  codex: quota low\n"
+        )
+        with self.editor(mutate=lambda copy: Path(copy).write_text(good_repair)):
+            edit.edit_in_editor(target, ["ed"])
+        loaded = routefile.load(target)
+        self.assertEqual(loaded.status, "ok", loaded.problem)
+        self.assertEqual(loaded.role_holds["implement"].reason, "quota low")
+        self.assertEqual(loaded.paused_meta["codex"].reason, "quota low")
+
+    def test_staged_edit_refuses_unquoted_comments_and_trailing_tabs_on_changed_holds(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        before = target.read_bytes()
+        snippets = (
+            "role_holds:\n  implement: owner=alice see #369\n",
+            "role_holds:\n  implement: owner=alice quota low\t\n",
+            "role_holds:\n  implement: owner=alice quota low  # comment\n",
+            'role_holds:\n  implement: "owner=alice quota low"  # comment\n',
+            "role_holds:\n  implement:\towner=alice quota low\n",
+            "paused_agents:\n  codex: see #369\n",
+            "paused_agents:\n  codex: quota low\t\n",
+            "paused_agents:\n  codex: quota low  # comment\n",
+            'paused_agents:\n  codex: "quota low"  # comment\n',
+            "paused_agents:\n  codex:\tquota low\n",
+            "soft_drained_agents:\n  codex: see #369\n",
+            "soft_drained_agents:\n  codex: quota low\t\n",
+            "soft_drained_agents:\n  codex: quota low  # comment\n",
+            'soft_drained_agents:\n  codex: "quota low"\t\n',
+        )
+        for snippet in snippets:
+            with self.subTest(snippet=snippet):
+                with self.editor(text=snippet):
+                    with self.assertRaises(PodError) as caught:
+                        edit.edit_in_editor(target, ["ed"])
+                self.assertEqual(caught.exception.code, "preferences_invalid")
+                self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+                self.assertEqual(target.read_bytes(), before)
+                for leftover in self.kept():
+                    leftover.unlink()
+
+    def test_staged_edit_enforces_strict_hold_metadata_grammar_and_allows_explicit_hand_edits(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        before = target.read_bytes()
+        bad_pool = (
+            'codex: "owner=alice"',
+            "codex: 'owner=alice'",
+            'codex: "ttl=1h"',
+            'codex: "until=2026-12-10T12:00:00Z"',
+            'codex: "owner=alice ttl=1h"',
+            "codex: quota ttl=1h low",
+            "codex: quota until=2026-12-10T12:00:00Z low",
+            "codex: until=2026-12-10T12:00:00Z until=2026-12-11T12:00:00Z",
+            "codex: owner=alice quota until=2026-12-10T12:00:00Z until=2026-12-11T12:00:00Z",
+            "codex: ttl=1h ttl=2h",
+            "codex: owner=alice owner=bob",
+            "codex: ttl=1h quota until=2026-12-10T12:00:00Z",
+            "codex: owner=alice quota=1",
+        )
+        bad_role = (
+            'implement: "owner=alice"',
+            "implement: 'owner=alice'",
+            "implement: owner=alice owner=bob",
+            "implement: owner=alice ttl=1h",
+            "implement: owner=alice until=2026-12-10T12:00:00Z",
+            "implement: owner=alice quota=1",
+        )
+        for key in ("paused_agents", "soft_drained_agents"):
+            for entry in bad_pool:
+                with self.subTest(key=key, entry=entry):
+                    with self.editor(text=f"{key}:\n  {entry}\n"):
+                        with self.assertRaises(PodError) as caught:
+                            edit.edit_in_editor(target, ["ed"])
+                    self.assertEqual(caught.exception.code, "preferences_invalid")
+                    self.assertEqual(target.read_bytes(), before)
+                    for leftover in self.kept():
+                        leftover.unlink()
+        for entry in bad_role:
+            with self.subTest(key="role_holds", entry=entry):
+                with self.editor(text=f"role_holds:\n  {entry}\n"):
+                    with self.assertRaises(PodError) as caught:
+                        edit.edit_in_editor(target, ["ed"])
+                self.assertEqual(caught.exception.code, "preferences_invalid")
+                self.assertEqual(target.read_bytes(), before)
+                for leftover in self.kept():
+                    leftover.unlink()
+
+        good_edit = (
+            "paused_agents:\n"
+            "  codex: owner=alice\n"
+            "  claude-max: owner=alice ttl=30m\n"
+            "  agy-gemini: owner=alice until=2026-12-10T12:00:00Z\n"
+            "  agy-claude: owner=alice quota low ttl=1800 until=2026-12-10T12:00:00Z\n"
+            "soft_drained_agents:\n"
+            "  codex: owner=bob ttl=45m quota low\n"
+            '  claude-max: "owner=bob note: 50% ttl=30m"\n'
+            "role_holds:\n"
+            "  implement: owner=alice\n"
+            "  review: owner=bob quota low\n"
+        )
+        with self.editor(text=good_edit):
+            edit.edit_in_editor(target, ["ed"])
+        loaded = routefile.load(target)
+        self.assertEqual(loaded.status, "ok", loaded.problem)
+        self.assertEqual(loaded.paused_meta["codex"], routefile.AgentHold("codex", owner="alice"))
+        self.assertEqual(loaded.paused_meta["claude-max"], routefile.AgentHold("claude-max", owner="alice", ttl=1800))
+        self.assertEqual(loaded.paused_meta["agy-gemini"],
+                         routefile.AgentHold("agy-gemini", owner="alice", until="2026-12-10T12:00:00Z"))
+        self.assertEqual(
+            loaded.paused_meta["agy-claude"],
+            routefile.AgentHold("agy-claude", owner="alice", reason="quota low",
+                                ttl=1800, until="2026-12-10T12:00:00Z"),
+        )
+        self.assertEqual(loaded.soft_drained_meta["codex"],
+                         routefile.AgentHold("codex", owner="bob", reason="quota low", ttl=2700))
+        self.assertEqual(loaded.soft_drained_meta["claude-max"],
+                         routefile.AgentHold("claude-max", owner="bob", reason="note: 50%", ttl=1800))
+        self.assertEqual(loaded.role_holds["implement"], routefile.RoleHold("implement", "alice", None))
+        self.assertEqual(loaded.role_holds["review"], routefile.RoleHold("review", "bob", "quota low"))
+
+    def test_staged_metadata_only_ttl_edit_preserves_existing_tab_and_nbsp_reason_bytes(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        existing = (
+            target.read_text()
+            + "paused_agents:\n"
+            + '  codex: "quota\tlow ttl=60"\n'
+            + '  agy-gemini: "quota\u00a0low ttl=60"\n'
+            + "soft_drained_agents:\n"
+            + '  claude-max: "quota\tlow ttl=60"\n'
+            + '  agy-claude: "quota\u00a0low ttl=60"\n'
+            + "role_holds:\n"
+            + '  review: "owner=alice quota\tlow"\n'
+        )
+        target.write_text(existing)
+        self.assertEqual(routefile.load(target).status, "ok")
+
+        with self.editor(mutate=lambda copy: Path(copy).write_text(
+            Path(copy).read_text().replace("ttl=60", "ttl=120").replace("owner=alice", "owner=bob")
+        )):
+            edit.edit_in_editor(target, ["ed"])
+        saved_text = target.read_text()
+        self.assertIn('  codex: "quota\tlow ttl=120"\n', saved_text)
+        self.assertIn('  agy-gemini: "quota\u00a0low ttl=120"\n', saved_text)
+        self.assertIn('  claude-max: "quota\tlow ttl=120"\n', saved_text)
+        self.assertIn('  agy-claude: "quota\u00a0low ttl=120"\n', saved_text)
+        self.assertIn('  review: "owner=bob quota\tlow"\n', saved_text)
+        loaded = routefile.load(target)
+        self.assertEqual(loaded.status, "ok", loaded.problem)
+        self.assertEqual(loaded.paused_meta["codex"].ttl, 120)
+        self.assertEqual(loaded.paused_meta["agy-gemini"].ttl, 120)
+        self.assertEqual(loaded.soft_drained_meta["claude-max"].ttl, 120)
+        self.assertEqual(loaded.soft_drained_meta["agy-claude"].ttl, 120)
+        self.assertEqual(loaded.role_holds["review"].owner, "bob")
+
+        # Changing the existing reason text itself while keeping a tab or NBSP is still refused.
+        before = target.read_bytes()
+        for old, new in (("quota\tlow", "quota\thigh"), ("quota\u00a0low", "quota\u00a0high")):
+            with self.subTest(old=old, new=new):
+                with self.editor(mutate=lambda copy, a=old, b=new: Path(copy).write_text(
+                    Path(copy).read_text().replace(a, b, 1)
+                )):
+                    with self.assertRaises(PodError) as caught:
+                        edit.edit_in_editor(target, ["ed"])
+                self.assertEqual(caught.exception.code, "preferences_invalid")
+                self.assertEqual(target.read_bytes(), before)
+                for leftover in self.kept():
+                    leftover.unlink()
+
+    def test_staged_edit_unquotes_with_reader_rule_and_refuses_internal_quote_bypasses(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        base = target.read_text()
+        cases = (
+            ("owner-single-quoted", "paused_agents", '\'"owner=evil x" y"\'', '"owner=evil x" y"'),
+            ("owner-trailing-ttl", "paused_agents", '"owner=evil x" y" ttl=10', '"owner=evil x" y"'),
+            ("ttl-single-quoted", "paused_agents", '\'"ttl=5 x" y"\'', '"ttl=5 x" y"'),
+            ("ttl-trailing-ttl", "paused_agents", '"ttl=5 x" y" ttl=10', '"ttl=5 x" y"'),
+            ("quotes-single-quoted", "paused_agents", '\'"weekly quota" hit "again"\'', '"weekly quota" hit "again"'),
+            ("quotes-trailing-ttl", "soft_drained_agents", '"weekly quota" hit "again" ttl=10', '"weekly quota" hit "again"'),
+            ("single-quote-symmetry", "paused_agents", '"\'owner=evil x\' y\'"', "'owner=evil x' y'"),
+            ("leading-tab-quoted", "paused_agents", '"quota low"', '\t"quota low"'),
+        )
+        for label, key, original_raw, edited_raw in cases:
+            with self.subTest(label=label):
+                target.write_text(base + f"{key}:\n  codex: {original_raw}\n")
+                self.assertEqual(routefile.load(target).status, "ok")
+                before = target.read_bytes()
+                separator = "" if edited_raw.startswith("\t") else " "
+                edited_text = base + f"{key}:\n  codex:{separator}{edited_raw}\n"
+                with self.editor(mutate=lambda copy, content=edited_text: Path(copy).write_text(content)):
+                    with self.assertRaises(PodError) as caught:
+                        edit.edit_in_editor(target, ["ed"])
+                self.assertEqual(caught.exception.code, "preferences_invalid")
+                self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+                self.assertEqual(target.read_bytes(), before)
+                for leftover in self.kept():
+                    leftover.unlink()

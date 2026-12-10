@@ -72,8 +72,9 @@ def scalar(text: str | None):
     text = text.strip()
     if text in ("", "null", "~", "Null", "NULL"):
         return None
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
-        return text[1:-1]
+    unquoted = _unquote(text)
+    if len(unquoted) != len(text):
+        return unquoted
     if text[0] in "[{&*!|>%@`":
         raise ValueError(f"unsupported value {text!r}")
     if text in ("true", "True"):
