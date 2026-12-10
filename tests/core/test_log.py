@@ -1,5 +1,8 @@
+import fcntl
+import hashlib
 import json
 import os
+from unittest.mock import patch
 
 from pod import log, paths
 from pod.errors import PodError
@@ -82,3 +85,35 @@ class LogTests(PodCase):
         with self.assertRaises(PodError) as caught:
             fold(log.read(self.path))
         self.assertEqual(caught.exception.code, "log_damaged")
+
+    def test_checkout_lock_keys_by_resolved_path_and_skips_none(self):
+        lock_dir = paths.state_home() / "run-locks"
+        with log.checkout_lock(None):
+            pass
+        with log.checkout_lock(""):
+            pass
+        self.assertEqual(list(lock_dir.glob("checkout-*.lock")) if lock_dir.exists() else [], [])
+
+        real_dir = self.tmp / "repo"
+        real_dir.mkdir()
+        link_dir = self.tmp / "repo-link"
+        link_dir.symlink_to(real_dir)
+        other_dir = self.tmp / "other-repo"
+        other_dir.mkdir()
+
+        expected = lock_dir / f"checkout-{hashlib.sha256(os.fsencode(real_dir.resolve())).hexdigest()}.lock"
+        flock = fcntl.flock
+
+        def nonblocking(fd, op):
+            flock(fd, op | fcntl.LOCK_NB)
+
+        with log.checkout_lock(real_dir):
+            self.assertTrue(expected.exists())
+            with patch.object(fcntl, "flock", side_effect=nonblocking):
+                with self.assertRaises(BlockingIOError), log.checkout_lock(link_dir):
+                    pass
+                with log.checkout_lock(other_dir):
+                    pass
+
+        with patch.object(fcntl, "flock", side_effect=nonblocking), log.checkout_lock(link_dir):
+            pass

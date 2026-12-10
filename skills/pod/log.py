@@ -101,8 +101,23 @@ def locked(target: Path, *, shared: bool = False):
 
 
 @contextmanager
+def checkout_lock(checkout: Path | str | None):
+    """Serialize `record --check` on one Git checkout.
+
+    Global lock order: objective < checkout < rebind < Run. Acquire after the objective lock
+    and before the rebinding and Run locks. Only `record --check` takes this lock.
+    """
+    if not checkout:
+        yield
+        return
+    key = hashlib.sha256(os.fsencode(Path(checkout).resolve())).hexdigest()
+    with locked(paths.state_home() / "run-locks" / f"checkout-{key}.lock"):
+        yield
+
+
+@contextmanager
 def run_lock(run: str | None):
-    """Serialize local writers for this Run. Always acquire after the objective lock."""
+    """Serialize local writers for this Run. Acquire after objective, checkout and rebind locks."""
     if not run:
         yield
         return
@@ -113,7 +128,7 @@ def run_lock(run: str | None):
 
 @contextmanager
 def rebind_lock(*, shared: bool = False):
-    """Exclude Run writers during rebinding. Acquire after the objective lock and before Run locks."""
+    """Exclude Run writers during rebinding. Acquire after objective and checkout locks, before Run locks."""
     with locked(paths.state_home() / "run-locks" / "rebind.lock", shared=shared):
         yield
 

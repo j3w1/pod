@@ -120,22 +120,32 @@ def guard(state: State, workspace: dict | None) -> State:
 
 
 @contextmanager
+def _run_locks(run: str | None):
+    """Acquire the shared rebinding lock then the per-Run lock, in Pod's global lock order
+    (objective < checkout < rebind < Run).
+    """
+    with ExitStack() as stack:
+        if run:
+            stack.enter_context(log.rebind_lock(shared=True))
+            stack.enter_context(log.run_lock(run))
+        yield
+
+
+@contextmanager
 def _write_objective(target: Path, *, create: bool = False, run: str | None = None):
     """Acquire the objective lock first so its Run cannot change while acquiring the Run lock."""
-    with log.writer(target, create=create) as writer, ExitStack() as run_locks:
+    with log.writer(target, create=create) as writer:
         state = fold(writer.entries)
         run = state.objective.get("run") if writer.entries else run
-        if run:
-            run_locks.enter_context(log.rebind_lock(shared=True))
-            run_locks.enter_context(log.run_lock(run))
-        yield writer, state
+        with _run_locks(run):
+            yield writer, state
 
 
-def _require_owner(state: State, *, run: str | None = None) -> None:
+def _require_owner(state: State, *, run: str | None = None) -> dict | None:
     """Check Orca's resolved caller binding for the state being used."""
     run = run or state.objective.get("run")
     if not run:
-        return                      # an objective doing direct work has no Orca Run to own
+        return None                      # an objective doing direct work has no Orca Run to own
     try:
         current = orca.run_current()
     except PodError as exc:
@@ -155,6 +165,7 @@ def _require_owner(state: State, *, run: str | None = None) -> None:
                             and fact.get("run") == run and type(fact.get("generation")) is int), None)
     if last_generation is not None and current["consumer_generation"] < last_generation:
         raise refusal
+    return current
 
 
 def _folder_after(state: State, after: str | None) -> None:
@@ -2309,6 +2320,13 @@ def _record_coordinator_refused(writer, state: State, *, run_id: str, terminal: 
     }
 
 
+def _run_binding_snapshot(binding: dict | None) -> tuple | None:
+    """Orca's actual Run binding (id, generation and coordinator handle) for staleness fencing."""
+    if binding is None:
+        return None
+    return (binding["id"], binding["consumer_generation"], binding["coordinator_handle"])
+
+
 def record(cwd: Path, objective: str | None, **given) -> dict:
     """Add what only the coordinator knows: a criterion met, a decision, a person's words, the note."""
     if given.get("coordinator_refused"):
@@ -2345,14 +2363,17 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 )
             return _record_coordinator_refused(writer, state, run_id=run_id, terminal=terminal, why=why)
     target, root, slug, here = locate(cwd, objective)
-    with _write_objective(target) as (writer, state):
+    with log.writer(target) as writer, ExitStack() as checkout_locks, ExitStack() as locks:
+        state = fold(writer.entries)
+        run = state.objective.get("run")
+        locks.enter_context(_run_locks(run))
         guard(state, here)
         if given.get("auto_round"):
             _require_owner(state)
             return _record_auto_round(writer, state, target, given=given)
         if given.get("wait") or given.get("clear_wait"):
             return _record_wait(writer, state, root, given=given)
-        _require_owner(state)
+        before_owner = _run_binding_snapshot(_require_owner(state))
         if given.get("run") is not None or given.get("terminal") is not None:
             raise PodError(
                 "coordinator_refused_required",
@@ -2377,7 +2398,30 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
 
         observed = None
         if given.get("check"):
+            # Global lock order: objective < checkout < rebind < Run.
+            # Release rebind and Run before acquiring checkout so only the objective lock is held
+            # when taking checkout, then re-validate ownership and Run binding before running CMD
+            # (so a queued check whose Run moved while waiting refuses without executing CMD),
+            # release rebind and Run again while CMD runs, and hold checkout across commit/tree
+            # capture, CMD, post-CMD re-validation and append.
+            locks.close()
+            checkout_locks.enter_context(log.checkout_lock(root if here is None else None))
+            with _run_locks(run):
+                if _run_binding_snapshot(_require_owner(state)) != before_owner:
+                    raise PodError(
+                        "check_stale",
+                        f"Run binding for objective {state.id} changed before the check ran, so nothing was recorded.",
+                        fix="run `pod status` and repeat `pod record --check` on the current Run binding",
+                    )
             observed = _run_check(root, given["check"])
+            locks.enter_context(_run_locks(run))
+            after_owner = _run_binding_snapshot(_require_owner(state))
+            if after_owner != before_owner:
+                raise PodError(
+                    "check_stale",
+                    f"Run binding for objective {state.id} changed while the check ran, so nothing was recorded.",
+                    fix="run `pod status` and repeat `pod record --check` on the current Run binding",
+                )
             if given.get("met") and not given.get("facts") and not given.get("why") and (
                     observed["exit"] != 0 or "tree" not in observed):
                 writer.append(observed)

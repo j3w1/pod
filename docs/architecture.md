@@ -107,14 +107,49 @@ target branch reopens only files whose content changed in the candidate.
 
 ## The writer
 
-Orca owns the coordinator binding. Run-bound writers take the objective lock first, then the
-shared rebinding lock, then a local file lock keyed by the Run id under `<state home>/run-locks/`.
-Pod holds these through the ownership check and mutation, including across objectives in
-different repositories that share a Run.
+Orca owns the coordinator binding. Writers follow one global lock order — objective (on the
+objective's log file), then checkout, rebinding, and Run (local file locks under
+`<state home>/run-locks/`). Run-bound writers take the objective lock first, then the shared
+rebinding lock, then a per-Run lock, and hold them through the ownership check and mutation,
+including across objectives in different repositories that share a Run.
 `open`, `dispatch` (including retries and follow-ups), `accept`,
-`record`, `deliver` and `drop` make one `orca orchestration run-current --json --full`
-ownership read when the objective has a Run. `open --run` on a new objective requires that
+`record`, `deliver` and `drop` check ownership with `orca orchestration run-current --json --full`
+when the objective has a Run. `open --run` on a new objective requires that
 binding before writing the objective and its criteria.
+
+During `pod record --check CMD`, Pod holds the objective lock and an exclusive per-checkout lock
+(keyed by the resolved Git worktree top-level path) while `CMD` runs, releasing only the shared
+rebinding lock and per-Run lock. Keeping the objective lock prevents concurrent appends to the
+same objective, and keeping the per-checkout lock from before commit/tree capture through
+re-validation and append serializes checks on the same checkout so sibling checks cannot mutate
+the working tree underneath one another, while releasing the rebinding and Run locks lets
+`pod resume`, other writers on the same Run and checks on other checkouts proceed without
+waiting for the Run lock. Before releasing the rebinding and Run locks Pod checks ownership and
+captures Orca's Run binding (`id`, `consumer_generation` and `coordinator_handle`, when bound),
+then acquires the checkout lock while holding only the objective lock. Once it holds the checkout
+lock, and before starting `CMD`, Pod takes the shared rebinding lock and per-Run lock in the same
+global order (`objective < checkout < rebind < Run`), re-checks ownership (`not_current_owner` or
+`orca_unknown`) and compares Orca's Run binding against the one captured earlier (`check_stale`),
+refusing without running `CMD` if anything changed while waiting for the checkout lock; it then
+releases the rebinding and Run locks again while `CMD` runs. After `CMD` finishes it re-acquires
+the shared rebinding lock and per-Run lock in the same global order and repeats that ownership and
+binding check (refusing with `not_current_owner`, `orca_unknown` or `check_stale`, including when
+a sibling objective resumed away and back) before appending anything. No other command takes the
+checkout lock, and `pod resume` takes its destination objective lock before acquiring the
+rebinding lock exclusively. However, while a check waits for the checkout lock it holds its own
+objective lock, so a check command that itself calls Pod on that waiting objective (or starts
+another `pod record --check` on the same checkout) blocks until the check timeout. Objectives
+sharing a Run already behave this way when a command calls Pod on another objective held behind
+the Run lock. Git binding is unchanged: Pod binds the check to a commit only when the working
+tree was clean before `CMD` and still holds the same commit and tree with no tracked file changed
+after it (untracked files the check itself leaves behind do not unbind it), and otherwise records
+the check without a commit or tree.
+
+`pod deliver` (gate evaluation, any host `authorization_verifier`, pending-merge recovery, merge
+and issue reporting) and the target-head `git fetch` before cleanup in `record`, `drop` and
+`deliver` stay under the locks: the gate's evaluation, verifier and merge must remain one fenced
+step because the merge acts on that evaluation, and the cleanup fetch is the short proof cleanup
+relies on.
 
 In Orca 1.4.286, `run-current` and `run-use` call `resolveCoordinatorTerminalHandle`.
 `resolveOrchestrationTerminalHandle` first delegates to the injected session identity when
