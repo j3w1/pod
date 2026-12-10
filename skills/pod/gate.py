@@ -15,7 +15,6 @@ from .state import State, fold
 
 
 SETTLE_READS, SETTLE_SECONDS = 5, 2
-_UNSET = object()
 
 
 def evaluate(root: Path, state: State, *, commit: str | None = None, remote: bool = True) -> dict:
@@ -97,7 +96,7 @@ def evaluate(root: Path, state: State, *, commit: str | None = None, remote: boo
     return verdict
 
 
-def _authorize(writer, state: State, verdict: dict, *, vouched=_UNSET) -> dict | None:
+def _authorize(writer, state: State, verdict: dict) -> dict | None:
     """Find or obtain the authorization. The person's setting decides who may give it, and a withdrawal stands."""
     if verdict["authorization"]:
         return verdict["authorization"]
@@ -110,9 +109,8 @@ def _authorize(writer, state: State, verdict: dict, *, vouched=_UNSET) -> dict |
     if preferences.merge_authorization == "coordinator":
         return writer.append({**fact, "by": "coordinator"})[0]
     if preferences.authorization_verifier and request:
-        if vouched is _UNSET:
-            vouched = verifier.ask(preferences.authorization_verifier, objective=state.id, repository=info["repository"],
-                                   target=info["target"], pr=request["number"], candidate=verdict["candidate"], tree=verdict["tree"])
+        vouched = verifier.ask(preferences.authorization_verifier, objective=state.id, repository=info["repository"],
+                               target=info["target"], pr=request["number"], candidate=verdict["candidate"], tree=verdict["tree"])
         if vouched:
             return writer.append({**fact, "by": "verifier", "reference": vouched["reference"]})[0]
     return None
@@ -156,7 +154,7 @@ def _settle(writer, state: State, request: dict | None, candidate: str) -> dict 
 
 
 def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: str | None = None) -> dict:
-    from .commands import _has_cleanup_work, _require_owner, _target_head, _write_objective, locate, place
+    from .commands import _require_owner, _write_objective, locate, place
     placed = place(cwd)                      # read once: the refusal and the lookup see the same placement
     if placed[3] is not None:                # a folder workspace has no Git: nothing here can deliver, whatever its logs hold
         raise PodError("folder_no_delivery", "An Orca folder workspace has no Git checkout, so nothing in it can deliver.",
@@ -170,122 +168,64 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
         if not entries:
             raise PodError("objective_unknown", f"There is no objective {target.stem}.", fix="run `pod status --all`")
         return public(evaluate(root, fold(entries), commit=commit))
-
-    # Preflight under a brief lock, then release all Pod locks while evaluating Git/GitHub and any host verifier.
-    cleanup_only: State | None = None
-    with _write_objective(target) as (writer, state):
-        _require_owner(state)
-        if state.dropped:
-            raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
-        if state.closed and state.objective.get("delivery") == "none":      # nothing to merge: only finish cleaning up
-            if not _has_cleanup_work(state):
-                result = {"objective": state.id, "state": "closed"}
-                cleanup_done = True
-            else:
-                cleanup_only = state
-                cleanup_done = False
-        else:
-            cleanup_done = False
-            before_len = len(writer.entries)
-            before_state = state
-            before_head = (gitio.commit(root), gitio.tree(root))
-    if cleanup_done:
-        overlays.evaluate()
-        return result
-    if cleanup_only is not None:
-        target_head = _target_head(root, cleanup_only)
-        with _write_objective(target) as (writer, state):
-            _require_owner(state)
-            if state.dropped:
-                raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
-            if not state.closed:
-                raise PodError("deliver_stale", f"Objective {state.id} reopened while `pod deliver` prepared cleanup.",
-                               fix="run `pod status` and repeat `pod deliver` when ready")
-            result = {"objective": state.id, "state": "closed",
-                      **cleanup.tidy(writer, root, state, target_head=target_head, again="pod deliver")}
-        overlays.evaluate()
-        return result
-
-    verdict = evaluate(root, before_state)
-    request, candidate, info = verdict["pr"], verdict["candidate"], before_state.objective
-    has_pending_merge = any(not effect["outcome"] for effect in before_state.merges())
-    already_delivered = (
-        any(before_state.merged(effect) and effect["intent"]["head"] == candidate for effect in before_state.merges())
-        or (not has_pending_merge and (
-            _merged_at(request, candidate, info["target"])
-            or _on_target(root, before_state, candidate, verdict["target_head"])
-        ))
-    )
-    vouched = _UNSET
-    if (not already_delivered and not has_pending_merge and verdict["pass"] and not verdict["authorization"]
-            and not proof.withdrawn(before_state, repository=info["repository"], target=info["target"])):
-        preferences = routefile.load()
-        if preferences.merge_authorization != "coordinator" and preferences.authorization_verifier and request:
-            vouched = verifier.ask(preferences.authorization_verifier, objective=before_state.id,
-                                   repository=info["repository"], target=info["target"], pr=request["number"],
-                                   candidate=candidate, tree=verdict["tree"])
-
     closed = False
     with _write_objective(target) as (writer, state):
         _require_owner(state)
         if state.dropped:
             raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
-        if len(writer.entries) != before_len:
-            raise PodError("deliver_stale", f"Objective {state.id} changed while `pod deliver` checked the gate, "
-                           "so nothing was merged or recorded.",
-                           fix="run `pod status` and repeat `pod deliver` if the candidate is still ready")
-        after_head = (gitio.commit(root), gitio.tree(root))
-        if after_head != before_head or after_head != (candidate, verdict["tree"]) or (
-                verdict["pass"] and not already_delivered and gitio.dirty(root)):
-            raise PodError("deliver_stale", "The repository changed while `pod deliver` checked the gate, "
-                           "so nothing was merged or recorded.",
-                           fix="run `pod status` and repeat `pod deliver` if the candidate is still ready")
-        info = state.objective
-        # Settle before acting: a merge that already happened is recorded, never repeated.
-        retry = _settle(writer, state, request, candidate)
-        state = fold(writer.entries)
-        delivered = any(state.merged(effect) and effect["intent"]["head"] == candidate for effect in state.merges())
-        if not delivered and not retry:
-            landed = _merged_at(request, candidate, info["target"])
-            if landed or _on_target(root, state, candidate, verdict["target_head"]):
-                ident = state.next_id("m", state.effects)
-                writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
-                               "pr": request and request["number"], "target": info["target"], "performed_by": "another party"},
-                              _outcome(ident, True, "pull request merged" if landed else f"candidate is on {info['target']}",
-                                       merge_commit=((request or {}).get("mergeCommit") or {}).get("oid") if landed else None))
-                delivered = True
-        if delivered:
-            result = _report(writer, root, candidate, request, verdict["target_head"])
-            closed = result.get("state") == "closed"
+        if state.closed and state.objective.get("delivery") == "none":      # nothing to merge: only finish cleaning up
+            from .commands import _target_head
+            result = {"objective": state.id, "state": "closed",
+                      **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver")}
+            closed = True
         else:
-            if not verdict["pass"]:
-                if any(state.merged(effect) for effect in state.merges()):
-                    _update_issue(writer, state, request)        # an earlier delivery's proof is still owed to the issue
-                raise PodError("gate_closed", "The candidate cannot be delivered yet.", detail={"needs": verdict["needs"]},
-                               fix="satisfy each need, then run `pod deliver` again")
-            if not _authorize(writer, state, verdict, vouched=vouched):
-                raise PodError("authorization_required", f"No authorization covers merging {candidate[:12]} into {info['target']}.",
-                               fix="ask the person, then `pod record --authorize --words 'what they said'` and deliver again")
-            if "checks" in verdict:
-                writer.append({"kind": "fact", "fact": "ci", "commit": candidate, "state": verdict["checks"]["state"],
-                               "checks": verdict["checks"]["rows"]})
-            ident = retry["id"] if retry else state.next_id("m", state.effects)
-            if not retry:
-                writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
-                               "pr": request["number"], "target": info["target"], "method": verdict["rules"]["merge_method"]})
-            _, problem = github.merge(info["repository"], request["number"], candidate, verdict["rules"]["merge_method"])
-            after = github.pull_request(info["repository"], str(request["number"]))
-            if not _merged_at(after, candidate, info["target"]):
-                if after and after["state"] == "OPEN":
-                    writer.append(_outcome(ident, False, f"GitHub did not merge: {problem}"))
-                    raise PodError("merge_refused", f"GitHub did not merge pull request {request['number']}: {problem}",
-                                   fix="resolve what GitHub reported, then run `pod deliver` again")
-                raise PodError("merge_unknown", "The merge was requested and its outcome could not be read.",
-                               fix="run `pod deliver` again; it reads GitHub first and never merges twice")
-            writer.append(_outcome(ident, True, "pull request merged", merge_commit=(after.get("mergeCommit") or {}).get("oid")))
-            result = {"merge_commit": (after.get("mergeCommit") or {}).get("oid"),
-                      **_report(writer, root, candidate, after, verdict["target_head"])}
-            closed = result.get("state") == "closed"
+            verdict = evaluate(root, state)
+            request, candidate, info = verdict["pr"], verdict["candidate"], state.objective
+            # Settle before acting: a merge that already happened is recorded, never repeated.
+            retry = _settle(writer, state, request, candidate)
+            state = fold(writer.entries)
+            delivered = any(state.merged(effect) and effect["intent"]["head"] == candidate for effect in state.merges())
+            if not delivered and not retry:
+                landed = _merged_at(request, candidate, info["target"])
+                if landed or _on_target(root, state, candidate, verdict["target_head"]):
+                    ident = state.next_id("m", state.effects)
+                    writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
+                                   "pr": request and request["number"], "target": info["target"], "performed_by": "another party"},
+                                  _outcome(ident, True, "pull request merged" if landed else f"candidate is on {info['target']}",
+                                           merge_commit=((request or {}).get("mergeCommit") or {}).get("oid") if landed else None))
+                    delivered = True
+            if delivered:
+                result = _report(writer, root, candidate, request, verdict["target_head"])
+                closed = result.get("state") == "closed"
+            else:
+                if not verdict["pass"]:
+                    if any(state.merged(effect) for effect in state.merges()):
+                        _update_issue(writer, state, request)        # an earlier delivery's proof is still owed to the issue
+                    raise PodError("gate_closed", "The candidate cannot be delivered yet.", detail={"needs": verdict["needs"]},
+                                   fix="satisfy each need, then run `pod deliver` again")
+                if not _authorize(writer, state, verdict):
+                    raise PodError("authorization_required", f"No authorization covers merging {candidate[:12]} into {info['target']}.",
+                                   fix="ask the person, then `pod record --authorize --words 'what they said'` and deliver again")
+                if "checks" in verdict:
+                    writer.append({"kind": "fact", "fact": "ci", "commit": candidate, "state": verdict["checks"]["state"],
+                                   "checks": verdict["checks"]["rows"]})
+                ident = retry["id"] if retry else state.next_id("m", state.effects)
+                if not retry:
+                    writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
+                                   "pr": request["number"], "target": info["target"], "method": verdict["rules"]["merge_method"]})
+                _, problem = github.merge(info["repository"], request["number"], candidate, verdict["rules"]["merge_method"])
+                after = github.pull_request(info["repository"], str(request["number"]))
+                if not _merged_at(after, candidate, info["target"]):
+                    if after and after["state"] == "OPEN":
+                        writer.append(_outcome(ident, False, f"GitHub did not merge: {problem}"))
+                        raise PodError("merge_refused", f"GitHub did not merge pull request {request['number']}: {problem}",
+                                       fix="resolve what GitHub reported, then run `pod deliver` again")
+                    raise PodError("merge_unknown", "The merge was requested and its outcome could not be read.",
+                                   fix="run `pod deliver` again; it reads GitHub first and never merges twice")
+                writer.append(_outcome(ident, True, "pull request merged", merge_commit=(after.get("mergeCommit") or {}).get("oid")))
+                result = {"merge_commit": (after.get("mergeCommit") or {}).get("oid"),
+                          **_report(writer, root, candidate, after, verdict["target_head"])}
+                closed = result.get("state") == "closed"
     if closed:
         overlays.evaluate()
     return result

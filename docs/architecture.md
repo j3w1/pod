@@ -116,26 +116,25 @@ different repositories that share a Run.
 when the objective has a Run. `open --run` on a new objective requires that
 binding before writing the objective and its criteria.
 
-Pod never holds its locks across long external checks or read-only remote fetches, so a slow
-check in one objective never blocks `pod resume` or writers on other objectives (including
-objectives sharing the same Run):
+`pod record --check CMD` never holds Pod locks across `CMD`, so a slow check in one objective
+never blocks `pod resume` or writers on other objectives (including objectives sharing the same
+Run). Under a preflight lock it checks ownership and captures three fences: the objective's
+append-only log revision (entry count and digest), Orca's Run binding (`id`, `consumer_generation`
+and `coordinator_handle`, when bound), and the repository's `HEAD` commit, tree, worktree
+cleanliness and tracked-file state (index and working tree, ignoring untracked files). It releases
+all Pod locks while `CMD` runs, then re-acquires the objective, rebinding and Run locks to write.
+Under those locks it re-checks ownership (`not_current_owner` or `orca_unknown`) and compares all
+three fences: any append to the objective log, any change to Orca's Run binding (including a
+sibling objective resuming away and back), or any change to `HEAD` or tracked files (clean to
+dirty, or a different dirty tree) refuses with `check_stale` before appending anything. Untracked
+output the check itself generates keeps its existing treatment: a check that began on a clean tree
+and left only untracked files still binds to that commit.
 
-- `pod record --check CMD` checks ownership and snapshots the objective, `HEAD` commit, tree and
-  worktree cleanliness under the locks, releases all Pod locks while `CMD` runs, then re-acquires
-  the objective, rebinding and Run locks to write. Under those locks it re-validates that this
-  conversation still owns the Run (`not_current_owner` or `orca_unknown`) and that the objective,
-  commit and tree are unchanged since `CMD` started (`check_stale`), refusing without writing
-  anything if any of them moved.
-- `pod deliver` similarly checks ownership and snapshots the log and `HEAD` under the locks,
-  releases all Pod locks while evaluating Git/GitHub (`git fetch`, pull-request and check reads,
-  and the merge-state settle reads) and any host `authorization_verifier`, then re-acquires the
-  locks to re-validate ownership, log length, commit, tree and a clean worktree (`deliver_stale`)
-  before recording intent and performing the merge, issue update and cleanup. The merge, issue
-  update and cleanup mutations themselves stay under the locks so intent-before-effect stays
-  atomic and fenced.
-- When `record`, `drop` or `deliver` tidies a closed or dropped objective, the `git fetch` that
-  reads the target branch head runs with no Pod lock held before re-taking the locks for cleanup
-  itself (and is skipped when the objective has no dispatched workers to tidy).
+`pod deliver` (gate evaluation, any host `authorization_verifier`, pending-merge recovery, merge
+and issue reporting) and the target-head `git fetch` before cleanup in `record`, `drop` and
+`deliver` stay under the locks: the gate's evaluation, verifier and merge must remain one fenced
+step because the merge acts on that evaluation, and the cleanup fetch is the short proof cleanup
+relies on.
 
 In Orca 1.4.286, `run-current` and `run-use` call `resolveCoordinatorTerminalHandle`.
 `resolveOrchestrationTerminalHandle` first delegates to the injected session identity when

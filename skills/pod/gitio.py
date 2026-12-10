@@ -85,6 +85,22 @@ def dirty(cwd: Path, *, untracked: bool = True) -> list[str]:
     return [item[3:] for item in out.split("\0") if item]
 
 
+def tracked_state(cwd: Path) -> str:
+    """A digest of every tracked change in the index and working tree, ignoring untracked files."""
+    status = git(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=no").stdout
+    if not status:
+        return ""
+    digest = hashlib.sha256()
+    digest.update(status)
+    digest.update(b"\0--cached\0")
+    digest.update(git(cwd, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
+                      "--no-renames", "--cached").stdout)
+    digest.update(b"\0--worktree\0")
+    digest.update(git(cwd, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
+                      "--no-renames").stdout)
+    return digest.hexdigest()
+
+
 def fetch(cwd: Path, remote: str, name: str) -> str | None:
     """Bring the remote branch up to date and return its commit; None when it cannot be read."""
     if git(cwd, "fetch", "--quiet", "--no-tags", remote, name, check=False).returncode != 0:

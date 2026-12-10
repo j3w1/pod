@@ -1,4 +1,4 @@
-from pod import commands, gate, proof
+from pod import commands, gate, log, proof
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
 
@@ -217,11 +217,19 @@ class ProofTests(CoreCase):
         self.refused("check_unbound", commands.record, self.repo, None, check="true", met=["c2"])
         self.assertEqual(fold(self.entries("widget")).criteria["c2"]["state"], "open")
 
-    def test_files_a_check_leaves_behind_do_not_unbind_it_and_a_changed_tracked_file_does(self):
+    def test_files_a_check_leaves_behind_do_not_unbind_it_and_a_changed_tracked_file_is_stale(self):
         commands.record(self.repo, None, check="mkdir -p cache && echo x > cache/left")
         self.assertEqual(self.entries("widget")[-1]["commit"], self.git(self.repo, "rev-parse", "HEAD"))
         self.git(self.repo, "clean", "-qfd")
-        commands.record(self.repo, None, check="echo changed > README.md")
+        target = log.path("acme--widgets", "widget")
+        before = target.read_bytes()
+        self.refused("check_stale", commands.record, self.repo, None, check="echo changed > README.md")
+        self.assertEqual(target.read_bytes(), before)
+        # Different dirty tree (tracked file edited again while check runs) also refuses check_stale without appending.
+        self.refused("check_stale", commands.record, self.repo, None, check="echo changed-again > README.md")
+        self.assertEqual(target.read_bytes(), before)
+        # Unchanged dirty tree keeps today's unbound check treatment even when the check generates untracked output.
+        commands.record(self.repo, None, check="mkdir -p cache && echo y > cache/still-dirty")
         self.assertNotIn("commit", self.entries("widget")[-1])
 
     def test_the_gate_names_uncovered_paths_and_open_findings(self):

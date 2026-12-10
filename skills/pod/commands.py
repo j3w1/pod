@@ -131,11 +131,11 @@ def _write_objective(target: Path, *, create: bool = False, run: str | None = No
         yield writer, state
 
 
-def _require_owner(state: State, *, run: str | None = None) -> None:
+def _require_owner(state: State, *, run: str | None = None) -> dict | None:
     """Check Orca's resolved caller binding for the state being used."""
     run = run or state.objective.get("run")
     if not run:
-        return                      # an objective doing direct work has no Orca Run to own
+        return None                      # an objective doing direct work has no Orca Run to own
     try:
         current = orca.run_current()
     except PodError as exc:
@@ -155,6 +155,7 @@ def _require_owner(state: State, *, run: str | None = None) -> None:
                             and fact.get("run") == run and type(fact.get("generation")) is int), None)
     if last_generation is not None and current["consumer_generation"] < last_generation:
         raise refusal
+    return current
 
 
 def _folder_after(state: State, after: str | None) -> None:
@@ -2309,27 +2310,17 @@ def _record_coordinator_refused(writer, state: State, *, run_id: str, terminal: 
     }
 
 
-def _objective_identity(state: State) -> tuple:
-    """Objective fields and takeovers whose change while a check runs makes that check stale."""
-    info = state.objective
-    takeovers = tuple((fact.get("run"), fact.get("generation")) for fact in state.of("takeover"))
-    return (
-        info.get("id"),
-        info.get("opened"),
-        info.get("source"),
-        info.get("repository"),
-        info.get("target"),
-        info.get("worktree"),
-        info.get("branch"),
-        info.get("run"),
-        info.get("delivery"),
-        info.get("workspace_kind"),
-        info.get("workspace_id"),
-        info.get("workspace_instance_id"),
-        state.dropped,
-        state.closed,
-        takeovers,
-    )
+def _log_revision(entries: list[dict]) -> tuple[int, str]:
+    """Fence an objective's append-only log by entry count and digest."""
+    payload = json.dumps(entries, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return len(entries), hashlib.sha256(payload).hexdigest()
+
+
+def _run_binding_snapshot(binding: dict | None) -> tuple | None:
+    """Orca's actual Run binding (id, generation and coordinator handle) for staleness fencing."""
+    if binding is None:
+        return None
+    return (binding["id"], binding["consumer_generation"], binding["coordinator_handle"])
 
 
 def _record_delivery_flags(state: State, given: dict) -> None:
@@ -2341,28 +2332,6 @@ def _record_delivery_flags(state: State, given: dict) -> None:
         value = given.get(flag)
         if value is not None and value is not False and value != []:   # presence: `--pr 0` and `--branch ''` count
             _refuse_in_folder(state, what)
-
-
-def _has_cleanup_work(state: State) -> bool:
-    return bool(state.objective.get("run")) and any(row.get("dispatch") for row in state.assignments.values())
-
-
-def _tidy_after_close(target: Path, root: Path, state: State, here: dict | None, *, again: str,
-                      gone: dict | None = None) -> dict:
-    """Fetch the target head with no Pod lock held, then take the locks only for cleanup itself."""
-    if not _has_cleanup_work(state):
-        return {}
-    target_head = _target_head(root, state)
-    with _write_objective(target) as (writer, current):
-        if not current.closed:
-            return {}
-        try:
-            if gone is None:
-                _require_owner(guard(current, here))
-        except PodError as exc:
-            retry = f"run `{again}` again to finish cleaning up; the delivery itself is unaffected"
-            return {"cleanup": {"kept": [f"everything: {exc.code}"]}, "next": retry}
-        return cleanup.tidy(writer, root, current, target_head=target_head, again=again)
 
 
 def record(cwd: Path, objective: str | None, **given) -> dict:
@@ -2401,12 +2370,12 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 )
             return _record_coordinator_refused(writer, state, run_id=run_id, terminal=terminal, why=why)
     target, root, slug, here = locate(cwd, objective)
-    check_run: tuple[tuple, list[str], tuple[str, str], int | None, str] | None = None
+    check_run: tuple[tuple[int, str], tuple | None, list[str], tuple[str, str], str, int | None, str] | None = None
     if given.get("check") and not given.get("auto_round") and not (given.get("wait") or given.get("clear_wait")):
         # Preflight under a brief lock, release all Pod locks while CMD runs, then re-validate under the locks to write.
         with _write_objective(target) as (writer, state):
             guard(state, here)
-            _require_owner(state)
+            before_owner = _run_binding_snapshot(_require_owner(state))
             if given.get("run") is not None or given.get("terminal") is not None:
                 raise PodError(
                     "coordinator_refused_required",
@@ -2414,11 +2383,12 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                     fix="pass --coordinator-refused --run RUN --terminal HANDLE --why TEXT",
                 )
             _record_delivery_flags(state, given)
-            before_identity = _objective_identity(state)
+            before_revision = _log_revision(writer.entries)
             before_dirty = gitio.dirty(root)
             before_head = (gitio.commit(root), gitio.tree(root))
+            before_tracked = gitio.tracked_state(root)
         code, tail = _exec_check(root, given["check"])
-        check_run = (before_identity, before_dirty, before_head, code, tail)
+        check_run = (before_revision, before_owner, before_dirty, before_head, before_tracked, code, tail)
     with _write_objective(target) as (writer, state):
         guard(state, here)
         if given.get("auto_round"):
@@ -2426,7 +2396,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             return _record_auto_round(writer, state, target, given=given)
         if given.get("wait") or given.get("clear_wait"):
             return _record_wait(writer, state, root, given=given)
-        _require_owner(state)
+        after_owner = _run_binding_snapshot(_require_owner(state))
         if given.get("run") is not None or given.get("terminal") is not None:
             raise PodError(
                 "coordinator_refused_required",
@@ -2444,12 +2414,18 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
 
         observed = None
         if check_run is not None:
-            before_identity, before_dirty, before_head, code, tail = check_run
-            if _objective_identity(state) != before_identity:
+            before_revision, before_owner, before_dirty, before_head, before_tracked, code, tail = check_run
+            if _log_revision(writer.entries) != before_revision:
                 raise PodError(
                     "check_stale",
                     f"Objective {state.id} changed while the check ran, so nothing was recorded.",
                     fix="run `pod status` and repeat `pod record --check` on the current state",
+                )
+            if after_owner != before_owner:
+                raise PodError(
+                    "check_stale",
+                    f"Run binding for objective {state.id} changed while the check ran, so nothing was recorded.",
+                    fix="run `pod status` and repeat `pod record --check` on the current Run binding",
                 )
             after_head = (gitio.commit(root), gitio.tree(root))
             if after_head != before_head:
@@ -2459,7 +2435,14 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                     "so nothing was recorded.",
                     fix="run `pod status` and repeat `pod record --check` on the current commit",
                 )
-            bound = not before_dirty and not gitio.dirty(root, untracked=False)
+            after_tracked = gitio.tracked_state(root)
+            if after_tracked != before_tracked:
+                raise PodError(
+                    "check_stale",
+                    "Tracked files changed while the check ran, so nothing was recorded.",
+                    fix="run `pod status` and repeat `pod record --check` on the current tree",
+                )
+            bound = not before_dirty and not after_tracked
             observed = {
                 "kind": "fact",
                 "fact": "check",
@@ -2578,9 +2561,10 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         result = {"recorded": done, "entries": [row["n"] for row in writer.entries[-len(entries):]]}
         after = fold(writer.entries)
         closed = after.closed
-    if closed:               # its last criterion is met: tidy now, and again on any later record or deliver
-        again = f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"
-        result.update(_tidy_after_close(target, root, after, here, again=again))
+        if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
+            result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
+                                       again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
+    if closed:
         overlays.evaluate()
     return result
 
@@ -3057,7 +3041,8 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
                            **({"workspace_gone": gone} if gone else {}),
                            **seat_words})
         state = fold(writer.entries)
-    result = {"objective": state.id, "state": "dropped",
-              **_tidy_after_close(target, root, state, here, again=f"pod drop --objective {state.id} --why …", gone=gone)}
+        result = {"objective": state.id, "state": "dropped",
+                  **cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
+                                 again=f"pod drop --objective {state.id} --why …")}
     overlays.evaluate()
     return result
