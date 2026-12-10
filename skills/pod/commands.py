@@ -2385,8 +2385,9 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             _record_delivery_flags(state, given)
             before_revision = _log_revision(writer.entries)
             before_dirty = gitio.dirty(root)
-            before_head = (gitio.commit(root), gitio.tree(root))
-            before_tracked = gitio.tracked_state(root)
+            head = gitio.commit(root)
+            before_head = (head, gitio.tree(root, head))
+            before_tracked = gitio.tracked_state(root, base=head)
         code, tail = _exec_check(root, given["check"])
         check_run = (before_revision, before_owner, before_dirty, before_head, before_tracked, code, tail)
     with _write_objective(target) as (writer, state):
@@ -2427,15 +2428,18 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                     f"Run binding for objective {state.id} changed while the check ran, so nothing was recorded.",
                     fix="run `pod status` and repeat `pod record --check` on the current Run binding",
                 )
-            after_head = (gitio.commit(root), gitio.tree(root))
-            if after_head != before_head:
-                raise PodError(
-                    "check_stale",
-                    f"The repository moved while the check ran (was {before_head[0][:12]}, now {after_head[0][:12]}), "
-                    "so nothing was recorded.",
-                    fix="run `pod status` and repeat `pod record --check` on the current commit",
-                )
-            after_tracked = gitio.tracked_state(root)
+            def _require_head(observed_head: str) -> None:
+                if observed_head != before_head[0]:
+                    raise PodError(
+                        "check_stale",
+                        f"The repository moved while the check ran (was {before_head[0][:12]}, now {observed_head[:12]}), "
+                        "so nothing was recorded.",
+                        fix="run `pod status` and repeat `pod record --check` on the current commit",
+                    )
+
+            _require_head(gitio.commit(root))
+            after_tracked = gitio.tracked_state(root, base=before_head[0])
+            _require_head(gitio.commit(root))
             if after_tracked != before_tracked:
                 raise PodError(
                     "check_stale",

@@ -128,7 +128,9 @@ three fences: any append to the objective log, any change to Orca's Run binding 
 sibling objective resuming away and back), or any change to `HEAD` or tracked files (clean to
 dirty, or a different dirty tree) refuses with `check_stale` before appending anything. Untracked
 output the check itself generates keeps its existing treatment: a check that began on a clean tree
-and left only untracked files still binds to that commit.
+and left only untracked files still binds to that commit. Pod binds the check to the commit and
+tracked tree it observes before and after `CMD`, so a `CMD` that changes and restores tracked files
+within its own run is not detected.
 
 `pod deliver` (gate evaluation, any host `authorization_verifier`, pending-merge recovery, merge
 and issue reporting) and the target-head `git fetch` before cleanup in `record`, `drop` and

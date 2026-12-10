@@ -232,6 +232,51 @@ class ProofTests(CoreCase):
         commands.record(self.repo, None, check="mkdir -p cache && echo y > cache/still-dirty")
         self.assertNotIn("commit", self.entries("widget")[-1])
 
+    def test_submodule_ignore_all_still_fences_gitlink_changes_while_keeping_untracked_output(self):
+        sub_origin = self.tmp / "sub-origin"
+        sub_origin.mkdir()
+        self.git(sub_origin, "init", "-q")
+        self.git(sub_origin, "config", "user.name", "Test")
+        self.git(sub_origin, "config", "user.email", "test@example.invalid")
+        (sub_origin / "s.txt").write_text("v1\n")
+        self.git(sub_origin, "add", "s.txt")
+        self.git(sub_origin, "commit", "-q", "-m", "sub v1")
+        sub_v1 = self.git(sub_origin, "rev-parse", "HEAD")
+        (sub_origin / "s.txt").write_text("v2\n")
+        self.git(sub_origin, "add", "s.txt")
+        self.git(sub_origin, "commit", "-q", "-m", "sub v2")
+        sub_v2 = self.git(sub_origin, "rev-parse", "HEAD")
+
+        self.git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "sub")
+        self.git(self.repo, "config", "-f", ".gitmodules", "submodule.sub.ignore", "all")
+        self.git(self.repo, "add", ".gitmodules", "sub")
+        self.git(self.repo, "commit", "-q", "-m", "add submodule with ignore=all")
+        head = self.git(self.repo, "rev-parse", "HEAD")
+
+        # Untracked output in the superproject or inside the submodule still binds on a clean commit.
+        commands.record(self.repo, None, check="mkdir -p cache && echo x > cache/left && echo y > sub/untracked.tmp")
+        self.assertEqual(self.entries("widget")[-1]["commit"], head)
+        (self.repo / "sub" / "untracked.tmp").unlink()
+        self.git(self.repo, "clean", "-qfd")
+
+        # Moving the submodule checkout counts as a tracked change despite submodule.sub.ignore=all.
+        target = log.path("acme--widgets", "widget")
+        before = target.read_bytes()
+        self.refused("check_stale", commands.record, self.repo, None, check=f"git -C sub checkout -q {sub_v1}")
+        self.assertEqual(target.read_bytes(), before)
+        # Confirm plain git status was indeed hiding the submodule change under ignore=all.
+        self.assertEqual(self.git(self.repo, "status", "--porcelain=v1", "--untracked-files=no"), "")
+
+        # A check started with the moved submodule stays unbound rather than attaching to HEAD.
+        commands.record(self.repo, None, check="true")
+        self.assertNotIn("commit", self.entries("widget")[-1])
+
+        # Editing a tracked file inside the submodule while clean also refuses check_stale.
+        self.git(self.repo / "sub", "checkout", "-q", sub_v2)
+        before = target.read_bytes()
+        self.refused("check_stale", commands.record, self.repo, None, check="echo edited > sub/s.txt")
+        self.assertEqual(target.read_bytes(), before)
+
     def test_the_gate_names_uncovered_paths_and_open_findings(self):
         self.implement({"src/a.py": "a\n"})
         self.review("fail", [{"path": "src/a.py", "required": True, "text": "wrong"}])

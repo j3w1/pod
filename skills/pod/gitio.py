@@ -85,19 +85,22 @@ def dirty(cwd: Path, *, untracked: bool = True) -> list[str]:
     return [item[3:] for item in out.split("\0") if item]
 
 
-def tracked_state(cwd: Path) -> str:
-    """A digest of every tracked change in the index and working tree, ignoring untracked files."""
-    status = git(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=no").stdout
-    if not status:
+def tracked_state(cwd: Path, base: str = "HEAD") -> str:
+    """A digest of every tracked change in the index and working tree against `base`, ignoring untracked files."""
+    status = git(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=no",
+                 "--ignore-submodules=untracked").stdout
+    cached = git(cwd, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
+                 "--no-renames", "--ignore-submodules=untracked", "--cached", base, "--").stdout
+    worktree = git(cwd, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
+                   "--no-renames", "--ignore-submodules=untracked", "--").stdout
+    if not status and not cached and not worktree:
         return ""
     digest = hashlib.sha256()
     digest.update(status)
     digest.update(b"\0--cached\0")
-    digest.update(git(cwd, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
-                      "--no-renames", "--cached").stdout)
+    digest.update(cached)
     digest.update(b"\0--worktree\0")
-    digest.update(git(cwd, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
-                      "--no-renames").stdout)
+    digest.update(worktree)
     return digest.hexdigest()
 
 

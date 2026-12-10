@@ -4,7 +4,7 @@ import os
 import threading
 from unittest.mock import call, patch
 
-from pod import commands, gate, log, orca, paths
+from pod import commands, gate, gitio, log, orca, paths
 from pod.errors import PodError
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
@@ -431,3 +431,34 @@ class UnlockedExternalStepTests(CoreCase):
                 self.assertEqual(target.read_bytes(), bytes_before_write)
                 if case in ("drop_criterion", "drop_criterion_failing_check"):
                     self.assertEqual(fold(self.entries(obj_id)).criteria["c1"]["state"], "dropped")
+
+    def test_check_refuses_when_head_moves_between_post_check_reads(self):
+        first_commit = self.git(self.repo, "rev-parse", "HEAD")
+        second_commit = self.commit({"other.txt": "other\n"})
+        self.opened()
+        target = log.path("acme--widgets", "widget")
+        real_tracked = gitio.tracked_state
+
+        for case in ("before_tracked_state", "after_tracked_state", "bounce_around_tracked_state"):
+            with self.subTest(case=case):
+                self.git(self.repo, "reset", "--hard", "-q", first_commit)
+                before_bytes = target.read_bytes()
+                calls = 0
+
+                def racing_tracked_state(cwd, base="HEAD", _case=case):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        if _case in ("before_tracked_state", "bounce_around_tracked_state"):
+                            self.git(self.repo, "reset", "--hard", "-q", second_commit)
+                        result = real_tracked(cwd, base=base)
+                        if _case == "after_tracked_state":
+                            self.git(self.repo, "reset", "--hard", "-q", second_commit)
+                        elif _case == "bounce_around_tracked_state":
+                            self.git(self.repo, "reset", "--hard", "-q", first_commit)
+                        return result
+                    return real_tracked(cwd, base=base)
+
+                with patch.object(gitio, "tracked_state", side_effect=racing_tracked_state):
+                    self.refused("check_stale", commands.record, self.repo, "widget", check="true", met=["c1"])
+                self.assertEqual(target.read_bytes(), before_bytes)
