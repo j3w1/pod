@@ -2334,6 +2334,14 @@ def _record_delivery_flags(state: State, given: dict) -> None:
             _refuse_in_folder(state, what)
 
 
+def _check_head(root: Path) -> tuple[str, str] | None:
+    """Resolve HEAD commit and its tree with replace objects disabled, or None when HEAD is unborn."""
+    head = gitio.known(root, "HEAD", no_replace=True)
+    if head is None:
+        return None
+    return head, gitio.tree(root, head, no_replace=True)
+
+
 def record(cwd: Path, objective: str | None, **given) -> dict:
     """Add what only the coordinator knows: a criterion met, a decision, a person's words, the note."""
     if given.get("coordinator_refused"):
@@ -2370,7 +2378,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 )
             return _record_coordinator_refused(writer, state, run_id=run_id, terminal=terminal, why=why)
     target, root, slug, here = locate(cwd, objective)
-    check_run: tuple[tuple[int, str], tuple | None, list[str], tuple[str, str], str, int | None, str] | None = None
+    check_run: tuple[tuple[int, str], tuple | None, list[str], tuple[str, str] | None, str, int | None, str] | None = None
     if given.get("check") and not given.get("auto_round") and not (given.get("wait") or given.get("clear_wait")):
         # Preflight under a brief lock, release all Pod locks while CMD runs, then re-validate under the locks to write.
         with _write_objective(target) as (writer, state):
@@ -2384,10 +2392,9 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 )
             _record_delivery_flags(state, given)
             before_revision = _log_revision(writer.entries)
-            before_dirty = gitio.dirty(root)
-            head = gitio.commit(root)
-            before_head = (head, gitio.tree(root, head))
-            before_tracked = gitio.tracked_state(root, base=head)
+            before_dirty = gitio.dirty(root, no_replace=True)
+            before_head = _check_head(root)
+            before_tracked = gitio.tracked_state(root, base=before_head[0] if before_head else None)
         code, tail = _exec_check(root, given["check"])
         check_run = (before_revision, before_owner, before_dirty, before_head, before_tracked, code, tail)
     with _write_objective(target) as (writer, state):
@@ -2428,25 +2435,30 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                     f"Run binding for objective {state.id} changed while the check ran, so nothing was recorded.",
                     fix="run `pod status` and repeat `pod record --check` on the current Run binding",
                 )
-            def _require_head(observed_head: str) -> None:
-                if observed_head != before_head[0]:
+            def _require_head(observed_head: tuple[str, str] | None) -> None:
+                if observed_head != before_head:
+                    was = before_head[0][:12] if before_head else "unborn HEAD"
+                    now = observed_head[0][:12] if observed_head else "unborn HEAD"
+                    if before_head and observed_head and before_head[0] == observed_head[0]:
+                        was = f"{was} ({before_head[1][:12]})"
+                        now = f"{now} ({observed_head[1][:12]})"
                     raise PodError(
                         "check_stale",
-                        f"The repository moved while the check ran (was {before_head[0][:12]}, now {observed_head[:12]}), "
+                        f"The repository moved while the check ran (was {was}, now {now}), "
                         "so nothing was recorded.",
                         fix="run `pod status` and repeat `pod record --check` on the current commit",
                     )
 
-            _require_head(gitio.commit(root))
-            after_tracked = gitio.tracked_state(root, base=before_head[0])
-            _require_head(gitio.commit(root))
+            _require_head(_check_head(root))
+            after_tracked = gitio.tracked_state(root, base=before_head[0] if before_head else None)
+            _require_head(_check_head(root))
             if after_tracked != before_tracked:
                 raise PodError(
                     "check_stale",
                     "Tracked files changed while the check ran, so nothing was recorded.",
                     fix="run `pod status` and repeat `pod record --check` on the current tree",
                 )
-            bound = not before_dirty and not after_tracked
+            bound = before_head is not None and not before_dirty and not after_tracked
             observed = {
                 "kind": "fact",
                 "fact": "check",

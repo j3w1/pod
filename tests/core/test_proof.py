@@ -1,4 +1,6 @@
-from pod import commands, gate, log, proof
+from unittest.mock import patch
+
+from pod import commands, gate, gitio, log, proof
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
 
@@ -275,6 +277,114 @@ class ProofTests(CoreCase):
         self.git(self.repo / "sub", "checkout", "-q", sub_v2)
         before = target.read_bytes()
         self.refused("check_stale", commands.record, self.repo, None, check="echo edited > sub/s.txt")
+        self.assertEqual(target.read_bytes(), before)
+
+        # Changing an already-dirty tracked file inside the submodule to another uncommitted value refuses check_stale.
+        before = target.read_bytes()
+        self.refused("check_stale", commands.record, self.repo, None, check="echo edited-again > sub/s.txt")
+        self.assertEqual(target.read_bytes(), before)
+
+        # Staging that already-dirty submodule file during CMD also refuses check_stale.
+        before = target.read_bytes()
+        self.refused("check_stale", commands.record, self.repo, None, check="git -C sub add s.txt")
+        self.assertEqual(target.read_bytes(), before)
+
+        # Unchanged dirty submodule keeps unbound check treatment even when untracked files are added inside it.
+        commands.record(self.repo, None, check="echo stray > sub/untracked-dirty.tmp")
+        self.assertNotIn("commit", self.entries("widget")[-1])
+
+    def test_nested_dirty_submodule_content_change_is_stale(self):
+        nested_origin = self.tmp / "nested-origin"
+        nested_origin.mkdir()
+        self.git(nested_origin, "init", "-q")
+        self.git(nested_origin, "config", "user.name", "Test")
+        self.git(nested_origin, "config", "user.email", "test@example.invalid")
+        (nested_origin / "n.txt").write_text("n1\n")
+        self.git(nested_origin, "add", "n.txt")
+        self.git(nested_origin, "commit", "-q", "-m", "nested v1")
+
+        sub_origin = self.tmp / "outer-sub-origin"
+        sub_origin.mkdir()
+        self.git(sub_origin, "init", "-q")
+        self.git(sub_origin, "config", "user.name", "Test")
+        self.git(sub_origin, "config", "user.email", "test@example.invalid")
+        self.git(sub_origin, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(nested_origin), "nested")
+        self.git(sub_origin, "commit", "-q", "-m", "add nested")
+
+        self.git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "sub")
+        self.git(self.repo, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q")
+        self.git(self.repo, "add", ".gitmodules", "sub")
+        self.git(self.repo, "commit", "-q", "-m", "add outer sub")
+
+        (self.repo / "sub" / "nested" / "n.txt").write_text("dirty-v1\n")
+        target = log.path("acme--widgets", "widget")
+        before = target.read_bytes()
+        self.refused("check_stale", commands.record, self.repo, None, check="echo dirty-v2 > sub/nested/n.txt")
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_check_refuses_replacement_ref_swap_and_tree_mismatch(self):
+        old = self.git(self.repo, "rev-parse", "HEAD")
+        new = self.commit({"README.md": "replaced content\n"})
+        self.git(self.repo, "reset", "--hard", "-q", old)
+
+        target = log.path("acme--widgets", "widget")
+        before = target.read_bytes()
+        self.refused(
+            "check_stale",
+            commands.record,
+            self.repo,
+            None,
+            check=f"git replace {old} {new} && git reset --hard HEAD",
+            met=["c1"],
+        )
+        self.assertEqual(target.read_bytes(), before)
+
+        # With the replacement ref already active and checked out, a subsequent check stays unbound instead of binding to OLD.
+        commands.record(self.repo, None, check="true")
+        self.assertNotIn("commit", self.entries("widget")[-1])
+
+        # Removing the replace ref and resetting back to OLD restores clean raw HEAD; a tree change at write time refuses check_stale.
+        self.git(self.repo, "replace", "-d", old)
+        self.git(self.repo, "reset", "--hard", "-q", old)
+        real_tree = gitio.tree
+        calls = 0
+
+        def mutated_tree(cwd, ref="HEAD", *, no_replace=False):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                return "0" * 40
+            return real_tree(cwd, ref, no_replace=no_replace)
+
+        before = target.read_bytes()
+        with patch.object(gitio, "tree", side_effect=mutated_tree):
+            self.refused("check_stale", commands.record, self.repo, None, check="true", met=["c1"])
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_check_on_orphan_checkout_runs_and_appends_unbound_check(self):
+        self.git(self.repo, "switch", "-q", "--orphan", "unborn-wip")
+        (self.repo / "wip.txt").write_text("untracked work\n")
+
+        output = commands.record(self.repo, "widget", check="true")
+        self.assertIn("binds to no commit", output["recorded"][0])
+        fact = self.entries("widget")[-1]
+        self.assertEqual((fact["fact"], fact["exit"], fact["source"]), ("check", 0, "run by pod"))
+        self.assertNotIn("commit", fact)
+        self.assertNotIn("tree", fact)
+
+        # With --met and no --facts/--why, it appends the unbound check and refuses check_unbound, matching main.
+        self.refused("check_unbound", commands.record, self.repo, "widget", check="true", met=["c1"])
+        self.assertEqual(fold(self.entries("widget")).criteria["c1"]["state"], "open")
+
+        # Creating a commit during CMD moves unborn HEAD to a commit and refuses check_stale without appending.
+        target = log.path("acme--widgets", "widget")
+        before = target.read_bytes()
+        self.refused("check_stale", commands.record, self.repo, "widget", check="git add wip.txt && git commit -q -m first")
+        self.assertEqual(target.read_bytes(), before)
+
+        # Switching from a resolvable HEAD to an orphan branch during CMD also refuses check_stale without appending.
+        before = target.read_bytes()
+        self.refused("check_stale", commands.record, self.repo, "widget", check="git switch -q --orphan gone")
         self.assertEqual(target.read_bytes(), before)
 
     def test_the_gate_names_uncovered_paths_and_open_findings(self):
