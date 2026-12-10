@@ -72,9 +72,9 @@ class State:
     def author_routes(self, root=None, commit: str | None = None) -> set[str]:
         """Canonical routes with an accepted (integrated) implement assignment on this objective.
 
-        With a root and a commit, an integrated assignment is omitted only when Git proves its
-        integrated commit (and any distinct result commit it produced) is not an ancestor of
-        `commit`; missing or unreachable commits still count.
+        With a root and a commit, an integrated assignment is omitted only when Git positively
+        proves that `commit` equals or is an ancestor of the assignment's recorded starting commit
+        (`base`); any other answer, missing commit, missing base or Git error keeps the author.
         """
         from . import gitio
         routes = set()
@@ -84,19 +84,14 @@ class State:
             done = self.result(row["id"])
             if not done or done.get("decision") != "integrated":
                 continue
-            if root is not None and commit:
-                integrated = done.get("integrated_at")
-                if isinstance(integrated, str) and integrated and integrated != commit:
-                    if gitio.ancestry(root, integrated, commit) is False:
-                        result_commit = done.get("commit")
-                        if not (
-                            isinstance(result_commit, str)
-                            and result_commit
-                            and result_commit != integrated
-                            and result_commit != row.get("base")
-                            and gitio.ancestry(root, result_commit, commit) is True
-                        ):
+            if root is not None and isinstance(commit, str) and commit:
+                base = row.get("base")
+                if isinstance(base, str) and base:
+                    try:
+                        if gitio.is_ancestor(root, commit, base):
                             continue
+                    except PodError:
+                        pass
             route = row.get("effective") or row.get("route") or ""
             if route:
                 routes.add(route)
@@ -105,8 +100,8 @@ class State:
     def author_families(self, root=None, commit: str | None = None) -> set[str]:
         """Model families (providers) with an accepted implement assignment on this objective.
 
-        With a root and a commit, scopes to assignments whose integrated work is in `commit`'s
-        history (keeping assignments whose integrated commit is missing or cannot be checked).
+        With a root and a commit, omits an assignment only when Git positively proves that `commit`
+        predates the assignment's recorded starting commit (`base`); otherwise the author counts.
         """
         from . import routefile
         return {routefile.route_family(route) for route in self.author_routes(root, commit)}

@@ -292,11 +292,18 @@ objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged
   bytes (`preferences_changed`, the edited copy is kept and its path reported), then that the
   result is readable if the original was, and keeps the live file's mode. Known limit: an editor that
   returns but keeps the copy open and writes again after Pod's last check is not detected.
-  When a review is bound to a commit, author families and routes for reviewer filtering,
-  retry and the recorded `author_families` on the assignment and accepted `review` fact come from
-  integrated `implement` assignments whose integrated commit is in the reviewed commit's history
-  (keeping assignments whose integrated commit is missing or cannot be checked by Git); reviews
-  without a bound commit count every integrated `implement` assignment of the objective.
+  When a review is bound to a commit `R`, author families and routes for reviewer filtering,
+  retry and the recorded `author_families` on the assignment and accepted `review` fact count
+  every integrated `implement` assignment of the objective except those for which Git gives a
+  positive ancestry proof (`git merge-base --is-ancestor -- R BASE` exits 0) that `R` equals or
+  is an ancestor of the assignment's recorded starting commit (`base`); any other answer (exit 1
+  or 128, a missing `base` or `R`, or a Git error) keeps the author, and reviews without a bound
+  commit count every integrated `implement` assignment. Negative ancestry answers about an
+  author's commits are never used because shallow history can cut real parent links, pruned
+  commits cannot be proved absent, and squashes or rebases carry the same work under new commit
+  ids; work started on top of `R` cannot be inside `R`. Retrying an older review assignment that
+  stored no `author_families` persists the derived set on the assignment so the retry, the stored
+  independence tag and the accepted `review` fact share one frozen snapshot.
 - `pod dispatch --follow-up aN` sends the next step of an investigation to aN's Dispatch with
   `orchestration send --to dispatch:<id>`, under a request id derived like a start's. Orca turns
   mail to a finished worker into a follow-up Task with its own Dispatch, continuing the same

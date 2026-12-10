@@ -1,7 +1,7 @@
 import os
 import unittest.mock
 
-from pod import cli, commands, log, maintenance, orca, routefile, state
+from pod import cli, commands, gitio, log, maintenance, orca, routefile, state
 from pod.errors import PodError
 from tests.core.support import CoreCase, ROUTES
 
@@ -3622,6 +3622,7 @@ class RefusalRoutingTests(CoreCase):
             "  codex/gpt-6.2-sol/high: enabled\n"
             "  codex/gpt-6.1-terra/high: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
             "preferred: null\npinned: null\n"
             "review_agents: [codex, antigravity]\n"
             "profiles:\n"
@@ -3630,14 +3631,17 @@ class RefusalRoutingTests(CoreCase):
         )
         self.write_routes(cfg)
         c1 = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
-        c2 = self._author("antigravity/gemini-4-neon/high", {"src/b.py": "google\n"})
+        c2 = self.commit({"src/mid.py": "mid\n"})
+        c3 = self._author("antigravity/gemini-4-neon/high", {"src/b.py": "google\n"})
 
         folded = state.fold(self.entries("widget"))
         self.assertEqual(folded.author_families(), {"Google", "OpenAI"})
+        # Google started at c2, which strictly descends from c1, so c1 and c2 both predate Google.
         self.assertEqual(folded.author_families(self.repo, c1), {"OpenAI"})
-        self.assertEqual(folded.author_families(self.repo, c2), {"Google", "OpenAI"})
+        self.assertEqual(folded.author_families(self.repo, c2), {"OpenAI"})
+        self.assertEqual(folded.author_families(self.repo, c3), {"Google", "OpenAI"})
 
-        # Review of C1 ignores C2's Google family in both dry-run and real dispatch.
+        # Review of C1 ignores Google (base=c2 descends from c1) in dry-run, dispatch, log and accepted fact.
         dry_c1 = commands.dispatch(self.repo, None, profile="review-fast", commit=c1, dry_run=True)
         self.assertEqual((dry_c1["ok"], dry_c1["route"], dry_c1["review_independence"], dry_c1["author_families"]),
                          (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", ["OpenAI"]))
@@ -3659,50 +3663,88 @@ class RefusalRoutingTests(CoreCase):
         self.assertEqual((rev_c1_fact["review_independence"], rev_c1_fact["author_families"]),
                          ("cross_provider_fallback", ["OpenAI"]))
 
-        # Manual Pin agrees on the same commit-scoped basis: Google Pin is cross-family on C1, same-family on C2.
+        # Manual Pin agrees on the same commit-scoped basis: Google Pin is cross-family on C1, same-family on C3.
         self.write_routes(cfg.replace("pinned: null\n", "pinned: antigravity/gemini-4-neon/high\n"))
         pin_c1 = commands.dispatch(self.repo, None, profile="review-fast", commit=c1, dry_run=True)
         self.assertEqual((pin_c1["ok"], pin_c1["route"], pin_c1["author_families"]),
                          (True, "antigravity/gemini-4-neon/high", ["OpenAI"]))
-        pin_c2 = commands.dispatch(self.repo, None, profile="review-fast", commit=c2, dry_run=True)
-        self.assertEqual((pin_c2["ok"], pin_c2["refused"]["code"], pin_c2["author_families"]),
+        pin_c3 = commands.dispatch(self.repo, None, profile="review-fast", commit=c3, dry_run=True)
+        self.assertEqual((pin_c3["ok"], pin_c3["refused"]["code"], pin_c3["author_families"]),
                          (False, "reviewer_same_family", ["Google", "OpenAI"]))
 
-        # Review of C2 counts both families and records both on assignment and accepted review fact.
+        # Review of C3 counts both families and records both on assignment and accepted review fact.
         self.write_routes(cfg)
-        dry_c2 = commands.dispatch(self.repo, None, profile="review-fast", commit=c2, dry_run=True)
-        self.assertEqual((dry_c2["ok"], dry_c2["route"], dry_c2["review_independence"], dry_c2["author_families"]),
+        dry_c3 = commands.dispatch(self.repo, None, profile="review-fast", commit=c3, dry_run=True)
+        self.assertEqual((dry_c3["ok"], dry_c3["route"], dry_c3["review_independence"], dry_c3["author_families"]),
                          (True, "codex/gpt-6.1-terra/high", "same_family_fallback", ["Google", "OpenAI"]))
-        rev_c2 = commands.dispatch(self.repo, None, profile="review-fast", commit=c2, title="rev c2", spec="Review c2.")
-        self.assertEqual((rev_c2["route"], rev_c2["review_independence"], rev_c2["author_families"]),
+        rev_c3 = commands.dispatch(self.repo, None, profile="review-fast", commit=c3, title="rev c3", spec="Review c3.")
+        self.assertEqual((rev_c3["route"], rev_c3["review_independence"], rev_c3["author_families"]),
                          ("codex/gpt-6.1-terra/high", "same_family_fallback", ["Google", "OpenAI"]))
-        rev_c2_row = state.fold(self.entries("widget")).assignments[rev_c2["assignment"]]
-        self.assertEqual(rev_c2_row.get("author_families"), ["Google", "OpenAI"])
-        self.finish(rev_c2["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
-        acc_c2 = commands.accept(self.repo, None, rev_c2["assignment"])
-        self.assertEqual((acc_c2["review_independence"], acc_c2["author_families"]),
+        rev_c3_row = state.fold(self.entries("widget")).assignments[rev_c3["assignment"]]
+        self.assertEqual(rev_c3_row.get("author_families"), ["Google", "OpenAI"])
+        self.finish(rev_c3["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc_c3 = commands.accept(self.repo, None, rev_c3["assignment"])
+        self.assertEqual((acc_c3["review_independence"], acc_c3["author_families"]),
                          ("same_family_fallback", ["Google", "OpenAI"]))
-        rev_c2_fact = next(e for e in self.entries("widget")
-                           if e.get("fact") == "review" and e.get("reviewer") == rev_c2["assignment"])
-        self.assertEqual(rev_c2_fact["author_families"], ["Google", "OpenAI"])
+        rev_c3_fact = next(e for e in self.entries("widget")
+                           if e.get("fact") == "review" and e.get("reviewer") == rev_c3["assignment"])
+        self.assertEqual(rev_c3_fact["author_families"], ["Google", "OpenAI"])
 
-        # An assignment whose own result commit is in C1's history still counts on C1 even if accepted at C2.
-        c3 = self.commit({"src/c.py": "c3\n"})
+        # A later builder whose recorded base descends from C1 is excluded on C1 even if integrated_at was pruned.
         target, _, _, _ = commands.locate(self.repo, None)
         with commands._write_objective(target) as (writer, _):
             writer.append(
-                {"kind": "assignment", "id": "a30", "role": "implement", "title": "late accept",
-                 "paths": ["src/a.py"], "base": c1, "route": "claude/claude-opus-5-5/high",
-                 "request": "req-late", "worktree": "current", "task": "task_late", "dispatch": "ctx_late"},
+                {"kind": "assignment", "id": "a30", "role": "implement", "title": "later pruned integration",
+                 "paths": ["src/c.py"], "base": c2, "route": "claude/claude-opus-5-5/high",
+                 "request": "req-later-pruned", "worktree": "current", "task": "task_lp", "dispatch": "ctx_lp"},
                 {"kind": "fact", "fact": "result", "assignment": "a30", "role": "implement",
-                 "outcome": "succeeded", "commit": c2, "decision": "integrated",
-                 "integrated_at": c3, "contained": True, "paths": ["src/b.py"], "summary": "done"},
+                 "outcome": "succeeded", "commit": None, "decision": "integrated",
+                 "integrated_at": "deadbeef" * 5, "contained": False, "paths": ["src/c.py"], "summary": "done"},
             )
-        folded_late = state.fold(self.entries("widget"))
-        self.assertEqual(folded_late.author_families(self.repo, c1), {"OpenAI"})
-        self.assertEqual(folded_late.author_families(self.repo, c2), {"Anthropic", "Google", "OpenAI"})
+        folded_later = state.fold(self.entries("widget"))
+        self.assertEqual(folded_later.author_families(self.repo, c1), {"OpenAI"})
+        self.assertEqual(folded_later.author_families(self.repo, c3), {"Anthropic", "Google", "OpenAI"})
 
-    def test_review_unknown_integrated_commit_still_counted(self):
+    def test_review_squashed_author_commit_still_counted(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  codex/gpt-6.1-terra/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  build-fast: implement codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
+            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high\n"
+        )
+        self.write_routes(cfg)
+        base0 = self.git(self.repo, "rev-parse", "HEAD")
+        c1 = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+
+        # Squash Codex's result into a new commit S on top of base0 so c1 is not an ancestor of S.
+        self.git(self.repo, "reset", "--soft", base0)
+        self.git(self.repo, "commit", "-m", "squash openai work")
+        squashed = self.git(self.repo, "rev-parse", "HEAD")
+        self.assertNotEqual(squashed, c1)
+        self.assertFalse(gitio.is_ancestor(self.repo, c1, squashed))
+        self.assertFalse(gitio.is_ancestor(self.repo, squashed, base0))
+
+        # S still counts OpenAI across state, dry-run, real dispatch and accepted review fact.
+        folded = state.fold(self.entries("widget"))
+        self.assertEqual(folded.author_families(self.repo, squashed), {"OpenAI"})
+        dry = commands.dispatch(self.repo, None, profile="review-fast", commit=squashed, dry_run=True)
+        self.assertEqual((dry["ok"], dry["route"], dry["review_independence"], dry["author_families"]),
+                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", ["OpenAI"]))
+        rev = commands.dispatch(self.repo, None, profile="review-fast", commit=squashed, title="rev squash", spec="Review S.")
+        self.assertEqual((rev["route"], rev["review_independence"], rev["author_families"]),
+                         ("antigravity/gemini-4-neon/high", "cross_provider_fallback", ["OpenAI"]))
+        self.assertEqual(state.fold(self.entries("widget")).assignments[rev["assignment"]].get("author_families"), ["OpenAI"])
+        self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        acc = commands.accept(self.repo, None, rev["assignment"])
+        self.assertEqual((acc["review_independence"], acc["author_families"]),
+                         ("cross_provider_fallback", ["OpenAI"]))
+
+    def test_review_shallow_clone_hiding_history_keeps_author(self):
         cfg = (
             "schema: pod/v2\nroutes:\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
@@ -3717,29 +3759,84 @@ class RefusalRoutingTests(CoreCase):
         )
         self.write_routes(cfg)
         c1 = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
-        self._author("claude/claude-opus-5-5/high", {"src/c.py": "later anthropic\n"})
+        c2 = self._author("antigravity/gemini-4-neon/high", {"src/b.py": "google\n"})
+        self._author("claude/claude-opus-5-5/high", {"src/c.py": "anthropic\n"})
 
-        # Record an integrated implement assignment whose integrated_at commit does not exist locally.
+        # Build a real shallow clone containing both c1 and c2 with a depth-1 boundary hiding c1 -> c2.
+        self.git(self.repo, "branch", "snap-c1", c1)
+        self.git(self.repo, "branch", "snap-c2", c2)
+        shallow = self.repo.parent / "shallow-clone"
+        self.git(self.repo.parent, "clone", "--no-local", "--depth", "1", "--branch", "snap-c2", f"file://{self.repo}", str(shallow))
+        self.git(shallow, "fetch", "--depth", "1", "origin", "snap-c1:refs/heads/snap-c1")
+        # Both commits exist in the shallow clone, yet Git answers exit 1 for c1 -> c2 because of .git/shallow.
+        self.assertEqual(gitio.git(shallow, "merge-base", "--is-ancestor", "--", c1, c2, check=False).returncode, 1)
+
+        folded = state.fold(self.entries("widget"))
+        # On c2: OpenAI (missing base c0) and Google (base c1, exit 1) are kept; Anthropic (base c2 == c2, exit 0) is excluded.
+        self.assertEqual(folded.author_families(shallow, c2), {"Google", "OpenAI"})
+        # On c1: Google (base c1 == c1, exit 0) is excluded, while Anthropic (base c2 cut by shallow boundary, exit 1) is kept.
+        self.assertEqual(folded.author_families(shallow, c1), {"Anthropic", "OpenAI"})
+
+        # End-to-end dispatch in a shallowed worktree also keeps authors whose ancestry is hidden by the boundary.
+        (self.repo / ".git" / "shallow").write_text(f"{c2}\n")
+        self.assertEqual(gitio.git(self.repo, "merge-base", "--is-ancestor", "--", c1, c2, check=False).returncode, 1)
+        dry_c2 = commands.dispatch(self.repo, None, profile="review-fast", commit=c2, dry_run=True)
+        self.assertEqual((dry_c2["ok"], dry_c2["route"], dry_c2["review_independence"], dry_c2["author_families"]),
+                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback", ["Google", "OpenAI"]))
+
+    def test_review_missing_base_pruned_commits_and_git_error_keep_author(self):
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  codex/gpt-6.1-terra/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  build-fast: implement codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
+            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high\n"
+        )
+        self.write_routes(cfg)
+        c1 = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+        c2 = self.commit({"src/later.py": "later\n"})
+        pruned = "deadbeef" * 5
+
         target, _, _, _ = commands.locate(self.repo, None)
         with commands._write_objective(target) as (writer, _):
+            # Missing base on an implement row (even with a known later integrated_at): author kept.
             writer.append(
-                {"kind": "assignment", "id": "a9", "role": "implement", "title": "pruned work",
-                 "paths": ["src/b.py"], "base": c1, "route": "antigravity/gemini-4-neon/high",
-                 "request": "req-pruned", "worktree": "current", "task": "task_pruned", "dispatch": "ctx_pruned"},
+                {"kind": "assignment", "id": "a9", "role": "implement", "title": "missing base",
+                 "paths": ["src/b.py"], "route": "antigravity/gemini-4-neon/high",
+                 "request": "req-no-base", "worktree": "current", "task": "task_nb", "dispatch": "ctx_nb"},
                 {"kind": "fact", "fact": "result", "assignment": "a9", "role": "implement",
-                 "outcome": "succeeded", "commit": None, "decision": "integrated",
-                 "integrated_at": "deadbeef" * 5, "contained": False, "paths": ["src/b.py"], "summary": "done"},
+                 "outcome": "succeeded", "commit": c2, "decision": "integrated",
+                 "integrated_at": c2, "contained": True, "paths": ["src/b.py"], "summary": "done"},
+            )
+            # Pruned base on an implement row (even with a known later integrated_at): author kept.
+            writer.append(
+                {"kind": "assignment", "id": "a10", "role": "implement", "title": "pruned base",
+                 "paths": ["src/c.py"], "base": pruned, "route": "claude/claude-opus-5-5/high",
+                 "request": "req-pruned-base", "worktree": "current", "task": "task_pb", "dispatch": "ctx_pb"},
+                {"kind": "fact", "fact": "result", "assignment": "a10", "role": "implement",
+                 "outcome": "succeeded", "commit": c2, "decision": "integrated",
+                 "integrated_at": c2, "contained": True, "paths": ["src/c.py"], "summary": "done"},
             )
 
         folded = state.fold(self.entries("widget"))
-        # Later known Anthropic commit is excluded on C1, while unknown Google commit is kept (fail safe).
-        self.assertEqual(folded.author_families(self.repo, c1), {"Google", "OpenAI"})
+        self.assertEqual(folded.author_families(self.repo, c1), {"Anthropic", "Google", "OpenAI"})
+        # Pruned reviewed commit R keeps every author, even one whose pruned base equals R.
+        self.assertEqual(folded.author_families(self.repo, pruned), {"Anthropic", "Google", "OpenAI"})
+        # Git errors also fail safe and keep every author.
+        with unittest.mock.patch.object(gitio, "is_ancestor", side_effect=PodError("git_unavailable", "git timed out")):
+            self.assertEqual(folded.author_families(self.repo, c1), {"Anthropic", "Google", "OpenAI"})
+
         dry = commands.dispatch(self.repo, None, profile="review-fast", commit=c1, dry_run=True)
         self.assertEqual((dry["ok"], dry["route"], dry["review_independence"], dry["author_families"]),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback", ["Google", "OpenAI"]))
+                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback", ["Anthropic", "Google", "OpenAI"]))
         rev = commands.dispatch(self.repo, None, profile="review-fast", commit=c1, title="rev c1", spec="Review c1.")
         self.assertEqual((rev["route"], rev["review_independence"], rev["author_families"]),
-                         ("codex/gpt-6.1-terra/high", "same_family_fallback", ["Google", "OpenAI"]))
+                         ("codex/gpt-6.1-terra/high", "same_family_fallback", ["Anthropic", "Google", "OpenAI"]))
 
     def test_review_retry_keeps_commit_scoped_author_families(self):
         import json as _json
@@ -3755,7 +3852,9 @@ class RefusalRoutingTests(CoreCase):
             "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high\n"
         )
         self.write_routes(cfg)
+        c0 = self.git(self.repo, "rev-parse", "HEAD")
         c1 = self._author("codex/gpt-6.2-sol/high", {"src/a.py": "openai\n"})
+        c2 = self.commit({"src/mid.py": "mid\n"})
         self._author("antigravity/gemini-4-neon/high", {"src/b.py": "google\n"})
 
         # Lost start reply on a C1 review: --retry and subsequent accept keep the C1-scoped ["OpenAI"] set.
@@ -3774,15 +3873,23 @@ class RefusalRoutingTests(CoreCase):
         self.assertEqual((acc["review_independence"], acc["author_families"]),
                          ("cross_provider_fallback", ["OpenAI"]))
 
-        # Older review assignment without recorded author_families: --retry still derives C1-scoped authors.
+        # Older review assignments without stored author_families: --retry persists the derived snapshot
+        # so later history changes cannot shift accept away from the stored independence tag.
         target, _, _, _ = commands.locate(self.repo, None)
         run_id = state.fold(self.entries("widget")).objective["run"]
         with commands._write_objective(target) as (writer, _):
-            writer.append({
-                "kind": "assignment", "id": "a20", "role": "review", "title": "unrecorded retry c1",
-                "paths": ["src/a.py"], "base": c1, "route": "antigravity/gemini-4-neon/high",
-                "request": "req-unrecorded-c1", "worktree": "current",
-            })
+            writer.append(
+                {
+                    "kind": "assignment", "id": "a20", "role": "review", "title": "unrecorded retry c1",
+                    "paths": ["src/a.py"], "base": c1, "route": "antigravity/gemini-4-neon/high",
+                    "request": "req-unrecorded-c1", "worktree": "current",
+                },
+                {
+                    "kind": "assignment", "id": "a21", "role": "review", "title": "unrecorded retry c0",
+                    "paths": ["src/a.py"], "base": c0, "route": "codex/gpt-6.1-terra/high",
+                    "request": "req-unrecorded-c0", "worktree": "current",
+                },
+            )
         native = self.orca()
         native["requests"]["req-unrecorded-c1"] = {
             "state": "completed",
@@ -3795,11 +3902,47 @@ class RefusalRoutingTests(CoreCase):
             "id": "task_unrecorded_c1", "run_id": run_id, "task_title": "unrecorded retry c1",
             "status": "dispatched", "result": None, "spec": "Review c1.",
         }
+        native["requests"]["req-unrecorded-c0"] = {
+            "state": "completed",
+            "receipt": {
+                "taskId": "task_unrecorded_c0", "dispatchId": "ctx_unrecorded_c0", "state": "ready",
+                "launch": {"effective": {"agent": "codex", "model": "gpt-6.1-terra", "effort": "high"}},
+            },
+        }
+        native["tasks"]["task_unrecorded_c0"] = {
+            "id": "task_unrecorded_c0", "run_id": run_id, "task_title": "unrecorded retry c0",
+            "status": "dispatched", "result": None, "spec": "Review c0.",
+        }
         self.orca_file.write_text(_json.dumps(native))
+
         prior_retried = commands.dispatch(self.repo, None, retry="a20")
         self.assertEqual((prior_retried["review_independence"], prior_retried["author_families"]),
                          ("cross_provider_fallback", ["OpenAI"]))
+        self.assertEqual(state.fold(self.entries("widget")).assignments["a20"].get("author_families"), ["OpenAI"])
+
+        empty_retried = commands.dispatch(self.repo, None, retry="a21")
+        self.assertEqual(empty_retried["review_independence"], "unknown_author")
+        self.assertNotIn("author_families", empty_retried)
+        self.assertEqual(state.fold(self.entries("widget")).assignments["a21"].get("author_families"), [])
+
+        # Sever history with a shallow boundary at c2 before accept: recomputation would now include Google
+        # on c1 and c0, but accept must reuse the frozen author_families snapshot persisted by --retry.
+        (self.repo / ".git" / "shallow").write_text(f"{c2}\n")
+        self.assertFalse(gitio.is_ancestor(self.repo, c1, c2))
+        self.assertFalse(gitio.is_ancestor(self.repo, c0, c2))
+
         self.finish("task_unrecorded_c1", {"outcome": "succeeded", "verdict": "pass", "findings": []})
         prior_acc = commands.accept(self.repo, None, "a20")
         self.assertEqual((prior_acc["review_independence"], prior_acc["author_families"]),
                          ("cross_provider_fallback", ["OpenAI"]))
+        a20_fact = next(e for e in self.entries("widget") if e.get("fact") == "review" and e.get("reviewer") == "a20")
+        self.assertEqual((a20_fact["review_independence"], a20_fact["author_families"]),
+                         ("cross_provider_fallback", ["OpenAI"]))
+
+        self.finish("task_unrecorded_c0", {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        empty_acc = commands.accept(self.repo, None, "a21")
+        self.assertEqual(empty_acc["review_independence"], "unknown_author")
+        self.assertNotIn("author_families", empty_acc)
+        a21_fact = next(e for e in self.entries("widget") if e.get("fact") == "review" and e.get("reviewer") == "a21")
+        self.assertEqual(a21_fact["review_independence"], "unknown_author")
+        self.assertNotIn("author_families", a21_fact)

@@ -1698,7 +1698,8 @@ def _started(writer, ident: str, started: dict, route: str, *, resolution: route
              role: str | None = None, authors: set[str] | None = None, primary_agent: str | None = None,
              fallback_reason: str | None = None, same_family_fallback: dict | None = None,
              claude_last_fallback: dict | None = None,
-             review_family_overlay: str | None = None, refusal_of: dict | None = None) -> dict:
+             review_family_overlay: str | None = None, refusal_of: dict | None = None,
+             persist_authors: bool = False) -> dict:
     effective = routefile.canonical_effective(started.get("effective"))
     actual_role = resolution.role if resolution else role
     req_fallback = resolution.review_fallback_reason if resolution else fallback_reason
@@ -1739,6 +1740,8 @@ def _started(writer, ident: str, started: dict, route: str, *, resolution: route
             result["claude_last_fallback"] = applied_clf
         if rf_overlay:
             result["review_family_overlay"] = rf_overlay
+        if persist_authors:
+            update["author_families"] = sorted(authors or set())
         if authors:
             result["author_families"] = sorted(authors)
     writer.append(update)
@@ -1855,16 +1858,18 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
     primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
     effective_raw = launch.get("effective")
     started_info = {"task": found, "dispatch": dispatch_, **({"effective": effective_raw} if effective_raw else {})}
+    retry_authors = _dispatch_author_families(state, row, root=root) if row.get("role") == "review" else None
     result = _started(
         writer, ident, started_info, row["route"],
         role=row.get("role"),
-        authors=_dispatch_author_families(state, row, root=root) if row.get("role") == "review" else None,
+        authors=retry_authors,
         primary_agent=primary_agent,
         fallback_reason=row.get("requested_review_fallback_reason"),
         same_family_fallback=row.get("requested_same_family_fallback"),
         claude_last_fallback=row.get("requested_claude_last_fallback"),
         review_family_overlay=row.get("review_family_overlay"),
         refusal_of=row.get("refusal_of"),
+        persist_authors=row.get("role") == "review" and not isinstance(row.get("author_families"), list),
     )
     capacity.wake(started=run, preferences=prefs)
     effective_canon = routefile.canonical_effective(effective_raw)
@@ -2065,6 +2070,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                         assignment_update = {
                             "kind": "assignment", "id": ident,
                             "review_independence": tag,
+                            **({"author_families": authors} if not isinstance(row.get("author_families"), list) else {}),
                             **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),
                             **({"same_family_fallback": applied_sff} if applied_sff else {}),
                             **({"claude_last_fallback": applied_clf} if applied_clf else {}),
