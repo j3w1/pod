@@ -846,6 +846,49 @@ class HoldReasonCharacterSetTests(CliCase):
         self.assertEqual(self.run_cli("--unpause", "claude-max")[0], 0)
         self.assertNotIn("claude-max", routefile.load().paused_meta)
 
+    def test_unformattable_existing_pool_reasons_refuse_with_pod_error_instead_of_value_error(self):
+        from pod.errors import PodError
+        from pod.models import edit
+
+        both_quotes = 'it\'s a "bad" day'
+        target = self.write_routes(
+            ROUTES.rstrip("\n") + "\n"
+            "paused_agents:\n"
+            f"  codex: {both_quotes}\n"
+            '  agy-gemini: "quota\tlow ttl=60"\n'
+        )
+        loaded = routefile.load(target)
+        self.assertEqual(loaded.status, "ok", loaded.problem)
+        self.assertEqual(loaded.paused_meta["codex"].reason, both_quotes)
+        before = target.read_bytes()
+
+        for replacement in (
+            {"codex": routefile.AgentHold("codex", reason=both_quotes, ttl=60)},
+            {"codex": f"{both_quotes} ttl=60"},
+        ):
+            with self.subTest(replacement=replacement), self.assertRaises(PodError) as caught:
+                edit.apply(paused_agents=replacement)
+            self.assertEqual(caught.exception.code, "agent_invalid")
+            self.assertIn("reason", str(caught.exception).lower())
+            self.assertIn("both single and double quotes", str(caught.exception))
+            self.assertEqual(target.read_bytes(), before)
+
+        with self.assertRaises(PodError) as caught:
+            edit.apply(paused_agents={"agy-gemini": "quota\tlow ttl=120"})
+        self.assertEqual(caught.exception.code, "agent_invalid")
+        self.assertIn("reason", str(caught.exception).lower())
+        self.assertEqual(target.read_bytes(), before)
+
+        with self.assertRaises(PodError) as caught:
+            edit._rewrite_holds(
+                target.read_text().split("\n"),
+                "paused_agents",
+                {"codex": routefile.AgentHold("codex", reason=both_quotes, ttl=60)},
+                "",
+            )
+        self.assertEqual(caught.exception.code, "agent_invalid")
+        self.assertIn("both single and double quotes", str(caught.exception))
+
 
 class OverlayCliTests(CliCase):
     BASE = (

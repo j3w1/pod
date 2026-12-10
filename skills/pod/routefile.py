@@ -498,9 +498,14 @@ def load_role_holds(block: yamlsubset.Block) -> dict[str, RoleHold]:
     return {role: parse_role_hold(role, spec) for role, spec in yamlsubset.mapping(block).items()}
 
 
-def _format_hold_value(parts: list[str]) -> str:
+def _format_hold_value(parts: list[str], *, label: str = "hold") -> str:
     """Serialize role or pool hold parts as one YAML scalar, or null when empty."""
-    return yamlsubset.format_scalar(" ".join(parts)) if parts else "null"
+    if not parts:
+        return "null"
+    try:
+        return yamlsubset.format_scalar(" ".join(parts))
+    except ValueError as exc:
+        raise ValueError(f"cannot serialize {label}'s reason: {exc}") from exc
 
 
 def format_role_hold(hold: RoleHold) -> str:
@@ -509,7 +514,7 @@ def format_role_hold(hold: RoleHold) -> str:
         cleaned = " ".join(hold.reason.split())
         if cleaned:
             parts.append(cleaned)
-    return _format_hold_value(parts)
+    return _format_hold_value(parts, label="role hold")
 
 
 def role_holds_view(preferences: "Preferences") -> list[dict]:
@@ -549,7 +554,7 @@ def format_agent_hold(hold: AgentHold) -> str:
         parts.append(f"ttl={hold.ttl}")
     if hold.until:
         parts.append(f"until={hold.until}")
-    return _format_hold_value(parts)
+    return _format_hold_value(parts, label="pool hold")
 
 
 def hold_summary(hold: AgentHold) -> str:

@@ -666,7 +666,12 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   A newly written or changed hold reason (from the CLI or staged `pod config edit` verification)
   may use only ASCII letters, digits, spaces, and `. , : ; - _ / % ( )`; anything else (including
   `#`, `=`, quotes, brackets, non-ASCII and control characters) is refused before anything is
-  written (`agent_invalid` from `pod models`, `preferences_invalid` from `pod config edit`). Role
+  written (`agent_invalid` from `pod models`, `preferences_invalid` from `pod config edit`). Staged
+  `pod config edit` verification runs whenever the staged file is readable (even when repairing an
+  unreadable original), validates each new or changed hold line's raw source text and strict
+  metadata positions before the permissive reader (forbidding trailing YAML comments, duplicate or
+  misplaced metadata and quoted metadata-only values), and preserves unchanged existing reason bytes
+  on metadata-only edits. Role
   and pool holds share that validator and one YAML scalar formatter (`yamlsubset.format_scalar`) so
   valid reasons round-trip cleanly; existing on-disk holds with other characters still load.
   While a hold is active, Pod requires its owner on `--unpause` or another `--pause` or `--drain`

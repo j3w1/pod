@@ -8,6 +8,7 @@ leave a file Pod cannot read. Refresh, discovery and update never call this modu
 from dataclasses import replace
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 
@@ -68,8 +69,7 @@ def edit_in_editor(path: Path, editor: list[str]) -> None:
 
     snapshot = stage(original)
     try:
-        original_prefs = routefile.load(snapshot)
-        original_ok = original_prefs.status == "ok"
+        original_ok = routefile.load(snapshot).status == "ok"
     finally:
         snapshot.unlink(missing_ok=True)
 
@@ -122,16 +122,19 @@ def edit_in_editor(path: Path, editor: list[str]) -> None:
                        f"run `pod config edit` again or merge {copy} into {path} by hand")
         staged = stage(edited)
         try:
-            if original_ok:
-                checked = routefile.load(staged)
-                if checked.status != "ok":
-                    detail = f" ({routefile.HOLD_REASON_FIX})" if "hold's reason" in (checked.problem or "") else ""
-                    raise keep("preferences_invalid", f"The edited file cannot be read: {checked.problem}.",
-                               f"correct {copy}{detail}, then copy it over {path}")
+            checked = routefile.load(staged)
+            if original_ok and checked.status != "ok":
+                detail = f" ({routefile.HOLD_REASON_FIX})" if "hold's reason" in (checked.problem or "") else ""
+                raise keep("preferences_invalid", f"The edited file cannot be read: {checked.problem}.",
+                           f"correct {copy}{detail}, then copy it over {path}")
+            if checked.status == "ok":
                 try:
-                    _validate_edited_holds(original.decode("utf-8"), edited.decode("utf-8"), original_prefs, checked)
+                    _validate_edited_holds(
+                        original.decode("utf-8") if original_ok else None,
+                        edited.decode("utf-8"),
+                    )
                 except ValueError as exc:
-                    raise keep("preferences_invalid", f"The edited file has an invalid hold reason: {exc}.",
+                    raise keep("preferences_invalid", f"The edited file has an invalid hold: {exc}.",
                                f"correct {copy} ({routefile.HOLD_REASON_FIX}), then copy it over {path}") from exc
             staged.chmod(os.stat(path).st_mode & 0o7777)
             os.replace(staged, path)
@@ -218,8 +221,12 @@ def _rewrite_holds(lines: list[str], key: str, holds: dict[str, routefile.AgentH
     if key == "role_holds":           # only the changed entries are rewritten; comments and other entries stay
         before = routefile.load_role_holds(block) if block is not None else {}
         updates = {role: None for role in before if role not in holds}
-        updates.update({role: routefile.format_role_hold(hold) for role, hold in holds.items()
-                        if before.get(role) != hold})
+        for role, hold in holds.items():
+            if before.get(role) != hold:
+                try:
+                    updates[role] = routefile.format_role_hold(hold)
+                except ValueError as exc:
+                    raise PodError("role_hold_invalid", str(exc), fix=routefile.HOLD_REASON_FIX) from exc
         return _rewrite_mapping(lines, key, updates, ending)
     before = ({agent: routefile.parse_agent_hold(agent, spec) for agent, spec in yamlsubset.mapping(block).items()}
               if block is not None and block.value is None else {})
@@ -233,8 +240,12 @@ def _rewrite_holds(lines: list[str], key: str, holds: dict[str, routefile.AgentH
         lines = _rewrite_mapping(lines, key, updates, ending, keep_removed_comments=True)
         lines[block.start] = _set_line(lines[block.start], written)
         return lines
-    updates.update({agent: routefile.format_agent_hold(hold) for agent, hold in holds.items()
-                    if before.get(agent) != hold})
+    for agent, hold in holds.items():
+        if before.get(agent) != hold:
+            try:
+                updates[agent] = routefile.format_agent_hold(hold)
+            except ValueError as exc:
+                raise PodError("agent_invalid", str(exc), fix=routefile.HOLD_REASON_FIX) from exc
     return _rewrite_mapping(lines, key, updates, ending, keep_removed_comments=True)
 
 
@@ -289,39 +300,189 @@ def _validate_agent_list(value: object, field_name: str) -> list[str]:
     return cleaned
 
 
+_RAW_HOLD_KEY = re.compile(
+    r"""^ *(?P<key>"[^"]*"|'[^']*'|[^\s#:'"\-\[\]{},&*!|>%@`][^:#]*?)(?P<pre_colon>\s*):(?P<raw_value>.*)$"""
+)
+_BARE_POOL_HOLD_VALUES = frozenset({"", "null", "~", "Null", "NULL", "true", "True"})
+
+
 def _has_disallowed_whitespace_or_control(text: str) -> bool:
     return any((ch.isspace() and ch != " ") or ord(ch) < 32 or ord(ch) == 127 for ch in text)
 
 
-def _raw_hold_map(blocks: dict[str, yamlsubset.Block], key: str) -> dict:
+def _raw_hold_entries(text: str, blocks: dict[str, yamlsubset.Block], key: str) -> dict[str, tuple[str, str]]:
+    """Map entry name -> (whitespace_before_colon, raw_value_after_colon) from raw source lines."""
     block = blocks.get(key)
     if block is None or block.value is not None:
         return {}
-    return yamlsubset.mapping(block)
+    raw_lines = text.split("\n")
+    crlf = bool(raw_lines and raw_lines[0].endswith("\r"))
+    entries: dict[str, tuple[str, str]] = {}
+    for index, _content in block.lines:
+        raw_line = raw_lines[index].removesuffix("\r") if crlf else raw_lines[index]
+        match = _RAW_HOLD_KEY.match(raw_line)
+        if not match:
+            raise ValueError(f"line {index + 1}: expected `name: value` under {key}")
+        name = yamlsubset._unquote(match["key"].strip())
+        entries[name] = (match["pre_colon"], match["raw_value"])
+    return entries
 
 
-def _validate_edited_holds(original_text: str, edited_text: str,
-                           original_prefs: routefile.Preferences,
-                           checked: routefile.Preferences) -> None:
-    """Refuse any newly written or changed hold reason outside the shared safe character set."""
-    orig_blocks = yamlsubset.parse(original_text)
+def _orig_raw_reason(prev_raw_value: str | None, *, is_role: bool) -> str | None:
+    """Extract the exact unnormalized reason substring from a readable original hold entry."""
+    if prev_raw_value is None:
+        return None
+    no_comment = yamlsubset.strip_comment(prev_raw_value).strip()
+    if not no_comment:
+        return None
+    if len(no_comment) >= 2 and no_comment[0] == no_comment[-1] and no_comment[0] in ("'", '"'):
+        inner = no_comment[1:-1]
+    else:
+        if not is_role and no_comment in _BARE_POOL_HOLD_VALUES:
+            return None
+        inner = no_comment
+    if is_role:
+        stripped = inner.strip()
+        _first, sep, rest = stripped.partition(" ")
+        if not sep:
+            return None
+        rest_tokens = list(re.finditer(r"\S+", rest))
+        if not rest_tokens:
+            return None
+        return rest[rest_tokens[0].start():rest_tokens[-1].end()]
+    spans = list(re.finditer(r"\S+", inner))
+    reason_indices = [
+        idx for idx, match in enumerate(spans)
+        if not ((idx == 0 and match.group().startswith("owner="))
+                or match.group().startswith(("ttl=", "until=")))
+    ]
+    if not reason_indices:
+        return None
+    if reason_indices[-1] - reason_indices[0] + 1 != len(reason_indices):
+        return None
+    return inner[spans[reason_indices[0]].start():spans[reason_indices[-1]].end()]
+
+
+def _unquote_raw_hold_value(raw_value: str) -> tuple[bool, str]:
+    """Validate raw hold source value text before comment stripping or whitespace normalization."""
+    if yamlsubset.strip_comment(raw_value) != raw_value.rstrip(" "):
+        raise ValueError("a changed or new hold entry cannot carry a trailing comment or disallowed trailing whitespace")
+    trimmed = raw_value.strip(" ")
+    if trimmed and trimmed[0] in ("'", '"'):
+        end_quote = trimmed.find(trimmed[0], 1)
+        if len(trimmed) >= 2 and end_quote == len(trimmed) - 1:
+            return True, trimmed[1:-1]
+    return False, trimmed
+
+
+def _consume_strict_timing(token: str, ttl: int | None, until: str | None) -> tuple[int | None, str | None]:
+    if token.startswith("ttl="):
+        if ttl is not None:
+            raise ValueError("a pool hold may specify ttl= at most once")
+        raw = token[len("ttl="):]
+        if not raw or not raw.isascii() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ValueError(f"invalid ttl {raw!r}")
+        return routefile.parse_ttl(raw), until
+    if token.startswith("until="):
+        if until is not None:
+            raise ValueError("a pool hold may specify until= at most once")
+        raw = token[len("until="):]
+        if not raw or not raw.isascii() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ValueError(f"invalid until {raw!r}")
+        parsed = routefile._parse_iso_utc(raw)
+        return ttl, parsed.isoformat(timespec="seconds").replace("+00:00", "Z")
+    raise AssertionError(f"unexpected timing token {token!r}")
+
+
+def _validate_strict_hold_tokens(inner: str, *, quoted: bool, is_role: bool,
+                                 orig_raw_reason: str | None) -> None:
+    """Strictly parse hold metadata before the permissive reader and validate changed reasons."""
+    tokens = [(m.start(), m.end(), m.group()) for m in re.finditer(r"[^ ]+", inner)]
+    if is_role:
+        if not tokens or not tokens[0][2].startswith("owner="):
+            raise ValueError("a role hold must start with owner=NAME")
+        owner_val = tokens[0][2][len("owner="):]
+        if not routefile.OWNER.fullmatch(owner_val):
+            raise ValueError(f"invalid role hold owner {owner_val!r}")
+        reason_tokens = tokens[1:]
+        if not reason_tokens:
+            if quoted:
+                raise ValueError("quoted hold metadata without a reason is ambiguous; leave metadata unquoted")
+            return
+        reason_span = inner[reason_tokens[0][0]:reason_tokens[-1][1]]
+        if orig_raw_reason is not None and reason_span == orig_raw_reason:
+            return
+        for _start, _end, tok in reason_tokens:
+            if tok.startswith("owner="):
+                raise ValueError("owner= must appear first and at most once")
+            if tok.startswith(("ttl=", "until=")):
+                raise ValueError("a role hold has no expiry and cannot contain ttl= or until=")
+        if "=" in reason_span:
+            raise ValueError(f"a hold reason may use only {routefile.HOLD_REASON_ALLOWED}")
+        routefile.hold_reason(reason_span)
+        return
+    if not tokens:
+        if quoted:
+            raise ValueError("a quoted hold entry cannot be empty")
+        return
+    idx = 0
+    end = len(tokens)
+    ttl: int | None = None
+    until: str | None = None
+    if tokens[0][2].startswith("owner="):
+        owner_val = tokens[0][2][len("owner="):]
+        if not routefile.OWNER.fullmatch(owner_val):
+            raise ValueError(f"invalid hold owner {owner_val!r}")
+        idx = 1
+    leading_timing = False
+    while idx < end and tokens[idx][2].startswith(("ttl=", "until=")):
+        ttl, until = _consume_strict_timing(tokens[idx][2], ttl, until)
+        leading_timing = True
+        idx += 1
+    while end > idx and tokens[end - 1][2].startswith(("ttl=", "until=")):
+        if leading_timing:
+            raise ValueError("pool hold timing metadata cannot be split before and after the reason")
+        ttl, until = _consume_strict_timing(tokens[end - 1][2], ttl, until)
+        end -= 1
+    if idx == end:
+        if quoted:
+            raise ValueError("quoted hold metadata without a reason is ambiguous; leave metadata unquoted")
+        return
+    reason_span = inner[tokens[idx][0]:tokens[end - 1][1]]
+    if orig_raw_reason is not None and reason_span == orig_raw_reason:
+        return
+    for _start, _end, tok in tokens[idx:end]:
+        if tok.startswith("owner="):
+            raise ValueError("owner= must appear first and at most once")
+        if tok.startswith(("ttl=", "until=")):
+            raise ValueError("ttl= and until= cannot appear inside the hold reason")
+    if "=" in reason_span:
+        raise ValueError(f"a hold reason may use only {routefile.HOLD_REASON_ALLOWED}")
+    routefile.hold_reason(reason_span)
+
+
+def _validate_edited_holds(original_text: str | None, edited_text: str) -> None:
+    """Strictly validate every new or changed hold line in the staged edit."""
+    orig_blocks = yamlsubset.parse(original_text) if original_text is not None else {}
     edit_blocks = yamlsubset.parse(edited_text)
-    for key, prev_map, curr_map in (
-        ("role_holds", original_prefs.role_holds, checked.role_holds),
-        ("paused_agents", original_prefs.paused_meta, checked.paused_meta),
-        ("soft_drained_agents", original_prefs.soft_drained_meta, checked.soft_drained_meta),
+    for key, is_role in (
+        ("role_holds", True),
+        ("paused_agents", False),
+        ("soft_drained_agents", False),
     ):
-        prev_raw = _raw_hold_map(orig_blocks, key)
-        curr_raw = _raw_hold_map(edit_blocks, key)
-        for name, hold in curr_map.items():
-            prev = prev_map.get(name)
-            raw_spec = curr_raw.get(name)
-            prev_raw_spec = prev_raw.get(name)
-            if prev is None or prev.reason != hold.reason:
-                routefile.hold_reason(hold.reason)
-            if (isinstance(raw_spec, str) and raw_spec != prev_raw_spec
-                    and _has_disallowed_whitespace_or_control(raw_spec)):
-                raise ValueError(f"a hold reason may use only {routefile.HOLD_REASON_ALLOWED}")
+        prev_entries = _raw_hold_entries(original_text, orig_blocks, key) if original_text is not None else {}
+        curr_entries = _raw_hold_entries(edited_text, edit_blocks, key)
+        for name, (pre_colon, raw_value) in curr_entries.items():
+            prev_entry = prev_entries.get(name)
+            if prev_entry == (pre_colon, raw_value):
+                continue
+            if any(ch != " " for ch in pre_colon):
+                raise ValueError(f"a hold entry may use only ASCII spaces before ':'")
+            quoted, inner = _unquote_raw_hold_value(raw_value)
+            if not is_role and not quoted and inner in _BARE_POOL_HOLD_VALUES:
+                continue
+            orig_reason = _orig_raw_reason(prev_entry[1], is_role=is_role) if prev_entry is not None else None
+            _validate_strict_hold_tokens(inner, quoted=quoted, is_role=is_role, orig_raw_reason=orig_reason)
 
 
 def _validate_holds(value: object, field_name: str,
@@ -335,10 +496,11 @@ def _validate_holds(value: object, field_name: str,
             if not isinstance(agent, str) or not routefile.AGENT.fullmatch(agent):
                 raise PodError("agent_invalid", f"{agent!r} is not a valid agent name for {field_name}.",
                                fix="use plain lowercase agent names such as codex, claude or antigravity")
+            prev = unchanged.get(agent) if unchanged is not None else None
             if isinstance(spec, routefile.AgentHold):
                 normalized_spec = replace(spec, agent=agent)
-                if unchanged is not None and unchanged.get(agent) == normalized_spec:
-                    result[agent] = unchanged[agent]
+                if prev == normalized_spec:
+                    result[agent] = prev
                     continue
                 try:
                     if normalized_spec.owner is not None and (
@@ -346,7 +508,10 @@ def _validate_holds(value: object, field_name: str,
                         or not routefile.OWNER.fullmatch(normalized_spec.owner)
                     ):
                         raise ValueError(f"the hold for {agent} has an invalid owner name {normalized_spec.owner!r}")
-                    reason = routefile.hold_reason(normalized_spec.reason)
+                    if prev is not None and prev.reason == normalized_spec.reason:
+                        reason = prev.reason
+                    else:
+                        reason = routefile.hold_reason(normalized_spec.reason)
                     candidate = replace(normalized_spec, reason=reason)
                     formatted = routefile.format_agent_hold(candidate)
                     hold = routefile.parse_agent_hold(agent, yamlsubset.scalar(formatted))
@@ -355,13 +520,31 @@ def _validate_holds(value: object, field_name: str,
                 result[agent] = hold
                 continue
             try:
-                if isinstance(spec, str) and _has_disallowed_whitespace_or_control(spec):
-                    raise ValueError(f"a hold reason may use only {routefile.HOLD_REASON_ALLOWED}")
+                if isinstance(spec, str):
+                    if _has_disallowed_whitespace_or_control(spec):
+                        hold = routefile.parse_agent_hold(agent, spec)
+                        if prev == hold:
+                            result[agent] = prev
+                            continue
+                        if prev is not None and prev.reason == hold.reason:
+                            raise ValueError(
+                                f"cannot preserve the hold's reason whitespace for {agent} through the formatter; "
+                                "edit with `pod config edit` or update the reason"
+                            )
+                        raise ValueError(f"a hold reason may use only {routefile.HOLD_REASON_ALLOWED}")
+                    orig_reason = prev.reason if prev is not None else None
+                    _validate_strict_hold_tokens(spec, quoted=False, is_role=False, orig_raw_reason=orig_reason)
                 hold = routefile.parse_agent_hold(agent, spec)
-                if unchanged is not None and unchanged.get(agent) == hold:
-                    result[agent] = unchanged[agent]
+                if prev == hold:
+                    result[agent] = prev
                     continue
-                hold = replace(hold, reason=routefile.hold_reason(hold.reason))
+                if prev is not None and prev.reason == hold.reason:
+                    formatted = routefile.format_agent_hold(hold)
+                    hold = routefile.parse_agent_hold(agent, yamlsubset.scalar(formatted))
+                else:
+                    hold = replace(hold, reason=routefile.hold_reason(hold.reason))
+                    formatted = routefile.format_agent_hold(hold)
+                    hold = routefile.parse_agent_hold(agent, yamlsubset.scalar(formatted))
             except ValueError as exc:
                 raise PodError("agent_invalid", str(exc), fix=fix) from exc
             result[agent] = hold
