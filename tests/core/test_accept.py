@@ -337,3 +337,187 @@ class AcceptTests(CoreCase):
                 before = self.entries("widget")
                 self.refused("refusal_has_report", commands.accept, self.repo, None, r["assignment"], refused=True)
                 self.assertEqual(self.entries("widget"), before)
+
+    def _simulate_runtime_restart(self, started, *, shape="a", live_runtime="rt-2", stale=True, live_terminal=False,
+                                  drop_endpoint_id=False):
+        state = self.orca()
+        old_runtime = state.get("runtime_id") or "rt-1"
+        state["runtime_id"] = live_runtime
+        row = state["workers"][started["dispatch"]]
+        handle = row["agentTerminalHandle"]
+        if shape == "a":
+            state["tasks"][started["task"]]["status"] = "blocked"
+            row.update(
+                workerState="abandoned", dispatchStatus="failed", lastFailure="abandoned",
+                stage="abandoned", runtimeEpoch=live_runtime, endpointId=old_runtime,
+                terminalState="active",
+            )
+        else:
+            state["tasks"][started["task"]]["status"] = "dispatched"
+            row.update(
+                workerState="ready", dispatchStatus="dispatched", lastFailure=None,
+                stage="restart_offered", runtimeEpoch=old_runtime, endpointId=old_runtime,
+                terminalState="active",
+            )
+        if drop_endpoint_id:
+            row.pop("endpointId", None)
+        stale_list = [item for item in state.get("stale_terminals", []) if item != handle]
+        live_list = [item for item in state.get("live_terminals", []) if item != handle]
+        if stale:
+            stale_list.append(handle)
+        if live_terminal:
+            live_list.append(handle)
+        state["stale_terminals"] = stale_list
+        state["live_terminals"] = live_list
+        self.orca_file.write_text(json.dumps(state))
+        return old_runtime, live_runtime, handle, row.get("processIncarnation")
+
+    def test_runtime_ended_shape_a_abandoned_settles_discarded_and_refused_and_refuses_integrated(self):
+        writer = commands.dispatch(self.repo, None, role="implement", title="w1", spec="Do.", paths_=["src"])
+        head = self.commit({"src/a.py": "half done\n"})
+        old_rt, live_rt, handle, incarnation = self._simulate_runtime_restart(writer, shape="a")
+        before = self.entries("widget")
+        # --integrated stays refused even with valid runtime-ended proof.
+        self.refused("not_finished", commands.accept, self.repo, None, writer["assignment"], integrated=head)
+        self.refused("not_finished", commands.accept, self.repo, None, writer["assignment"],
+                     discarded=True, integrated=head)
+        self.refused("accept_invalid", commands.accept, self.repo, None, writer["assignment"],
+                     refused=True, integrated=head)
+        self.assertEqual(self.entries("widget"), before)
+        # --discarded settles and records the exact runtime-ended proof on the ledger entry.
+        output = commands.accept(self.repo, None, writer["assignment"], discarded=True, why="orca updated")
+        expected_proof = {
+            "live_runtime": live_rt,
+            "launching_runtime": old_rt,
+            "launching_field": "terminalResource.endpointId",
+            "handle": handle,
+            "terminal_error": "terminal_handle_stale",
+            "process_incarnation": incarnation,
+        }
+        self.assertEqual((output["decision"], output["outcome"], output["runtime_ended"]),
+                         ("discarded", "unknown", expected_proof))
+        result = self.facts("result")[-1]
+        self.assertEqual(result["decision"], "discarded")
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertEqual(result["why"], "orca updated")
+        self.assertEqual(result["runtime_ended"], expected_proof)
+        self.assertEqual((result["commit"], result["paths"]), (None, []))
+        # Objective can now dispatch a replacement implementer on the same paths.
+        replacement = commands.dispatch(self.repo, None, role="implement", title="w2", spec="Redo.", paths_=["src"])
+        self.assertEqual(replacement["assignment"], "a2")
+        self.finish(replacement["task"], {"outcome": "succeeded", "commit": head})
+        commands.accept(self.repo, None, replacement["assignment"], integrated=head)
+        # Shape A also settles --refused (void attempt with runtime_ended proof).
+        review = commands.dispatch(self.repo, None, role="review", title="r1", spec="Review.",
+                                   route="codex/sol/high", reason="test review")
+        old_rt2, live_rt2, handle2, incarnation2 = self._simulate_runtime_restart(review, shape="a", live_runtime="rt-3")
+        refused_out = commands.accept(self.repo, None, review["assignment"], refused=True, why="runtime exited")
+        self.assertEqual((refused_out["decision"], refused_out["void"], refused_out["refusal"]),
+                         ("refused", True, "provider_refusal"))
+        refused_fact = self.facts("result")[-1]
+        self.assertEqual(refused_fact["runtime_ended"], {
+            "live_runtime": live_rt2,
+            "launching_runtime": old_rt2,
+            "launching_field": "terminalResource.endpointId",
+            "handle": handle2,
+            "terminal_error": "terminal_handle_stale",
+            "process_incarnation": incarnation2,
+        })
+        # Status JSON shape is unchanged (no extra top-level or assignment_records keys).
+        status_doc = commands.status(self.repo, None, remote=False, typed=True)
+        self.assertNotIn("runtime_ended", status_doc)
+        rec = next(item for item in status_doc["assignment_records"] if item["assignment"] == writer["assignment"])
+        self.assertNotIn("runtime_ended", rec)
+
+    def test_runtime_ended_shape_b_restart_offered_settles_discarded_via_endpoint_and_runtime_epoch(self):
+        # Shape B with terminalResource.endpointId present.
+        first = commands.dispatch(self.repo, None, role="implement", title="w1", spec="Do.", paths_=["src"])
+        head = self.commit({"src/a.py": "wip\n"})
+        old_rt, live_rt, handle, incarnation = self._simulate_runtime_restart(first, shape="b", live_runtime="rt-2")
+        self.refused("not_finished", commands.accept, self.repo, None, first["assignment"], integrated=head)
+        out1 = commands.accept(self.repo, None, first["assignment"], discarded=True)
+        self.assertEqual(out1["decision"], "discarded")
+        self.assertEqual(self.facts("result")[-1]["runtime_ended"], {
+            "live_runtime": live_rt,
+            "launching_runtime": old_rt,
+            "launching_field": "terminalResource.endpointId",
+            "handle": handle,
+            "terminal_error": "terminal_handle_stale",
+            "process_incarnation": incarnation,
+        })
+        # Shape B with terminalResource omitted: falls back to worker.runtimeEpoch.
+        second = commands.dispatch(self.repo, None, role="investigate", title="s1", spec="Look.")
+        old_rt2, live_rt2, handle2, incarnation2 = self._simulate_runtime_restart(
+            second, shape="b", live_runtime="rt-3", drop_endpoint_id=True)
+        out2 = commands.accept(self.repo, None, second["assignment"], discarded=True)
+        self.assertEqual(out2["decision"], "discarded")
+        self.assertEqual(self.facts("result")[-1]["runtime_ended"], {
+            "live_runtime": live_rt2,
+            "launching_runtime": old_rt2,
+            "launching_field": "worker.runtimeEpoch",
+            "handle": handle2,
+            "terminal_error": "terminal_handle_stale",
+            "process_incarnation": incarnation2,
+        })
+
+    def test_runtime_ended_requires_different_runtime_and_stale_local_terminal(self):
+        started = commands.dispatch(self.repo, None, role="implement", title="w", spec="Do.", paths_=["src"])
+        dispatch = started["dispatch"]
+        base_state = self.orca()
+        handle = base_state["workers"][dispatch]["agentTerminalHandle"]
+
+        def mutate(fn):
+            state = json.loads(json.dumps(base_state))
+            state["tasks"][started["task"]]["status"] = "blocked"
+            state["runtime_id"] = "rt-2"
+            state["workers"][dispatch].update(
+                workerState="abandoned", dispatchStatus="failed", lastFailure="abandoned",
+                stage="abandoned", runtimeEpoch="rt-2", endpointId="rt-1", terminalState="active",
+            )
+            state["stale_terminals"] = [handle]
+            state["live_terminals"] = []
+            fn(state)
+            self.orca_file.write_text(json.dumps(state))
+
+        cases = [
+            ("same_runtime_even_if_stale", lambda s: s["workers"][dispatch].update(endpointId="rt-2", runtimeEpoch="rt-2")),
+            ("live_terminal_even_if_old_runtime", lambda s: s.update(stale_terminals=[], live_terminals=[handle])),
+            ("non_stale_terminal_error", lambda s: s.update(stale_terminals=[], live_terminals=[])),
+            ("live_terminal_in_worker_show", lambda s: s["workers"][dispatch].update(liveTerminal={"handle": handle})),
+            ("remote_worker", lambda s: s["workers"][dispatch].update(hostScope={"kind": "remote", "hostId": "peer-1"})),
+            ("missing_live_runtime_meta", lambda s: s.update(runtime_id=None)),
+            ("missing_launching_runtime", lambda s: (s["workers"][dispatch].pop("endpointId", None),
+                                                     s["workers"][dispatch].pop("runtimeEpoch", None))),
+            ("mismatched_resource_handle", lambda s: s["workers"][dispatch].update(terminalResourceHandle="term_other")),
+            ("mid_restart_runtime_mismatch", lambda s: s.update(terminal_show_runtime_id="rt-3")),
+        ]
+        before = self.entries("widget")
+        for name, mutator in cases:
+            with self.subTest(case=name):
+                mutate(mutator)
+                error = self.refused("not_finished", commands.accept, self.repo, None, started["assignment"], discarded=True)
+                self.assertIn("abandonment does not prove process exit", error.fix)
+                self.assertIn(f"orca orchestration worker-show --dispatch {dispatch}", error.fix)
+                self.assertEqual(self.entries("widget"), before)
+        # With both proofs intact, the exact same assignment settles discarded.
+        mutate(lambda s: None)
+        settled = commands.accept(self.repo, None, started["assignment"], discarded=True)
+        self.assertEqual(settled["decision"], "discarded")
+        self.assertEqual(self.facts("result")[-1]["runtime_ended"]["launching_runtime"], "rt-1")
+
+    def test_runtime_ended_orca_unreadable_refuses_without_writing(self):
+        started = commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
+        self._simulate_runtime_restart(started, shape="a")
+        before = self.entries("widget")
+        self.set_orca(fail="worker-show")
+        self.refused("orca_unknown", commands.accept, self.repo, None, started["assignment"], discarded=True)
+        self.assertEqual(self.entries("widget"), before)
+        self.set_orca(fail="terminal-show")
+        self.refused("orca_unknown", commands.accept, self.repo, None, started["assignment"], discarded=True)
+        self.assertEqual(self.entries("widget"), before)
+        self.set_orca(terminal_show_unavailable=True)
+        self.refused("orca_unknown", commands.accept, self.repo, None, started["assignment"], discarded=True)
+        self.assertEqual(self.entries("widget"), before)
+        self.set_orca(terminal_show_unavailable=False)
+        settled = commands.accept(self.repo, None, started["assignment"], discarded=True)
+        self.assertEqual(settled["decision"], "discarded")

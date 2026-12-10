@@ -1894,7 +1894,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             raise PodError("assignment_unknown", f"There is no started assignment {ident}.", fix="run `pod status` for the ids")
         if result := state.result(ident):
             if dispatch_ := row.get("dispatch"):
-                settled = result["outcome"] in ("succeeded", "failed")
+                settled = result["outcome"] in ("succeeded", "failed") or bool(result.get("runtime_ended"))
                 if not settled:
                     try:
                         workers = orca.workers(state.objective["run"], until=dispatch_)
@@ -1918,13 +1918,17 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
         run = state.objective["run"]
         task = orca.tasks(run).get(row["task"])
         worker_stopped = False
+        runtime_ended: dict | None = None
         if not task or task["status"] not in ("completed", "failed"):
-            # Orca blocks the Task of a worker it is stopping; only its stopped worker proves the work can no longer
+            # Orca blocks the Task of a worker it is stopping; only a stopped worker or runtime-ended proof
+            # (launching runtime != live runtime and stale terminal handle) proves the work can no longer
             # change, and then only to be discarded or settled as refused. A hold, a stop in progress or an unproven stop is not that.
-            asked = bool(task and (discarded or refused) and row.get("dispatch"))
+            asked = bool(task and (discarded or refused) and not integrated and row.get("dispatch"))
             worker = next((item for item in orca.workers(run) if item["dispatch"] == row.get("dispatch")), {}) if asked else {}
             worker_stopped = worker.get("state") == "stopped"
-            if not worker_stopped:
+            if not worker_stopped and asked and worker:
+                runtime_ended = orca.runtime_ended(row["dispatch"])
+            if not worker_stopped and not runtime_ended:
                 fix = ("wait for Orca to wake you, or stop the worker through Orca and, once Orca shows it "
                        "stopped, accept with --discarded or --refused")
                 if worker.get("state") == "abandoned":
@@ -1961,19 +1965,23 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                     "commit": None, "decision": "refused", "refusal": PROVIDER_REFUSAL,
                     "summary": str(stated.get("summary") or report.get("body") or report.get("subject") or "")[:600],
                     **({"paths": []} if writes else {}),
-                    **({"why": why} if why else {})}
+                    **({"why": why} if why else {}),
+                    **({"runtime_ended": runtime_ended} if runtime_ended else {})}
             output = {"assignment": ident, "outcome": outcome, "decision": "refused", "void": True,
                       "refusal": PROVIDER_REFUSAL,
+                      **({"runtime_ended": runtime_ended} if runtime_ended else {}),
                       "note": "provider refusal: void attempt; next dispatch will route around the refusal"}
             facts = [fact]
         else:
             changed = gitio.changed(root, row["base"], commit) if commit and commit != row["base"] else []
             fact = {"kind": "fact", "fact": "result", "assignment": ident, "role": row["role"], "outcome": outcome,
                     "commit": commit, "decision": "discarded" if discarded else "integrated" if writes else "read",
-                    "summary": str(stated.get("summary") or report.get("body") or report.get("subject") or "")[:600]}
+                    "summary": str(stated.get("summary") or report.get("body") or report.get("subject") or "")[:600],
+                    **({"runtime_ended": runtime_ended} if runtime_ended else {})}
             if why:
                 fact["why"] = why
-            output = {"assignment": ident, "outcome": outcome, "decision": fact["decision"]}
+            output = {"assignment": ident, "outcome": outcome, "decision": fact["decision"],
+                      **({"runtime_ended": runtime_ended} if runtime_ended else {})}
             facts = [fact]
             if writes:
                 fact["paths"] = changed
@@ -2095,7 +2103,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 output["summary"] = fact["summary"]
         written = writer.append(*facts)
         output["facts"] = [entry["n"] for entry in written if entry["kind"] == "fact"]
-        settled_dispatch = bool(report or worker_stopped)
+        settled_dispatch = bool(report or worker_stopped or runtime_ended)
         if not settled_dispatch and refused and row.get("dispatch"):
             try:
                 settled_dispatch = any(

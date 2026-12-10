@@ -25,8 +25,8 @@ WORKER_PAGE_SIZE = 100
 WORKER_PAGE_BUDGET = 20
 
 
-def call(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> dict:
-    """One Orca command. Returns its result, or raises the refusal Orca gave."""
+def _call_reply(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> dict:
+    """One Orca command, returning its parsed JSON envelope (with `ok`, `result`/`error` and `_meta`)."""
     what = " ".join(args[:2])
     options = {}
     if all_runs:
@@ -54,6 +54,15 @@ def call(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool
         code = str(error.get("code") or "orca_refused")
         if code in UNKNOWN:
             raise PodError("orca_unknown", f"orca {what} could not say what happened ({code}).", fix=REPEAT)
+    return reply
+
+
+def call(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> dict:
+    """One Orca command. Returns its result, or raises the refusal Orca gave."""
+    reply = _call_reply(*args, stdin=stdin, timeout=timeout, all_runs=all_runs)
+    if not reply["ok"]:
+        error = reply.get("error") or {}
+        code = str(error.get("code") or "orca_refused")
         raise PodError(code, f"Orca refused: {str(error.get('message') or '')[:400]}",
                        fix=FIXES.get(code, "read Orca's message and correct the request"))
     return reply.get("result") or {}
@@ -456,6 +465,95 @@ def failure(dispatch: str) -> str:
         return str((call("orchestration", "worker-show", "--dispatch", dispatch).get("dispatch") or {}).get("lastFailure") or "")
     except PodError:
         return ""
+
+
+def _meta_runtime_id(reply: dict) -> str | None:
+    meta = reply.get("_meta")
+    value = meta.get("runtimeId") if isinstance(meta, dict) else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def runtime_ended(dispatch: str) -> dict | None:
+    """Prove from live Orca that a local worker's launching runtime ended.
+
+    Requires two positive observations from the live Orca server:
+    1. The worker was launched by a runtime id different from the live `_meta.runtimeId`
+       (`terminalResource.endpointId` when present, which survives abandonment overwriting
+       `worker.runtimeEpoch`; else `worker.runtimeEpoch`).
+    2. The live Orca refuses the worker's agent terminal handle with `terminal_handle_stale`
+       under that same live runtime id.
+
+    Returns the proof dict when both hold, or None when proof is absent or inconclusive.
+    Raises `orca_unknown` / `orca_unavailable` when Orca cannot be read.
+    """
+    reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    if not reply["ok"]:
+        return None
+    live_runtime = _meta_runtime_id(reply)
+    result = reply.get("result")
+    if not live_runtime or not isinstance(result, dict) or result.get("terminal") is not None:
+        return None
+    dispatch_row = result.get("dispatch")
+    worker_row = result.get("worker")
+    terminal_resource = result.get("terminalResource")
+    projection = result.get("projection")
+    if not isinstance(worker_row, dict):
+        return None
+    if isinstance(dispatch_row, dict):
+        if dispatch_row.get("id") and dispatch_row.get("id") != dispatch:
+            return None
+        host_scope = dispatch_row.get("hostScope")
+        if isinstance(host_scope, dict) and host_scope.get("kind") not in (None, "local"):
+            return None
+    if worker_row.get("dispatchId") and worker_row.get("dispatchId") != dispatch:
+        return None
+    if isinstance(projection, dict):
+        host = projection.get("host")
+        if isinstance(host, dict) and host.get("kind") not in (None, "local"):
+            return None
+    raw_handle = worker_row.get("agentTerminalHandle")
+    if not isinstance(raw_handle, str) or not raw_handle.strip():
+        return None
+    handle = raw_handle.strip()
+    endpoint_id = None
+    if isinstance(terminal_resource, dict):
+        res_handle = terminal_resource.get("terminalHandle")
+        if isinstance(res_handle, str) and res_handle.strip() and res_handle.strip() != handle:
+            return None
+        raw_endpoint = terminal_resource.get("endpointId")
+        if isinstance(raw_endpoint, str) and raw_endpoint.strip():
+            endpoint_id = raw_endpoint.strip()
+    raw_epoch = worker_row.get("runtimeEpoch")
+    runtime_epoch = raw_epoch.strip() if isinstance(raw_epoch, str) and raw_epoch.strip() else None
+    if endpoint_id is not None:
+        launching_runtime, launching_field = endpoint_id, "terminalResource.endpointId"
+    elif runtime_epoch is not None:
+        launching_runtime, launching_field = runtime_epoch, "worker.runtimeEpoch"
+    else:
+        return None
+    if launching_runtime == live_runtime:
+        return None
+    term_reply = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
+    if term_reply["ok"]:
+        return None
+    error = term_reply.get("error")
+    code = str(error.get("code") or "") if isinstance(error, dict) else ""
+    if code != "terminal_handle_stale":
+        return None
+    term_runtime = _meta_runtime_id(term_reply)
+    if term_runtime and term_runtime != live_runtime:
+        return None
+    proof = {
+        "live_runtime": live_runtime,
+        "launching_runtime": launching_runtime,
+        "launching_field": launching_field,
+        "handle": handle,
+        "terminal_error": code,
+    }
+    raw_incarnation = dispatch_row.get("processIncarnation") if isinstance(dispatch_row, dict) else None
+    if isinstance(raw_incarnation, str) and raw_incarnation.strip():
+        proof["process_incarnation"] = raw_incarnation.strip()
+    return proof
 
 
 def workers(run: str, timeout: int = 90, until: str | None = None) -> list[dict]:
