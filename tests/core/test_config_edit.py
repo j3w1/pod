@@ -540,3 +540,34 @@ class ConfigEditLockTests(CoreCase):
                 self.assertEqual(target.read_bytes(), before)
                 for leftover in self.kept():
                     leftover.unlink()
+
+    def test_staged_edit_unquotes_with_reader_rule_and_refuses_internal_quote_bypasses(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        base = target.read_text()
+        cases = (
+            ("owner-single-quoted", "paused_agents", '\'"owner=evil x" y"\'', '"owner=evil x" y"'),
+            ("owner-trailing-ttl", "paused_agents", '"owner=evil x" y" ttl=10', '"owner=evil x" y"'),
+            ("ttl-single-quoted", "paused_agents", '\'"ttl=5 x" y"\'', '"ttl=5 x" y"'),
+            ("ttl-trailing-ttl", "paused_agents", '"ttl=5 x" y" ttl=10', '"ttl=5 x" y"'),
+            ("quotes-single-quoted", "paused_agents", '\'"weekly quota" hit "again"\'', '"weekly quota" hit "again"'),
+            ("quotes-trailing-ttl", "soft_drained_agents", '"weekly quota" hit "again" ttl=10', '"weekly quota" hit "again"'),
+            ("single-quote-symmetry", "paused_agents", '"\'owner=evil x\' y\'"', "'owner=evil x' y'"),
+            ("leading-tab-quoted", "paused_agents", '"quota low"', '\t"quota low"'),
+        )
+        for label, key, original_raw, edited_raw in cases:
+            with self.subTest(label=label):
+                target.write_text(base + f"{key}:\n  codex: {original_raw}\n")
+                self.assertEqual(routefile.load(target).status, "ok")
+                before = target.read_bytes()
+                separator = "" if edited_raw.startswith("\t") else " "
+                edited_text = base + f"{key}:\n  codex:{separator}{edited_raw}\n"
+                with self.editor(mutate=lambda copy, content=edited_text: Path(copy).write_text(content)):
+                    with self.assertRaises(PodError) as caught:
+                        edit.edit_in_editor(target, ["ed"])
+                self.assertEqual(caught.exception.code, "preferences_invalid")
+                self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+                self.assertEqual(target.read_bytes(), before)
+                for leftover in self.kept():
+                    leftover.unlink()

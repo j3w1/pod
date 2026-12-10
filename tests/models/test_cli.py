@@ -889,6 +889,50 @@ class HoldReasonCharacterSetTests(CliCase):
         self.assertEqual(caught.exception.code, "agent_invalid")
         self.assertIn("both single and double quotes", str(caught.exception))
 
+    def test_apply_refuses_metadata_only_rewrite_that_turns_existing_reason_into_metadata(self):
+        from pod.errors import PodError
+        from pod.models import edit
+
+        for key in ("paused_agents", "soft_drained_agents"):
+            with self.subTest(key=key):
+                target = self.write_routes(
+                    ROUTES.rstrip("\n") + "\n"
+                    f"{key}:\n"
+                    "  codex: ttl=5 owner=x stuck\n"
+                )
+                loaded = routefile.load(target)
+                self.assertEqual(loaded.status, "ok", loaded.problem)
+                meta = loaded.paused_meta if key == "paused_agents" else loaded.soft_drained_meta
+                self.assertEqual(meta["codex"], routefile.AgentHold("codex", reason="owner=x stuck", ttl=5))
+                before = target.read_bytes()
+
+                for replacement in (
+                    {"codex": "ttl=10 owner=x stuck"},
+                    {"codex": routefile.AgentHold("codex", reason="owner=x stuck", ttl=10)},
+                    {"codex": routefile.AgentHold("codex", reason="owner=x stuck", until="2026-12-31T00:00:00Z")},
+                ):
+                    with self.subTest(replacement=replacement), self.assertRaises(PodError) as caught:
+                        edit.apply(**{key: replacement})
+                    self.assertEqual(caught.exception.code, "agent_invalid")
+                    self.assertIn("metadata", str(caught.exception).lower())
+                    self.assertEqual(target.read_bytes(), before)
+
+                # Leaving the existing hold untouched while adding another hold succeeds unchanged.
+                updated = edit.apply(**{key: {"codex": meta["codex"], "claude-max": "quota low"}})
+                after_meta = updated.paused_meta if key == "paused_agents" else updated.soft_drained_meta
+                self.assertEqual(after_meta["codex"], routefile.AgentHold("codex", reason="owner=x stuck", ttl=5))
+                self.assertEqual(after_meta["claude-max"], routefile.AgentHold("claude-max", reason="quota low"))
+
+        for bad_reason in ("ttl=5 stuck", "until=2026-12-31T00:00:00Z stuck"):
+            prev = {"codex": routefile.AgentHold("codex", reason=bad_reason, ttl=5)}
+            with self.subTest(bad_reason=bad_reason), self.assertRaises(PodError) as caught:
+                edit._validate_holds(
+                    {"codex": routefile.AgentHold("codex", reason=bad_reason, ttl=10)},
+                    "paused_agents",
+                    unchanged=prev,
+                )
+            self.assertEqual(caught.exception.code, "agent_invalid")
+
 
 class OverlayCliTests(CliCase):
     BASE = (

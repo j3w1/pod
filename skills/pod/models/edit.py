@@ -303,7 +303,6 @@ def _validate_agent_list(value: object, field_name: str) -> list[str]:
 _RAW_HOLD_KEY = re.compile(
     r"""^ *(?P<key>"[^"]*"|'[^']*'|[^\s#:'"\-\[\]{},&*!|>%@`][^:#]*?)(?P<pre_colon>\s*):(?P<raw_value>.*)$"""
 )
-_BARE_POOL_HOLD_VALUES = frozenset({"", "null", "~", "Null", "NULL", "true", "True"})
 
 
 def _has_disallowed_whitespace_or_control(text: str) -> bool:
@@ -335,12 +334,9 @@ def _orig_raw_reason(prev_raw_value: str | None, *, is_role: bool) -> str | None
     no_comment = yamlsubset.strip_comment(prev_raw_value).strip()
     if not no_comment:
         return None
-    if len(no_comment) >= 2 and no_comment[0] == no_comment[-1] and no_comment[0] in ("'", '"'):
-        inner = no_comment[1:-1]
-    else:
-        if not is_role and no_comment in _BARE_POOL_HOLD_VALUES:
-            return None
-        inner = no_comment
+    inner = yamlsubset.scalar(no_comment)
+    if not isinstance(inner, str):
+        return None
     if is_role:
         stripped = inner.strip()
         _first, sep, rest = stripped.partition(" ")
@@ -363,16 +359,16 @@ def _orig_raw_reason(prev_raw_value: str | None, *, is_role: bool) -> str | None
     return inner[spans[reason_indices[0]].start():spans[reason_indices[-1]].end()]
 
 
-def _unquote_raw_hold_value(raw_value: str) -> tuple[bool, str]:
-    """Validate raw hold source value text before comment stripping or whitespace normalization."""
+def _unquote_raw_hold_value(raw_value: str) -> tuple[bool, object]:
+    """Decode raw hold source value text with yamlsubset.scalar after checking comments and padding."""
     if yamlsubset.strip_comment(raw_value) != raw_value.rstrip(" "):
         raise ValueError("a changed or new hold entry cannot carry a trailing comment or disallowed trailing whitespace")
+    if raw_value.lstrip(" ") != raw_value.lstrip():
+        raise ValueError("a hold entry may use only ASCII spaces after ':'")
     trimmed = raw_value.strip(" ")
-    if trimmed and trimmed[0] in ("'", '"'):
-        end_quote = trimmed.find(trimmed[0], 1)
-        if len(trimmed) >= 2 and end_quote == len(trimmed) - 1:
-            return True, trimmed[1:-1]
-    return False, trimmed
+    decoded = yamlsubset.scalar(trimmed)
+    quoted = isinstance(decoded, str) and len(decoded) != len(trimmed)
+    return quoted, decoded
 
 
 def _consume_strict_timing(token: str, ttl: int | None, until: str | None) -> tuple[int | None, str | None]:
@@ -479,10 +475,29 @@ def _validate_edited_holds(original_text: str | None, edited_text: str) -> None:
             if any(ch != " " for ch in pre_colon):
                 raise ValueError(f"a hold entry may use only ASCII spaces before ':'")
             quoted, inner = _unquote_raw_hold_value(raw_value)
-            if not is_role and not quoted and inner in _BARE_POOL_HOLD_VALUES:
+            if not is_role and (inner is None or inner is True):
                 continue
+            if not isinstance(inner, str):
+                raise ValueError("a hold entry must be text")
             orig_reason = _orig_raw_reason(prev_entry[1], is_role=is_role) if prev_entry is not None else None
             _validate_strict_hold_tokens(inner, quoted=quoted, is_role=is_role, orig_raw_reason=orig_reason)
+
+
+def _check_preserved_pool_hold_roundtrip(candidate: routefile.AgentHold,
+                                         round_tripped: routefile.AgentHold) -> None:
+    """Refuse keeping an existing pool hold reason when rewriting would place it where metadata is parsed."""
+    words = candidate.reason.split() if candidate.reason else []
+    first = words[0] if words else ""
+    if (
+        (candidate.owner is None and first.startswith("owner="))
+        or first.startswith(("until=", "ttl="))
+        or round_tripped.owner != candidate.owner
+        or round_tripped.reason != candidate.reason
+    ):
+        raise ValueError(
+            f"cannot preserve the hold's existing reason for {candidate.agent} through the formatter "
+            "because rewriting would parse it as hold metadata; edit with `pod config edit` or update the reason"
+        )
 
 
 def _validate_holds(value: object, field_name: str,
@@ -508,13 +523,16 @@ def _validate_holds(value: object, field_name: str,
                         or not routefile.OWNER.fullmatch(normalized_spec.owner)
                     ):
                         raise ValueError(f"the hold for {agent} has an invalid owner name {normalized_spec.owner!r}")
-                    if prev is not None and prev.reason == normalized_spec.reason:
+                    preserving_reason = prev is not None and prev.reason == normalized_spec.reason
+                    if preserving_reason:
                         reason = prev.reason
                     else:
                         reason = routefile.hold_reason(normalized_spec.reason)
                     candidate = replace(normalized_spec, reason=reason)
                     formatted = routefile.format_agent_hold(candidate)
                     hold = routefile.parse_agent_hold(agent, yamlsubset.scalar(formatted))
+                    if preserving_reason:
+                        _check_preserved_pool_hold_roundtrip(candidate, hold)
                 except ValueError as exc:
                     raise PodError("agent_invalid", str(exc), fix=fix) from exc
                 result[agent] = hold
@@ -540,7 +558,9 @@ def _validate_holds(value: object, field_name: str,
                     continue
                 if prev is not None and prev.reason == hold.reason:
                     formatted = routefile.format_agent_hold(hold)
-                    hold = routefile.parse_agent_hold(agent, yamlsubset.scalar(formatted))
+                    round_tripped = routefile.parse_agent_hold(agent, yamlsubset.scalar(formatted))
+                    _check_preserved_pool_hold_roundtrip(hold, round_tripped)
+                    hold = round_tripped
                 else:
                     hold = replace(hold, reason=routefile.hold_reason(hold.reason))
                     formatted = routefile.format_agent_hold(hold)
