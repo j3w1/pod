@@ -486,6 +486,8 @@ def runtime_ended(dispatch: str) -> dict | None:
     Returns the proof dict when both hold, or None when proof is absent or inconclusive.
     Raises `orca_unknown` / `orca_unavailable` when Orca cannot be read.
     """
+    if not isinstance(dispatch, str) or not dispatch:
+        return None
     reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
     if not reply["ok"]:
         return None
@@ -497,34 +499,39 @@ def runtime_ended(dispatch: str) -> dict | None:
     worker_row = result.get("worker")
     terminal_resource = result.get("terminalResource")
     projection = result.get("projection")
-    if not isinstance(worker_row, dict):
+    if not isinstance(dispatch_row, dict) or not isinstance(worker_row, dict):
         return None
-    if isinstance(dispatch_row, dict):
-        if dispatch_row.get("id") and dispatch_row.get("id") != dispatch:
-            return None
-        host_scope = dispatch_row.get("hostScope")
-        if isinstance(host_scope, dict) and host_scope.get("kind") not in (None, "local"):
-            return None
-    if worker_row.get("dispatchId") and worker_row.get("dispatchId") != dispatch:
+    if dispatch_row.get("id") != dispatch or worker_row.get("dispatchId") != dispatch:
         return None
-    if isinstance(projection, dict):
+    host_scope = dispatch_row.get("hostScope")
+    if not isinstance(host_scope, dict) or host_scope.get("kind") != "local":
+        return None
+    if projection is not None:
+        if not isinstance(projection, dict):
+            return None
         host = projection.get("host")
-        if isinstance(host, dict) and host.get("kind") not in (None, "local"):
+        if host is not None and (not isinstance(host, dict) or host.get("kind") != "local"):
             return None
+    if terminal_resource is not None and not isinstance(terminal_resource, dict):
+        return None
     raw_handle = worker_row.get("agentTerminalHandle")
     if not isinstance(raw_handle, str) or not raw_handle.strip():
         return None
     handle = raw_handle.strip()
     endpoint_id = None
-    if isinstance(terminal_resource, dict):
+    if terminal_resource is not None:
         res_handle = terminal_resource.get("terminalHandle")
-        if isinstance(res_handle, str) and res_handle.strip() and res_handle.strip() != handle:
+        if res_handle is not None and (not isinstance(res_handle, str) or res_handle.strip() != handle):
             return None
         raw_endpoint = terminal_resource.get("endpointId")
-        if isinstance(raw_endpoint, str) and raw_endpoint.strip():
+        if raw_endpoint is not None:
+            if not isinstance(raw_endpoint, str) or not raw_endpoint.strip():
+                return None
             endpoint_id = raw_endpoint.strip()
     raw_epoch = worker_row.get("runtimeEpoch")
-    runtime_epoch = raw_epoch.strip() if isinstance(raw_epoch, str) and raw_epoch.strip() else None
+    if raw_epoch is not None and (not isinstance(raw_epoch, str) or not raw_epoch.strip()):
+        return None
+    runtime_epoch = raw_epoch.strip() if isinstance(raw_epoch, str) else None
     if endpoint_id is not None:
         launching_runtime, launching_field = endpoint_id, "terminalResource.endpointId"
     elif runtime_epoch is not None:
@@ -537,11 +544,10 @@ def runtime_ended(dispatch: str) -> dict | None:
     if term_reply["ok"]:
         return None
     error = term_reply.get("error")
-    code = str(error.get("code") or "") if isinstance(error, dict) else ""
+    code = error.get("code") if isinstance(error, dict) else None
     if code != "terminal_handle_stale":
         return None
-    term_runtime = _meta_runtime_id(term_reply)
-    if term_runtime and term_runtime != live_runtime:
+    if _meta_runtime_id(term_reply) != live_runtime:
         return None
     proof = {
         "live_runtime": live_runtime,
@@ -550,7 +556,7 @@ def runtime_ended(dispatch: str) -> dict | None:
         "handle": handle,
         "terminal_error": code,
     }
-    raw_incarnation = dispatch_row.get("processIncarnation") if isinstance(dispatch_row, dict) else None
+    raw_incarnation = dispatch_row.get("processIncarnation")
     if isinstance(raw_incarnation, str) and raw_incarnation.strip():
         proof["process_incarnation"] = raw_incarnation.strip()
     return proof

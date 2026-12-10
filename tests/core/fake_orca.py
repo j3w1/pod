@@ -11,6 +11,7 @@ import sys
 STATE = os.environ["FAKE_ORCA_STATE"]
 ME = os.environ.get("ORCA_TERMINAL_HANDLE")
 RUNTIME_ID = None
+_UNSET = object()
 
 
 def load():
@@ -22,12 +23,12 @@ def load():
                 "runtime_id": "rt-1"}
 
 
-def reply(ok, value, state=None, *, runtime_id=None):
+def reply(ok, value, state=None, *, runtime_id=_UNSET):
     if state is not None:
         with open(STATE, "w") as stream:
             json.dump(state, stream)
     body = {"ok": True, "result": value} if ok else {"ok": False, "error": value}
-    meta_rt = RUNTIME_ID if runtime_id is None else runtime_id
+    meta_rt = RUNTIME_ID if runtime_id is _UNSET else runtime_id
     if isinstance(meta_rt, str) and meta_rt:
         body["_meta"] = {"runtimeId": meta_rt}
     print(json.dumps(body))
@@ -120,6 +121,7 @@ def main():
         state["workers"][dispatch] = {"dispatchId": dispatch, "taskId": task, "runId": run["id"], "workerState": "running",
                                       "dispatchStatus": "dispatched", "terminalState": "active",
                                       "agentTerminalHandle": handle, "ownWorktree": where.startswith("new-"),
+                                      "hostScope": {"kind": "local"},
                                       **({"runtimeEpoch": rt_id, "endpointId": rt_id,
                                           "processIncarnation": f"repo::{place}@@pty:{dispatch}"} if rt_id else {}),
                                       "resource": {"ownershipState": "owned", "retainedReason": None,
@@ -307,13 +309,15 @@ def main():
     if command == "worker-show":
         if state.get("worker_show_error"):
             reply(False, state["worker_show_error"])
+        if "worker_show_reply" in state:
+            reply(True, state["worker_show_reply"])
         row = state["workers"].get(option(args, "--dispatch"), {})
         if not row:
             reply(True, {"dispatch": {"id": None, "status": None, "lastFailure": None}})
         dispatch = {"id": row.get("dispatchId"), "status": row.get("dispatchStatus"),
                     "lastFailure": row.get("lastFailure"),
                     **({"processIncarnation": row["processIncarnation"]} if row.get("processIncarnation") else {}),
-                    **({"hostScope": row["hostScope"]} if row.get("hostScope") else {})}
+                    **({"hostScope": row["hostScope"]} if "hostScope" in row else {})}
         worker = {"dispatchId": row.get("dispatchId"), "state": row.get("workerState"),
                   "agentTerminalHandle": row.get("agentTerminalHandle"),
                   **({"stage": row["stage"]} if row.get("stage") else {}),
@@ -372,7 +376,7 @@ def main():
         if state.get("terminal_show_unavailable"):
             reply(False, {"code": "runtime_unavailable", "message": "terminal lookup unavailable"})
         handle = option(args, "--terminal")
-        term_rt = state.get("terminal_show_runtime_id")
+        term_rt = state["terminal_show_runtime_id"] if "terminal_show_runtime_id" in state else _UNSET
         if handle in state.get("stale_terminals", []):
             reply(False, {"code": "terminal_handle_stale", "message": "terminal_handle_stale"}, runtime_id=term_rt)
         if handle in state.get("live_terminals", []):
