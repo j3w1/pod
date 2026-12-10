@@ -1,10 +1,11 @@
 import fcntl
 import hashlib
 import os
+import subprocess
 import threading
 from unittest.mock import call, patch
 
-from pod import commands, gate, gitio, log, orca, paths
+from pod import commands, gate, log, orca, paths
 from pod.errors import PodError
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
@@ -273,6 +274,14 @@ class UnlockedExternalStepTests(CoreCase):
         finally:
             os.close(fd)
 
+    def _assert_locked(self, path):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
     def _run_in_thread(self, fn, *args, **kwargs):
         outcome = {}
 
@@ -286,7 +295,19 @@ class UnlockedExternalStepTests(CoreCase):
         thread.start()
         return thread, outcome
 
-    def test_check_releases_locks_for_same_run_other_run_and_resume(self):
+    def _block_shell_check(self, started, release, *, exit_code=0, output=b"ok"):
+        real_run = subprocess.run
+
+        def wrapped(*args, **kwargs):
+            if kwargs.get("shell") is True:
+                started.set()
+                self.assertTrue(release.wait(timeout=5))
+                return subprocess.CompletedProcess(args[0], exit_code, output, b"")
+            return real_run(*args, **kwargs)
+
+        return patch.object(subprocess, "run", side_effect=wrapped)
+
+    def test_check_keeps_objective_lock_and_releases_run_and_rebind_locks(self):
         run_shared = orca.run_create("Shared run")
         self.opened(run=run_shared)
         commands.open_(self.repo, text="Sibling in same run", objective="same-run", run=run_shared)
@@ -295,18 +316,12 @@ class UnlockedExternalStepTests(CoreCase):
             commands.open_(self.repo, text="Other run objective", objective="other-run", run=run_other)
 
         started, release = threading.Event(), threading.Event()
-
-        def blocked_check(root, command):
-            started.set()
-            self.assertTrue(release.wait(timeout=5))
-            return 0, "ok"
-
-        with patch.object(commands, "_exec_check", side_effect=blocked_check):
+        with self._block_shell_check(started, release):
             thread, outcome = self._run_in_thread(commands.record, self.repo, "widget", check="long-test", met=["c1"])
             self.assertTrue(started.wait(timeout=5))
             try:
-                # Zero Pod locks held while CMD runs: objective lock, rebinding lock, and per-Run lock are all free.
-                self._assert_unlocked(log.path("acme--widgets", "widget"))
+                # Objective lock stays held while CMD runs; rebinding and per-Run locks are released.
+                self._assert_locked(log.path("acme--widgets", "widget"))
                 self._assert_unlocked(paths.state_home() / "run-locks" / "rebind.lock")
                 self._assert_unlocked(paths.state_home() / "run-locks" / f"{hashlib.sha256(run_shared.encode()).hexdigest()}.lock")
 
@@ -331,134 +346,142 @@ class UnlockedExternalStepTests(CoreCase):
         self.assertNotIn("error", outcome)
         self.assertEqual(outcome["value"]["recorded"], ["check exit 0", "c1 met"])
         check_fact, crit = self.entries("widget")[-2:]
-        self.assertEqual((check_fact["fact"], check_fact["exit"], check_fact["commit"]),
-                         ("check", 0, self.git(self.repo, "rev-parse", "HEAD")))
+        self.assertEqual((check_fact["fact"], check_fact["exit"], check_fact["commit"], check_fact["tree"]),
+                         ("check", 0, self.git(self.repo, "rev-parse", "HEAD"),
+                          self.git(self.repo, "rev-parse", "HEAD^{tree}")))
         self.assertEqual((crit["id"], crit["state"], crit["facts"]), ("c1", "met", [check_fact["n"]]))
 
-    def test_check_refuses_at_write_time_on_log_binding_commit_or_tracked_tree_change(self):
+    def test_check_refuses_at_write_time_on_owner_or_binding_change(self):
         cases = (
-            ("drop_criterion", "check_stale"),
-            ("drop_criterion_failing_check", "check_stale"),
-            ("pr_changed", "check_stale"),
-            ("accept_recorded", "check_stale"),
-            ("another_record", "check_stale"),
-            ("objective_dropped", "check_stale"),
-            ("objective_branch_changed", "check_stale"),
-            ("rebind_other_conversation", "not_current_owner"),
-            ("rebind_same_conversation", "check_stale"),
-            ("sibling_rebind_away_and_back", "check_stale"),
+            ("sibling_resume_away", "not_current_owner"),
+            ("sibling_resume_away_and_back", "check_stale"),
+            ("sibling_resume_away_and_back_failing_check", "check_stale"),
+            ("binding_holder_changed", "check_stale"),
             ("owner_orca_unknown", "orca_unknown"),
-            ("commit_changed", "check_stale"),
-            ("tracked_clean_to_dirty", "check_stale"),
-            ("tracked_different_dirty_tree", "check_stale"),
-            ("tracked_staged_change", "check_stale"),
         )
         for index, (case, expected_code) in enumerate(cases, 1):
             with self.subTest(case=case):
                 os.environ["ORCA_TERMINAL_HANDLE"] = "term_one"
-                self.set_orca(fail=None)
-                self.git(self.repo, "checkout", "-q", "--", ".")
-                self.git(self.repo, "reset", "-q")
-                self.git(self.repo, "clean", "-qfd")
+                os.environ.pop("ORCA_PANE_KEY", None)
+                self.set_orca(fail=None, pane_handles={})
                 run = orca.run_create(f"Run {index}")
                 obj_id = f"obj-{index}"
-                commands.open_(self.repo, text=f"Objective {index}", objective=obj_id, run=run)
                 sibling_id = f"sibling-{index}"
-                worker = None
-                if case == "sibling_rebind_away_and_back":
-                    commands.open_(self.repo, text=f"Sibling {index}", objective=sibling_id, run=run)
-                elif case == "accept_recorded":
-                    worker = commands.dispatch(self.repo, obj_id, role="investigate", title="look", spec="Look.")
-                    self.finish(worker["task"], {"outcome": "succeeded"})
-                elif case in ("tracked_different_dirty_tree", "tracked_staged_change"):
-                    (self.repo / "README.md").write_text(f"dirty-v1-{index}\n")
+                commands.open_(self.repo, text=f"Objective {index}", objective=obj_id, run=run)
+                commands.open_(self.repo, text=f"Sibling {index}", objective=sibling_id, run=run)
+                if case == "binding_holder_changed":
+                    os.environ["ORCA_PANE_KEY"] = "pane_widget"
+                    self.set_orca(pane_handles={"pane_widget": "term_one"})
 
                 started, release = threading.Event(), threading.Event()
-                check_exit = 2 if case == "drop_criterion_failing_check" else 0
-
-                def blocked_check(root, command, _started=started, _release=release, _exit=check_exit):
-                    _started.set()
-                    self.assertTrue(_release.wait(timeout=5))
-                    return _exit, "fail" if _exit else "ok"
-
+                check_exit = 2 if case == "sibling_resume_away_and_back_failing_check" else 0
                 target = log.path("acme--widgets", obj_id)
-                with patch.object(commands, "_exec_check", side_effect=blocked_check):
+                with self._block_shell_check(started, release, exit_code=check_exit,
+                                             output=b"fail" if check_exit else b"ok"):
                     thread, outcome = self._run_in_thread(commands.record, self.repo, obj_id, check="long-test", met=["c1"])
                     self.assertTrue(started.wait(timeout=5))
                     try:
-                        if case in ("drop_criterion", "drop_criterion_failing_check"):
-                            commands.record(self.repo, obj_id, drop_criterion=["c1"], why="superseded")
-                        elif case == "pr_changed":
-                            commands.record(self.repo, obj_id, pr=42)
-                        elif case == "accept_recorded":
-                            commands.accept(self.repo, obj_id, worker["assignment"])
-                        elif case == "another_record":
-                            commands.record(self.repo, obj_id, note="concurrent record")
-                        elif case == "objective_dropped":
-                            commands.drop(self.repo, obj_id, why="cancelled")
-                        elif case == "objective_branch_changed":
-                            commands.record(self.repo, obj_id, branch="other-branch")
-                        elif case == "rebind_other_conversation":
+                        if case == "sibling_resume_away":
                             with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
-                                commands.resume(self.repo, obj_id)
-                        elif case == "rebind_same_conversation":
-                            commands.resume(self.repo, obj_id)
-                        elif case == "sibling_rebind_away_and_back":
+                                commands.resume(self.repo, sibling_id)
+                        elif case in ("sibling_resume_away_and_back", "sibling_resume_away_and_back_failing_check"):
                             with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
                                 commands.resume(self.repo, sibling_id)
                             commands.resume(self.repo, sibling_id)
+                        elif case == "binding_holder_changed":
+                            native = self.orca()["runs"]
+                            native[run]["coordinator_handle"] = "term_reminted"
+                            self.set_orca(runs=native, pane_handles={"pane_widget": "term_reminted"})
                         elif case == "owner_orca_unknown":
                             self.set_orca(fail="run-current")
-                        elif case == "commit_changed":
-                            self.commit({f"f{index}.txt": f"{index}\n"})
-                        elif case == "tracked_clean_to_dirty":
-                            (self.repo / "README.md").write_text(f"clean-to-dirty-{index}\n")
-                        elif case == "tracked_different_dirty_tree":
-                            (self.repo / "README.md").write_text(f"dirty-v2-{index}\n")
-                        elif case == "tracked_staged_change":
-                            self.git(self.repo, "add", "README.md")
                         bytes_before_write = target.read_bytes()
                     finally:
                         release.set()
                     thread.join(timeout=5)
                     self.assertFalse(thread.is_alive())
 
-                self.set_orca(fail=None)
+                os.environ.pop("ORCA_PANE_KEY", None)
+                self.set_orca(fail=None, pane_handles={})
                 self.assertIn("error", outcome)
                 self.assertIsInstance(outcome["error"], PodError)
                 self.assertEqual(outcome["error"].code, expected_code)
-                # Nothing stale was appended: log stays byte-identical.
                 self.assertEqual(target.read_bytes(), bytes_before_write)
-                if case in ("drop_criterion", "drop_criterion_failing_check"):
-                    self.assertEqual(fold(self.entries(obj_id)).criteria["c1"]["state"], "dropped")
+                self.assertEqual(fold(self.entries(obj_id)).criteria["c1"]["state"], "open")
 
-    def test_check_refuses_when_head_moves_between_post_check_reads(self):
-        first_commit = self.git(self.repo, "rev-parse", "HEAD")
-        second_commit = self.commit({"other.txt": "other\n"})
-        self.opened()
+    def test_check_reacquire_does_not_deadlock_with_concurrent_resume(self):
+        run_shared = orca.run_create("Shared run")
+        self.opened(run=run_shared)
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+            run_other = orca.run_create("Other run")
+            commands.open_(self.repo, text="Other run objective", objective="other-run", run=run_other)
+
+        # Case 1: resume on another objective holds rebind.lock exclusively while check finishes CMD and re-acquires.
+        check_started, check_release = threading.Event(), threading.Event()
+        in_run_use, resume_release = threading.Event(), threading.Event()
+        reacquiring = threading.Event()
+        real_run_use, real_rebind_lock = orca.run_use, log.rebind_lock
+
+        def paused_run_use(run_id):
+            in_run_use.set()
+            self.assertTrue(resume_release.wait(timeout=5))
+            return real_run_use(run_id)
+
+        def traced_rebind_lock(*, shared=False):
+            if shared and in_run_use.is_set():
+                reacquiring.set()
+            return real_rebind_lock(shared=shared)
+
         target = log.path("acme--widgets", "widget")
-        real_tracked = gitio.tracked_state
+        before_bytes = target.read_bytes()
+        with (self._block_shell_check(check_started, check_release),
+              patch.object(orca, "run_use", side_effect=paused_run_use),
+              patch.object(log, "rebind_lock", side_effect=traced_rebind_lock)):
+            check_thread, check_out = self._run_in_thread(commands.record, self.repo, "widget", check="long-test")
+            self.assertTrue(check_started.wait(timeout=5))
+            resume_thread, resume_out = self._run_in_thread(commands.resume, self.repo, "other-run")
+            try:
+                self.assertTrue(in_run_use.wait(timeout=5))
+                check_release.set()
+                self.assertTrue(reacquiring.wait(timeout=5))
+            finally:
+                check_release.set()
+                resume_release.set()
+            resume_thread.join(timeout=5)
+            check_thread.join(timeout=5)
+            self.assertFalse(resume_thread.is_alive())
+            self.assertFalse(check_thread.is_alive())
 
-        for case in ("before_tracked_state", "after_tracked_state", "bounce_around_tracked_state"):
-            with self.subTest(case=case):
-                self.git(self.repo, "reset", "--hard", "-q", first_commit)
-                before_bytes = target.read_bytes()
-                calls = 0
+        self.assertNotIn("error", resume_out)
+        self.assertEqual(self.entries("other-run")[-1]["fact"], "takeover")
+        self.assertIsInstance(check_out.get("error"), PodError)
+        self.assertEqual(check_out["error"].code, "not_current_owner")
+        self.assertEqual(target.read_bytes(), before_bytes)
 
-                def racing_tracked_state(cwd, base="HEAD", _case=case):
-                    nonlocal calls
-                    calls += 1
-                    if calls == 2:
-                        if _case in ("before_tracked_state", "bounce_around_tracked_state"):
-                            self.git(self.repo, "reset", "--hard", "-q", second_commit)
-                        result = real_tracked(cwd, base=base)
-                        if _case == "after_tracked_state":
-                            self.git(self.repo, "reset", "--hard", "-q", second_commit)
-                        elif _case == "bounce_around_tracked_state":
-                            self.git(self.repo, "reset", "--hard", "-q", first_commit)
-                        return result
-                    return real_tracked(cwd, base=base)
+        # Case 2: resume on the same objective waits on the objective lock (holding no rebind.lock) while check finishes.
+        commands.resume(self.repo, "widget")
+        check_started, check_release = threading.Event(), threading.Event()
+        resume_waiting = threading.Event()
+        real_writer = log.writer
 
-                with patch.object(gitio, "tracked_state", side_effect=racing_tracked_state):
-                    self.refused("check_stale", commands.record, self.repo, "widget", check="true", met=["c1"])
-                self.assertEqual(target.read_bytes(), before_bytes)
+        def traced_writer(path, *, create=False):
+            if check_started.is_set() and path == target:
+                resume_waiting.set()
+            return real_writer(path, create=create)
+
+        with (self._block_shell_check(check_started, check_release),
+              patch.object(log, "writer", side_effect=traced_writer)):
+            check_thread, check_out = self._run_in_thread(commands.record, self.repo, "widget", check="long-test")
+            self.assertTrue(check_started.wait(timeout=5))
+            resume_thread, resume_out = self._run_in_thread(commands.resume, self.repo, "widget")
+            try:
+                self.assertTrue(resume_waiting.wait(timeout=5))
+            finally:
+                check_release.set()
+            check_thread.join(timeout=5)
+            resume_thread.join(timeout=5)
+            self.assertFalse(check_thread.is_alive())
+            self.assertFalse(resume_thread.is_alive())
+
+        self.assertNotIn("error", check_out)
+        self.assertNotIn("error", resume_out)
+        self.assertEqual([entry["fact"] for entry in self.entries("widget")[-2:]], ["check", "takeover"])

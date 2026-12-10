@@ -1,7 +1,6 @@
 """Reads from Git. Pod never copies what Git holds; it asks again when it needs the answer."""
 
 import hashlib
-import os
 from pathlib import Path
 import posixpath
 import re
@@ -12,10 +11,9 @@ from .errors import PodError
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
-def git(cwd: Path, *args: str, check: bool = True, no_replace: bool = False) -> subprocess.CompletedProcess:
-    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"} if no_replace else None
+def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     try:
-        done = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=120)
+        done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PodError("git_unavailable", f"git {args[0]} did not complete: {exc}", fix="check the repository and retry") from exc
     if check and done.returncode != 0:
@@ -24,8 +22,8 @@ def git(cwd: Path, *args: str, check: bool = True, no_replace: bool = False) -> 
     return done
 
 
-def _text(cwd: Path, *args: str, no_replace: bool = False) -> str:
-    return git(cwd, *args, no_replace=no_replace).stdout.decode().strip()
+def _text(cwd: Path, *args: str) -> str:
+    return git(cwd, *args).stdout.decode().strip()
 
 
 def root(cwd: Path) -> Path:
@@ -55,8 +53,8 @@ def repository(cwd: Path) -> tuple[str, str | None]:
     return "local-" + hashlib.sha256(str(common).encode()).hexdigest()[:16], None
 
 
-def commit(cwd: Path, ref: str = "HEAD", *, no_replace: bool = False) -> str:
-    done = git(cwd, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False, no_replace=no_replace)
+def commit(cwd: Path, ref: str = "HEAD") -> str:
+    done = git(cwd, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
     value = done.stdout.decode().strip()
     if done.returncode != 0 or not SHA.fullmatch(value):
         raise PodError("commit_unknown", f"{ref} does not name a commit in this repository.",
@@ -64,18 +62,16 @@ def commit(cwd: Path, ref: str = "HEAD", *, no_replace: bool = False) -> str:
     return value
 
 
-def known(cwd: Path, ref: str, *, no_replace: bool = False) -> str | None:
+def known(cwd: Path, ref: str) -> str | None:
     """The commit a ref names, or None when this repository has no such ref."""
     try:
-        return commit(cwd, ref, no_replace=no_replace)
-    except PodError as exc:
-        if exc.code != "commit_unknown":
-            raise
+        return commit(cwd, ref)
+    except PodError:
         return None
 
 
-def tree(cwd: Path, ref: str = "HEAD", *, no_replace: bool = False) -> str:
-    return _text(cwd, "rev-parse", "--verify", f"{ref}^{{tree}}", no_replace=no_replace)
+def tree(cwd: Path, ref: str = "HEAD") -> str:
+    return _text(cwd, "rev-parse", "--verify", f"{ref}^{{tree}}")
 
 
 def branch(cwd: Path) -> str | None:
@@ -83,74 +79,10 @@ def branch(cwd: Path) -> str | None:
     return value or None
 
 
-def dirty(cwd: Path, *, untracked: bool = True, no_replace: bool = False) -> list[str]:
+def dirty(cwd: Path, *, untracked: bool = True) -> list[str]:
     """Paths with uncommitted changes, and untracked files unless told to leave them out."""
-    out = git(cwd, "status", "--porcelain=v1", "-z", f"--untracked-files={'normal' if untracked else 'no'}",
-              no_replace=no_replace).stdout.decode(errors="replace")
+    out = git(cwd, "status", "--porcelain=v1", "-z", f"--untracked-files={'normal' if untracked else 'no'}").stdout.decode(errors="replace")
     return [item[3:] for item in out.split("\0") if item]
-
-
-def _submodules(cwd: Path) -> list[tuple[str, str]]:
-    """Gitlink paths in the index and their recorded commit SHAs, deduplicated and sorted by path."""
-    out = git(cwd, "ls-files", "--stage", "-z", no_replace=True).stdout.decode(errors="surrogateescape")
-    seen: dict[str, str] = {}
-    for entry in out.split("\0"):
-        if not entry or not entry.startswith("160000 "):
-            continue
-        meta, sep, rel = entry.partition("\t")
-        if not sep or not rel:
-            continue
-        parts = meta.split()
-        sha = parts[1] if len(parts) >= 2 else ""
-        seen[rel] = "" if rel in seen else sha
-    return sorted(seen.items())
-
-
-def _tracked_state(cwd: Path, base: str | None, visited: set[Path]) -> str:
-    if base == "HEAD":
-        base = known(cwd, "HEAD", no_replace=True)
-    status = git(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=no",
-                 "--ignore-submodules=untracked", no_replace=True).stdout
-    cached_args = ("diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
-                   "--no-renames", "--ignore-submodules=untracked", "--cached",
-                   *([base] if base is not None else []), "--")
-    cached = git(cwd, *cached_args, no_replace=True).stdout
-    worktree = git(cwd, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
-                   "--no-renames", "--ignore-submodules=untracked", "--", no_replace=True).stdout
-    sub_entries: list[tuple[str, str, str, str]] = []
-    for rel, expected in _submodules(cwd):
-        sub_root = cwd / rel
-        if sub_root.is_symlink() or not (sub_root.is_dir() and (sub_root / ".git").exists()):
-            continue
-        resolved = sub_root.resolve()
-        if resolved in visited:
-            continue
-        sub_head = known(sub_root, "HEAD", no_replace=True)
-        sub_tree = tree(sub_root, sub_head, no_replace=True) if sub_head is not None else ""
-        sub_state = _tracked_state(sub_root, sub_head, visited | {resolved})
-        if sub_head != expected or sub_state:
-            sub_entries.append((rel, sub_head or "", sub_tree, sub_state))
-    if not status and not cached and not worktree and not sub_entries:
-        return ""
-    digest = hashlib.sha256()
-    digest.update(status)
-    digest.update(b"\0--cached\0")
-    digest.update(cached)
-    digest.update(b"\0--worktree\0")
-    digest.update(worktree)
-    if sub_entries:
-        digest.update(b"\0--submodules\0")
-        for rel, sub_head, sub_tree, sub_state in sub_entries:
-            rel_bytes = rel.encode(errors="surrogateescape")
-            digest.update(f"{len(rel_bytes)}:".encode())
-            digest.update(rel_bytes)
-            digest.update(f"\0{sub_head}\0{sub_tree}\0{sub_state}\0".encode())
-    return digest.hexdigest()
-
-
-def tracked_state(cwd: Path, base: str | None = "HEAD") -> str:
-    """A digest of every tracked change in the index and working tree against `base`, recursively into submodules, ignoring untracked files."""
-    return _tracked_state(cwd, base, {cwd.resolve()})
 
 
 def fetch(cwd: Path, remote: str, name: str) -> str | None:

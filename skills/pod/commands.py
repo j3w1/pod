@@ -120,15 +120,23 @@ def guard(state: State, workspace: dict | None) -> State:
 
 
 @contextmanager
+def _run_locks(run: str | None):
+    """Acquire the shared rebinding lock then the per-Run lock, in Pod's lock order after the objective lock."""
+    with ExitStack() as stack:
+        if run:
+            stack.enter_context(log.rebind_lock(shared=True))
+            stack.enter_context(log.run_lock(run))
+        yield
+
+
+@contextmanager
 def _write_objective(target: Path, *, create: bool = False, run: str | None = None):
     """Acquire the objective lock first so its Run cannot change while acquiring the Run lock."""
-    with log.writer(target, create=create) as writer, ExitStack() as run_locks:
+    with log.writer(target, create=create) as writer:
         state = fold(writer.entries)
         run = state.objective.get("run") if writer.entries else run
-        if run:
-            run_locks.enter_context(log.rebind_lock(shared=True))
-            run_locks.enter_context(log.run_lock(run))
-        yield writer, state
+        with _run_locks(run):
+            yield writer, state
 
 
 def _require_owner(state: State, *, run: str | None = None) -> dict | None:
@@ -2310,36 +2318,11 @@ def _record_coordinator_refused(writer, state: State, *, run_id: str, terminal: 
     }
 
 
-def _log_revision(entries: list[dict]) -> tuple[int, str]:
-    """Fence an objective's append-only log by entry count and digest."""
-    payload = json.dumps(entries, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-    return len(entries), hashlib.sha256(payload).hexdigest()
-
-
 def _run_binding_snapshot(binding: dict | None) -> tuple | None:
     """Orca's actual Run binding (id, generation and coordinator handle) for staleness fencing."""
     if binding is None:
         return None
     return (binding["id"], binding["consumer_generation"], binding["coordinator_handle"])
-
-
-def _record_delivery_flags(state: State, given: dict) -> None:
-    for flag, what in (("check", "bind a check to a commit"), ("waive", "waive a finding before a delivery"),
-                       ("authorize", "authorize a merge"), ("withdraw", "withdraw a merge authorization"),
-                       ("carried", "carry a review of a commit"), ("commit", "name a commit"),
-                       ("pr", "have a pull request"), ("branch", "have a branch"),
-                       ("after_merge", "prove a criterion after a merge")):
-        value = given.get(flag)
-        if value is not None and value is not False and value != []:   # presence: `--pr 0` and `--branch ''` count
-            _refuse_in_folder(state, what)
-
-
-def _check_head(root: Path) -> tuple[str, str] | None:
-    """Resolve HEAD commit and its tree with replace objects disabled, or None when HEAD is unborn."""
-    head = gitio.known(root, "HEAD", no_replace=True)
-    if head is None:
-        return None
-    return head, gitio.tree(root, head, no_replace=True)
 
 
 def record(cwd: Path, objective: str | None, **given) -> dict:
@@ -2378,33 +2361,17 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 )
             return _record_coordinator_refused(writer, state, run_id=run_id, terminal=terminal, why=why)
     target, root, slug, here = locate(cwd, objective)
-    check_run: tuple[tuple[int, str], tuple | None, list[str], tuple[str, str] | None, str, int | None, str] | None = None
-    if given.get("check") and not given.get("auto_round") and not (given.get("wait") or given.get("clear_wait")):
-        # Preflight under a brief lock, release all Pod locks while CMD runs, then re-validate under the locks to write.
-        with _write_objective(target) as (writer, state):
-            guard(state, here)
-            before_owner = _run_binding_snapshot(_require_owner(state))
-            if given.get("run") is not None or given.get("terminal") is not None:
-                raise PodError(
-                    "coordinator_refused_required",
-                    "--run and --terminal are only valid with --coordinator-refused.",
-                    fix="pass --coordinator-refused --run RUN --terminal HANDLE --why TEXT",
-                )
-            _record_delivery_flags(state, given)
-            before_revision = _log_revision(writer.entries)
-            before_dirty = gitio.dirty(root, no_replace=True)
-            before_head = _check_head(root)
-            before_tracked = gitio.tracked_state(root, base=before_head[0] if before_head else None)
-        code, tail = _exec_check(root, given["check"])
-        check_run = (before_revision, before_owner, before_dirty, before_head, before_tracked, code, tail)
-    with _write_objective(target) as (writer, state):
+    with log.writer(target) as writer, ExitStack() as locks:
+        state = fold(writer.entries)
+        run = state.objective.get("run")
+        locks.enter_context(_run_locks(run))
         guard(state, here)
         if given.get("auto_round"):
             _require_owner(state)
             return _record_auto_round(writer, state, target, given=given)
         if given.get("wait") or given.get("clear_wait"):
             return _record_wait(writer, state, root, given=given)
-        after_owner = _run_binding_snapshot(_require_owner(state))
+        before_owner = _run_binding_snapshot(_require_owner(state))
         if given.get("run") is not None or given.get("terminal") is not None:
             raise PodError(
                 "coordinator_refused_required",
@@ -2412,7 +2379,14 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 fix="pass --coordinator-refused --run RUN --terminal HANDLE --why TEXT",
             )
         entries, done = [], []
-        _record_delivery_flags(state, given)
+        for flag, what in (("check", "bind a check to a commit"), ("waive", "waive a finding before a delivery"),
+                           ("authorize", "authorize a merge"), ("withdraw", "withdraw a merge authorization"),
+                           ("carried", "carry a review of a commit"), ("commit", "name a commit"),
+                           ("pr", "have a pull request"), ("branch", "have a branch"),
+                           ("after_merge", "prove a criterion after a merge")):
+            value = given.get(flag)
+            if value is not None and value is not False and value != []:   # presence: `--pr 0` and `--branch ''` count
+                _refuse_in_folder(state, what)
 
         def criterion(ident: str) -> dict:
             if ident not in state.criteria:
@@ -2421,53 +2395,17 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             return state.criteria[ident]
 
         observed = None
-        if check_run is not None:
-            before_revision, before_owner, before_dirty, before_head, before_tracked, code, tail = check_run
-            if _log_revision(writer.entries) != before_revision:
-                raise PodError(
-                    "check_stale",
-                    f"Objective {state.id} changed while the check ran, so nothing was recorded.",
-                    fix="run `pod status` and repeat `pod record --check` on the current state",
-                )
+        if given.get("check"):
+            locks.close()                         # release rebind.lock and run_lock while CMD runs; keep objective lock
+            observed = _run_check(root, given["check"])
+            locks.enter_context(_run_locks(run))  # re-take rebind.lock (shared) then run_lock in Pod's lock order
+            after_owner = _run_binding_snapshot(_require_owner(state))
             if after_owner != before_owner:
                 raise PodError(
                     "check_stale",
                     f"Run binding for objective {state.id} changed while the check ran, so nothing was recorded.",
                     fix="run `pod status` and repeat `pod record --check` on the current Run binding",
                 )
-            def _require_head(observed_head: tuple[str, str] | None) -> None:
-                if observed_head != before_head:
-                    was = before_head[0][:12] if before_head else "unborn HEAD"
-                    now = observed_head[0][:12] if observed_head else "unborn HEAD"
-                    if before_head and observed_head and before_head[0] == observed_head[0]:
-                        was = f"{was} ({before_head[1][:12]})"
-                        now = f"{now} ({observed_head[1][:12]})"
-                    raise PodError(
-                        "check_stale",
-                        f"The repository moved while the check ran (was {was}, now {now}), "
-                        "so nothing was recorded.",
-                        fix="run `pod status` and repeat `pod record --check` on the current commit",
-                    )
-
-            _require_head(_check_head(root))
-            after_tracked = gitio.tracked_state(root, base=before_head[0] if before_head else None)
-            _require_head(_check_head(root))
-            if after_tracked != before_tracked:
-                raise PodError(
-                    "check_stale",
-                    "Tracked files changed while the check ran, so nothing was recorded.",
-                    fix="run `pod status` and repeat `pod record --check` on the current tree",
-                )
-            bound = before_head is not None and not before_dirty and not after_tracked
-            observed = {
-                "kind": "fact",
-                "fact": "check",
-                "command": given["check"][:300],
-                "exit": code,
-                "tail": tail,
-                "source": "run by pod",
-                **({"commit": before_head[0], "tree": before_head[1]} if bound else {}),
-            }
             if given.get("met") and not given.get("facts") and not given.get("why") and (
                     observed["exit"] != 0 or "tree" not in observed):
                 writer.append(observed)
@@ -2609,13 +2547,23 @@ def _may_decide(given: dict, what: str) -> None:
                    fix="ask them, then pass --words with what they said; or they set merge_authorization: coordinator")
 
 
-def _exec_check(root: Path, command: str) -> tuple[int | None, str]:
-    """Run a check command with no Pod lock held and return its exit code and output tail."""
+def _run_check(root: Path, command: str) -> dict:
+    """Run a check and record what was observed.
+
+    It binds to a commit only if the tree was clean before the run and the same commit, with no
+    tracked file changed, after it, so a result never attaches to content the check did not see.
+    Files the check itself left behind, such as caches, do not unbind it.
+    """
+    before = None if gitio.dirty(root) else (gitio.commit(root), gitio.tree(root))
     try:
         done = subprocess.run(command, shell=True, cwd=root, capture_output=True, timeout=3600)
-        return done.returncode, (done.stdout + done.stderr).decode(errors="replace")[-400:]
+        code, tail = done.returncode, (done.stdout + done.stderr).decode(errors="replace")[-400:]
     except subprocess.TimeoutExpired:
-        return None, "did not finish within one hour"
+        code, tail = None, "did not finish within one hour"
+    bound = (before is not None and not gitio.dirty(root, untracked=False)
+             and before == (gitio.commit(root), gitio.tree(root)))
+    return {"kind": "fact", "fact": "check", "command": command[:300], "exit": code, "tail": tail, "source": "run by pod",
+            **({"commit": before[0], "tree": before[1]} if bound else {})}
 
 
 # --- status, resume, drop --------------------------------------------------------------------------

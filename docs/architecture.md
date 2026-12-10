@@ -116,21 +116,23 @@ different repositories that share a Run.
 when the objective has a Run. `open --run` on a new objective requires that
 binding before writing the objective and its criteria.
 
-`pod record --check CMD` never holds Pod locks across `CMD`, so a slow check in one objective
-never blocks `pod resume` or writers on other objectives (including objectives sharing the same
-Run). Under a preflight lock it checks ownership and captures three fences: the objective's
-append-only log revision (entry count and digest), Orca's Run binding (`id`, `consumer_generation`
-and `coordinator_handle`, when bound), and the repository's `HEAD` commit, tree, worktree
-cleanliness and tracked-file state (index and working tree, ignoring untracked files). It releases
-all Pod locks while `CMD` runs, then re-acquires the objective, rebinding and Run locks to write.
-Under those locks it re-checks ownership (`not_current_owner` or `orca_unknown`) and compares all
-three fences: any append to the objective log, any change to Orca's Run binding (including a
-sibling objective resuming away and back), or any change to `HEAD` or tracked files (clean to
-dirty, or a different dirty tree) refuses with `check_stale` before appending anything. Untracked
-output the check itself generates keeps its existing treatment: a check that began on a clean tree
-and left only untracked files still binds to that commit. Pod binds the check to the commit and
-tracked tree it observes before and after `CMD`, so a `CMD` that changes and restores tracked files
-within its own run is not detected.
+During `pod record --check CMD`, Pod keeps the objective lock held (so no concurrent writer can
+append to the same objective while `CMD` runs) and releases only the shared rebinding lock and
+the per-Run lock while `CMD` runs, so a slow check in one objective never blocks `pod resume`
+or writers on other objectives (including objectives sharing the same Run). Before releasing
+them it checks ownership and captures Orca's Run binding (`id`, `consumer_generation` and
+`coordinator_handle`, when bound). After `CMD` finishes it re-acquires the shared rebinding lock
+and then the per-Run lock in Pod's usual lock order — which cannot deadlock with `pod resume`,
+because `resume` takes its destination objective lock before acquiring the rebinding lock
+exclusively, so a resume of the same objective blocks on the objective lock without holding the
+rebinding lock, and a resume of another objective holds a distinct objective lock and never
+waits on this one. Under those locks it re-checks ownership (`not_current_owner` or
+`orca_unknown`) and compares Orca's Run binding against the one captured before `CMD`; any
+change (including a sibling objective resuming away and back) refuses with `check_stale` before
+appending anything. Git binding is unchanged: Pod binds the check to a commit only when the
+working tree was clean before `CMD` and still holds the same commit and tree with no tracked
+file changed after it (untracked files the check itself leaves behind do not unbind it), and
+otherwise records the check without a commit or tree.
 
 `pod deliver` (gate evaluation, any host `authorization_verifier`, pending-merge recovery, merge
 and issue reporting) and the target-head `git fetch` before cleanup in `record`, `drop` and
