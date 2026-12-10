@@ -643,12 +643,12 @@ class RoleHoldEditTests(CliCase):
         self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
         self.assertEqual(routefile.load().role_holds, {})
         self.assertEqual(self.run_cli("--hold-role", "implement", "--hold-role", "review", "--owner", "ce-dev-quota",
-                                      "--reason", "see #369, it's out")[0], 0)
+                                      "--reason", "quota low (0%), see issue 369")[0], 0)
         held = routefile.load().role_holds
-        self.assertEqual((held["implement"].reason, held["review"].reason), ("see #369, it's out",) * 2)
+        self.assertEqual((held["implement"].reason, held["review"].reason), ("quota low (0%), see issue 369",) * 2)
         self.assertEqual(self.run_cli("--release-role", "implement", "--owner", "ce-dev-quota")[0], 0)
         held = routefile.load().role_holds
-        self.assertEqual((list(held), held["review"].reason), (["review"], "see #369, it's out"))
+        self.assertEqual((list(held), held["review"].reason), (["review"], "quota low (0%), see issue 369"))
 
     def test_a_role_hold_is_an_edit_on_its_own_and_has_no_expiry(self):
         self.write_routes(ROUTES)
@@ -661,21 +661,22 @@ class RoleHoldEditTests(CliCase):
                                       "--reason", "done")
         self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
         self.assertEqual(paths.route_file().read_bytes(), before)
-        code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota",
-                                      "--reason", "provider's message was \"quota exhausted\"")
-        self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"))
+        for bad_reason in ("provider's message was \"quota exhausted\"", 'the "quota exhausted" message'):
+            code, out, err = self.run_cli("--json", "--hold-role", "implement", "--owner", "ce-dev-quota",
+                                          "--reason", bad_reason)
+            self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"), bad_reason)
         self.assertEqual(self.run_cli("--hold-role", "implement", "--owner", "ce-dev-quota",
-                                      "--reason", 'the "quota exhausted" message')[0], 0)
-        self.assertEqual(routefile.load().role_holds["implement"].reason, 'the "quota exhausted" message')
+                                      "--reason", "the quota exhausted message")[0], 0)
+        self.assertEqual(routefile.load().role_holds["implement"].reason, "the quota exhausted message")
 
     def test_unrelated_edits_keep_holds_and_a_write_that_drops_one_is_refused(self):
         from pod.models import edit
         self.write_routes(ROUTES)
-        self.assertEqual(self.run_cli("--hold-role", "review", "--owner", "ce-dev-quota", "--reason", "see #1")[0], 0)
+        self.assertEqual(self.run_cli("--hold-role", "review", "--owner", "ce-dev-quota", "--reason", "see issue 1")[0], 0)
         for argv in (("--pause", "codex"), ("--drain", "claude"), ("--unpause", "codex", "--unpause", "claude"),
                      ("--review-agents", "codex,claude")):
             self.assertEqual(self.run_cli(*argv)[0], 0, argv)
-            self.assertEqual(routefile.load().role_holds["review"].reason, "see #1", argv)
+            self.assertEqual(routefile.load().role_holds["review"].reason, "see issue 1", argv)
         before = paths.route_file().read_bytes()
         original = edit._rewrite_holds
 
@@ -723,6 +724,127 @@ class RoleHoldStrictnessTests(CliCase):
         self.assertEqual(self.run_cli("--hold-role", "implement", "--owner", "alice", "--reason", "again")[0], 0)
         self.assertIn("  review: owner=bob quota out  # ask bob\n", paths.route_file().read_text())
         self.assertEqual(sorted(routefile.load().role_holds), ["implement", "review"])
+
+
+class HoldReasonCharacterSetTests(CliCase):
+    DISALLOWED_REASONS = (
+        "ref#369",
+        "see #369",
+        'note:"until=1h"',
+        "[quota,ttl=1h]",
+        '"owner=alice"',
+        "until=2026-01-01T00:00:00Z owner=alice",
+        "it's out",
+        'say "hi"',
+        "café",
+        "quota\u00a0low",
+        "quota\tlow",
+        "quota\nlow",
+        "quota\rlow",
+        "quota\x07low",
+    )
+
+    def test_disallowed_hold_reasons_are_refused_before_writing_for_role_and_pool_holds(self):
+        from pod.errors import PodError
+        from pod.models import edit
+
+        target = self.write_routes(ROUTES)
+        before = target.read_bytes()
+        for reason in self.DISALLOWED_REASONS:
+            with self.subTest(kind="role", reason=reason):
+                code, out, _ = self.run_cli("--json", "--hold-role", "implement", "--owner", "alice",
+                                            "--reason", reason)
+                err = json.loads(out)["error"]
+                self.assertEqual((code, err["code"]), (2, "role_hold_invalid"))
+                self.assertIn(routefile.HOLD_REASON_ALLOWED, err["fix"])
+                self.assertEqual(target.read_bytes(), before)
+            for flags in (("--pause", "codex"), ("--pause", "codex", "--owner", "alice"),
+                          ("--drain", "codex"), ("--drain", "codex", "--owner", "alice")):
+                with self.subTest(kind=flags, reason=reason):
+                    code, out, _ = self.run_cli("--json", *flags, "--reason", reason)
+                    err = json.loads(out)["error"]
+                    self.assertEqual((code, err["code"]), (2, "agent_invalid"))
+                    self.assertIn(routefile.HOLD_REASON_ALLOWED, err["fix"])
+                    self.assertEqual(target.read_bytes(), before)
+        for raw_spec in ("owner=alice ref#369", 'note:"until=1h"', "until=2026-01-01T00:00:00Z owner=alice",
+                         "quota\tlow"):
+            with self.subTest(raw_spec=raw_spec), self.assertRaises(PodError) as caught:
+                edit.apply(paused_agents={"codex": raw_spec})
+            self.assertEqual(caught.exception.code, "agent_invalid")
+            self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+            self.assertEqual(target.read_bytes(), before)
+
+    def test_every_allowed_character_and_yaml_edge_reasons_round_trip_for_role_and_pool_holds(self):
+        target = self.write_routes(ROUTES.rstrip("\n") + "\n"
+                                   "paused_agents:\n"
+                                   "  codex: initial  # keep pool comment\n"
+                                   "role_holds:\n"
+                                   "  implement: owner=alice initial  # keep role comment\n")
+        all_allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 .,:;-_/%()"
+        reasons = (
+            all_allowed,
+            "note: quota 50% (a/b; c_d-e, f.g) 09",
+            "%50",
+            "429",
+            "-1",
+            "null",
+            "true",
+            "false",
+            "end:",
+            "- dash",
+        )
+        for reason in reasons:
+            with self.subTest(reason=reason):
+                code, out, err = self.run_cli("--hold-role", "implement", "--owner", "alice", "--reason", reason)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertEqual(routefile.load().role_holds["implement"].reason, reason)
+                self.assertIn("# keep role comment", target.read_text())
+
+                code, out, err = self.run_cli("--pause", "codex", "--reason", reason)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertEqual(routefile.load().paused_meta["codex"].reason, reason)
+                self.assertIn("# keep pool comment", target.read_text())
+
+                code, out, err = self.run_cli("--drain", "claude-max", "--owner", "bob",
+                                              "--reason", reason, "--ttl", "30m")
+                self.assertEqual((code, err), (0, ""), out)
+                hold = routefile.load().soft_drained_meta["claude-max"]
+                self.assertEqual((hold.owner, hold.reason, hold.ttl), ("bob", reason, 1800))
+
+    def test_existing_on_disk_holds_with_disallowed_reasons_still_load_and_survive_unrelated_edits(self):
+        from pod.models import edit
+
+        target = self.write_routes(
+            ROUTES.rstrip("\n") + "\n"
+            "paused_agents:\n"
+            '  claude-max: "weekly quota #369, it\'s out"\n'
+            "soft_drained_agents:\n"
+            '  agy-gemini: \'owner=alice note:"until=1h" [quota,ttl=1h] café\'\n'
+            "role_holds:\n"
+            '  implement: "owner=alice see #369, it\'s out"\n'
+            '  review: \'owner=bob note:"until=1h" [quota] café\'\n'
+        )
+        loaded = routefile.load(target)
+        self.assertEqual(loaded.status, "ok", loaded.problem)
+        self.assertEqual(loaded.paused_meta["claude-max"].reason, "weekly quota #369, it's out")
+        self.assertEqual(loaded.soft_drained_meta["agy-gemini"].owner, "alice")
+        self.assertEqual(loaded.soft_drained_meta["agy-gemini"].reason, 'note:"until=1h" [quota,ttl=1h] café')
+        self.assertEqual(loaded.role_holds["implement"].reason, "see #369, it's out")
+        self.assertEqual(loaded.role_holds["review"].reason, 'note:"until=1h" [quota] café')
+
+        # Unrelated CLI and TUI-style map edits keep untouched existing holds intact.
+        self.assertEqual(self.run_cli("--pause", "codex", "--reason", "quota low")[0], 0)
+        self.assertEqual(self.run_cli("--review-agents", "codex")[0], 0)
+        updated = edit.apply(paused_agents={**routefile.load().paused_meta, "antigravity": routefile.AgentHold("antigravity")})
+        self.assertEqual(updated.paused_meta["claude-max"].reason, "weekly quota #369, it's out")
+        self.assertEqual(updated.role_holds["implement"].reason, "see #369, it's out")
+        self.assertEqual(updated.role_holds["review"].reason, 'note:"until=1h" [quota] café')
+
+        # Existing holds can still be replaced with a valid reason or cleared.
+        self.assertEqual(self.run_cli("--hold-role", "implement", "--owner", "alice", "--reason", "ref 369")[0], 0)
+        self.assertEqual(routefile.load().role_holds["implement"].reason, "ref 369")
+        self.assertEqual(self.run_cli("--unpause", "claude-max")[0], 0)
+        self.assertNotIn("claude-max", routefile.load().paused_meta)
 
 
 class OverlayCliTests(CliCase):

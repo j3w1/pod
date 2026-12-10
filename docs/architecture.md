@@ -663,13 +663,23 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   in the existing pool metadata value, followed by its optional reason, `ttl=` and `until=`.
   As with role holds, the name starts with a lowercase letter followed by up to 63 lowercase
   letters, digits, dots, underscores or hyphens. A malformed owner makes the preference file invalid.
+  A newly written or changed hold reason (from the CLI or staged `pod config edit` verification)
+  may use only ASCII letters, digits, spaces, and `. , : ; - _ / % ( )`; anything else (including
+  `#`, `=`, quotes, brackets, non-ASCII and control characters) is refused before anything is
+  written (`agent_invalid` from `pod models`, `preferences_invalid` from `pod config edit`). Role
+  and pool holds share that validator and one YAML scalar formatter (`yamlsubset.format_scalar`) so
+  valid reasons round-trip cleanly; existing on-disk holds with other characters still load.
   While a hold is active, Pod requires its owner on `--unpause` or another `--pause` or `--drain`
   for the same pool or agent. A conflicting owner or a missing owner refuses the entire edit
   (`pool_hold_owned`). The same owner can change the reason, expiry or hold kind. An unowned hold
   can acquire an owner. At expiry, the hold stops blocking dispatch and another owner may take over.
   `pod config --json` and `pod models status --json` include the owner in `paused_meta` and
   `soft_drained_meta` for owned entries. What-If and the dispatch trace show the owner alongside
-  the reason. The name is a CLI fence, with the same trust model as role holds.
+  the reason. The name is a CLI fence, with the same trust model as role holds. Mixed versions:
+  an unowned hold already on disk whose reason starts with `owner=` is read as owned (or makes the
+  file invalid if the owner name is malformed); a 0.23.24 reader reads `owner=NAME` as reason text
+  (failing closed for the quota-hold fallback), and a 0.23.24 writer can clear or overwrite an
+  owned hold without its owner.
 - **Role holds.** `role_holds` maps `implement` or `review` to `owner=NAME [reason]`. Once
   `resolve_dispatch()` knows the effective role (from `--role`, a profile or a default profile),
   and before it walks any route, a hold on that role refuses with `role_held`. That puts
@@ -682,8 +692,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     comments and other holds stay.
   - Under the preference-file lock, a hold owned by another name is refused (`role_hold_owned`).
     Re-applying by the same owner is idempotent.
-  - A reason is plain words kept literally, quoted when it holds `#` or a quote. It cannot contain
-    an `owner=`, `until=` or `ttl=` word, or both kinds of quote.
+  - A newly written or changed reason uses the same shared hold-reason character set as pool holds
+    — ASCII letters, digits, spaces, and `. , : ; - _ / % ( )` — and is refused before anything is
+    written when it contains any other character (`role_hold_invalid` from `pod models`,
+    `preferences_invalid` from `pod config edit`). Existing on-disk holds with other characters
+    still load.
   - A hand-edited hold that cannot be read makes the file invalid, like any other invalid
     preference.
   - The owner is a stated name, not an authenticated identity, and a hand edit of the file can

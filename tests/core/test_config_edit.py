@@ -236,3 +236,106 @@ class ConfigEditLockTests(CoreCase):
         self.assertEqual(len(kept), 1)
         self.assertIn(str(kept[0]), str(caught.exception))
         os.chmod(kept[0], 0o600)
+
+    def test_staged_edit_refuses_disallowed_hold_reasons_for_role_and_pool_holds(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        before = target.read_bytes()
+        role_cases = (
+            "role_holds:\n  implement: owner=alice ref#369\n",
+            'role_holds:\n  implement: "owner=alice see #369"\n',
+            "role_holds:\n  implement: 'owner=alice note:\"until=1h\"'\n",
+            "role_holds:\n  implement: owner=alice [quota,ttl=1h]\n",
+            "role_holds:\n  implement: 'owner=bob \"owner=alice\"'\n",
+            "role_holds:\n  implement: owner=alice it's out\n",
+            "role_holds:\n  implement: 'owner=alice say \"hi\"'\n",
+            "role_holds:\n  implement: owner=alice café\n",
+            'role_holds:\n  implement: "owner=alice quota\tlow"\n',
+        )
+        pool_entries = (
+            ("codex: ref#369", True),
+            ('codex: "see #369"', True),
+            ("codex: 'note:\"until=1h\"'", True),
+            ('codex: "[quota,ttl=1h]"', True),
+            ("codex: [quota,ttl=1h]", False),
+            ("codex: '\"owner=alice\"'", True),
+            ("codex: 'owner=bob \"owner=alice\"'", True),
+            ("codex: until=2026-01-01T00:00:00Z owner=alice", True),
+            ("codex: it's out", True),
+            ("codex: 'say \"hi\"'", True),
+            ("codex: café", True),
+            ('codex: "quota\tlow"', True),
+        )
+        for snippet in role_cases:
+            with self.subTest(kind="role", snippet=snippet):
+                with self.editor(text=snippet):
+                    with self.assertRaises(PodError) as caught:
+                        edit.edit_in_editor(target, ["ed"])
+                self.assertEqual(caught.exception.code, "preferences_invalid")
+                self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+                self.assertEqual(target.read_bytes(), before)
+                for leftover in self.kept():
+                    leftover.unlink()
+        for key in ("paused_agents", "soft_drained_agents"):
+            for entry, expect_allowed_fix in pool_entries:
+                snippet = f"{key}:\n  {entry}\n"
+                with self.subTest(kind=key, entry=entry):
+                    with self.editor(text=snippet):
+                        with self.assertRaises(PodError) as caught:
+                            edit.edit_in_editor(target, ["ed"])
+                    self.assertEqual(caught.exception.code, "preferences_invalid")
+                    if expect_allowed_fix:
+                        self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+                    self.assertEqual(target.read_bytes(), before)
+                    for leftover in self.kept():
+                        leftover.unlink()
+
+    def test_staged_edit_allows_every_allowed_character_and_keeps_untouched_existing_holds(self):
+        from pod import routefile
+
+        target = paths.route_file()
+        existing = (
+            target.read_text()
+            + 'paused_agents:\n  claude-max: "weekly quota #369, it\'s out"\n'
+            + 'role_holds:\n  review: "owner=alice see #369"\n'
+        )
+        target.write_text(existing)
+        # Unrelated hand edit preserves existing on-disk holds with disallowed characters.
+        with self.editor(text="# unrelated comment\n"):
+            edit.edit_in_editor(target, ["ed"])
+        loaded = routefile.load(target)
+        self.assertEqual(loaded.status, "ok", loaded.problem)
+        self.assertEqual(loaded.paused_meta["claude-max"].reason, "weekly quota #369, it's out")
+        self.assertEqual(loaded.role_holds["review"].reason, "see #369")
+
+        # Changing an existing hold to another disallowed reason is refused.
+        before = target.read_bytes()
+        with self.editor(mutate=lambda copy: Path(copy).write_text(
+            Path(copy).read_text().replace('see #369', 'ref#369')
+        )):
+            with self.assertRaises(PodError) as caught:
+                edit.edit_in_editor(target, ["ed"])
+        self.assertEqual(caught.exception.code, "preferences_invalid")
+        self.assertIn(routefile.HOLD_REASON_ALLOWED, caught.exception.fix)
+        self.assertEqual(target.read_bytes(), before)
+        for leftover in self.kept():
+            leftover.unlink()
+
+        # Adding holds using every allowed character succeeds and round-trips.
+        all_allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 .,:;-_/%()"
+        with self.editor(mutate=lambda copy: Path(copy).write_text(
+            Path(copy).read_text().replace(
+                "paused_agents:\n",
+                f'paused_agents:\n  codex: "{all_allowed}"\n',
+            ).replace(
+                "role_holds:\n",
+                f'role_holds:\n  implement: "owner=bob {all_allowed}"\n',
+            )
+        )):
+            edit.edit_in_editor(target, ["ed"])
+        loaded = routefile.load(target)
+        self.assertEqual(loaded.paused_meta["codex"].reason, all_allowed)
+        self.assertEqual(loaded.role_holds["implement"].reason, all_allowed)
+        self.assertEqual(loaded.paused_meta["claude-max"].reason, "weekly quota #369, it's out")
+        self.assertEqual(loaded.role_holds["review"].reason, "see #369")

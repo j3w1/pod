@@ -68,7 +68,8 @@ def edit_in_editor(path: Path, editor: list[str]) -> None:
 
     snapshot = stage(original)
     try:
-        original_ok = routefile.load(snapshot).status == "ok"
+        original_prefs = routefile.load(snapshot)
+        original_ok = original_prefs.status == "ok"
     finally:
         snapshot.unlink(missing_ok=True)
 
@@ -124,8 +125,14 @@ def edit_in_editor(path: Path, editor: list[str]) -> None:
             if original_ok:
                 checked = routefile.load(staged)
                 if checked.status != "ok":
+                    detail = f" ({routefile.HOLD_REASON_FIX})" if "hold's reason" in (checked.problem or "") else ""
                     raise keep("preferences_invalid", f"The edited file cannot be read: {checked.problem}.",
-                               f"correct {copy}, then copy it over {path}")
+                               f"correct {copy}{detail}, then copy it over {path}")
+                try:
+                    _validate_edited_holds(original.decode("utf-8"), edited.decode("utf-8"), original_prefs, checked)
+                except ValueError as exc:
+                    raise keep("preferences_invalid", f"The edited file has an invalid hold reason: {exc}.",
+                               f"correct {copy} ({routefile.HOLD_REASON_FIX}), then copy it over {path}") from exc
             staged.chmod(os.stat(path).st_mode & 0o7777)
             os.replace(staged, path)
         finally:
@@ -282,25 +289,81 @@ def _validate_agent_list(value: object, field_name: str) -> list[str]:
     return cleaned
 
 
-def _validate_holds(value: object, field_name: str) -> dict[str, routefile.AgentHold]:
+def _has_disallowed_whitespace_or_control(text: str) -> bool:
+    return any((ch.isspace() and ch != " ") or ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _raw_hold_map(blocks: dict[str, yamlsubset.Block], key: str) -> dict:
+    block = blocks.get(key)
+    if block is None or block.value is not None:
+        return {}
+    return yamlsubset.mapping(block)
+
+
+def _validate_edited_holds(original_text: str, edited_text: str,
+                           original_prefs: routefile.Preferences,
+                           checked: routefile.Preferences) -> None:
+    """Refuse any newly written or changed hold reason outside the shared safe character set."""
+    orig_blocks = yamlsubset.parse(original_text)
+    edit_blocks = yamlsubset.parse(edited_text)
+    for key, prev_map, curr_map in (
+        ("role_holds", original_prefs.role_holds, checked.role_holds),
+        ("paused_agents", original_prefs.paused_meta, checked.paused_meta),
+        ("soft_drained_agents", original_prefs.soft_drained_meta, checked.soft_drained_meta),
+    ):
+        prev_raw = _raw_hold_map(orig_blocks, key)
+        curr_raw = _raw_hold_map(edit_blocks, key)
+        for name, hold in curr_map.items():
+            prev = prev_map.get(name)
+            raw_spec = curr_raw.get(name)
+            prev_raw_spec = prev_raw.get(name)
+            if prev is None or prev.reason != hold.reason:
+                routefile.hold_reason(hold.reason)
+            if (isinstance(raw_spec, str) and raw_spec != prev_raw_spec
+                    and _has_disallowed_whitespace_or_control(raw_spec)):
+                raise ValueError(f"a hold reason may use only {routefile.HOLD_REASON_ALLOWED}")
+
+
+def _validate_holds(value: object, field_name: str,
+                    *, unchanged: dict[str, routefile.AgentHold] | None = None) -> dict[str, routefile.AgentHold]:
     if isinstance(value, (list, tuple)):
         return {agent: routefile.AgentHold(agent=agent) for agent in _validate_agent_list(value, field_name)}
     if isinstance(value, dict):
         result: dict[str, routefile.AgentHold] = {}
+        fix = f"{routefile.HOLD_REASON_FIX}; supply a valid owner, positive ttl and ISO-8601 UTC until timestamp"
         for agent, spec in value.items():
             if not isinstance(agent, str) or not routefile.AGENT.fullmatch(agent):
                 raise PodError("agent_invalid", f"{agent!r} is not a valid agent name for {field_name}.",
                                fix="use plain lowercase agent names such as codex, claude or antigravity")
+            if isinstance(spec, routefile.AgentHold):
+                normalized_spec = replace(spec, agent=agent)
+                if unchanged is not None and unchanged.get(agent) == normalized_spec:
+                    result[agent] = unchanged[agent]
+                    continue
+                try:
+                    if normalized_spec.owner is not None and (
+                        not isinstance(normalized_spec.owner, str)
+                        or not routefile.OWNER.fullmatch(normalized_spec.owner)
+                    ):
+                        raise ValueError(f"the hold for {agent} has an invalid owner name {normalized_spec.owner!r}")
+                    reason = routefile.hold_reason(normalized_spec.reason)
+                    candidate = replace(normalized_spec, reason=reason)
+                    formatted = routefile.format_agent_hold(candidate)
+                    hold = routefile.parse_agent_hold(agent, yamlsubset.scalar(formatted))
+                except ValueError as exc:
+                    raise PodError("agent_invalid", str(exc), fix=fix) from exc
+                result[agent] = hold
+                continue
             try:
-                meta = spec
-                if isinstance(spec, routefile.AgentHold):
-                    meta = routefile.format_agent_hold(spec) if spec.has_metadata else None
-                hold = routefile.parse_agent_hold(agent, meta)
-                if isinstance(spec, routefile.AgentHold) and hold.owner != spec.owner:
-                    raise ValueError("Use --owner to name a pool hold's owner.")
+                if isinstance(spec, str) and _has_disallowed_whitespace_or_control(spec):
+                    raise ValueError(f"a hold reason may use only {routefile.HOLD_REASON_ALLOWED}")
+                hold = routefile.parse_agent_hold(agent, spec)
+                if unchanged is not None and unchanged.get(agent) == hold:
+                    result[agent] = unchanged[agent]
+                    continue
+                hold = replace(hold, reason=routefile.hold_reason(hold.reason))
             except ValueError as exc:
-                raise PodError("agent_invalid", str(exc),
-                               fix="supply valid reason text, a valid owner, positive ttl and ISO-8601 UTC until timestamp") from exc
+                raise PodError("agent_invalid", str(exc), fix=fix) from exc
             result[agent] = hold
         return result
     raise PodError("agent_invalid", f"{field_name} must be a list of agent names or a mapping of agent metadata.",
@@ -556,7 +619,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
             ("paused_agents", current.paused_meta, current.paused_agents, paused_agents),
             ("soft_drained_agents", current.soft_drained_meta, current.soft_drained_agents, soft_drained_agents),
         ):
-            wanted = dict(before) if replacement is KEEP else _validate_holds(replacement, key)
+            wanted = dict(before) if replacement is KEEP else _validate_holds(replacement, key, unchanged=before)
             for agent, change in (pool_holds or {}).items():
                 if change is not None and change[0] == key:
                     wanted.update(_validate_holds({agent: change[1]}, key))
@@ -594,7 +657,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 try:
                     reason = routefile.role_hold_reason(hold.reason)
                 except ValueError as exc:
-                    raise PodError("role_hold_invalid", str(exc), fix="give the reason as plain words") from exc
+                    raise PodError("role_hold_invalid", str(exc), fix=routefile.HOLD_REASON_FIX) from exc
                 wanted_role_holds[role_key] = routefile.RoleHold(role_key, owner, reason)
             if wanted_role_holds != current.role_holds:
                 hold_updates["role_holds"] = wanted_role_holds

@@ -198,7 +198,7 @@ def _edit(args) -> list[str]:
                                fix="pass a positive TTL such as 30m, 2h or 1800") from exc
             until = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat(
                 timespec="seconds").replace("+00:00", "Z")
-        reason = " ".join((args.reason or "").split()) or None
+        reason = args.reason
         changes["pool_holds"] = {
             **dict.fromkeys(args.unpause),
             **{agent: (key, routefile.AgentHold(agent, reason=reason, until=until, ttl=ttl_seconds, owner=args.owner))

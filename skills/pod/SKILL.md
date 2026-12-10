@@ -228,6 +228,7 @@ follow-ups and older records carry none), shown in `pod status --json` inside `a
 and summarised on text status lines. An owned `role_holds` entry for
 `implement` or `review` refuses that role's new dispatches with `role_held` before any route is tried.
 `investigate` stays available. Wait for the role hold owner to release it with `pod models --release-role`.
+New or changed hold reasons (pool or role) may use only ASCII letters, digits, spaces, and `. , : ; - _ / % ( )`.
 When a host or role worker cap is configured, new dispatches and follow-ups can refuse with
 `worker_cap`. End your turn and retry when Orca wakes your Run with “a worker slot is free”.
 Pod sends the wake when a later command observes available capacity. Scouts are exempt unless
