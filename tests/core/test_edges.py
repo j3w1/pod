@@ -2,9 +2,13 @@
 
 import json
 import os
+from pathlib import Path
+import subprocess
+from unittest.mock import patch
 
 from pod import commands, gate, gitio, log, proof
 from pod.state import fold
+from tests.core import fake_orca
 from tests.core.support import ROUTES
 from tests.core.test_gate import BODY, GateCase, REQUIRED
 
@@ -374,3 +378,88 @@ class FinalReviewTests(GateCase):
     def test_requests_of_the_same_objective_name_in_two_repositories_differ(self):
         from pod import orca
         self.assertNotEqual(orca.request_id("acme--widgets", "issue-5", "a1", 1), orca.request_id("acme--gears", "issue-5", "a1", 1))
+
+    def test_core_standins_dispatch_in_process_and_fall_back_when_overridden_shadowed_or_removed(self):
+        from pod import github, orca
+        self.issue(5, "Widget", "Body")
+        with patch("subprocess.Popen", side_effect=AssertionError("default stand-in should run in-process")):
+            run = orca.run_create("In-process check")
+            self.assertEqual(orca.run_current()["id"], run)
+            self.assertEqual(orca.active_workers(), set())
+            self.assertEqual(github.issue("acme/widgets", 5)["title"], "Widget")
+            self.assertTrue(github.comment_issue("acme/widgets", 5, "noted"))
+        self.assertEqual(self.gh()["comments"], ["noted"])
+
+        shadow = self.tmp / "shadow"
+        shadow.mkdir()
+        shadow_orca = shadow / "orca"
+        shadow_orca.write_text('#!/bin/sh\necho \'{"ok": true, "result": {"shadowed": true}}\'\n')
+        shadow_orca.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{shadow}{os.pathsep}{os.environ['PATH']}"}):
+            self.assertEqual(orca.call("orchestration", "run-current"), {"shadowed": True})
+
+        self.script("gh", '#!/bin/sh\necho \'{"number": 5, "title": "Custom", "body": "", "state": "OPEN", "url": ""}\'\n')
+        self.assertEqual(github.issue("acme/widgets", 5)["title"], "Custom")
+
+        self.script("orca", '#!/bin/sh\necho \'{"ok": true, "result": {"custom": true}}\'\n')
+        self.assertEqual(orca.call("orchestration", "run-current"), {"custom": True})
+
+        (self.bin / "orca").unlink()
+        self.refused("orca_unavailable", orca.call, "orchestration", "run-current")
+
+    def test_core_standins_fall_back_for_unmodelled_shapes_and_turn_dispatch_errors_into_exit_1(self):
+        with patch("subprocess.Popen", wraps=subprocess.Popen) as popen:
+            done = subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                                  capture_output=True, encoding="utf-8")
+            self.assertEqual((done.returncode, popen.call_count), (0, 1))
+            done = subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                                  -1, capture_output=True)
+            self.assertEqual((done.returncode, popen.call_count), (0, 2))
+            done = subprocess.run(["gh", "issue", "view", Path("5")], capture_output=True)
+            self.assertEqual((done.returncode, popen.call_count), (0, 3))
+            done = subprocess.run(["gh", "pr", "checks", "7"], capture_output=True, cwd="/")
+            self.assertEqual((done.returncode, popen.call_count), (0, 4))
+            no_state = {k: v for k, v in os.environ.items() if k != "FAKE_ORCA_STATE"}
+            done = subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                                  capture_output=True, env=no_state)
+            self.assertEqual((done.returncode, popen.call_count), (1, 5))
+            self.assertIn(b"FAKE_ORCA_STATE", done.stderr)
+
+        with patch.object(fake_orca, "dispatch", side_effect=AssertionError("must fall back")):
+            with self.assertRaises(ValueError):
+                subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                               capture_output=True, stdin=subprocess.DEVNULL, input=b"")
+            with self.assertRaises(TypeError):
+                subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                               capture_output=True, input="str in bytes mode")
+            with self.assertRaises((TypeError, AttributeError)):
+                subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                               capture_output=True, text=True, input=b"bytes in text mode")
+            with self.assertRaises((TypeError, AttributeError)):
+                subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                               capture_output=True, env=[])
+            with self.assertRaises(TypeError):
+                subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                               capture_output=True, env={"PATH": 123, "FAKE_ORCA_STATE": str(self.orca_file)})
+            with self.assertRaises(FileNotFoundError):
+                subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                               capture_output=True, cwd=str(self.tmp / "missing"))
+            with self.assertRaises(subprocess.TimeoutExpired):
+                subprocess.run(["orca", "orchestration", "run-current", "--json"],
+                               capture_output=True, timeout=-1)
+
+        with patch("subprocess.Popen", side_effect=AssertionError("exception case should stay in-process")):
+            done = subprocess.run(["gh", "issue", "edit", "999"], capture_output=True, input=b"body")
+            self.assertEqual(done.returncode, 1)
+            self.assertIn(b"KeyError", done.stderr)
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                subprocess.run(["gh", "issue", "edit", "999"], capture_output=True, text=True, input="body", check=True)
+            self.assertEqual(caught.exception.returncode, 1)
+            self.assertIn("KeyError", caught.exception.stderr)
+            with patch.object(fake_orca, "dispatch", side_effect=RuntimeError("boom")):
+                done = subprocess.run(["orca", "orchestration", "run-current", "--json"], capture_output=True)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(b"RuntimeError: boom", done.stderr)
+            with patch.object(fake_orca, "dispatch", side_effect=AssertionError("propagate")):
+                with self.assertRaises(AssertionError):
+                    subprocess.run(["orca", "orchestration", "run-current", "--json"], capture_output=True)
