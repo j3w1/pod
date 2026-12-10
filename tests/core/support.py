@@ -1,11 +1,14 @@
 """A repository with a target branch, and stand-ins for Orca and GitHub, for core tests."""
 
+from collections.abc import Mapping
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import traceback
 from unittest.mock import patch
 
 from tests.core import fake_gh, fake_orca
@@ -14,7 +17,12 @@ from tests.support import PodCase
 HERE = Path(__file__).resolve().parent
 ROUTES = "schema: pod/v2\nroutes:\n  claude/opus/high: enabled\n  codex/sol/high: enabled\n  codex/sol/low: disabled\npreferred: claude/opus/high\npinned: null\n"
 SLUG = "acme/widgets"
-_STANDINS = {"orca": fake_orca.dispatch, "gh": fake_gh.dispatch}
+_COMMON_KWARGS = frozenset({"capture_output", "text", "input", "stdin", "env", "check", "timeout"})
+_ORCA_KWARGS = _COMMON_KWARGS | {"cwd", "start_new_session"}
+_STANDINS = {
+    "orca": (fake_orca, "FAKE_ORCA_STATE", _ORCA_KWARGS),
+    "gh": (fake_gh, "FAKE_GH_STATE", _COMMON_KWARGS),
+}
 
 
 class CoreCase(PodCase):
@@ -28,32 +36,90 @@ class CoreCase(PodCase):
         # Run unmodified fake_orca/fake_gh calls in-process instead of spawning a fresh Python interpreter
         # thousands of times per suite (which becomes ~4-5x slower when CI downloads a fresh CPython
         # whose setup.sh resets .py mtimes and invalidates stdlib .pyc under PYTHONDONTWRITEBYTECODE=1).
+        # Narrow strictly to the call shapes Pod's own orca/gh wrappers use; every other shape falls back.
         real_run = subprocess.run
 
+        def try_standin(args, pos, kwargs):
+            if (pos or not isinstance(args, (list, tuple)) or not args
+                    or not all(type(item) is str and "\x00" not in item for item in args)):
+                return None
+            entry = _STANDINS.get(args[0])
+            if entry is None:
+                return None
+            module, state_key, allowed_kwargs = entry
+            if kwargs.keys() - allowed_kwargs:
+                return None
+            if kwargs.get("capture_output") is not True:
+                return None
+            raw_text = kwargs.get("text")
+            if raw_text is not None and type(raw_text) is not bool:
+                return None
+            text_mode = bool(raw_text)
+            check = kwargs.get("check", False)
+            if type(check) is not bool:
+                return None
+            timeout = kwargs.get("timeout")
+            if timeout is not None and not (type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0):
+                return None
+            start_new_session = kwargs.get("start_new_session", False)
+            if type(start_new_session) is not bool:
+                return None
+            raw_input = kwargs.get("input")
+            if raw_input is not None:
+                if "stdin" in kwargs or type(raw_input) is not (str if text_mode else bytes):
+                    return None
+            elif "stdin" in kwargs:
+                raw_stdin = kwargs["stdin"]
+                if raw_stdin is not None and not (type(raw_stdin) is int and raw_stdin == subprocess.DEVNULL):
+                    return None
+            raw_env = kwargs.get("env")
+            if raw_env is None:
+                env = os.environ
+            else:
+                if (not isinstance(raw_env, Mapping)
+                        or not all(type(k) is str and type(v) is str and "=" not in k
+                                   and "\x00" not in k and "\x00" not in v
+                                   for k, v in raw_env.items())):
+                    return None
+                env = raw_env
+            path_val = env.get("PATH")
+            state_path = env.get(state_key)
+            if type(path_val) is not str or type(state_path) is not str:
+                return None
+            cwd = kwargs.get("cwd")
+            if cwd is not None:
+                if not isinstance(cwd, (str, os.PathLike)):
+                    return None
+                cwd_path = os.fspath(cwd)
+                if (type(cwd_path) is not str or "\x00" in cwd_path
+                        or not os.path.isabs(cwd_path) or not os.path.isdir(cwd_path)
+                        or not os.path.isabs(state_path)):
+                    return None
+            name = args[0]
+            target = self.bin / name
+            if (shutil.which(name, path=path_val) != str(target)
+                    or target.is_symlink() or target.read_bytes() != self._default_fakes[name]):
+                return None
+
+            def read_stdin():
+                if raw_input is None:
+                    return ""
+                return raw_input if text_mode else raw_input.decode("utf-8")
+
+            try:
+                code, out, err = module.dispatch(list(args[1:]), env, read_stdin)
+            except AssertionError:
+                raise
+            except Exception:
+                code, out, err = 1, "", traceback.format_exc()
+            stdout, stderr = (out, err) if text_mode else (out.encode("utf-8"), err.encode("utf-8"))
+            if check and code:
+                raise subprocess.CalledProcessError(code, args, output=stdout, stderr=stderr)
+            return subprocess.CompletedProcess(args, code, stdout, stderr)
+
         def run_standin(args, *pos, **kwargs):
-            if (not pos and not kwargs.get("shell") and isinstance(args, (list, tuple)) and args
-                    and args[0] in _STANDINS and kwargs.get("capture_output")
-                    and kwargs.get("stdout") is None and kwargs.get("stderr") is None
-                    and kwargs.get("stdin") in (None, subprocess.DEVNULL)):
-                name = args[0]
-                env = os.environ if kwargs.get("env") is None else kwargs["env"]
-                target = self.bin / name
-                if (shutil.which(name, path=env.get("PATH", "")) == str(target)
-                        and target.read_bytes() == self._default_fakes[name]):
-                    raw_input = kwargs.get("input")
-                    if isinstance(raw_input, bytes):
-                        stdin_text = raw_input.decode("utf-8", errors="replace")
-                    elif isinstance(raw_input, str):
-                        stdin_text = raw_input
-                    else:
-                        stdin_text = ""
-                    code, out, err = _STANDINS[name](list(args[1:]), env, lambda: stdin_text)
-                    text_mode = bool(kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding"))
-                    stdout, stderr = (out, err) if text_mode else (out.encode("utf-8"), err.encode("utf-8"))
-                    if kwargs.get("check") and code:
-                        raise subprocess.CalledProcessError(code, args, output=stdout, stderr=stderr)
-                    return subprocess.CompletedProcess(args, code, stdout, stderr)
-            return real_run(args, *pos, **kwargs)
+            done = try_standin(args, pos, kwargs)
+            return real_run(args, *pos, **kwargs) if done is None else done
 
         standin = patch("subprocess.run", side_effect=run_standin)
         standin.start()
