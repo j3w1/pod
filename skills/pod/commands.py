@@ -2400,11 +2400,19 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         if given.get("check"):
             # Global lock order: objective < checkout < rebind < Run.
             # Release rebind and Run before acquiring checkout so only the objective lock is held
-            # when taking checkout, then hold checkout across commit/tree capture, CMD, binding
-            # re-validation, owner re-check and append. No other code path acquires checkout, so
-            # no deadlock is possible.
+            # when taking checkout, then re-validate ownership and Run binding before running CMD
+            # (so a queued check whose Run moved while waiting refuses without executing CMD),
+            # release rebind and Run again while CMD runs, and hold checkout across commit/tree
+            # capture, CMD, post-CMD re-validation and append.
             locks.close()
             checkout_locks.enter_context(log.checkout_lock(root if here is None else None))
+            with _run_locks(run):
+                if _run_binding_snapshot(_require_owner(state)) != before_owner:
+                    raise PodError(
+                        "check_stale",
+                        f"Run binding for objective {state.id} changed before the check ran, so nothing was recorded.",
+                        fix="run `pod status` and repeat `pod record --check` on the current Run binding",
+                    )
             observed = _run_check(root, given["check"])
             locks.enter_context(_run_locks(run))
             after_owner = _run_binding_snapshot(_require_owner(state))
