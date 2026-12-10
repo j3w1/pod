@@ -1,8 +1,11 @@
 import fcntl
+import hashlib
 import os
+import threading
 from unittest.mock import call, patch
 
-from pod import commands, gate, log, orca
+from pod import commands, gate, gitio, log, orca, paths, verifier
+from pod.errors import PodError
 from tests.core.support import CoreCase, ROUTES
 
 
@@ -259,3 +262,247 @@ class OwnerTests(CoreCase):
         self.refused("not_current_owner", gate.deliver, self.repo, "widget")
         self.assertEqual(commands.resume(self.repo, "widget")["state"], "closed")
         self.assertEqual(gate.deliver(self.repo, "widget")["cleanup"]["released"], [worker["dispatch"]])
+
+
+class UnlockedExternalStepTests(CoreCase):
+    def _assert_unlocked(self, path):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def _run_in_thread(self, fn, *args, **kwargs):
+        outcome = {}
+
+        def target():
+            try:
+                outcome["value"] = fn(*args, **kwargs)
+            except BaseException as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        return thread, outcome
+
+    def test_check_releases_locks_for_same_run_other_run_and_resume(self):
+        run_shared = orca.run_create("Shared run")
+        self.opened(run=run_shared)
+        commands.open_(self.repo, text="Sibling in same run", objective="same-run", run=run_shared)
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+            run_other = orca.run_create("Other run")
+            commands.open_(self.repo, text="Other run objective", objective="other-run", run=run_other)
+
+        started, release = threading.Event(), threading.Event()
+
+        def blocked_check(root, command):
+            started.set()
+            self.assertTrue(release.wait(timeout=5))
+            return 0, "ok"
+
+        with patch.object(commands, "_exec_check", side_effect=blocked_check):
+            thread, outcome = self._run_in_thread(commands.record, self.repo, "widget", check="long-test", met=["c1"])
+            self.assertTrue(started.wait(timeout=5))
+            try:
+                # Zero Pod locks held while CMD runs: objective lock, rebinding lock, and per-Run lock are all free.
+                self._assert_unlocked(log.path("acme--widgets", "widget"))
+                self._assert_unlocked(paths.state_home() / "run-locks" / "rebind.lock")
+                self._assert_unlocked(paths.state_home() / "run-locks" / f"{hashlib.sha256(run_shared.encode()).hexdigest()}.lock")
+
+                # A record in another objective sharing the SAME Run succeeds immediately.
+                commands.record(self.repo, "same-run", note="same-run record while check blocked")
+                self.assertEqual(commands.status(self.repo, "same-run", remote=False)["note"],
+                                 "same-run record while check blocked")
+
+                # A record AND a resume in another objective on a DIFFERENT Run succeed immediately.
+                with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+                    commands.record(self.repo, "other-run", note="other-run record while check blocked")
+                    self.assertEqual(commands.status(self.repo, "other-run", remote=False)["note"],
+                                     "other-run record while check blocked")
+                with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_three"):
+                    commands.resume(self.repo, "other-run")
+                    self.assertEqual(self.entries("other-run")[-1]["fact"], "takeover")
+            finally:
+                release.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+        self.assertNotIn("error", outcome)
+        self.assertEqual(outcome["value"]["recorded"], ["check exit 0", "c1 met"])
+        check_fact, crit = self.entries("widget")[-2:]
+        self.assertEqual((check_fact["fact"], check_fact["exit"], check_fact["commit"]),
+                         ("check", 0, self.git(self.repo, "rev-parse", "HEAD")))
+        self.assertEqual((crit["id"], crit["state"], crit["facts"]), ("c1", "met", [check_fact["n"]]))
+
+    def test_check_refuses_at_write_time_on_rebind_owner_loss_commit_or_objective_change(self):
+        cases = (
+            ("rebind_other_conversation", "not_current_owner"),
+            ("rebind_same_conversation", "check_stale"),
+            ("owner_orca_unknown", "orca_unknown"),
+            ("commit_changed", "check_stale"),
+            ("objective_dropped", "check_stale"),
+            ("objective_branch_changed", "check_stale"),
+        )
+        for index, (case, expected_code) in enumerate(cases, 1):
+            with self.subTest(case=case):
+                os.environ["ORCA_TERMINAL_HANDLE"] = "term_one"
+                self.set_orca(fail=None)
+                run = orca.run_create(f"Run {index}")
+                obj_id = f"obj-{index}"
+                commands.open_(self.repo, text=f"Objective {index}", objective=obj_id, run=run)
+                started, release = threading.Event(), threading.Event()
+
+                def blocked_check(root, command, _started=started, _release=release):
+                    _started.set()
+                    self.assertTrue(_release.wait(timeout=5))
+                    return 0, "ok"
+
+                with patch.object(commands, "_exec_check", side_effect=blocked_check):
+                    thread, outcome = self._run_in_thread(commands.record, self.repo, obj_id, check="long-test", met=["c1"])
+                    self.assertTrue(started.wait(timeout=5))
+                    try:
+                        if case == "rebind_other_conversation":
+                            with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+                                commands.resume(self.repo, obj_id)
+                        elif case == "rebind_same_conversation":
+                            commands.resume(self.repo, obj_id)
+                        elif case == "owner_orca_unknown":
+                            self.set_orca(fail="run-current")
+                        elif case == "commit_changed":
+                            self.commit({f"f{index}.txt": f"{index}\n"})
+                        elif case == "objective_dropped":
+                            commands.drop(self.repo, obj_id, why="cancelled")
+                        elif case == "objective_branch_changed":
+                            commands.record(self.repo, obj_id, branch="other-branch")
+                        entries_before_write = self.entries(obj_id)
+                    finally:
+                        release.set()
+                    thread.join(timeout=5)
+                    self.assertFalse(thread.is_alive())
+
+                self.set_orca(fail=None)
+                self.assertIn("error", outcome)
+                self.assertIsInstance(outcome["error"], PodError)
+                self.assertEqual(outcome["error"].code, expected_code)
+                # Nothing stale was recorded (no check fact and no criterion met).
+                self.assertEqual(self.entries(obj_id), entries_before_write)
+
+    def test_deliver_runs_evaluate_and_verifier_unlocked_and_revalidates_before_merge(self):
+        self.project("schema: pod-project/v1\nreview: none\n")
+        run = orca.run_create("Deliver run")
+        self.opened(run=run)
+        commands.open_(self.repo, text="Sibling", objective="sibling", run=run)
+        self.commit({"README.md": "ready\n"})
+        commands.record(self.repo, "widget", met=["c1"], why="observed")
+        self.pull_request()
+        seen_verifier = self.tmp / "verifier-req.json"
+        self.script("verifier", f"#!/bin/sh\ncat > {seen_verifier}\n"
+                    f"echo '{{\"schema\":\"pod-authorization/v1\",\"verified\":true,\"action\":\"merge\","
+                    f"\"repository\":\"acme/widgets\",\"target\":\"main\",\"pr\":7,"
+                    f"\"candidate\":\"{self.git(self.repo, 'rev-parse', 'HEAD')}\",\"reference\":\"v-1\"}}'\n")
+        self.write_routes(ROUTES + f"authorization_verifier:\n- {self.bin / 'verifier'}\n")
+
+        # 1. Block evaluate(): sibling record on same Run succeeds; rebind refuses with not_current_owner and 0 merges.
+        eval_started, eval_release = threading.Event(), threading.Event()
+        real_evaluate = gate.evaluate
+
+        def blocked_evaluate(*args, **kwargs):
+            if not eval_started.is_set():
+                eval_started.set()
+                self.assertTrue(eval_release.wait(timeout=5))
+            return real_evaluate(*args, **kwargs)
+
+        with patch.object(gate, "evaluate", side_effect=blocked_evaluate):
+            thread, outcome = self._run_in_thread(gate.deliver, self.repo, "widget")
+            self.assertTrue(eval_started.wait(timeout=5))
+            try:
+                commands.record(self.repo, "sibling", note="sibling while deliver evaluates")
+                with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
+                    commands.resume(self.repo, "widget")
+            finally:
+                eval_release.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertIsInstance(outcome.get("error"), PodError)
+        self.assertEqual(outcome["error"].code, "not_current_owner")
+        self.assertEqual(self.gh().get("merges", 0), 0)
+        self.assertEqual(commands.status(self.repo, "sibling", remote=False)["note"], "sibling while deliver evaluates")
+
+        # 2. Re-take ownership, then block verifier.ask(): sibling record succeeds, and withdraw during verifier refuses deliver_stale.
+        commands.resume(self.repo, "widget")
+        ver_started, ver_release = threading.Event(), threading.Event()
+        real_ask = verifier.ask
+
+        def blocked_ask(*args, **kwargs):
+            ver_started.set()
+            self.assertTrue(ver_release.wait(timeout=5))
+            return real_ask(*args, **kwargs)
+
+        with patch.object(verifier, "ask", side_effect=blocked_ask):
+            thread, outcome = self._run_in_thread(gate.deliver, self.repo, "widget")
+            self.assertTrue(ver_started.wait(timeout=5))
+            try:
+                commands.record(self.repo, "sibling", note="sibling while verifier runs")
+                commands.record(self.repo, "widget", withdraw=True, words="hold")
+                before_withdraw_entries = self.entries("widget")
+            finally:
+                ver_release.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertIsInstance(outcome.get("error"), PodError)
+        self.assertEqual(outcome["error"].code, "deliver_stale")
+        self.assertEqual(self.gh().get("merges", 0), 0)
+        self.assertEqual(self.entries("widget"), before_withdraw_entries)
+
+        # 3. Commit change during evaluate() also refuses deliver_stale without merging.
+        commit_started, commit_release = threading.Event(), threading.Event()
+
+        def blocked_evaluate_commit(*args, **kwargs):
+            if not commit_started.is_set():
+                commit_started.set()
+                self.assertTrue(commit_release.wait(timeout=5))
+            return real_evaluate(*args, **kwargs)
+
+        with patch.object(gate, "evaluate", side_effect=blocked_evaluate_commit):
+            thread, outcome = self._run_in_thread(gate.deliver, self.repo, "widget")
+            self.assertTrue(commit_started.wait(timeout=5))
+            try:
+                self.commit({"README.md": "moved during deliver\n"})
+            finally:
+                commit_release.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertIsInstance(outcome.get("error"), PodError)
+        self.assertEqual(outcome["error"].code, "deliver_stale")
+        self.assertEqual(self.gh().get("merges", 0), 0)
+        self.assertEqual(self.entries("widget"), before_withdraw_entries)
+
+    def test_drop_target_head_fetch_runs_unlocked(self):
+        run = orca.run_create("Drop run")
+        self.opened(run=run, delivery=False)
+        commands.open_(self.repo, text="Sibling", objective="sibling", run=run)
+        worker = commands.dispatch(self.repo, "widget", role="investigate", title="look", spec="Look.")
+        self.finish(worker["task"], {"outcome": "succeeded"})
+
+        fetch_started, fetch_release = threading.Event(), threading.Event()
+        real_fetch = gitio.fetch
+
+        def blocked_fetch(*args, **kwargs):
+            fetch_started.set()
+            self.assertTrue(fetch_release.wait(timeout=5))
+            return real_fetch(*args, **kwargs)
+
+        with patch.object(gitio, "fetch", side_effect=blocked_fetch):
+            thread, outcome = self._run_in_thread(commands.drop, self.repo, "widget", why="done")
+            self.assertTrue(fetch_started.wait(timeout=5))
+            try:
+                commands.record(self.repo, "sibling", note="sibling during drop fetch")
+            finally:
+                fetch_release.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+        self.assertNotIn("error", outcome)
+        self.assertEqual(outcome["value"]["state"], "dropped")
+        self.assertEqual(outcome["value"]["cleanup"]["released"], [worker["dispatch"]])
+        self.assertEqual(commands.status(self.repo, "sibling", remote=False)["note"], "sibling during drop fetch")

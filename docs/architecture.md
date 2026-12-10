@@ -112,9 +112,30 @@ shared rebinding lock, then a local file lock keyed by the Run id under `<state 
 Pod holds these through the ownership check and mutation, including across objectives in
 different repositories that share a Run.
 `open`, `dispatch` (including retries and follow-ups), `accept`,
-`record`, `deliver` and `drop` make one `orca orchestration run-current --json --full`
-ownership read when the objective has a Run. `open --run` on a new objective requires that
+`record`, `deliver` and `drop` check ownership with `orca orchestration run-current --json --full`
+when the objective has a Run. `open --run` on a new objective requires that
 binding before writing the objective and its criteria.
+
+Pod never holds its locks across long external checks or read-only remote fetches, so a slow
+check in one objective never blocks `pod resume` or writers on other objectives (including
+objectives sharing the same Run):
+
+- `pod record --check CMD` checks ownership and snapshots the objective, `HEAD` commit, tree and
+  worktree cleanliness under the locks, releases all Pod locks while `CMD` runs, then re-acquires
+  the objective, rebinding and Run locks to write. Under those locks it re-validates that this
+  conversation still owns the Run (`not_current_owner` or `orca_unknown`) and that the objective,
+  commit and tree are unchanged since `CMD` started (`check_stale`), refusing without writing
+  anything if any of them moved.
+- `pod deliver` similarly checks ownership and snapshots the log and `HEAD` under the locks,
+  releases all Pod locks while evaluating Git/GitHub (`git fetch`, pull-request and check reads,
+  and the merge-state settle reads) and any host `authorization_verifier`, then re-acquires the
+  locks to re-validate ownership, log length, commit, tree and a clean worktree (`deliver_stale`)
+  before recording intent and performing the merge, issue update and cleanup. The merge, issue
+  update and cleanup mutations themselves stay under the locks so intent-before-effect stays
+  atomic and fenced.
+- When `record`, `drop` or `deliver` tidies a closed or dropped objective, the `git fetch` that
+  reads the target branch head runs with no Pod lock held before re-taking the locks for cleanup
+  itself (and is skipped when the objective has no dispatched workers to tidy).
 
 In Orca 1.4.286, `run-current` and `run-use` call `resolveCoordinatorTerminalHandle`.
 `resolveOrchestrationTerminalHandle` first delegates to the injected session identity when

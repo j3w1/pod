@@ -192,14 +192,13 @@ class FindingAndAuthorityTests(GateCase):
         head, base = self.git(self.repo, "rev-parse", "HEAD"), self.git(self.repo, "merge-base", "HEAD", "origin/main")
         self.assertEqual(proof.coverage(self.repo, fold(self.entries("issue-5")), head, base)["uncovered"], ["tool.sh"])
 
-    def test_a_check_binds_only_to_the_commit_it_ran_on(self):
+    def test_a_check_refuses_when_the_commit_moves_while_it_runs(self):
         (self.repo / "race.sh").write_text("#!/bin/sh\necho changed > src.txt\ngit add -A\ngit commit -q -m during\n")
         self.git(self.repo, "add", "-A")
         self.git(self.repo, "commit", "-q", "-m", "a check that commits")
-        commands.record(self.repo, None, check="sh race.sh")
-        fact = self.entries("issue-5")[-1]
-        self.assertEqual(fact["exit"], 0)
-        self.assertNotIn("commit", fact)
+        before = self.entries("issue-5")
+        self.refused("check_stale", commands.record, self.repo, None, check="sh race.sh")
+        self.assertEqual(self.entries("issue-5"), before)
 
 
 class RobustnessTests(GateCase):
