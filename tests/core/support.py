@@ -3,22 +3,61 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from unittest.mock import patch
 
+from tests.core import fake_gh, fake_orca
 from tests.support import PodCase
 
 HERE = Path(__file__).resolve().parent
 ROUTES = "schema: pod/v2\nroutes:\n  claude/opus/high: enabled\n  codex/sol/high: enabled\n  codex/sol/low: disabled\npreferred: claude/opus/high\npinned: null\n"
 SLUG = "acme/widgets"
+_STANDINS = {"orca": fake_orca.dispatch, "gh": fake_gh.dispatch}
 
 
 class CoreCase(PodCase):
     def setUp(self):
         super().setUp()
+        self._default_fakes: dict[str, bytes] = {}
         for name in ("orca", "gh"):
-            self.script(name, f"#!/bin/sh\nexec {sys.executable} -B {HERE / ('fake_' + name + '.py')} \"$@\"\n")
+            body = f"#!/bin/sh\nexec {sys.executable} -B {HERE / ('fake_' + name + '.py')} \"$@\"\n"
+            self._default_fakes[name] = body.encode("utf-8")
+            self.script(name, body)
+        # Run unmodified fake_orca/fake_gh calls in-process instead of spawning a fresh Python interpreter
+        # thousands of times per suite (which becomes ~4-5x slower when CI downloads a fresh CPython
+        # whose setup.sh resets .py mtimes and invalidates stdlib .pyc under PYTHONDONTWRITEBYTECODE=1).
+        real_run = subprocess.run
+
+        def run_standin(args, *pos, **kwargs):
+            if (not pos and not kwargs.get("shell") and isinstance(args, (list, tuple)) and args
+                    and args[0] in _STANDINS and kwargs.get("capture_output")
+                    and kwargs.get("stdout") is None and kwargs.get("stderr") is None
+                    and kwargs.get("stdin") in (None, subprocess.DEVNULL)):
+                name = args[0]
+                env = os.environ if kwargs.get("env") is None else kwargs["env"]
+                target = self.bin / name
+                if (shutil.which(name, path=env.get("PATH", "")) == str(target)
+                        and target.read_bytes() == self._default_fakes[name]):
+                    raw_input = kwargs.get("input")
+                    if isinstance(raw_input, bytes):
+                        stdin_text = raw_input.decode("utf-8", errors="replace")
+                    elif isinstance(raw_input, str):
+                        stdin_text = raw_input
+                    else:
+                        stdin_text = ""
+                    code, out, err = _STANDINS[name](list(args[1:]), env, lambda: stdin_text)
+                    text_mode = bool(kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding"))
+                    stdout, stderr = (out, err) if text_mode else (out.encode("utf-8"), err.encode("utf-8"))
+                    if kwargs.get("check") and code:
+                        raise subprocess.CalledProcessError(code, args, output=stdout, stderr=stderr)
+                    return subprocess.CompletedProcess(args, code, stdout, stderr)
+            return real_run(args, *pos, **kwargs)
+
+        standin = patch("subprocess.run", side_effect=run_standin)
+        standin.start()
+        self.addCleanup(standin.stop)
         self.orca_file, self.gh_file = self.tmp / "orca.json", self.tmp / "gh.json"
         os.environ.update(FAKE_ORCA_STATE=str(self.orca_file), FAKE_GH_STATE=str(self.gh_file), ORCA_TERMINAL_HANDLE="term_one",
                           GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",

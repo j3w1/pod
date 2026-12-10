@@ -8,88 +8,83 @@ import os
 import subprocess
 import sys
 
-STATE = os.environ["FAKE_ORCA_STATE"]
-ME = os.environ.get("ORCA_TERMINAL_HANDLE")
-
-
-def load():
+def _load(state_path):
     try:
-        with open(STATE) as stream:
+        with open(state_path) as stream:
             return json.load(stream)
     except FileNotFoundError:
         return {"runs": {}, "tasks": {}, "workers": {}, "requests": {}, "bound": {}, "starts": 0, "fail": None}
-
-
-def reply(ok, value, state=None):
-    if state is not None:
-        with open(STATE, "w") as stream:
-            json.dump(state, stream)
-    print(json.dumps({"ok": True, "result": value} if ok else {"ok": False, "error": value}))
-    raise SystemExit(0 if ok else 1)
 
 
 def option(args, name, default=None):
     return args[args.index(name) + 1] if name in args else default
 
 
-def main():
-    if "--full" in sys.argv and sys.argv[1] != "orchestration":
-        print(json.dumps({"ok": False, "error": {"code": "invalid_argument", "message": "Unknown flag --full"}}))
-        raise SystemExit(1)
-    args = [item for item in sys.argv[1:] if item not in ("--json", "--full")]
-    state = load()
+def dispatch(argv, env, read_stdin):
+    state_path = env["FAKE_ORCA_STATE"]
+    me = env.get("ORCA_TERMINAL_HANDLE")
+
+    def reply(ok, value, state=None):
+        if state is not None:
+            with open(state_path, "w") as stream:
+                json.dump(state, stream)
+        return (0 if ok else 1), json.dumps({"ok": True, "result": value} if ok else {"ok": False, "error": value}) + "\n", ""
+
+    if "--full" in argv and argv[:1] != ["orchestration"]:
+        return 1, json.dumps({"ok": False, "error": {"code": "invalid_argument", "message": "Unknown flag --full"}}) + "\n", ""
+    args = [item for item in argv if item not in ("--json", "--full")]
+    state = _load(state_path)
     command = args[1] if args[:1] == ["orchestration"] else None
     if command and state.get("fail") == command:
         state["fail"] = None
-        with open(STATE, "w") as stream:
+        with open(state_path, "w") as stream:
             json.dump(state, stream)
-        print("not json")
-        raise SystemExit(1)
+        return 1, "not json\n", ""
     if command == "run-current":
         if "run_current_reply" in state:
-            reply(True, state["run_current_reply"])
-        session = os.environ.get("ORCA_AGENT_SESSION_ID")
+            return reply(True, state["run_current_reply"])
+        session = env.get("ORCA_AGENT_SESSION_ID")
         if session and "session_runs" in state:
-            reply(True, {"run": state["runs"].get(state["session_runs"].get(session))})
+            return reply(True, {"run": state["runs"].get(state["session_runs"].get(session))})
         panes = state.get("pane_handles", {})
-        caller = ME if ME in panes.values() else panes.get(os.environ.get("ORCA_PANE_KEY"), ME)
+        caller = me if me in panes.values() else panes.get(env.get("ORCA_PANE_KEY"), me)
         run = next((run for run in reversed(state["runs"].values()) if caller and run["coordinator_handle"] == caller), None)
-        reply(True, {"run": run})
+        return reply(True, {"run": run})
     if command == "run-create":
         run = f"run_{len(state['runs']) + 1}"
-        state["runs"][run] = {"id": run, "coordinator_handle": ME, "consumer_generation": 1}
-        state["bound"][ME] = run
-        reply(True, {"run": state["runs"][run]}, state)
+        state["runs"][run] = {"id": run, "coordinator_handle": me, "consumer_generation": 1}
+        state["bound"][me] = run
+        return reply(True, {"run": state["runs"][run]}, state)
     if command in ("run-use", "run-show"):
         if command == "run-show" and "run_show_reply" in state:
-            reply(True, state["run_show_reply"])
+            return reply(True, state["run_show_reply"])
         run = state["runs"].get(option(args, "--id"))
         if not run:
-            reply(False, {"code": "run_not_found", "message": "no such Run"})
+            return reply(False, {"code": "run_not_found", "message": "no such Run"})
         if command == "run-use":
             if "run_use_reply" in state:
-                reply(True, state["run_use_reply"])
+                return reply(True, state["run_use_reply"])
             for other in state["runs"].values():
-                if other is not run and other["coordinator_handle"] == ME:
+                if other is not run and other["coordinator_handle"] == me:
                     other.update(coordinator_handle=None, consumer_generation=other["consumer_generation"] + 1)
-            if run["coordinator_handle"] != ME:
-                run.update(coordinator_handle=ME, consumer_generation=run["consumer_generation"] + 1)
-            state["bound"][ME] = run["id"]
-        reply(True, {"run": run}, state)
+            if run["coordinator_handle"] != me:
+                run.update(coordinator_handle=me, consumer_generation=run["consumer_generation"] + 1)
+            state["bound"][me] = run["id"]
+        return reply(True, {"run": run}, state)
     if command == "worker-start":
         run = state["runs"].get(option(args, "--run"))
         request = option(args, "--retry-request")
-        spec = sys.stdin.read() if option(args, "--spec-file") == "-" else option(args, "--spec", "")
+        spec = read_stdin() if option(args, "--spec-file") == "-" else option(args, "--spec", "")
         if request in state["requests"]:
             first = state["requests"][request]
             if first["spec"] != spec:
-                reply(False, {"code": "request_mismatch", "message": "already used with different input"})
-            reply(True, {**first["receipt"], "mutation": {"requestId": request, "replayed": True}})
-        if not run or run["coordinator_handle"] != ME:
-            reply(False, {"code": "consumer_fenced", "message": "worker-start needs the coordinator bound to the Run"})
+                return reply(False, {"code": "request_mismatch", "message": "already used with different input"})
+            return reply(True, {**first["receipt"], "mutation": {"requestId": request, "replayed": True}})
+        if not run or run["coordinator_handle"] != me:
+            return reply(False, {"code": "consumer_fenced", "message": "worker-start needs the coordinator bound to the Run"})
         state["starts"] += 1
         number = len(state["tasks"]) + 1
-        task, dispatch = f"task_{number}", f"ctx_{number}"
+        task, dispatch_id = f"task_{number}", f"ctx_{number}"
         state["tasks"][task] = {"id": task, "run_id": run["id"], "task_title": option(args, "--task-title"),
                                 "status": "dispatched", "result": None, "spec": spec,
                                 "worktree": option(args, "--worktree"),
@@ -98,111 +93,111 @@ def main():
         where = option(args, "--worktree", "")
         if where.startswith("new-"):               # Orca makes a real worktree from the named repository and branch
             repo = option(args, "--repo", "")[len("path:"):]
-            place = os.path.join(os.path.dirname(STATE), f"worker-{number}")
+            place = os.path.join(os.path.dirname(state_path), f"worker-{number}")
             subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", f"worker/{number}", place,
-                            option(args, "--base-branch")], check=True, capture_output=True)
+                            option(args, "--base-branch")], check=True, capture_output=True, env=dict(env))
             state.setdefault("worktrees", {})[place] = repo
         else:
             folders = {row["address"]: row["path"] for row in state.get("folders", [])}
             place = folders.get(where) or where[len("path:"):]
         folders = {row["address"]: row["path"] for row in state.get("folders", [])}
-        handle = f"term_{dispatch}"
-        state["workers"][dispatch] = {"dispatchId": dispatch, "taskId": task, "runId": run["id"], "workerState": "running",
-                                      "dispatchStatus": "dispatched", "terminalState": "active",
-                                      "agentTerminalHandle": handle, "ownWorktree": where.startswith("new-"),
-                                      "resource": {"ownershipState": "owned", "retainedReason": None,
-                                                   "worktreeId": f"repo::{place}",
-                                                   **({"workspace": where} if where in folders else {})}}
+        handle = f"term_{dispatch_id}"
+        state["workers"][dispatch_id] = {"dispatchId": dispatch_id, "taskId": task, "runId": run["id"], "workerState": "running",
+                                         "dispatchStatus": "dispatched", "terminalState": "active",
+                                         "agentTerminalHandle": handle, "ownWorktree": where.startswith("new-"),
+                                         "resource": {"ownershipState": "owned", "retainedReason": None,
+                                                      "worktreeId": f"repo::{place}",
+                                                      **({"workspace": where} if where in folders else {})}}
         titles = state.setdefault("titles", {})
         if handle not in titles:
             titles[handle] = state["initial_title"] if "initial_title" in state else f"worker-{task}"
         route = {"agent": option(args, "--agent"), "model": option(args, "--model"), "effort": option(args, "--effort")}
-        receipt = {"taskId": task, "dispatchId": dispatch, "launch": {"requested": route, "effective": state.get("effective") or route}}
+        receipt = {"taskId": task, "dispatchId": dispatch_id, "launch": {"requested": route, "effective": state.get("effective") or route}}
         state["requests"][request] = {"spec": spec, "receipt": receipt}
         if state.get("start_fails"):
-            state["workers"][dispatch].update(workerState="failed", dispatchStatus="failed", lastFailure=state["start_fails"])
+            state["workers"][dispatch_id].update(workerState="failed", dispatchStatus="failed", lastFailure=state["start_fails"])
             state["tasks"][task]["status"] = "failed"
             receipt["state"] = "failed"
         if state.get("start_task_only"):
-            del state["workers"][dispatch], titles[handle]
+            del state["workers"][dispatch_id], titles[handle]
             state["tasks"][task]["status"] = "pending"
             receipt.pop("dispatchId")
             receipt["state"] = "outcome_unknown"
         if state.get("lose_reply"):
             state["lose_reply"] = False
-            with open(STATE, "w") as stream:
+            with open(state_path, "w") as stream:
                 json.dump(state, stream)
-            raise SystemExit(1)
+            return 1, "", ""
         start_reply = {k: v for k, v in receipt.items() if k != "launch"} if state.get("omit_start_launch") else receipt
-        reply(True, {**start_reply, "mutation": {"requestId": request, "replayed": False}}, state)
+        return reply(True, {**start_reply, "mutation": {"requestId": request, "replayed": False}}, state)
     if command == "send" and (option(args, "--to") or "").startswith(("run:", "term_")):
         recipient = option(args, "--to")
         request = option(args, "--retry-request")
         if option(args, "--environment") != "local" or option(args, "--type") != "handoff" or not request:
-            reply(False, {"code": "invalid_argument", "message": "expected a local handoff with a request id"})
+            return reply(False, {"code": "invalid_argument", "message": "expected a local handoff with a request id"})
         state["wake_attempts"] = state.get("wake_attempts", 0) + 1
         state.setdefault("wake_requests", []).append(request)
         if request in state["requests"]:
-            reply(True, state["requests"][request]["receipt"], state)
+            return reply(True, state["requests"][request]["receipt"], state)
         active = next((row for row in state["workers"].values()
-                       if row.get("agentTerminalHandle") == ME and row.get("dispatchStatus") == "dispatched"), None)
+                       if row.get("agentTerminalHandle") == me and row.get("dispatchStatus") == "dispatched"), None)
         if recipient.startswith("run:"):
             run = recipient[len("run:"):]
             if run not in state["runs"]:
-                reply(False, {"code": "run_not_found", "message": "no such Run"}, state)
+                return reply(False, {"code": "run_not_found", "message": "no such Run"}, state)
             if active and active["runId"] != run:
-                reply(False, {"code": "dispatch_run_mismatch", "message": "sender works in a different Run"}, state)
+                return reply(False, {"code": "dispatch_run_mismatch", "message": "sender works in a different Run"}, state)
         else:
             # Orca infers the sender's Dispatch Run first, then resolves the terminal's bound Run mailbox.
             run = next((row["id"] for row in state["runs"].values() if row["coordinator_handle"] == recipient), None)
             if run is None:
-                reply(False, {"code": "terminal_not_found", "message": "no such coordinator terminal"}, state)
+                return reply(False, {"code": "terminal_not_found", "message": "no such coordinator terminal"}, state)
         if state.get("wake_refuses"):
-            reply(False, {"code": "send_refused", "message": "mail unavailable"}, state)
+            return reply(False, {"code": "send_refused", "message": "mail unavailable"}, state)
         pending = state.setdefault("pending_wakes", {})
-        inputs = {"to": recipient, "from": ME}
+        inputs = {"to": recipient, "from": me}
         if request in pending:
             if inputs != pending[request]:
-                reply(False, {"code": "request_mismatch", "message": "pending request has different input"}, state)
+                return reply(False, {"code": "request_mismatch", "message": "pending request has different input"}, state)
             if state.get("wake_pending_stays"):
-                reply(False, {"code": "operation_unknown", "message": "original send has no outcome"}, state)
+                return reply(False, {"code": "operation_unknown", "message": "original send has no outcome"}, state)
             del pending[request]
         if state.get("lose_pending_wake_reply"):
             state["lose_pending_wake_reply"] = False
             pending[request] = inputs
-            reply(False, {"code": "runtime_timeout", "message": "lost response before the send completed"}, state)
+            return reply(False, {"code": "runtime_timeout", "message": "lost response before the send completed"}, state)
         sent = state.setdefault("run_mail", [])
         sent.append({"to": f"run:{run}", "subject": option(args, "--subject"), "body": option(args, "--body")})
         receipt = {"message": {"id": f"msg_{len(sent)}", "to_handle": f"run:{run}"}}
         state["requests"][request] = {"receipt": receipt}
         if state.get("lose_wake_reply"):
             state["lose_wake_reply"] = False
-            with open(STATE, "w") as stream:
+            with open(state_path, "w") as stream:
                 json.dump(state, stream)
-            raise SystemExit(1)
-        reply(True, receipt, state)
+            return 1, "", ""
+        return reply(True, receipt, state)
     if command == "send" and (option(args, "--to") or "").startswith("dispatch:"):
         # Mail to a working worker joins its turn; to a finished one Orca starts a follow-up Task with its own
         # Dispatch in the same terminal, and the receipt names both. A repeated request replays its receipt.
         request = option(args, "--retry-request")
-        body = sys.stdin.read() if option(args, "--body-file") == "-" else option(args, "--body", "")
+        body = read_stdin() if option(args, "--body-file") == "-" else option(args, "--body", "")
         if request in state["requests"]:
             first = state["requests"][request]
             if first["spec"] != body:
-                reply(False, {"code": "request_mismatch", "message": "already used with different input"})
-            reply(True, {**first["receipt"], "mutation": {"requestId": request, "replayed": True}})
+                return reply(False, {"code": "request_mismatch", "message": "already used with different input"})
+            return reply(True, {**first["receipt"], "mutation": {"requestId": request, "replayed": True}})
         run = state["runs"].get(option(args, "--run"))
-        if not run or run["coordinator_handle"] != ME:
-            reply(False, {"code": "consumer_fenced", "message": "send needs the coordinator bound to the Run"})
+        if not run or run["coordinator_handle"] != me:
+            return reply(False, {"code": "consumer_fenced", "message": "send needs the coordinator bound to the Run"})
         if state.get("send_empty"):                 # an answer that says nothing about what happened
-            reply(True, {})
+            return reply(True, {})
         if state.get("send_reply") is not None:     # a partial answer, exactly as given
-            reply(True, state["send_reply"])
+            return reply(True, state["send_reply"])
         if state.get("send_refuses"):
-            reply(False, {"code": state["send_refuses"], "message": "this Dispatch takes no follow-up"})
+            return reply(False, {"code": state["send_refuses"], "message": "this Dispatch takes no follow-up"})
         old = state["workers"].get(option(args, "--to")[len("dispatch:"):])
         if not old:
-            reply(False, {"code": "dispatch_not_found", "message": "no such Dispatch"})
+            return reply(False, {"code": "dispatch_not_found", "message": "no such Dispatch"})
         while True:                                 # Orca steers mail for a chain to its newest Dispatch
             newer = [row for row in state["workers"].values() if row.get("followUpOf") == old["dispatchId"]]
             if not newer:
@@ -214,23 +209,23 @@ def main():
             state["requests"][request] = {"spec": body, "receipt": receipt}
             if state.get("lose_reply"):
                 state["lose_reply"] = False
-                with open(STATE, "w") as stream:
+                with open(state_path, "w") as stream:
                     json.dump(state, stream)
-                raise SystemExit(1)
-            reply(True, receipt, state)
+                return 1, "", ""
+            return reply(True, receipt, state)
         number = len(state["tasks"]) + 1
-        task, dispatch = f"task_{number}", f"ctx_{number}"
+        task, dispatch_id = f"task_{number}", f"ctx_{number}"
         state["tasks"][task] = {"id": task, "run_id": old["runId"], "task_title": option(args, "--subject"),
                                 "status": "dispatched", "result": None, "spec": body}
-        worker_row = {**json.loads(json.dumps(old)), "dispatchId": dispatch, "taskId": task,
+        worker_row = {**json.loads(json.dumps(old)), "dispatchId": dispatch_id, "taskId": task,
                       "workerState": "running", "dispatchStatus": "dispatched", "terminalState": "active",
                       "followUpOf": old["dispatchId"]}
         if state.get("follow_new_terminal"):
-            worker_row["agentTerminalHandle"] = f"term_{dispatch}"
+            worker_row["agentTerminalHandle"] = f"term_{dispatch_id}"
         if state.get("follow_title") is not None:
             state.setdefault("titles", {})[worker_row["agentTerminalHandle"]] = state["follow_title"]
-        state["workers"][dispatch] = worker_row
-        receipt = {"taskId": task, "dispatchId": dispatch, "runId": old["runId"], "state": "ready",
+        state["workers"][dispatch_id] = worker_row
+        receipt = {"taskId": task, "dispatchId": dispatch_id, "runId": old["runId"], "state": "ready",
                    "delivery": state.get("delivery", "follow_up"), "followUpOf": old["dispatchId"],
                    "launch": {"requested": {"agent": None, "model": None, "effort": None},
                               "effective": state.get("follow_launch") or {"agent": None, "model": None, "effort": None}}}
@@ -239,41 +234,41 @@ def main():
         state["requests"][request] = {"spec": body, "receipt": receipt}
         if state.get("lose_reply"):
             state["lose_reply"] = False
-            with open(STATE, "w") as stream:
+            with open(state_path, "w") as stream:
                 json.dump(state, stream)
-            raise SystemExit(1)
-        reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
+            return 1, "", ""
+        return reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
     if command == "worker-release":
         row = state["workers"][option(args, "--dispatch")]
         if row["terminalState"] not in ("reclaimable", "retained"):      # an explicit release also ends a kept terminal
-            reply(False, {"code": "worker_not_releasable", "message": f"terminal is {row['terminalState']}"})
+            return reply(False, {"code": "worker_not_releasable", "message": f"terminal is {row['terminalState']}"})
         if state.get("release_stays"):              # Orca answers ok and the terminal is still there
-            reply(True, {"dispatchId": row["dispatchId"], "state": state["release_stays"]}, state)
+            return reply(True, {"dispatchId": row["dispatchId"], "state": state["release_stays"]}, state)
         row["terminalState"] = "released"
         state["releases"] = state.get("releases", 0) + 1
-        reply(True, {"dispatchId": row["dispatchId"], "state": "released"}, state)
+        return reply(True, {"dispatchId": row["dispatchId"], "state": "released"}, state)
     if args[:2] == ["worktree", "rm"]:
         place = option(args, "--worktree")[len("path:"):]
         state["removal_attempts"] = state.get("removal_attempts", 0) + 1
         done = None if state.get("removal_fails") or "--force" in args else subprocess.run(
-            ["git", "-C", state["worktrees"][place], "worktree", "remove", place], capture_output=True, text=True)
+            ["git", "-C", state["worktrees"][place], "worktree", "remove", place], capture_output=True, text=True, env=dict(env))
         if done is None or done.returncode:
-            reply(False, {"code": "worktree_remove_failed", "message": done.stderr if done else "the disk said no"}, state)
-        reply(True, {"removed": True}, state)
+            return reply(False, {"code": "worktree_remove_failed", "message": done.stderr if done else "the disk said no"}, state)
+        return reply(True, {"removed": True}, state)
     if args[:2] == ["terminal", "rename"]:
         state.setdefault("rename_calls", []).append(
             {"terminal": option(args, "--terminal"), "title": option(args, "--title")})
         if state.get("rename_fails"):
-            reply(False, {"code": "terminal_not_found", "message": "no such terminal"}, state)
+            return reply(False, {"code": "terminal_not_found", "message": "no such terminal"}, state)
         state.setdefault("titles", {})[option(args, "--terminal")] = option(args, "--title")
-        reply(True, {"renamed": True}, state)
+        return reply(True, {"renamed": True}, state)
     if args[:2] == ["terminal", "list"]:
         if state.get("list_fails"):
-            reply(False, {"code": "terminal_list_failed", "message": "cannot list terminals"})
+            return reply(False, {"code": "terminal_list_failed", "message": "cannot list terminals"})
         raw = option(args, "--worktree")
         place = raw[len("path:"):] if raw and raw.startswith("path:") else None
         if place is not None and sum(row["path"] == place for row in state.get("folders", [])) > 1:
-            reply(False, {"code": "selector_ambiguous", "message": "selector_ambiguous"})    # folder workspaces share a path
+            return reply(False, {"code": "selector_ambiguous", "message": "selector_ambiguous"})    # folder workspaces share a path
         exact = raw if raw and not raw.startswith("path:") else None
         titles = state.get("titles", {})
         own = []
@@ -291,21 +286,21 @@ def main():
             own.append(item)
         extra = (state.get("open_terminals", {}).get(place, []) if place is not None
                  else [item for items in state.get("open_terminals", {}).values() for item in items])
-        reply(True, {"terminals": own + extra})
+        return reply(True, {"terminals": own + extra})
     if command == "worker-show":
         row = state["workers"].get(option(args, "--dispatch"), {})
-        reply(True, {"dispatch": {"id": row.get("dispatchId"), "status": row.get("dispatchStatus"),
-                                  "lastFailure": row.get("lastFailure")}})
+        return reply(True, {"dispatch": {"id": row.get("dispatchId"), "status": row.get("dispatchStatus"),
+                                         "lastFailure": row.get("lastFailure")}})
     if command == "request-show":
         request = option(args, "--request")
         known = state["requests"].get(request)
         if request in state.get("pending_wakes", {}):
-            reply(True, {"requestId": request, "state": "pending"})
-        reply(True, {"requestId": request, "state": "completed" if known else "absent",
-                     **({"receipt": known["receipt"]} if known else {})})
+            return reply(True, {"requestId": request, "state": "pending"})
+        return reply(True, {"requestId": request, "state": "completed" if known else "absent",
+                            **({"receipt": known["receipt"]} if known else {})})
     if command == "worker-list":
         explicit = option(args, "--run")
-        bound = state["bound"].get(os.environ.get("ORCA_TERMINAL_HANDLE"))
+        bound = state["bound"].get(me)
         run = explicit or bound
         terminal_state = option(args, "--terminal-state")
         rows = [row for row in state["workers"].values()
@@ -319,48 +314,58 @@ def main():
             state["capacity_reads"] = state.get("capacity_reads", 0) + 1
             rows = [{"projection": {"liveness": {"verdict": "live"}}, **row} for row in rows]
             if offset and state.get("capacity_page_failure"):
-                reply(False, {"code": "invalid_cursor", "message": "could not continue the worker inventory"}, state)
+                return reply(False, {"code": "invalid_cursor", "message": "could not continue the worker inventory"}, state)
             if more and offset and state.get("capacity_repeat_cursor"):
                 cursor = str(offset)
         scope = state.get("capacity_scope") if terminal_state else None
-        reply(True, {"workers": rows[offset:end], "scope": {"source": scope or ("flag" if explicit else "bound" if bound else "all")},
-                     "page": {"total": len(rows), "hasMore": more, "nextCursor": cursor}},
-              state if terminal_state else None)
+        return reply(True, {"workers": rows[offset:end], "scope": {"source": scope or ("flag" if explicit else "bound" if bound else "all")},
+                            "page": {"total": len(rows), "hasMore": more, "nextCursor": cursor}},
+                     state if terminal_state else None)
     if command == "task-list":
-        hidden = ("base_branch", "repo") if "--full" in sys.argv else ("spec", "base_branch", "repo")
+        hidden = ("base_branch", "repo") if "--full" in argv else ("spec", "base_branch", "repo")
         rows = [{key: value for key, value in row.items() if key not in hidden} for row in state["tasks"].values()
                 if row["run_id"] == option(args, "--run")]
         if (limit := state.get("task_title_limit")) is not None:
             for row in rows:
                 if len(row["task_title"]) > limit:
                     row["task_title"] = row["task_title"][:limit - 1] + "…"
-        reply(True, {"tasks": rows})
+        return reply(True, {"tasks": rows})
     if args[:2] == ["terminal", "show"]:            # the workspace Orca started this terminal in
         if state.get("terminal_show_unavailable"):
-            reply(False, {"code": "runtime_unavailable", "message": "terminal lookup unavailable"})
+            return reply(False, {"code": "runtime_unavailable", "message": "terminal lookup unavailable"})
         held = state.get("terminals", {}).get(option(args, "--terminal"))
         if held is None:
-            reply(False, {"code": "terminal_not_found", "message": "no such terminal"})
+            return reply(False, {"code": "terminal_not_found", "message": "no such terminal"})
         rows = [row for row in state.get("folders", []) if row["id"] == held]
-        reply(True, {"terminal": {"handle": option(args, "--terminal"), "worktreeId": held,
-                                  "worktreePath": rows[0]["path"] if rows else None}})
+        return reply(True, {"terminal": {"handle": option(args, "--terminal"), "worktreeId": held,
+                                         "worktreePath": rows[0]["path"] if rows else None}})
     if args[:2] == ["worktree", "show"]:            # folder workspaces only; Git repositories never ask
         state["shows"] = state.get("shows", 0) + 1
         wanted = option(args, "--worktree")
         rows = [row for row in state.get("folders", []) if wanted in (row["address"], f"id:{row['id']}")]
         if len(rows) > 1:                           # Orca refuses an exact selector shared by several workspaces
-            reply(False, {"code": "selector_ambiguous", "message": f"{wanted} matches several workspaces"}, state)
+            return reply(False, {"code": "selector_ambiguous", "message": f"{wanted} matches several workspaces"}, state)
         for row in rows:
-            reply(True, {"worktree": {"id": row["id"], "repoId": row["repoId"], "path": row["path"], "branch": "",
-                                      "head": "", **({"instanceId": row["instanceId"]} if row.get("instanceId") else {}),
-                                      "address": {"environment": "local", "worktree": row["address"]}}}, state)
-        reply(False, {"code": "selector_not_found", "message": f"no workspace {wanted}"}, state)
+            return reply(True, {"worktree": {"id": row["id"], "repoId": row["repoId"], "path": row["path"], "branch": "",
+                                             "head": "", **({"instanceId": row["instanceId"]} if row.get("instanceId") else {}),
+                                             "address": {"environment": "local", "worktree": row["address"]}}}, state)
+        return reply(False, {"code": "selector_not_found", "message": f"no workspace {wanted}"}, state)
     if args[:2] == ["repo", "show"]:
         project = option(args, "--repo")[len("id:"):]
         if project in state.get("repos", {}):
-            reply(True, {"repo": {"id": project, "kind": state["repos"][project]}})
-        reply(False, {"code": "repo_not_found", "message": "no such repo"})
-    reply(False, {"code": "unknown_command", "message": " ".join(args)})
+            return reply(True, {"repo": {"id": project, "kind": state["repos"][project]}})
+        return reply(False, {"code": "repo_not_found", "message": "no such repo"})
+    return reply(False, {"code": "unknown_command", "message": " ".join(args)})
 
 
-main()
+def main():
+    code, out, err = dispatch(sys.argv[1:], os.environ, sys.stdin.read)
+    if out:
+        sys.stdout.write(out)
+    if err:
+        sys.stderr.write(err)
+    raise SystemExit(code)
+
+
+if __name__ == "__main__":
+    main()

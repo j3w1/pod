@@ -2,6 +2,7 @@
 
 import json
 import os
+from unittest.mock import patch
 
 from pod import commands, gate, gitio, log, proof
 from pod.state import fold
@@ -374,3 +375,20 @@ class FinalReviewTests(GateCase):
     def test_requests_of_the_same_objective_name_in_two_repositories_differ(self):
         from pod import orca
         self.assertNotEqual(orca.request_id("acme--widgets", "issue-5", "a1", 1), orca.request_id("acme--gears", "issue-5", "a1", 1))
+
+    def test_core_standins_dispatch_in_process_and_fall_back_when_overridden_or_removed(self):
+        from pod import github, orca
+        self.issue(5, "Widget", "Body")
+        with patch("subprocess.Popen", side_effect=AssertionError("default stand-in should run in-process")):
+            run = orca.run_create("In-process check")
+            self.assertEqual(orca.run_current()["id"], run)
+            self.assertEqual(orca.active_workers(), set())
+            self.assertEqual(github.issue("acme/widgets", 5)["title"], "Widget")
+            self.assertTrue(github.comment_issue("acme/widgets", 5, "noted"))
+        self.assertEqual(self.gh()["comments"], ["noted"])
+
+        self.script("orca", '#!/bin/sh\necho \'{"ok": true, "result": {"custom": true}}\'\n')
+        self.assertEqual(orca.call("orchestration", "run-current"), {"custom": True})
+
+        (self.bin / "orca").unlink()
+        self.refused("orca_unavailable", orca.call, "orchestration", "run-current")
