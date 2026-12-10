@@ -892,6 +892,8 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                 plan_digest = _plan_digest(spec)
             else:
                 frozen = gitio.commit(root, commit or "HEAD")
+                author_routes = folded.author_routes(root, frozen)
+                authors = {routefile.route_family(item) for item in author_routes}
                 eff_role = role
                 if eff_role is None and profile:
                     prof_obj = routefile.effective_profiles(preferences, objective=scope_objective).get(profile)
@@ -1013,7 +1015,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         if state.closed:
             raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
         if retry:
-            return _settle_start(writer, state, retry)
+            return _settle_start(writer, state, retry, root=root)
         if follow_up:
             return _follow_up(writer, target, root, state, follow_up, title=title, spec=spec, commit=commit)
         if (role is None and profile is None) or (role is not None and role not in ROLES) or not (title or "").strip() or not spec:
@@ -1024,13 +1026,14 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                                objective=state.id)
         if admission.error_code == "role_held":    # the admission decision comes before anything else is checked
             raise PodError(admission.error_code, admission.error_message, fix=admission.error_fix)
-        authors = state.author_families()
-        author_routes = state.author_routes()
         in_folder = folder(state)
         if in_folder:
             _folder_after(state, after)
             worktree = _folder_worktree(state, worktree, commit)
         base = None if in_folder else gitio.commit(root, commit or "HEAD")
+        author_root = None if in_folder else root
+        author_routes = state.author_routes(author_root, base)
+        authors = {routefile.route_family(item) for item in author_routes}
         notes = _reviewer_note_lines(state)
         excluded = list(exclude_agents or ())
         paths_ = gitio.declared(paths_)
@@ -1546,7 +1549,7 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict, *, counts=Non
     return result
 
 
-def _dispatch_author_families(state: State, row: dict) -> set[str]:
+def _dispatch_author_families(state: State, row: dict, *, root: Path | None = None) -> set[str]:
     """Author families as of this assignment's dispatch, never later integrations."""
     recorded = row.get("author_families")
     if isinstance(recorded, list):
@@ -1559,7 +1562,8 @@ def _dispatch_author_families(state: State, row: dict) -> set[str]:
                 break
             prior.append(entry)
         if prior and prior[0].get("kind") == "objective":
-            return fold(prior).author_families()
+            author_root = None if folder(state) else root
+            return fold(prior).author_families(author_root, row.get("base"))
     return set()
 
 
@@ -1777,7 +1781,8 @@ def _discard_unbound_start(writer, ident: str, candidates: dict, workers: list[d
     return {"assignment": ident, "void": True, "decision": "discarded"}
 
 
-def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, why: str | None = None) -> dict:
+def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, why: str | None = None,
+                  root: Path | None = None) -> dict:
     """Read back a lost start reply, under the objective lock. Never start a worker here."""
     row = state.assignments.get(ident)
     if not row:
@@ -1853,7 +1858,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
     result = _started(
         writer, ident, started_info, row["route"],
         role=row.get("role"),
-        authors=_dispatch_author_families(state, row) if row.get("role") == "review" else None,
+        authors=_dispatch_author_families(state, row, root=root) if row.get("role") == "review" else None,
         primary_agent=primary_agent,
         fallback_reason=row.get("requested_review_fallback_reason"),
         same_family_fallback=row.get("requested_same_family_fallback"),
@@ -1924,7 +1929,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             raise PodError("assignment_unknown", f"There is no started assignment {ident}.", fix="run `pod status` for the ids")
         if not row.get("task"):
             if discarded and not refused and not integrated and not folder(state) and not row.get("follows"):
-                return _settle_start(writer, state, ident, discarded=True, why=why)
+                return _settle_start(writer, state, ident, discarded=True, why=why, root=root)
             raise PodError("start_unknown", f"Whether {ident} started is not known yet.", fix=f"run `pod dispatch --retry {ident}`")
         run = state.objective["run"]
         task = orca.tasks(run).get(row["task"])
@@ -2040,7 +2045,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                             same_session = bool(review_handle and review_handle in impl_handles)
                         except PodError:
                             pass
-                    dispatch_authors = _dispatch_author_families(state, row)
+                    dispatch_authors = _dispatch_author_families(state, row, root=root)
                     authors = sorted(dispatch_authors)
                     primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
                     stored_tag = row.get("review_independence")

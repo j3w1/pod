@@ -292,9 +292,11 @@ objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged
   bytes (`preferences_changed`, the edited copy is kept and its path reported), then that the
   result is readable if the original was, and keeps the live file's mode. Known limit: an editor that
   returns but keeps the copy open and writes again after Pod's last check is not detected.
-  **Known limits (0.23.4):** author families and routes for reviewer filtering and the recorded
-  `author_families` still come from the whole objective, not the reviewed commit (tracked in
-  pod#348).
+  When a review is bound to a commit, author families and routes for reviewer filtering,
+  retry and the recorded `author_families` on the assignment and accepted `review` fact come from
+  integrated `implement` assignments whose integrated commit is in the reviewed commit's history
+  (keeping assignments whose integrated commit is missing or cannot be checked by Git); reviews
+  without a bound commit count every integrated `implement` assignment of the objective.
 - `pod dispatch --follow-up aN` sends the next step of an investigation to aN's Dispatch with
   `orchestration send --to dispatch:<id>`, under a request id derived like a start's. Orca turns
   mail to a finished worker into a follow-up Task with its own Dispatch, continuing the same
