@@ -1,11 +1,14 @@
 import fcntl
 import hashlib
 import os
+from pathlib import Path
+import select
+import shlex
 import subprocess
 import threading
 from unittest.mock import call, patch
 
-from pod import commands, gate, log, orca, paths
+from pod import commands, gate, gitio, log, orca, paths
 from pod.errors import PodError
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
@@ -274,13 +277,34 @@ class UnlockedExternalStepTests(CoreCase):
         finally:
             os.close(fd)
 
-    def _assert_locked(self, path):
+    def _is_locked(self, path):
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            with self.assertRaises(BlockingIOError):
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
         finally:
             os.close(fd)
+
+    def _assert_locked(self, path):
+        self.assertTrue(self._is_locked(path), f"expected {path} to be exclusively locked")
+
+    def _checkout_lock_path(self, checkout):
+        key = hashlib.sha256(os.fsencode(Path(checkout).resolve())).hexdigest()
+        return paths.state_home() / "run-locks" / f"checkout-{key}.lock"
+
+    def _fifo(self, name):
+        path = self.tmp / name
+        os.mkfifo(path)
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+        return path, fd
+
+    def _wait_fifo(self, fd, timeout=5.0):
+        ready, _, _ = select.select([fd], [], [], timeout)
+        self.assertTrue(ready, "timed out waiting on FIFO handshake")
+        return os.read(fd, 4096)
 
     def _run_in_thread(self, fn, *args, **kwargs):
         outcome = {}
@@ -320,15 +344,19 @@ class UnlockedExternalStepTests(CoreCase):
             thread, outcome = self._run_in_thread(commands.record, self.repo, "widget", check="long-test", met=["c1"])
             self.assertTrue(started.wait(timeout=5))
             try:
-                # Objective lock stays held while CMD runs; rebinding and per-Run locks are released.
+                # Objective and checkout locks stay held while CMD runs; rebinding and per-Run locks are released.
                 self._assert_locked(log.path("acme--widgets", "widget"))
+                self._assert_locked(self._checkout_lock_path(self.repo))
                 self._assert_unlocked(paths.state_home() / "run-locks" / "rebind.lock")
                 self._assert_unlocked(paths.state_home() / "run-locks" / f"{hashlib.sha256(run_shared.encode()).hexdigest()}.lock")
 
-                # A record in another objective sharing the SAME Run succeeds immediately.
+                # Other writers on the SAME Run (record without --check, dispatch, accept) succeed immediately.
                 commands.record(self.repo, "same-run", note="same-run record while check blocked")
                 self.assertEqual(commands.status(self.repo, "same-run", remote=False)["note"],
                                  "same-run record while check blocked")
+                started_task = commands.dispatch(self.repo, "same-run", role="investigate", title="look", spec="Look.")
+                self.finish(started_task["task"], {"outcome": "succeeded"})
+                commands.accept(self.repo, "same-run", started_task["assignment"])
 
                 # A record AND a resume in another objective on a DIFFERENT Run succeed immediately.
                 with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_two"):
@@ -343,6 +371,7 @@ class UnlockedExternalStepTests(CoreCase):
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
 
+        self._assert_unlocked(self._checkout_lock_path(self.repo))
         self.assertNotIn("error", outcome)
         self.assertEqual(outcome["value"]["recorded"], ["check exit 0", "c1 met"])
         check_fact, crit = self.entries("widget")[-2:]
@@ -485,3 +514,190 @@ class UnlockedExternalStepTests(CoreCase):
         self.assertNotIn("error", check_out)
         self.assertNotIn("error", resume_out)
         self.assertEqual([entry["fact"] for entry in self.entries("widget")[-2:]], ["check", "takeover"])
+
+    def test_same_checkout_checks_serialize_and_preserve_tested_binding(self):
+        commit_a = self.commit({"README.md": "tested-by-a\n"}, "commit-a")
+        tree_a = self.git(self.repo, "rev-parse", "HEAD^{tree}")
+        self.git(self.repo, "switch", "-q", "-c", "other")
+        self.commit({"README.md": "other-commit\n"}, "commit-b")
+        self.git(self.repo, "switch", "-q", "work")
+
+        run_shared = orca.run_create("Shared run")
+        self.opened(run=run_shared)
+        commands.open_(self.repo, text="Sibling on same checkout", objective="sibling", run=run_shared)
+
+        a_started_path, a_started_fd = self._fifo("a_started.fifo")
+        a_release_path, a_release_fd = self._fifo("a_release.fifo")
+        events_path = self.tmp / "events.log"
+        a_saw_path = self.tmp / "a_saw.txt"
+        b_saw_widget_log = self.tmp / "b_saw_widget.jsonl"
+        widget_log = log.path("acme--widgets", "widget")
+        checkout_lock = self._checkout_lock_path(self.repo)
+
+        cmd_a = (
+            f"printf 'a:start\\n' >> {shlex.quote(str(events_path))} && "
+            f"cat README.md > {shlex.quote(str(a_saw_path))} && "
+            f"printf 'started\\n' > {shlex.quote(str(a_started_path))} && "
+            f"read _ < {shlex.quote(str(a_release_path))} && "
+            f"cat README.md >> {shlex.quote(str(a_saw_path))} && "
+            f"printf 'a:end\\n' >> {shlex.quote(str(events_path))}"
+        )
+        cmd_b = (
+            f"printf 'b:start\\n' >> {shlex.quote(str(events_path))} && "
+            f"cp {shlex.quote(str(widget_log))} {shlex.quote(str(b_saw_widget_log))} && "
+            f"git switch -q other && git switch -q work && "
+            f"printf 'b:end\\n' >> {shlex.quote(str(events_path))}"
+        )
+
+        # Verify checkout lock is already held before commit/tree capture begins, and observe B's preflight completion.
+        real_dirty = gitio.dirty
+        dirty_locked = []
+
+        def checked_dirty(cwd, *, untracked=True):
+            dirty_locked.append(self._is_locked(checkout_lock))
+            return real_dirty(cwd, untracked=untracked)
+
+        real_run_current = orca.run_current
+        owner_calls = 0
+        b_preflight_done = threading.Event()
+
+        def traced_run_current():
+            nonlocal owner_calls
+            result = real_run_current()
+            owner_calls += 1
+            if owner_calls == 2:
+                b_preflight_done.set()
+            return result
+
+        real_append = log.Writer.append
+        append_locked = []
+
+        def checked_append(writer_self, *entries):
+            append_locked.append(self._is_locked(checkout_lock))
+            return real_append(writer_self, *entries)
+
+        with (patch.object(gitio, "dirty", side_effect=checked_dirty),
+              patch.object(orca, "run_current", side_effect=traced_run_current),
+              patch.object(log.Writer, "append", autospec=True, side_effect=checked_append)):
+            thread_a, out_a = self._run_in_thread(commands.record, self.repo, "widget", check=cmd_a, met=["c1"])
+            thread_b, out_b = None, {}
+            try:
+                self._wait_fifo(a_started_fd)
+                self._assert_locked(checkout_lock)
+                self._assert_unlocked(paths.state_home() / "run-locks" / "rebind.lock")
+                self._assert_unlocked(paths.state_home() / "run-locks" / f"{hashlib.sha256(run_shared.encode()).hexdigest()}.lock")
+
+                thread_b, out_b = self._run_in_thread(commands.record, self.repo, "sibling", check=cmd_b)
+                self.assertTrue(b_preflight_done.wait(timeout=5))
+                self.assertEqual(events_path.read_text().splitlines(), ["a:start"])
+            finally:
+                os.write(a_release_fd, b"go\n")
+            thread_a.join(timeout=5)
+            if thread_b is not None:
+                thread_b.join(timeout=5)
+            self.assertFalse(thread_a.is_alive())
+            self.assertFalse(thread_b.is_alive())
+
+        self.assertNotIn("error", out_a)
+        self.assertNotIn("error", out_b)
+        self.assertEqual(events_path.read_text().splitlines(), ["a:start", "a:end", "b:start", "b:end"])
+        self.assertEqual(a_saw_path.read_text(), "tested-by-a\ntested-by-a\n")
+        self.assertEqual(dirty_locked, [True, True, True, True])
+        self.assertEqual(append_locked, [True, True])
+
+        # When B's check finally started, A's check fact was already durably recorded on disk.
+        widget_at_b_start = log.read(b_saw_widget_log)
+        check_at_b_start = [entry for entry in widget_at_b_start if entry.get("fact") == "check"]
+        self.assertEqual(len(check_at_b_start), 1)
+        self.assertEqual((check_at_b_start[0]["commit"], check_at_b_start[0]["tree"]), (commit_a, tree_a))
+
+        check_a, crit_a = self.entries("widget")[-2:]
+        self.assertEqual((check_a["fact"], check_a["exit"], check_a["commit"], check_a["tree"]),
+                         ("check", 0, commit_a, tree_a))
+        self.assertEqual((crit_a["id"], crit_a["state"], crit_a["facts"]), ("c1", "met", [check_a["n"]]))
+        check_b = self.entries("sibling")[-1]
+        self.assertEqual((check_b["fact"], check_b["exit"], check_b["commit"], check_b["tree"]),
+                         ("check", 0, commit_a, tree_a))
+        self._assert_unlocked(checkout_lock)
+
+    def test_different_checkouts_run_checks_concurrently(self):
+        run_shared = orca.run_create("Shared run")
+        self.opened(run=run_shared)
+        other_wt = self.tmp / "other-worktree"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "side", str(other_wt))
+        (other_wt / "SIDE.md").write_text("side checkout\n")
+        self.git(other_wt, "add", "SIDE.md")
+        self.git(other_wt, "commit", "-q", "-m", "side commit")
+        commands.open_(other_wt, text="Second checkout in same run", objective="side", run=run_shared)
+
+        commit_a = self.git(self.repo, "rev-parse", "HEAD")
+        tree_a = self.git(self.repo, "rev-parse", "HEAD^{tree}")
+        commit_b = self.git(other_wt, "rev-parse", "HEAD")
+        tree_b = self.git(other_wt, "rev-parse", "HEAD^{tree}")
+        self.assertNotEqual(commit_a, commit_b)
+
+        a_entered_path, a_entered_fd = self._fifo("wt_a_entered.fifo")
+        b_entered_path, b_entered_fd = self._fifo("wt_b_entered.fifo")
+        a_release_path, a_release_fd = self._fifo("wt_a_release.fifo")
+        b_release_path, b_release_fd = self._fifo("wt_b_release.fifo")
+
+        cmd_a = f"printf 'a\\n' > {shlex.quote(str(a_entered_path))} && read _ < {shlex.quote(str(a_release_path))}"
+        cmd_b = f"printf 'b\\n' > {shlex.quote(str(b_entered_path))} && read _ < {shlex.quote(str(b_release_path))}"
+
+        thread_a, out_a = self._run_in_thread(commands.record, self.repo, "widget", check=cmd_a, met=["c1"])
+        thread_b, out_b = self._run_in_thread(commands.record, other_wt, "side", check=cmd_b, met=["c1"])
+        try:
+            # Both checks must enter their CMD concurrently before either is released.
+            self._wait_fifo(a_entered_fd)
+            self._wait_fifo(b_entered_fd)
+            self._assert_locked(self._checkout_lock_path(self.repo))
+            self._assert_locked(self._checkout_lock_path(other_wt))
+            self._assert_unlocked(paths.state_home() / "run-locks" / "rebind.lock")
+            self._assert_unlocked(paths.state_home() / "run-locks" / f"{hashlib.sha256(run_shared.encode()).hexdigest()}.lock")
+        finally:
+            os.write(a_release_fd, b"go\n")
+            os.write(b_release_fd, b"go\n")
+        thread_a.join(timeout=5)
+        thread_b.join(timeout=5)
+        self.assertFalse(thread_a.is_alive())
+        self.assertFalse(thread_b.is_alive())
+
+        self.assertNotIn("error", out_a)
+        self.assertNotIn("error", out_b)
+        check_a = self.entries("widget")[-2]
+        check_b = self.entries("side")[-2]
+        self.assertEqual((check_a["commit"], check_a["tree"]), (commit_a, tree_a))
+        self.assertEqual((check_b["commit"], check_b["tree"]), (commit_b, tree_b))
+        self._assert_unlocked(self._checkout_lock_path(self.repo))
+        self._assert_unlocked(self._checkout_lock_path(other_wt))
+
+    def test_check_no_commit_and_non_git_behave_as_main(self):
+        # Unborn HEAD with untracked file records an unbound check and releases the checkout lock; clean unborn refuses commit_unknown.
+        self.opened()
+        self.git(self.repo, "switch", "-q", "--orphan", "unborn-wip")
+        (self.repo / "wip.txt").write_text("untracked\n")
+        commands.record(self.repo, "widget", check="true")
+        fact = self.entries("widget")[-1]
+        self.assertEqual((fact["fact"], fact["exit"]), ("check", 0))
+        self.assertNotIn("commit", fact)
+        self.assertNotIn("tree", fact)
+        self._assert_unlocked(self._checkout_lock_path(self.repo))
+
+        (self.repo / "wip.txt").unlink()
+        self.refused("commit_unknown", commands.record, self.repo, "widget", check="true")
+        self._assert_unlocked(self._checkout_lock_path(self.repo))
+
+        # Folder workspace (non-Git): refuses folder_no_delivery without creating any checkout lock for it.
+        folder_dir = (self.tmp / "folder-ws").resolve()
+        folder_dir.mkdir()
+        project_id = "11111111-2222-3333-4444-555555555555"
+        self.set_orca(
+            folders=[{"id": "folder:f-1", "repoId": project_id, "path": str(folder_dir),
+                      "address": "folder:f-1", "instanceId": "i-1"}],
+            repos={project_id: "folder"},
+            terminals={"term_one": "folder:f-1"},
+        )
+        commands.open_(folder_dir, text="Folder work", objective="notes", criteria=["done"], delivery=False)
+        folder_lock = self._checkout_lock_path(folder_dir)
+        self.refused("folder_no_delivery", commands.record, folder_dir, "notes", check="true")
+        self.assertFalse(folder_lock.exists())

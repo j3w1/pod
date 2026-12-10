@@ -121,7 +121,9 @@ def guard(state: State, workspace: dict | None) -> State:
 
 @contextmanager
 def _run_locks(run: str | None):
-    """Acquire the shared rebinding lock then the per-Run lock, in Pod's lock order after the objective lock."""
+    """Acquire the shared rebinding lock then the per-Run lock, in Pod's global lock order
+    (objective < checkout < rebind < Run).
+    """
     with ExitStack() as stack:
         if run:
             stack.enter_context(log.rebind_lock(shared=True))
@@ -2361,7 +2363,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                 )
             return _record_coordinator_refused(writer, state, run_id=run_id, terminal=terminal, why=why)
     target, root, slug, here = locate(cwd, objective)
-    with log.writer(target) as writer, ExitStack() as locks:
+    with log.writer(target) as writer, ExitStack() as checkout_locks, ExitStack() as locks:
         state = fold(writer.entries)
         run = state.objective.get("run")
         locks.enter_context(_run_locks(run))
@@ -2396,9 +2398,15 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
 
         observed = None
         if given.get("check"):
-            locks.close()                         # release rebind.lock and run_lock while CMD runs; keep objective lock
+            # Global lock order: objective < checkout < rebind < Run.
+            # Release rebind and Run before acquiring checkout so only the objective lock is held
+            # when taking checkout, then hold checkout across commit/tree capture, CMD, binding
+            # re-validation, owner re-check and append. No other code path acquires checkout, so
+            # no deadlock is possible.
+            locks.close()
+            checkout_locks.enter_context(log.checkout_lock(root if here is None else None))
             observed = _run_check(root, given["check"])
-            locks.enter_context(_run_locks(run))  # re-take rebind.lock (shared) then run_lock in Pod's lock order
+            locks.enter_context(_run_locks(run))
             after_owner = _run_binding_snapshot(_require_owner(state))
             if after_owner != before_owner:
                 raise PodError(
