@@ -183,6 +183,80 @@ class CliTests(CoreCase):
         self.assertEqual(written[1]["words"], "authorized")
         self.assertNotIn("words", written[2])
 
+    def test_repeated_dispatch_list_options_accumulate_in_order_and_deduplicate(self):
+        parsed_single = cli.parser().parse_args(["dispatch", "--paths", "A,B,C", "--context", "X,Y"])
+        parsed_repeat = cli.parser().parse_args(["dispatch", "--paths", "A,B", "--paths", "B,C", "--paths", "A",
+                                                 "--context", "X", "--context", "Y,X"])
+        self.assertEqual(parsed_repeat.paths, parsed_single.paths)
+        self.assertEqual(parsed_repeat.paths, ["A", "B", "C"])
+        self.assertEqual(parsed_repeat.context, ["X", "Y"])
+
+        omitted = cli.parser().parse_args(["dispatch"])
+        self.assertIsNone(omitted.paths)
+        self.assertIsNone(omitted.context)
+        empty = cli.parser().parse_args(["dispatch", "--paths", "", "--context", ",,"])
+        self.assertEqual((empty.paths, empty.context), ([], []))
+
+        self.opened()
+        self.commit({"c.py": "c\n", "a.py": "a\n", "b.py": "b\n", "d.py": "d\n"})
+        code, _, err = self.run_pod("dispatch", "--role", "implement", "--title", "impl", "--spec", "Do it.",
+                                    "--paths", "b.py,a.py", "--paths", "a.py", "--paths", "c.py")
+        self.assertEqual((code, err), (0, ""))
+        impl_row = next(row for row in self.entries("widget") if row.get("kind") == "assignment" and row.get("id") == "a1")
+        self.assertEqual(impl_row["paths"], ["b.py", "a.py", "c.py"])
+
+        code, _, err = self.run_pod("dispatch", "--role", "review", "--title", "rev", "--spec", "Review it.",
+                                    "--route", "codex/sol/high", "--reason", "review",
+                                    "--paths", "c.py", "--paths", "a.py,c.py", "--paths", "b.py",
+                                    "--context", "docs/two.md", "--context", "docs/one.md,docs/two.md")
+        self.assertEqual((code, err), (0, ""))
+        rev_row = next(row for row in self.entries("widget") if row.get("kind") == "assignment" and row.get("id") == "a2")
+        self.assertEqual(rev_row["paths"], ["a.py", "b.py", "c.py"])
+        self.assertEqual(rev_row["context"], ["docs/two.md", "docs/one.md"])
+
+    def test_repeated_record_list_options_accumulate_and_preserve_exclusivity(self):
+        omitted = cli.parser().parse_args(["record"])
+        self.assertIsNone(omitted.facts)
+        self.assertIsNone(omitted.paths)
+        empty = cli.parser().parse_args(["record", "--facts", "", "--paths", ",,"])
+        self.assertEqual((empty.facts, empty.paths), ([], []))
+
+        self.opened()
+        commit = self.commit({"c.py": "c\n", "a.py": "a\n", "b.py": "b\n"})
+        code, out, _ = self.run_pod("record", "--check", "true", "--json")
+        self.assertEqual(code, 0)
+        f1 = json.loads(out)["entries"][0]
+        code, out, _ = self.run_pod("record", "--check", "true", "--json")
+        self.assertEqual(code, 0)
+        f2 = json.loads(out)["entries"][0]
+
+        code, _, err = self.run_pod("record", "--met", "c1", "--facts", str(f2), "--facts", f"{f1},{f2}")
+        self.assertEqual((code, err), (0, ""))
+        met_row = next(row for row in reversed(self.entries("widget")) if row.get("kind") == "criterion" and row.get("state") == "met")
+        self.assertEqual(met_row["facts"], [f2, f1])
+
+        code, _, err = self.run_pod("record", "--carried", "pr#1", "--commit", commit,
+                                    "--paths", "c.py", "--paths", "a.py,c.py", "--paths", "b.py", "--verdict", "pass")
+        self.assertEqual((code, err), (0, ""))
+        carried_row = next(row for row in reversed(self.entries("widget")) if row.get("fact") == "review")
+        self.assertEqual(carried_row["paths"], ["c.py", "a.py", "b.py"])
+
+        # Open a second objective to verify single-occurrence and record exclusivity refusals (including empty list options).
+        commands.open_(self.repo, text="Exclusivity check", objective="excl", criteria=["it works"])
+        for argv, expected_code in (
+            (("record", "--objective", "excl", "--wait", "owner:oq-1", "--facts", "", "--json"), "wait_exclusive"),
+            (("record", "--objective", "excl", "--wait", "owner:oq-1", "--paths", "", "--json"), "wait_exclusive"),
+            (("record", "--objective", "excl", "--coordinator-refused", "--run", "run_1", "--terminal", "term_1",
+              "--why", "refused", "--facts", "", "--json"), "coordinator_refused_exclusive"),
+            (("record", "--objective", "excl", "--coordinator-refused", "--run", "run_1", "--terminal", "term_1",
+              "--why", "refused", "--paths", "", "--json"), "coordinator_refused_exclusive"),
+            (("record", "--objective", "excl", "--auto-round", "--why", "narrow", "--facts", "1", "--json"), "auto_round_exclusive"),
+            (("record", "--objective", "excl", "--auto-round", "--why", "narrow", "--paths", "a.py", "--json"), "auto_round_exclusive"),
+        ):
+            with self.subTest(argv=argv):
+                code, out, _ = self.run_pod(*argv)
+                self.assertEqual((code, json.loads(out)["refused"]["code"]), (2, expected_code))
+
 
 class ArchitectureTests(CoreCase):
     GONE = ("obligations", "ledger", "governor", "governor_effects", "governance", "handoff", "succession", "window",

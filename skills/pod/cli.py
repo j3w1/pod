@@ -18,6 +18,17 @@ def _list(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+class _ExtendList(argparse.Action):
+    """Accumulate comma-separated values across repeats, preserving first-seen order without duplicates."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        current = list(getattr(namespace, self.dest, None) or ())
+        for item in values:
+            if item not in current:
+                current.append(item)
+        setattr(namespace, self.dest, current)
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="pod", description="A lightweight coordinator over Orca. Commands: " + COMMANDS)
     top.add_argument("--version", action="version", version=__version__)
@@ -55,9 +66,11 @@ def parser() -> argparse.ArgumentParser:
                      help="exclude an agent from route selection (repeatable)")
     one.add_argument("--dry-run", action="store_true",
                      help="preview routing and worker cap admission without starting a worker")
-    one.add_argument("--paths", type=_list, metavar="A,B", help="implement: the only paths it may change; review: limit the review")
+    one.add_argument("--paths", action=_ExtendList, type=_list, metavar="A,B",
+                     help="implement: the only paths it may change; review: limit the review (repeatable, values accumulate)")
     one.add_argument("--commit", help="review: the commit to review (default: HEAD)")
-    one.add_argument("--context", type=_list, metavar="A,B", help="review: paths whose later change lapses this review")
+    one.add_argument("--context", action=_ExtendList, type=_list, metavar="A,B",
+                     help="review: paths whose later change lapses this review (repeatable, values accumulate)")
     one.add_argument("--worktree", help="Orca worktree selector (default: this worktree)")
     one.add_argument("--name", help="display name for the worker")
     one.add_argument("--tab-role", metavar="NAME",
@@ -79,7 +92,8 @@ def parser() -> argparse.ArgumentParser:
 
     one = command("record", "Record what only you know: a criterion met, a decision, a person's words, the note.")
     one.add_argument("--met", action="append", metavar="CRITERION")
-    one.add_argument("--facts", type=_list, metavar="N,N", help="fact numbers that prove the criteria named with --met")
+    one.add_argument("--facts", action=_ExtendList, type=_list, metavar="N,N",
+                     help="fact numbers that prove the criteria named with --met (repeatable, values accumulate)")
     one.add_argument("--why", help="what was observed, who decided, or the reason")
     one.add_argument("--drop-criterion", action="append", metavar="CRITERION")
     one.add_argument("--add-criterion", action="append", metavar="TEXT")
@@ -93,7 +107,8 @@ def parser() -> argparse.ArgumentParser:
                      help="the person's own words for a waiver, authorization, scope change, decision or seat closure")
     one.add_argument("--carried", metavar="REFERENCE", help="a review carried from an earlier record")
     one.add_argument("--commit", help="with --carried: the reviewed commit")
-    one.add_argument("--paths", type=_list, metavar="A,B", help="with --carried: the reviewed paths")
+    one.add_argument("--paths", action=_ExtendList, type=_list, metavar="A,B",
+                     help="with --carried: the reviewed paths (repeatable, values accumulate)")
     one.add_argument("--verdict", choices=("pass", "fail"), help="with --carried")
     one.add_argument("--scope", metavar="TEXT", help="a change of scope")
     one.add_argument("--decision", metavar="TEXT")
