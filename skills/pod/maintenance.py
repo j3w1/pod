@@ -73,7 +73,7 @@ def _locations() -> dict:
 def doctor() -> dict:
     root = bundle.bundle_root()
     try:
-        preferences = routefile.load()
+        preferences = routefile.load_raw()
         routes = {"path": str(preferences.path), "status": preferences.status, "problem": preferences.problem,
                   "enabled": len(preferences.enabled()), "preferred": preferences.preferred, "pinned": preferences.pinned,
                   "merge_authorization": preferences.merge_authorization,

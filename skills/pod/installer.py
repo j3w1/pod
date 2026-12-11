@@ -564,7 +564,7 @@ def _preferences(paths: dict[str, Path], source_bundle: Path, *, first: bool) ->
         _atomic(config, default_preferences(source_bundle))
     result = _run_bundle(paths["canonical"].parent,
                          "import json\nfrom pathlib import Path\nfrom pod import routefile\n"
-                         "p = routefile.load(Path(sys.argv[2]))\n"
+                         "p = routefile.load_raw(Path(sys.argv[2]))\n"
                          "print(json.dumps({'status': p.status, 'problem': p.problem, 'enabled': len(p.enabled())}))\n",
                          str(config))
     try:

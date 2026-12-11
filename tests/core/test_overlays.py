@@ -11,9 +11,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from pod import cli, commands, gate, log, orca, overlays, routefile, state
+from pod import cli, commands, gate, log, maintenance, orca, overlays, routefile, state
 from pod.errors import PodError
-from pod.models import cli as models_cli, view as models_view
+from pod.models import cli as models_cli, edit as models_edit, view as models_view
 from tests.core.support import CoreCase
 
 REPLAY_CONFIG = """schema: pod/v2
@@ -197,7 +197,7 @@ class OverlayReplayTests(CoreCase):
         # 4b. Manual-reset step (item 10): a reset passes (--when reset:codex succeeds with nothing ended; manual overlays stay untouched).
         before_reset = self.config_path.read_bytes()
         code, out, err = self.run_models(
-            "overlay", "end", "--when", "reset:codex", "--source", "reading-reset-1", "--json"
+            "overlay", "end", "--when", "reset:codex", "--at", "2026-12-31T00:00:00Z", "--source", "reading-reset-1", "--json"
         )
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(json.loads(out)["ended"], [])
@@ -227,7 +227,7 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual(doc["overlays"], [])
         self.assertEqual(doc["profiles"], doc["base_profiles"])
         # Ended overlays moved to ended_overlays; active overlays is empty.
-        loaded = routefile.load(self.config_path)
+        loaded = routefile.load_raw(self.config_path)
         self.assertEqual(loaded.overlays, [])
         self.assertEqual([ov.name for ov in loaded.ended_overlays], ["ui-codex", "codex-first", "ui-codex"])
         self.assertEqual(_strip_overlay_blocks(self.config_path.read_text()).encode(), base_bytes)
@@ -592,7 +592,7 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual(delivered["state"], "closed")
 
         # fix-686 is removed, recorded in ended_overlays with ended_by="pod", and ONE notice went to Director's Run.
-        loaded = routefile.load(self.config_path)
+        loaded = routefile.load_raw(self.config_path)
         self.assertEqual([ov.name for ov in loaded.overlays], ["codex-first"])
         self.assertEqual(len(loaded.ended_overlays), 1)
         ended = loaded.ended_overlays[0]
@@ -687,7 +687,7 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual(len(results), 2)
         for prefs in results:
             self.assertEqual(prefs.overlays, [])
-        reloaded = routefile.load(self.config_path)
+        reloaded = routefile.load_raw(self.config_path)
         self.assertEqual(reloaded.overlays, [])
         self.assertEqual(len(reloaded.ended_overlays), 1)
         self.assertEqual(reloaded.ended_overlays[0].name, "race-ov")
@@ -754,7 +754,7 @@ class OverlayReplayTests(CoreCase):
         # Dropping obj-rf immediately auto-ends rf-only with one notice.
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_rf"):
             commands.drop(self.repo, "obj-rf", why="cancelled")
-        loaded = routefile.load(self.config_path)
+        loaded = routefile.load_raw(self.config_path)
         self.assertEqual([ov.name for ov in loaded.overlays], ["codex-only"])
         self.assertEqual(loaded.ended_overlays[-1].name, "rf-only")
         self.assertEqual(loaded.ended_overlays[-1].ended_by, "pod")
@@ -798,7 +798,7 @@ class OverlayReplayTests(CoreCase):
                          "--retry-request", "direct-run-check", "--subject", "Direct", "--body", "Check")
             dry = commands.dispatch(self.repo, "nested-obj", profile="build-fast", dry_run=True)
         self.assertEqual(dry["route"], "antigravity/gemini-4-neon/medium")
-        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
         self.assertEqual(len(self.orca()["run_mail"]), 1)
         self.assertEqual(self.orca()["run_mail"][-1]["to"], f"run:{director_run}")
         self.assertIn("overlay ov-dispatch ended (objective ev-dispatch closed); base routes apply",
@@ -809,7 +809,7 @@ class OverlayReplayTests(CoreCase):
         c1 = self.commit({"src/ev0.py": "done\n"}, "ev0")
         self.finish(parent["task"], {"outcome": "succeeded", "commit": c1, "summary": "done"})
         commands.accept(self.repo, "widget", parent["assignment"], integrated=c1)
-        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
         self.assertEqual(len(self.orca()["run_mail"]), 2)
         self.assertIn("overlay ov-accept ended (objective ev-accept closed); base routes apply",
                       self.orca()["run_mail"][-1]["body"])
@@ -817,7 +817,7 @@ class OverlayReplayTests(CoreCase):
         # 3. Trigger via `pod status`.
         setup_closed("ev-status", "ov-status")
         commands.status(self.repo, "widget", remote=False)
-        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
         self.assertEqual(len(self.orca()["run_mail"]), 3)
         self.assertIn("overlay ov-status ended (objective ev-status closed); base routes apply",
                       self.orca()["run_mail"][-1]["body"])
@@ -832,7 +832,7 @@ class OverlayReplayTests(CoreCase):
         # 5. Trigger via `pod record --met` closing a --no-delivery objective.
         setup_closed("ev-record", "ov-record", close_directly=False)
         commands.record(self.repo, "ev-record", met=["c1"], why="verified")
-        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
         self.assertEqual(len(self.orca()["run_mail"]), 5)
         self.assertIn("overlay ov-record ended (objective ev-record closed); base routes apply",
                       self.orca()["run_mail"][-1]["body"])
@@ -853,7 +853,7 @@ class OverlayReplayTests(CoreCase):
             self.assertEqual((ov_late["set_run"], ov_late["set_handle"]), (None, "term_late"))
             late_run = orca.run_create("Late Run")
         commands.record(self.repo, "late-run", met=["c1"], why="done")
-        self.assertEqual(routefile.load(self.config_path).overlays, [])
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
         self.assertEqual(len(self.orca()["run_mail"]), 6)
         self.assertEqual(self.orca()["run_mail"][-1], {
             "to": f"run:{late_run}",
@@ -968,7 +968,7 @@ class OverlayReplayTests(CoreCase):
             overlays.evaluate(path=self.config_path)
             native_call.assert_not_called()
 
-        # 5. TTL pruning (>24h) removes stale entries without calling Orca, and queue stays bounded.
+        # 5. TTL pruning (>24h) removes stale entries without calling Orca, and >100 committed notices are NOT dropped.
         stale = {
             "at": time.time() - overlays.NOTICE_TTL_SECONDS - 10,
             "body": "stale",
@@ -986,7 +986,7 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual(json.loads(notice_path.read_text())["pending"], [])
 
         now = time.time()
-        overflow = [{
+        many = [{
             "at": now,
             "body": f"body {i}",
             "name": f"ov-{i}",
@@ -995,12 +995,12 @@ class OverlayReplayTests(CoreCase):
             "set_handle": "term_director",
             "set_run": director_run,
             "subject": f"Overlay ov-{i} ended",
-        } for i in range(overlays.MAX_PENDING_NOTICES + 15)]
-        overlays._record_pending_notices(overflow)
+        } for i in range(115)]
+        overlays._record_pending_notices(many)
         kept = json.loads(notice_path.read_text())["pending"]
-        self.assertEqual(len(kept), overlays.MAX_PENDING_NOTICES)
-        self.assertEqual(kept[0]["request"], "req-bound-15")
-        self.assertEqual(kept[-1]["request"], f"req-bound-{overlays.MAX_PENDING_NOTICES + 14}")
+        self.assertEqual(len(kept), 115)
+        self.assertEqual(kept[0]["request"], "req-bound-0")
+        self.assertEqual(kept[-1]["request"], "req-bound-114")
         notice_path.write_text(json.dumps({"pending": []}))
 
     def test_unwritable_config_dir_derives_ended_in_memory_without_stderr_until_writable(self):
@@ -1092,7 +1092,7 @@ class OverlayReplayTests(CoreCase):
         after_doc = json.loads(out)
         self.assertEqual(after_doc["overlays"], [])
         self.assertNotIn("notes", after_doc)
-        reloaded = routefile.load(self.config_path)
+        reloaded = routefile.load_raw(self.config_path)
         self.assertEqual(reloaded.overlays, [])
         self.assertEqual(reloaded.ended_overlays[-1].name, "fix-ro")
         self.assertEqual(reloaded.ended_overlays[-1].ended_by, "pod")
@@ -1207,7 +1207,7 @@ class OverlayReplayTests(CoreCase):
         # Clock reaches/passes expiry: first config-reading command ends it once, base routes apply, ONE notice.
         with patch.object(overlays, "now_utc", return_value=t_expired):
             self.dispatch_implement("build-fast", "after expiry", "src/t2.py", "antigravity/gemini-4-neon/medium")
-        loaded = routefile.load(self.config_path)
+        loaded = routefile.load_raw(self.config_path)
         self.assertEqual(loaded.overlays, [])
         self.assertEqual(len(loaded.ended_overlays), 1)
         ended = loaded.ended_overlays[0]
@@ -1246,7 +1246,7 @@ class OverlayReplayTests(CoreCase):
                 )[0], 0)
             with patch.object(overlays, "now_utc", return_value=t_after):
                 trigger()
-            self.assertEqual(routefile.load(self.config_path).overlays, [])
+            self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
             self.assertEqual(len(self.orca().get("run_mail", [])), idx)
             self.assertEqual(self.orca()["run_mail"][-1]["body"],
                              f"overlay {ov_name} ended (time 2026-12-11T14:00:00Z); base routes apply")
@@ -1322,7 +1322,7 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual(len(results), 2)
         for prefs in results:
             self.assertEqual(prefs.overlays, [])
-        reloaded = routefile.load(self.config_path)
+        reloaded = routefile.load_raw(self.config_path)
         self.assertEqual(reloaded.overlays, [])
         self.assertEqual(len(reloaded.ended_overlays), 1)
         self.assertEqual(reloaded.ended_overlays[0].name, "race-time")
@@ -1400,10 +1400,11 @@ class OverlayReplayTests(CoreCase):
             self.assertEqual(len(self.models_json()["overlays"]), 6)
             self.assertEqual(self.orca().get("run_mail", []), [])
 
-        # Host hook ends ONLY the two reset:codex overlays, WITHOUT --words, recording ended_source and sending 1 notice each.
+        # Host hook ends ONLY the two reset:codex overlays, WITHOUT --words, recording --at in ended_reason and sending 1 notice each.
         with patch.object(overlays, "now_utc", return_value=t_mid):
             code, out, err = self.run_models(
-                "overlay", "end", "--when", "reset:codex", "--source", "quota-reading-42", "--json"
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T13:00:00Z", "--source", "quota-reading-42", "--json"
             )
         self.assertEqual((code, err), (0, ""), out)
         end_doc = json.loads(out)
@@ -1412,7 +1413,7 @@ class OverlayReplayTests(CoreCase):
             self.assertEqual(item["ended_by"], "host")
             self.assertEqual(item["ended_at"], "2026-12-11T13:00:00Z")
             self.assertEqual(item["ended_words"], "auto: reset:codex")
-            self.assertEqual(item["ended_reason"], "pool codex reset")
+            self.assertEqual(item["ended_reason"], "pool codex reset at 2026-12-11T13:00:00Z")
             self.assertEqual(item["ended_source"], "quota-reading-42")
         # manual, closed:, time:, and reset:claude-max overlays remain untouched.
         self.assertEqual(
@@ -1433,12 +1434,12 @@ class OverlayReplayTests(CoreCase):
             {
                 "to": f"run:{director_run}",
                 "subject": "Overlay codex-first ended",
-                "body": "overlay codex-first ended (pool codex reset); base routes apply",
+                "body": "overlay codex-first ended (pool codex reset at 2026-12-11T13:00:00Z); base routes apply",
             },
             {
                 "to": f"run:{director_run}",
                 "subject": "Overlay codex-rf ended",
-                "body": "overlay codex-rf ended (pool codex reset); base routes apply",
+                "body": "overlay codex-rf ended (pool codex reset at 2026-12-11T13:00:00Z); base routes apply",
             },
         ])
         self.assertEqual(self.orca().get("wake_attempts"), 2)
@@ -1447,7 +1448,8 @@ class OverlayReplayTests(CoreCase):
         before_retry = self.config_path.read_bytes()
         with patch.object(overlays, "now_utc", return_value=t_mid):
             code, out, err = self.run_models(
-                "overlay", "end", "--when", "reset:codex", "--source", "quota-reading-42", "--json"
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T13:00:00Z", "--source", "quota-reading-42", "--json"
             )
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(json.loads(out)["ended"], [])
@@ -1468,7 +1470,9 @@ class OverlayReplayTests(CoreCase):
 
         def reset_worker():
             try:
-                _, ended = overlays.end_when("reset:claude-max", source="quota-reading-43", path=self.config_path)
+                _, ended = overlays.end_when(
+                    "reset:claude-max", source="quota-reading-43", at="2026-12-11T13:00:00Z", path=self.config_path
+                )
                 race_ended.append(ended)
             except BaseException as exc:
                 race_errors.append(exc)
@@ -1487,12 +1491,52 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual(self.orca()["run_mail"][-1], {
             "to": f"run:{director_run}",
             "subject": "Overlay claude-reset ended",
-            "body": "overlay claude-reset ended (pool claude-max reset); base routes apply",
+            "body": "overlay claude-reset ended (pool claude-max reset at 2026-12-11T13:00:00Z); base routes apply",
         })
         self.assertEqual(self.orca().get("wake_attempts"), 3)
 
     def test_slice_d_json_field_sets_unchanged(self):
-        # Capture baseline key sets with a manual overlay, then compare with time: and reset: overlays.
+        # Explicit expected key sets pinned from main (no new or renamed JSON fields).
+        expected_models_keys = {
+            "schema", "header", "rows", "routing", "default_profiles", "review_agents",
+            "paused_agents", "paused_meta", "soft_drained_agents", "soft_drained_meta",
+            "profiles", "base_profiles", "overlays", "temporary",
+        }
+        expected_routing_keys = {
+            "schema", "status", "preferred", "pinned", "default_profiles", "review_agents", "profiles", "pauses",
+        }
+        expected_routing_profile_keys = {"role", "mcp", "routes", "refusal_routes", "spec"}
+        expected_routing_pauses_keys = {"paused_agents", "soft_drained_agents"}
+        expected_models_status_keys = {
+            "snapshot", "last_attempt", "registry", "adapters", "preferences", "rows_by_state", "cache",
+        }
+        expected_models_status_prefs_keys = {
+            "path", "status", "problem", "enabled", "preferred", "pinned",
+            "paused_agents", "paused_meta", "soft_drained_agents", "soft_drained_meta",
+            "role_holds", "max_active_workers", "max_active_workers_by_role",
+            "review_agents", "default_profiles", "profiles",
+        }
+        expected_config_keys = {
+            "path", "capabilities", "status", "enabled", "preferred", "pinned",
+            "merge_authorization", "review_cap", "review_auto_round", "review_agents",
+            "paused_agents", "soft_drained_agents", "role_holds",
+            "max_active_workers", "max_active_workers_by_role",
+            "default_profiles", "profiles", "authorization_verifier",
+        }
+        expected_status_keys = {
+            "objective", "state", "source", "target", "branch", "run", "pr",
+            "criteria", "review_rounds", "candidate", "gate",
+            "assignment_records", "events", "coordinator_refusals", "waits",
+        }
+        expected_overlay_keys = {
+            "name", "kind", "change", "scope", "until", "reason", "words", "source",
+            "set_by", "set_at", "set_run", "set_handle",
+        }
+        expected_ended_overlay_keys = expected_overlay_keys | {
+            "ended_by", "ended_at", "ended_words", "ended_reason", "ended_source",
+        }
+        expected_temp_keys = {"kind", "name", "what", "scope", "why", "who", "since", "until"}
+
         t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
         with patch.object(overlays, "now_utc", return_value=t0):
             self.assertEqual(self.run_models(
@@ -1500,10 +1544,6 @@ class OverlayReplayTests(CoreCase):
                 "--profile", "build-fast=codex/gpt-6.2-sol/medium",
                 "--words", "manual baseline",
             )[0], 0)
-            base_models = self.models_json()
-            base_config = cli.execute(cli.parser().parse_args(["config", "--json"]), self.repo)
-            base_status = commands.status(self.repo, "widget", remote=False, typed=True)
-
             self.assertEqual(self.run_models(
                 "overlay", "set", "timed-ov",
                 "--profile", "build-deep=codex/gpt-6.2-sol/high",
@@ -1518,39 +1558,469 @@ class OverlayReplayTests(CoreCase):
             )[0], 0)
 
             after_models = self.models_json()
+            code, status_out, err = self.run_models("status", "--json")
+            self.assertEqual((code, err), (0, ""), status_out)
+            models_status = json.loads(status_out)
             after_config = cli.execute(cli.parser().parse_args(["config", "--json"]), self.repo)
             after_status = commands.status(self.repo, "widget", remote=False, typed=True)
 
-            # Top-level key sets of pod models --json, pod config --json and pod status --json are identical.
-            self.assertEqual(set(after_models), set(base_models))
-            self.assertEqual(set(after_models["routing"]), set(base_models["routing"]))
-            self.assertEqual(set(after_config), set(base_config))
-            self.assertEqual(set(after_status), set(base_status))
+            self.assertEqual(set(after_models), expected_models_keys)
+            self.assertEqual(set(after_models["routing"]), expected_routing_keys)
+            self.assertEqual(set(after_models["routing"]["pauses"]), expected_routing_pauses_keys)
+            for prof_doc in after_models["routing"]["profiles"].values():
+                self.assertEqual(set(prof_doc), expected_routing_profile_keys)
+            self.assertEqual(set(models_status), {"schema", "status"})
+            self.assertEqual(set(models_status["status"]), expected_models_status_keys)
+            self.assertEqual(set(models_status["status"]["preferences"]), expected_models_status_prefs_keys)
+            self.assertEqual(set(after_config), expected_config_keys)
+            self.assertEqual(set(after_status), expected_status_keys)
 
-            # Every overlay row and temporary row has the exact same field set as the manual baseline.
-            expected_overlay_keys = {
-                "name", "kind", "change", "scope", "until", "reason", "words", "source",
-                "set_by", "set_at", "set_run", "set_handle",
-            }
-            expected_temp_keys = {"kind", "name", "what", "scope", "why", "who", "since", "until"}
-            self.assertEqual(set(base_models["overlays"][0]), expected_overlay_keys)
-            self.assertEqual(set(base_models["temporary"][0]), expected_temp_keys)
             for row in after_models["overlays"]:
                 self.assertEqual(set(row), expected_overlay_keys)
             for row in after_models["temporary"]:
                 self.assertEqual(set(row), expected_temp_keys)
 
-            # Ended overlay row from --when reset:codex keeps the exact ended overlay field set.
+            # Ended overlay row from --when reset:codex --at ISO keeps the exact ended overlay field set.
             code, out, err = self.run_models(
-                "overlay", "end", "--when", "reset:codex", "--source", "reading-7", "--json"
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T12:00:01Z", "--source", "reading-7", "--json"
             )
             self.assertEqual((code, err), (0, ""), out)
             end_doc = json.loads(out)
             self.assertEqual(set(end_doc), {"schema", "ended", "overlays", "temporary"})
-            self.assertEqual(
-                set(end_doc["ended"][0]),
-                expected_overlay_keys | {"ended_by", "ended_at", "ended_words", "ended_reason", "ended_source"},
+            self.assertEqual(set(end_doc["ended"][0]), expected_ended_overlay_keys)
+
+    def test_live_config_reads_evaluate_and_doctor_stays_read_only(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 11, 15, 0, 0, tzinfo=timezone.utc)
+
+        def set_timed(name: str) -> None:
+            with patch.object(overlays, "now_utc", return_value=t0), patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+                code, out, err = self.run_models(
+                    "overlay", "set", name,
+                    "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                    "--until", "time:2026-12-11T14:00:00Z",
+                    "--words", f"timed {name}",
+                )
+                self.assertEqual((code, err), (0, ""), out)
+
+        # 1. pod config edit evaluates even when the editor makes no changes.
+        set_timed("ev-cfg-edit")
+        noop_editor = self.script("noop-editor", "#!/bin/sh\nexit 0\n")
+        with patch.object(overlays, "now_utc", return_value=t_after), patch.dict(os.environ, VISUAL=str(noop_editor)):
+            cli.execute(cli.parser().parse_args(["config", "edit", "--json"]), self.repo)
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca().get("run_mail", [])), 1)
+        self.assertIn("ev-cfg-edit", self.orca()["run_mail"][-1]["body"])
+
+        # 2. pod record --scope evaluates.
+        set_timed("ev-scope")
+        with patch.object(overlays, "now_utc", return_value=t_after):
+            commands.record(self.repo, "widget", scope="narrow scope")
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 2)
+        self.assertIn("ev-scope", self.orca()["run_mail"][-1]["body"])
+
+        # 3. pod record --authorize (without --words) evaluates via _may_decide.
+        set_timed("ev-auth")
+        with patch.object(overlays, "now_utc", return_value=t_after):
+            self.refused("person_decides", commands.record, self.repo, "widget", authorize=True)
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 3)
+        self.assertIn("ev-auth", self.orca()["run_mail"][-1]["body"])
+
+        # 4. pod record --auto-round evaluates.
+        set_timed("ev-auto-round")
+        with patch.object(overlays, "now_utc", return_value=t_after):
+            self.refused("auto_round_unavailable", commands.record, self.repo, "widget",
+                         auto_round=True, why="narrow risk-free fix")
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 4)
+        self.assertIn("ev-auto-round", self.orca()["run_mail"][-1]["body"])
+
+        # 5. pod deliver evaluates during _authorize even when authorization is refused (not closing).
+        c1 = self.commit({"src/deliv.py": "x\n"}, "deliv")
+        self.pull_request(number=701, head=c1)
+        commands.record(self.repo, "widget", pr=701, met=["c1"], why="verified")
+        set_timed("ev-deliver")
+        with patch.object(overlays, "now_utc", return_value=t_after):
+            self.refused("authorization_required", gate.deliver, self.repo, "widget")
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 5)
+        self.assertIn("ev-deliver", self.orca()["run_mail"][-1]["body"])
+
+        # 6. pod doctor remains strictly read-only: does not mutate config.yaml or call Orca even when an overlay is due.
+        set_timed("ev-doctor-ro")
+        before_doctor = self.config_path.read_bytes()
+        with (patch.object(overlays, "now_utc", return_value=t_after),
+              patch.object(orca, "call", side_effect=AssertionError("doctor must not call Orca"))):
+            doc = maintenance.doctor()
+        self.assertEqual(doc["preferences"]["status"], "ok")
+        self.assertEqual(self.config_path.read_bytes(), before_doctor)
+        self.assertEqual([ov.name for ov in routefile.load_raw(self.config_path).overlays], ["ev-doctor-ro"])
+        self.assertEqual(len(self.orca()["run_mail"]), 5)
+
+        # 7. Calling routefile.load() directly evaluates it; then fast path makes no lock/scan/Orca calls.
+        with patch.object(overlays, "now_utc", return_value=t_after):
+            evaluated = routefile.load(self.config_path)
+        self.assertEqual(evaluated.overlays, [])
+        self.assertEqual(len(self.orca()["run_mail"]), 6)
+        self.assertEqual(self.orca()["run_mail"][-1]["to"], f"run:{director_run}")
+        with (patch.object(overlays, "config_lock", side_effect=AssertionError("fast path must not lock")),
+              patch.object(log, "every", side_effect=AssertionError("fast path must not scan logs")),
+              patch.object(orca, "call", side_effect=AssertionError("fast path must not call Orca"))):
+            self.assertEqual(routefile.load(self.config_path).status, "ok")
+
+    def test_reset_hook_replay_protection_and_preflight_response_separation(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        t_old = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        t_reset = datetime(2026, 12, 11, 13, 0, 0, tzinfo=timezone.utc)
+        t_new = datetime(2026, 12, 11, 13, 5, 0, tzinfo=timezone.utc)
+
+        # Set an older reset:codex overlay at 12:00:00Z, an equal-time overlay at 13:00:00Z,
+        # a newer overlay at 13:05:00Z, and a time: overlay expiring at 12:30:00Z.
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            with patch.object(overlays, "now_utc", return_value=t_old):
+                self.assertEqual(self.run_models(
+                    "overlay", "set", "old-reset",
+                    "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                    "--until", "reset:codex",
+                    "--words", "old reset",
+                )[0], 0)
+                self.assertEqual(self.run_models(
+                    "overlay", "set", "due-timed",
+                    "--profile", "build-deep=codex/gpt-6.2-sol/high",
+                    "--until", "time:2026-12-11T12:30:00Z",
+                    "--words", "expires before hook",
+                )[0], 0)
+            with patch.object(overlays, "now_utc", return_value=t_reset):
+                self.assertEqual(self.run_models(
+                    "overlay", "set", "equal-reset",
+                    "--profile", "ui-light=codex/gpt-6.2-sol/high",
+                    "--until", "reset:codex",
+                    "--words", "set at exact reset instant",
+                )[0], 0)
+            with patch.object(overlays, "now_utc", return_value=t_new):
+                self.assertEqual(self.run_models(
+                    "overlay", "set", "newer-reset",
+                    "--profile", "ui-design=codex/gpt-6.2-astra/high",
+                    "--until", "reset:codex",
+                    "--words", "set after reset",
+                )[0], 0)
+
+        # Notice due-timed expired before t_new, so setting equal-reset/newer-reset already ended due-timed;
+        # add a fresh timed overlay expiring at 13:04:00Z right before running the hook at 13:05:00Z.
+        with (patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"),
+              patch.object(overlays, "now_utc", return_value=t_reset)):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "preflight-timed",
+                "--profile", "build-deep=codex/gpt-6.2-sol/high",
+                "--until", "time:2026-12-11T13:04:00Z",
+                "--words", "due at preflight",
+            )[0], 0)
+
+        # Call hook at 13:05:00Z with --at 2026-12-11T21:00:00+08:00 (= 13:00:00Z) and custom --reason:
+        # - preflight ends preflight-timed (ended_by="pod"), NOT listed in hook's `ended` response
+        # - hook ends ONLY old-reset (set_at 12:00:00Z < 13:00:00Z)
+        # - equal-reset (set_at == 13:00:00Z) and newer-reset (set_at > 13:00:00Z) STAY ACTIVE!
+        with patch.object(overlays, "now_utc", return_value=t_new):
+            code, out, err = self.run_models(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T21:00:00+08:00",
+                "--source", "reading-old-1",
+                "--reason", "quota window rolled",
+                "--json",
             )
+        self.assertEqual((code, err), (0, ""), out)
+        doc = json.loads(out)
+        self.assertEqual([item["name"] for item in doc["ended"]], ["old-reset"])
+        self.assertEqual(doc["ended"][0]["ended_reason"], "quota window rolled (reset at 2026-12-11T13:00:00Z)")
+        self.assertEqual(doc["ended"][0]["ended_source"], "reading-old-1")
+        self.assertEqual([ov["name"] for ov in doc["overlays"]], ["equal-reset", "newer-reset"])
+        loaded = routefile.load_raw(self.config_path)
+        self.assertEqual([ov.name for ov in loaded.overlays], ["equal-reset", "newer-reset"])
+        ended_by_name = {ov.name: ov for ov in loaded.ended_overlays}
+        self.assertEqual(ended_by_name["preflight-timed"].ended_by, "pod")
+        self.assertEqual(ended_by_name["old-reset"].ended_by, "host")
+        self.assertIn(f"run:{director_run}", [m["to"] for m in self.orca()["run_mail"]])
+
+        # Replaying the exact same old reading again ends neither equal-reset nor newer-reset.
+        before_replay = self.config_path.read_bytes()
+        with patch.object(overlays, "now_utc", return_value=t_new):
+            code, out, err = self.run_models(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T13:00:00Z",
+                "--source", "reading-old-1",
+                "--json",
+            )
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(json.loads(out)["ended"], [])
+        self.assertEqual(self.config_path.read_bytes(), before_replay)
+
+    def test_pending_notice_waits_for_commit_and_drops_on_failed_replace(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 11, 15, 0, 0, tzinfo=timezone.utc)
+        with patch.object(overlays, "now_utc", return_value=t0), patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "commit-gate-ov",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "time:2026-12-11T14:00:00Z",
+                "--words", "commit gate test",
+            )[0], 0)
+
+        paused = threading.Event()
+        resume_replace = threading.Event()
+        real_replace = os.replace
+
+        def failing_replace(src, dst):
+            if str(dst) == str(self.config_path):
+                paused.set()
+                resume_replace.wait(timeout=5)
+                raise OSError("simulated replace failure")
+            return real_replace(src, dst)
+
+        writer_errors: list[BaseException] = []
+
+        def writer_thread():
+            try:
+                # Also suppress rollback so the stale notice stays on disk to test provably-failed drop!
+                with (patch.object(os, "replace", side_effect=failing_replace),
+                      patch.object(overlays, "_remove_pending_notices")):
+                    overlays._end_due_locked(self.config_path, now=t_after)
+            except BaseException as exc:
+                writer_errors.append(exc)
+
+        t = threading.Thread(target=writer_thread)
+        t.start()
+        self.assertTrue(paused.wait(timeout=5), "writer did not reach os.replace")
+        try:
+            # While writer holds .config.lock before os.replace:
+            # racing flush MUST NOT deliver the notice AND MUST keep it pending.
+            overlays._flush_pending_notices(config_path=self.config_path)
+            self.assertEqual(self.orca().get("run_mail", []), [])
+            stored = json.loads(overlays.notice_file().read_text())["pending"]
+            self.assertEqual([row["name"] for row in stored], ["commit-gate-ov"])
+        finally:
+            resume_replace.set()
+            t.join(timeout=5)
+
+        # Writer failed os.replace; overlay is STILL active on disk and stale notice was left behind.
+        self.assertEqual(len(writer_errors), 1)
+        self.assertIsInstance(writer_errors[0], OSError)
+        self.assertEqual([ov.name for ov in routefile.load_raw(self.config_path).overlays], ["commit-gate-ov"])
+        self.assertEqual([row["name"] for row in json.loads(overlays.notice_file().read_text())["pending"]],
+                         ["commit-gate-ov"])
+
+        # Now no writer holds .config.lock and the overlay is still active on disk:
+        # next flush proves the commit failed and drops the notice without ever calling Orca.
+        with patch.object(orca, "call", side_effect=AssertionError("dropped notice must not call Orca")):
+            overlays._flush_pending_notices(config_path=self.config_path)
+        self.assertEqual(self.orca().get("run_mail", []), [])
+        self.assertEqual(json.loads(overlays.notice_file().read_text())["pending"], [])
+
+        # Positive case: commit succeeds, crash before flush, then a new overlay with the SAME name is set
+        # in the SAME second; flush sees gen-1 in ended_overlays and delivers its notice once.
+        with patch.object(overlays, "now_utc", return_value=t_after):
+            _, ended = overlays._end_due_locked(self.config_path, now=t_after)
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(self.orca().get("run_mail", []), [])
+        with patch.object(overlays, "now_utc", return_value=t0), patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            # Re-set same name/set_at/until directly via edit.apply (skipping flush) to simulate same-second reuse.
+            models_edit.apply(overlay_add=routefile.Overlay(
+                name="commit-gate-ov", kind="profile",
+                change={"build-fast": ("codex/gpt-6.2-sol/medium",)},
+                scope="host", until="time:2026-12-11T14:00:00Z",
+                words="second gen", set_by="tester", set_at="2026-12-11T12:00:00Z",
+                set_run=director_run, set_handle="term_director",
+            ))
+        overlays._flush_pending_notices(config_path=self.config_path)
+        self.assertEqual(len(self.orca().get("run_mail", [])), 1)
+        self.assertEqual(self.orca()["run_mail"][0]["subject"], "Overlay commit-gate-ov ended")
+        self.assertEqual(json.loads(overlays.notice_file().read_text())["pending"], [])
+
+    def test_same_second_overlay_generations_get_distinct_request_ids(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        seen_requests: list[str] = []
+        real_notify = orca.notify_run
+
+        def record_notify(run, recipient, request, *, subject, body, recover=False):
+            seen_requests.append(request)
+            return real_notify(run, recipient, request, subject=subject, body=body, recover=recover)
+
+        with (patch.object(overlays, "now_utc", return_value=t0),
+              patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"),
+              patch.object(orca, "notify_run", side_effect=record_notify)):
+            # Generation 1: set and end within t0.
+            self.assertEqual(self.run_models(
+                "overlay", "set", "same-gen",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "reset:codex",
+                "--words", "gen 1",
+            )[0], 0)
+            self.assertEqual(self.run_models(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T12:00:01Z", "--source", "r-1",
+            )[0], 0)
+
+            # Generation 2: set and end the exact same name and until within the EXACT SAME second t0!
+            self.assertEqual(self.run_models(
+                "overlay", "set", "same-gen",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "reset:codex",
+                "--words", "gen 2",
+            )[0], 0)
+            self.assertEqual(self.run_models(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T12:00:01Z", "--source", "r-2",
+            )[0], 0)
+
+        self.assertEqual(len(seen_requests), 2)
+        self.assertNotEqual(seen_requests[0], seen_requests[1])
+        self.assertEqual(len(self.orca().get("run_mail", [])), 2)
+        self.assertEqual([m["to"] for m in self.orca()["run_mail"]], [f"run:{director_run}", f"run:{director_run}"])
+
+        # Verify a retry of ONE persisted notice keeps its exact persisted request id.
+        seen_requests.clear()
+        self.set_orca(wake_refuses=True)
+        with (patch.object(overlays, "now_utc", return_value=t0),
+              patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"),
+              patch.object(orca, "notify_run", side_effect=record_notify)):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "retry-gen",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "reset:codex",
+                "--words", "retry test",
+            )[0], 0)
+            self.assertEqual(self.run_models(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T12:00:01Z", "--source", "r-3",
+            )[0], 0)
+            self.set_orca(wake_refuses=False)
+            overlays.evaluate(path=self.config_path)
+        self.assertEqual(len(seen_requests), 2)
+        self.assertEqual(seen_requests[0], seen_requests[1])
+        self.assertEqual(len(self.orca()["run_mail"]), 3)
+
+    def test_101_reset_matches_end_and_deliver_all_101_notices(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        # Write 101 active reset:codex overlays directly to config.yaml, all set at 12:00:00Z.
+        entries = []
+        for i in range(101):
+            entries.append(
+                f"  - name: r-{i:03d}\n"
+                f"    kind: profile\n"
+                f"    scope: host\n"
+                f"    until: reset:codex\n"
+                f'    words: "w{i}"\n'
+                f"    set_by: tester\n"
+                f"    set_at: 2026-12-11T12:00:00Z\n"
+                f"    set_run: {director_run}\n"
+                f"    set_handle: term_director\n"
+                f"    change:\n"
+                f"      build-fast: codex/gpt-6.2-sol/medium\n"
+            )
+        self.write_routes(REPLAY_CONFIG + "overlays:\n" + "".join(entries))
+        self.assertEqual(len(routefile.load_raw(self.config_path).overlays), 101)
+
+        t_reset = datetime(2026, 12, 11, 13, 0, 0, tzinfo=timezone.utc)
+        with patch.object(overlays, "now_utc", return_value=t_reset):
+            code, out, err = self.run_models(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T13:00:00Z", "--source", "bulk-reset-1", "--json",
+            )
+        self.assertEqual((code, err), (0, ""), out)
+        doc = json.loads(out)
+        self.assertEqual(len(doc["ended"]), 101)
+        self.assertEqual(doc["overlays"], [])
+        self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
+        mail = self.orca().get("run_mail", [])
+        self.assertEqual(len(mail), 101)
+        self.assertEqual({m["subject"] for m in mail}, {f"Overlay r-{i:03d} ended" for i in range(101)})
+        self.assertEqual(json.loads(overlays.notice_file().read_text())["pending"], [])
+
+    def test_exact_restore_without_final_newline_and_crlf_preservation(self):
+        t_after = datetime(2026, 12, 11, 15, 0, 0, tzinfo=timezone.utc)
+
+        def make_config(until: str, *, sep: str, final_nl: bool, trailing_line: bool) -> bytes:
+            lines = REPLAY_CONFIG.rstrip("\n").split("\n") + [
+                "overlays:",
+                "  - name: nl-ov",
+                "    kind: profile",
+                "    scope: host",
+                f"    until: {until}",
+                '    words: "newline test"',
+                "    set_by: tester",
+                "    set_at: 2026-12-11T12:00:00Z",
+                "    change:",
+                "      build-fast: codex/gpt-6.2-sol/medium",
+            ]
+            if trailing_line:
+                lines.append("extra_key: untouched")
+            text = sep.join(lines) + (sep if final_nl else "")
+            return text.encode("utf-8")
+
+        # 1. LF without final newline, unrelated unterminated last line `extra_key: untouched`,
+        # ended_overlays absent: test manual end, time: auto-end, closed: auto-end, and reset: hook.
+        commands.open_(self.repo, text="Closed NL", objective="closed-nl", criteria=["done"], delivery=False)
+        with log.writer(log.path("acme--widgets", "closed-nl")) as writer:
+            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+
+        for label, until, trigger in (
+            ("manual", "manual", lambda: self.assertEqual(
+                self.run_models("overlay", "end", "nl-ov", "--words", "done")[0], 0)),
+            ("time", "time:2026-12-11T14:00:00Z", lambda: overlays.evaluate(path=self.config_path, now=t_after)),
+            ("closed", "closed:objective:closed-nl", lambda: overlays.evaluate(path=self.config_path, now=t_after)),
+            ("reset", "reset:codex", lambda: self.assertEqual(
+                self.run_models("overlay", "end", "--when", "reset:codex",
+                                "--at", "2026-12-11T13:00:00Z", "--source", "r-nl")[0], 0)),
+        ):
+            with self.subTest(mode=label):
+                raw = make_config(until, sep="\n", final_nl=False, trailing_line=True)
+                self.config_path.write_bytes(raw)
+                trigger()
+                after = self.config_path.read_bytes()
+                self.assertFalse(after.endswith(b"\n"), f"{label}: must preserve absence of final newline")
+                self.assertTrue(after.endswith(b"\nextra_key: untouched"), f"{label}: unrelated last line modified")
+                self.assertEqual(
+                    _strip_overlay_blocks(after.decode("utf-8")).encode("utf-8"),
+                    _strip_overlay_blocks(raw.decode("utf-8")).encode("utf-8"),
+                )
+                loaded = routefile.load_raw(self.config_path)
+                self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
+
+        # 2. CRLF cases: with final CRLF, without final CRLF + trailing line, and without final CRLF + overlays last.
+        for label, final_nl, trailing_line in (
+            ("crlf-final-nl", True, True),
+            ("crlf-no-final-nl-trailing", False, True),
+            ("crlf-no-final-nl-overlays-last", False, False),
+            ("lf-no-final-nl-overlays-last", False, False),
+        ):
+            sep = "\r\n" if label.startswith("crlf") else "\n"
+            with self.subTest(case=label):
+                raw = make_config("time:2026-12-11T14:00:00Z", sep=sep, final_nl=final_nl, trailing_line=trailing_line)
+                self.config_path.write_bytes(raw)
+                overlays.evaluate(path=self.config_path, now=t_after)
+                after = self.config_path.read_bytes()
+                if final_nl:
+                    self.assertTrue(after.endswith(sep.encode("utf-8")))
+                else:
+                    self.assertFalse(after.endswith(b"\n"))
+                    self.assertFalse(after.endswith(b"\r"))
+                if sep == "\r\n":
+                    # No bare LF anywhere in a CRLF file.
+                    self.assertNotIn(b"\n", after.replace(b"\r\n", b""))
+                if trailing_line:
+                    self.assertTrue(after.endswith((sep + "extra_key: untouched" + (sep if final_nl else "")).encode("utf-8")))
+                loaded = routefile.load_raw(self.config_path)
+                self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
 
 
 if __name__ == "__main__":

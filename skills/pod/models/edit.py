@@ -69,7 +69,7 @@ def edit_in_editor(path: Path, editor: list[str]) -> None:
 
     snapshot = stage(original)
     try:
-        original_ok = routefile.load(snapshot).status == "ok"
+        original_ok = routefile.load_raw(snapshot).status == "ok"
     finally:
         snapshot.unlink(missing_ok=True)
 
@@ -122,7 +122,7 @@ def edit_in_editor(path: Path, editor: list[str]) -> None:
                        f"run `pod config edit` again or merge {copy} into {path} by hand")
         staged = stage(edited)
         try:
-            checked = routefile.load(staged)
+            checked = routefile.load_raw(staged)
             if original_ok and checked.status != "ok":
                 detail = f" ({routefile.HOLD_REASON_FIX})" if "hold's reason" in (checked.problem or "") else ""
                 raise keep("preferences_invalid", f"The edited file cannot be read: {checked.problem}.",
@@ -601,7 +601,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
     default_updates = dict(default_profiles or {})
     known = registry.routes(registry.load() if models is None else models)
     with _locked(path):
-        current = routefile.load(path)
+        current = routefile.load_raw(path)
         _refuse_invalid(current)
         raw = path.read_bytes() if current.status == "ok" else b""
         if expected is not None and raw != expected:
@@ -943,7 +943,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 stream.flush()
                 os.fsync(stream.fileno())
             os.chmod(temporary, 0o600)
-            result = routefile.load(Path(temporary))
+            result = routefile.load_raw(Path(temporary))
             wanted_routes = {**current.routes, **routes}
             expected_profiles = dict(base_prefs.profiles) if base_prefs is not None else dict(result.profiles)
             for name, parsed in parsed_profiles.items():

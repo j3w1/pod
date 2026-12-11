@@ -22,7 +22,6 @@ from .errors import PodError
 _KEY_PREFIX = re.compile(r"^\s*(?:\"[^\"]*\"|'[^']*'|[^:#]+?)\s*:")
 _ORCA_CALLER_ENV = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID", "ORCA_PANE_KEY")
 NOTICE_TTL_SECONDS = 24 * 60 * 60
-MAX_PENDING_NOTICES = 100
 
 
 @contextmanager
@@ -45,20 +44,38 @@ def rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
                          append_records: list[routefile.Overlay], ending: str) -> list[str]:
     if not remove_indices and not append_records:
         return lines
+    lines = list(lines)
+    had_final_newline = bool(lines and lines[-1] == "")
     blocks = yamlsubset.parse("\n".join(lines))
     block = blocks.get(key)
     if block is None:
         if not append_records:
             return lines
         formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending)]
-        if lines and lines[-1] == "":
+        if key == "ended_overlays" and "overlays" in blocks:
+            insert_at = blocks["overlays"].end
+            if insert_at < len(lines) and not (had_final_newline and insert_at == len(lines) - 1):
+                lines[insert_at:insert_at] = [f"{key}:{ending}", *formatted]
+                return lines
+        if had_final_newline:
             lines.pop()
-        return lines + [f"{key}:{ending}", *formatted, ""]
+            return lines + [f"{key}:{ending}", *formatted, ""]
+        if lines and ending and not lines[-1].endswith(ending):
+            lines[-1] = lines[-1] + ending
+        if ending:
+            formatted[-1] = formatted[-1].removesuffix(ending)
+        return lines + [f"{key}:{ending}", *formatted]
     if block.value is not None:
         if not append_records:
             return lines
         formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending)]
+        at_eof_without_nl = not had_final_newline and block.start == len(lines) - 1
         lines[block.start] = set_line(lines[block.start], None)
+        if at_eof_without_nl:
+            if ending and not lines[block.start].endswith(ending):
+                lines[block.start] = lines[block.start] + ending
+            if ending:
+                formatted[-1] = formatted[-1].removesuffix(ending)
         lines[block.start + 1:block.start + 1] = formatted
         return lines
     spans = yamlsubset.record_line_indices(block)
@@ -74,6 +91,12 @@ def rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
     }
     formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending, indent=indent)]
     if formatted:
+        at_eof_without_nl = not had_final_newline and block.end == len(lines)
+        if at_eof_without_nl:
+            if lines and ending and not lines[-1].endswith(ending):
+                lines[-1] = lines[-1] + ending
+            if ending:
+                formatted[-1] = formatted[-1].removesuffix(ending)
         lines[block.end:block.end] = formatted
     if drop_lines:
         lines = [line for idx, line in enumerate(lines) if idx not in drop_lines]
@@ -82,6 +105,8 @@ def rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
         re_block = re_blocks.get(key)
         if re_block is not None and re_block.value is None and not re_block.lines:
             lines[re_block.start] = set_line(lines[re_block.start], "[]")
+    if not had_final_newline and lines and ending and lines[-1].endswith(ending):
+        lines[-1] = lines[-1].removesuffix(ending)
     return lines
 
 
@@ -261,7 +286,7 @@ def _apply_ended_locked(
 ) -> tuple[routefile.Preferences, list[tuple[routefile.Overlay, str | None]]]:
     """Under `.config.lock`, remove selected active overlays, append audit entries, and queue notices."""
     with config_lock(path):
-        current = routefile.load(path)
+        current = routefile.load_raw(path)
         if current.status == "invalid":
             if refuse_invalid:
                 raise PodError("preferences_invalid", f"The preference file cannot be read: {current.problem}.",
@@ -303,7 +328,7 @@ def _apply_ended_locked(
                 stream.flush()
                 os.fsync(stream.fileno())
             os.chmod(temporary, mode or 0o600)
-            result = routefile.load(Path(temporary))
+            result = routefile.load_raw(Path(temporary))
             if (result.status != "ok"
                     or result.routes != current.routes
                     or result.preferred != current.preferred
@@ -326,7 +351,8 @@ def _apply_ended_locked(
                     or result.ended_overlays != wanted_ended):
                 raise PodError("preferences_edit_unsafe", "The overlay end could not be verified safely.",
                                fix="check the preference file with `pod config edit`")
-            pending = _build_pending_notices(result, ended_with_ctx)
+            result.path = path
+            pending = _build_pending_notices(result, ended_with_ctx, config_path=path)
             recorded_requests = _record_pending_notices(pending) if pending else set()
             try:
                 os.replace(temporary, path)
@@ -362,13 +388,14 @@ def end_when(
     when: str,
     *,
     source: str,
+    at: str,
     by: str = "host",
-    at: str | None = None,
+    ended_at: str | None = None,
     words: str | None = None,
     reason: str | None = None,
     path: Path | None = None,
 ) -> tuple[routefile.Preferences, list[routefile.Overlay]]:
-    """End every active overlay whose `until` matches `reset:POOL`, recording `ended_source` and notifying."""
+    """End active `reset:POOL` overlays set strictly before `at`, recording `ended_source` and notifying."""
     pool = routefile.overlay_until_reset_pool(when)
     if pool is None:
         raise PodError(
@@ -377,40 +404,60 @@ def end_when(
             fix="pass --when reset:POOL (e.g. --when reset:codex or --when reset:claude-max)",
         )
     try:
+        observed_dt = routefile.parse_iso_utc(at)
+    except ValueError as exc:
+        raise PodError(
+            "overlay_invalid",
+            f"Invalid --at timestamp: {exc}.",
+            fix="pass --at YYYY-MM-DDTHH:MM:SSZ (or +HH:MM/-HH:MM) with no fractional seconds",
+        ) from exc
+    observed_utc = format_utc(observed_dt)
+    try:
         clean_source = routefile.clean_overlay_text(source, "source", required=True)
         clean_by = routefile.clean_overlay_text(by, "ended_by", required=True, max_length=routefile.MAX_OVERLAY_ACTOR)
         clean_words = routefile.clean_overlay_text(words, "words") if words is not None else None
         clean_reason = routefile.clean_overlay_text(reason, "reason") if reason is not None else None
+        effective_reason = routefile.clean_overlay_text(
+            f"{clean_reason} (reset at {observed_utc})" if clean_reason else f"pool {pool} reset at {observed_utc}",
+            "reason",
+            required=True,
+        )
     except ValueError as exc:
         raise PodError(
             "overlay_invalid",
             str(exc),
             fix="supply single-line printable text within 2000 characters without mixing single and double quotes",
         ) from exc
+    if ended_at is not None:
+        try:
+            recorded_ended_at = format_utc(routefile.parse_iso_utc(ended_at))
+        except ValueError as exc:
+            raise PodError("overlay_invalid", f"Invalid ended_at timestamp: {exc}.",
+                           fix="use YYYY-MM-DDTHH:MM:SSZ") from exc
+    else:
+        recorded_ended_at = format_utc(now_utc())
     target = paths.route_file() if path is None else path
-    ended_at = at if at is not None else format_utc(now_utc())
     label = f"reset:{pool}"
     effective_words = clean_words or f"auto: {label}"
-    effective_reason = clean_reason or f"pool {pool} reset"
 
     def _select_reset(prefs: routefile.Preferences) -> list[_DueOverlay]:
         return [
             _DueOverlay(idx, ov, effective_reason)
             for idx, ov in enumerate(prefs.overlays)
-            if ov.active and ov.until == label
+            if ov.active and ov.until == label and routefile.parse_iso_utc(ov.set_at) < observed_dt
         ]
 
     result, ended_ctx = _apply_ended_locked(
         target,
         _select_reset,
         ended_by=clean_by,
-        ended_at=ended_at,
+        ended_at=recorded_ended_at,
         ended_words_for=lambda _ov: effective_words,
         ended_source=clean_source,
         refuse_invalid=True,
     )
     if ended_ctx:
-        _flush_pending_notices()
+        _flush_pending_notices(config_path=target)
     return result, [ov for ov, _ in ended_ctx]
 
 
@@ -460,13 +507,16 @@ def notice_file() -> Path:
     return paths.state_home() / "overlay-end-notices.json"
 
 
-def _notice_request_id(ended_ov: routefile.Overlay) -> str:
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:overlay-end:{ended_ov.name}:{ended_ov.set_at}:{ended_ov.until}"))
+def _notice_request_id() -> str:
+    """Fresh random Orca request id persisted per enqueued end notice so retries reuse it and new generations differ."""
+    return str(uuid.uuid4())
 
 
 def _build_pending_notices(after_prefs: routefile.Preferences,
-                           ended_with_ctx: list[tuple[routefile.Overlay, str | None]]) -> list[dict]:
+                           ended_with_ctx: list[tuple[routefile.Overlay, str | None]],
+                           *, config_path: Path | None = None) -> list[dict]:
     now = time.time()
+    cfg = str(config_path) if config_path is not None else str(after_prefs.path)
     notices: list[dict] = []
     for ended_ov, closed_obj_id in ended_with_ctx:
         if not ended_ov.set_run and not ended_ov.set_handle:
@@ -475,12 +525,21 @@ def _build_pending_notices(after_prefs: routefile.Preferences,
         notices.append({
             "at": now,
             "body": _end_notice_body(after_prefs, ended_ov, closed_obj_id),
+            "config_path": cfg,
+            "ended_at": ended_ov.ended_at,
+            "ended_by": ended_ov.ended_by,
+            "ended_source": ended_ov.ended_source,
+            "ended_words": ended_ov.ended_words,
+            "kind": ended_ov.kind,
             "name": ended_ov.name,
             "reason": reason,
-            "request": _notice_request_id(ended_ov),
+            "request": _notice_request_id(),
+            "scope": ended_ov.scope,
+            "set_at": ended_ov.set_at,
             "set_handle": ended_ov.set_handle,
             "set_run": ended_ov.set_run,
             "subject": f"Overlay {ended_ov.name} ended",
+            "until": ended_ov.until,
         })
     return notices
 
@@ -502,14 +561,16 @@ def _valid_notice(row: object, now: float) -> bool:
         return False
     if not (set_run or set_handle):
         return False
-    reason = row.get("reason")
-    if reason is not None and not isinstance(reason, str):
-        return False
+    for opt_key in ("reason", "config_path", "set_at", "until", "scope", "kind",
+                    "ended_at", "ended_by", "ended_words", "ended_source"):
+        val = row.get(opt_key)
+        if val is not None and not isinstance(val, str):
+            return False
     return True
 
 
 def _read_notices(path: Path, now: float) -> tuple[list[dict], bool]:
-    """Read, validate, deduplicate, bound and TTL-prune pending notices. Returns `(pending, changed)`."""
+    """Read, validate, deduplicate and TTL-prune pending notices without dropping committed entries."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -529,8 +590,6 @@ def _read_notices(path: Path, now: float) -> tuple[list[dict], bool]:
             continue
         seen.add(req)
         kept.append(row)
-    if len(kept) > MAX_PENDING_NOTICES:
-        kept = kept[-MAX_PENDING_NOTICES:]
     return kept, kept != rows
 
 
@@ -570,8 +629,6 @@ def _record_pending_notices(notices: list[dict]) -> set[str]:
                 pending.append(row)
                 existing.add(row["request"])
                 added.add(row["request"])
-        if len(pending) > MAX_PENDING_NOTICES:
-            pending = pending[-MAX_PENDING_NOTICES:]
         _save_notices(path, pending)
         return added
 
@@ -648,12 +705,86 @@ def _deliver_notice(entry: dict) -> str:
         return "retry"
 
 
-def _flush_pending_notices() -> None:
-    """Retry persisted end notices with `recover=True`; make no Orca call when nothing is pending."""
-    path = notice_file()
+def _overlay_ended_in_prefs(entry: dict, prefs: routefile.Preferences) -> bool:
+    """True when `prefs` shows the notice's overlay generation ended (in `ended_overlays` or no longer active)."""
+    name = entry["name"]
+    for ev in prefs.ended_overlays:
+        if ev.name != name:
+            continue
+        if "set_at" in entry and ev.set_at != entry["set_at"]:
+            continue
+        if "until" in entry and ev.until != entry["until"]:
+            continue
+        if "scope" in entry and ev.scope != entry["scope"]:
+            continue
+        if "kind" in entry and ev.kind != entry["kind"]:
+            continue
+        if "ended_at" in entry and ev.ended_at != entry["ended_at"]:
+            continue
+        if "ended_by" in entry and ev.ended_by != entry["ended_by"]:
+            continue
+        if "ended_words" in entry and ev.ended_words != entry["ended_words"]:
+            continue
+        if "ended_source" in entry and ev.ended_source != entry["ended_source"]:
+            continue
+        if "ended_at" in entry and "reason" in entry and ev.ended_reason != entry["reason"]:
+            continue
+        return True
+    for ov in prefs.overlays:
+        if not ov.active or ov.name != name:
+            continue
+        if "set_at" in entry and ov.set_at != entry["set_at"]:
+            continue
+        if "until" in entry and ov.until != entry["until"]:
+            continue
+        if "scope" in entry and ov.scope != entry["scope"]:
+            continue
+        if "kind" in entry and ov.kind != entry["kind"]:
+            continue
+        return False
+    return True
+
+
+def _notice_commit_state(entry: dict, default_config_path: Path | None) -> str:
+    """Verify whether a pending notice's end committed on disk: `'committed'`, `'pending'` or `'drop'`."""
+    raw_cfg = entry.get("config_path")
     try:
-        raw = path.read_bytes()
+        cfg_path = Path(raw_cfg) if raw_cfg else (default_config_path or paths.route_file())
+    except PodError:
+        return "pending"
+    prefs = routefile.load_raw(cfg_path)
+    if prefs.status == "absent":
+        return "committed"
+    if prefs.status != "ok":
+        return "pending"
+    if _overlay_ended_in_prefs(entry, prefs):
+        return "committed"
+    # Still active on disk: non-blocking check on `.config.lock` distinguishes an in-flight writer from a failed commit.
+    lock_path = cfg_path.parent / ".config.lock"
+    try:
+        with open(lock_path, "a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return "pending"
+            rechecked = routefile.load_raw(cfg_path)
+            if rechecked.status == "absent":
+                return "committed"
+            if rechecked.status != "ok":
+                return "pending"
+            if _overlay_ended_in_prefs(entry, rechecked):
+                return "committed"
+            return "drop"
     except OSError:
+        return "pending"
+
+
+def _flush_pending_notices(*, config_path: Path | None = None) -> None:
+    """Retry committed pending end notices with `recover=True`; make no Orca call when nothing is pending."""
+    try:
+        path = notice_file()
+        raw = path.read_bytes()
+    except (OSError, PodError):
         return
     try:
         data = json.loads(raw)
@@ -671,6 +802,13 @@ def _flush_pending_notices() -> None:
                 return
             remaining: list[dict] = []
             for idx, entry in enumerate(pending):
+                commit_state = _notice_commit_state(entry, config_path)
+                if commit_state == "drop":
+                    _save_notices(path, remaining + pending[idx + 1:])
+                    continue
+                if commit_state == "pending":
+                    remaining.append(entry)
+                    continue
                 outcome = _deliver_notice(entry)
                 if outcome == "done":
                     _save_notices(path, remaining + pending[idx + 1:])
@@ -712,9 +850,9 @@ def evaluate(preferences: routefile.Preferences | None = None, *, path: Path | N
     `.config.lock` removes the overlay and records its pending notice. When the preference file cannot
     be written, due overlays are derived as ended in memory without writing or printing to stderr.
     """
-    _flush_pending_notices()
     target = (preferences.path if preferences is not None else paths.route_file()) if path is None else path
-    loaded = routefile.load(target) if preferences is None else preferences
+    _flush_pending_notices(config_path=target)
+    loaded = routefile.load_raw(target) if preferences is None else preferences
     if loaded.status != "ok" or not loaded.overlays:
         return loaded
     if not _has_auto_end(loaded):
@@ -732,5 +870,5 @@ def evaluate(preferences: routefile.Preferences | None = None, *, path: Path | N
             notes.append(f"{noun} {names} treated as ended in memory (preference file not writable).")
         return _derive_ended(loaded, due, ended_at=format_utc(current_now))
     if ended:
-        _flush_pending_notices()
+        _flush_pending_notices(config_path=target)
     return result

@@ -234,7 +234,7 @@ When a host or role worker cap is configured, new dispatches and follow-ups can 
 Pod sends the wake when a later command observes available capacity. Scouts are exempt unless
 the person sets an investigate cap. `pod models status` shows the caps.
 Choose by the task: its difficulty, risk and size. `pod models` is the person's TUI (and CLI flag twins `--pause`, `--drain`, `--unpause`,
-`--profile`, `--default-profile`, `--clear-default`, plus `pod models overlay set|end|list` for temporary host or `--scope objective:ID` profile and review-family overlays with the person's `--words`, automatic `closed:objective:ID` and `time:ISO` ends, the host `end --when reset:POOL --source ID` hook, and a unified view of temporary settings) for comparing and configuring routes,
+`--profile`, `--default-profile`, `--clear-default`, plus `pod models overlay set|end|list` for temporary host or `--scope objective:ID` profile and review-family overlays with the person's `--words`, automatic `closed:objective:ID` and `time:ISO` ends, the host `end --when reset:POOL --at ISO --source ID` hook, and a unified view of temporary settings) for comparing and configuring routes,
 profiles and pool holds; do not change their preferences without their direction.
 
 ## Document types

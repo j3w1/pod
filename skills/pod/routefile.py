@@ -395,16 +395,51 @@ def parse_ttl(raw: str | int) -> int:
     return int(match.group(1)) * _TTL_UNITS[match.group(2)]
 
 
-def _parse_iso_utc(stamp: str) -> datetime:
-    if not isinstance(stamp, str) or not stamp.strip():
-        raise ValueError("until must be an ISO-8601 UTC timestamp")
-    parsed = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise ValueError(f"until timestamp {stamp!r} must include a timezone or Z")
+_STRICT_ISO_UTC = re.compile(
+    r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"T(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+    r"(?P<tz>Z|(?P<sign>[+-])(?P<tz_hour>\d{2}):(?P<tz_minute>\d{2}))",
+    re.ASCII,
+)
+
+
+def parse_iso_utc(stamp: object) -> datetime:
+    """Parse strict `YYYY-MM-DDTHH:MM:SS` followed by `Z` or `+HH:MM`/`-HH:MM` (no fractional seconds)."""
+    if not isinstance(stamp, str) or not stamp:
+        raise ValueError("timestamp must be YYYY-MM-DDTHH:MM:SS followed by Z or +HH:MM/-HH:MM")
+    match = _STRICT_ISO_UTC.fullmatch(stamp)
+    if not match:
+        raise ValueError(
+            f"timestamp {stamp!r} must use YYYY-MM-DDTHH:MM:SS followed by Z or +HH:MM/-HH:MM "
+            "(fractional seconds and other separators are not allowed)"
+        )
+    if match.group("tz") == "Z":
+        tz = timezone.utc
+    else:
+        tz_hour = int(match.group("tz_hour"))
+        tz_minute = int(match.group("tz_minute"))
+        if tz_hour > 23 or tz_minute > 59:
+            raise ValueError(
+                f"timestamp {stamp!r} has an invalid timezone offset (hours must be 00-23, minutes 00-59)"
+            )
+        delta = timedelta(hours=tz_hour, minutes=tz_minute)
+        tz = timezone(-delta if match.group("sign") == "-" else delta)
     try:
+        parsed = datetime(
+            int(match.group("year")),
+            int(match.group("month")),
+            int(match.group("day")),
+            int(match.group("hour")),
+            int(match.group("minute")),
+            int(match.group("second")),
+            tzinfo=tz,
+        )
         return parsed.astimezone(timezone.utc)
-    except OverflowError as exc:
-        raise ValueError(f"until timestamp {stamp!r} is out of range") from exc
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"timestamp {stamp!r} is not a valid calendar date/time or is out of range") from exc
+
+
+_parse_iso_utc = parse_iso_utc
 
 
 def parse_agent_hold(agent: str, spec: object) -> AgentHold:
@@ -789,11 +824,8 @@ def overlay_until_time(until: str | None) -> datetime | None:
     """UTC expiry timestamp named by a `time:ISO` end condition, or None."""
     if not isinstance(until, str) or not until.startswith("time:"):
         return None
-    raw = until[len("time:"):]
-    if not raw or raw != raw.strip() or any(ch.isspace() for ch in raw):
-        return None
     try:
-        return _parse_iso_utc(raw)
+        return parse_iso_utc(until[len("time:"):])
     except ValueError:
         return None
 
@@ -829,11 +861,7 @@ def validate_overlay_until(until: object) -> str:
         raise ValueError(f"overlay until {until!r} must name a valid objective id as 'closed:objective:ID'")
     if isinstance(until, str) and until.startswith("time:"):
         raw = until[len("time:"):]
-        if not raw or raw != raw.strip() or any(ch.isspace() for ch in raw):
-            raise ValueError(
-                f"overlay until {until!r} must be 'time:ISO' with an ISO-8601 timestamp including a timezone or Z"
-            )
-        parsed = _parse_iso_utc(raw)
+        parsed = parse_iso_utc(raw)
         return "time:" + parsed.isoformat(timespec="seconds").replace("+00:00", "Z")
     if isinstance(until, str) and until.startswith("reset:"):
         pool = overlay_until_reset_pool(until)
@@ -844,9 +872,9 @@ def validate_overlay_until(until: object) -> str:
 
 
 def _normalize_iso_utc(stamp: object, field_name: str) -> str:
-    if not isinstance(stamp, str) or not stamp.strip():
-        raise ValueError(f"overlay {field_name} must be an ISO-8601 UTC timestamp")
-    return _parse_iso_utc(stamp).isoformat(timespec="seconds").replace("+00:00", "Z")
+    if not isinstance(stamp, str) or not stamp:
+        raise ValueError(f"overlay {field_name} must be YYYY-MM-DDTHH:MM:SS followed by Z or +HH:MM/-HH:MM")
+    return parse_iso_utc(stamp).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None, ended: bool = False) -> Overlay:
@@ -2135,7 +2163,8 @@ def resolve_dispatch(
     return res
 
 
-def load(path: Path | None = None) -> Preferences:
+def load_raw(path: Path | None = None) -> Preferences:
+    """Read and parse the preference file directly without evaluating overlays or contacting Orca."""
     path = paths.route_file() if path is None else path
     result = Preferences(path)
     try:
@@ -2243,3 +2272,10 @@ def load(path: Path | None = None) -> Preferences:
         result.default_profiles, result.role_holds, result.overlays, result.ended_overlays = {}, {}, [], []
         result.max_active_workers, result.max_active_workers_by_role = None, {}
     return result
+
+
+def load(path: Path | None = None, *, notes: list[str] | None = None,
+         now: datetime | None = None) -> Preferences:
+    """Load the live preference file after evaluating due overlays and flushing committed end notices."""
+    from . import overlays
+    return overlays.evaluate(path=path, notes=notes, now=now)

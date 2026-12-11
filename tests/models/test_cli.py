@@ -963,6 +963,16 @@ class OverlayCliTests(CliCase):
                          "--until", "time:not-a-date", "--words", "bad", "--json")),
             ("missing tz", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
                             "--until", "time:2026-12-12T00:00:00", "--words", "no tz", "--json")),
+            ("non-T separator", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                 "--until", "time:2026-12-12Q00:00:00Z", "--words", "Q sep", "--json")),
+            ("space separator", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                 "--until", "time:2026-12-12 00:00:00Z", "--words", "space sep", "--json")),
+            ("invalid offset minute", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                       "--until", "time:2026-12-12T00:00:00+00:60", "--words", "bad min", "--json")),
+            ("invalid offset hour", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                     "--until", "time:2026-12-12T00:00:00+24:00", "--words", "bad hr", "--json")),
+            ("fractional seconds", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                    "--until", "time:2026-12-12T00:00:00.900Z", "--words", "frac", "--json")),
             ("empty time", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
                             "--until", "time:", "--words", "empty", "--json")),
             ("bad pool upper", ("overlay", "set", "reset", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
@@ -971,13 +981,21 @@ class OverlayCliTests(CliCase):
                                 "--until", "reset:", "--words", "empty pool", "--json")),
             ("bad pool dot", ("overlay", "set", "reset", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
                               "--until", "reset:codex.pool", "--words", "dot pool", "--json")),
-            ("when without source", ("overlay", "end", "--when", "reset:codex", "--json")),
-            ("when whitespace source", ("overlay", "end", "--when", "reset:codex", "--source", "   ", "--json")),
-            ("when with name", ("overlay", "end", "timed", "--when", "reset:codex", "--source", "reading-1", "--json")),
-            ("when with all", ("overlay", "end", "--all", "--when", "reset:codex", "--source", "reading-1", "--json")),
-            ("when bad pool", ("overlay", "end", "--when", "reset:Codex", "--source", "reading-1", "--json")),
-            ("when manual", ("overlay", "end", "--when", "manual", "--source", "reading-1", "--json")),
-            ("when time", ("overlay", "end", "--when", "time:2026-12-12T00:00:00Z", "--source", "reading-1", "--json")),
+            ("when without at", ("overlay", "end", "--when", "reset:codex", "--source", "reading-1", "--json")),
+            ("when bad at Q", ("overlay", "end", "--when", "reset:codex", "--at", "2026-12-11Q13:00:00Z", "--source", "reading-1", "--json")),
+            ("when bad at offset", ("overlay", "end", "--when", "reset:codex", "--at", "2026-12-11T13:00:00+00:60", "--source", "reading-1", "--json")),
+            ("when bad at frac", ("overlay", "end", "--when", "reset:codex", "--at", "2026-12-11T13:00:00.900Z", "--source", "reading-1", "--json")),
+            ("when without source", ("overlay", "end", "--when", "reset:codex", "--at", "2026-12-11T13:00:00Z", "--json")),
+            ("when whitespace source", ("overlay", "end", "--when", "reset:codex", "--at", "2026-12-11T13:00:00Z", "--source", "   ", "--json")),
+            ("when with name", ("overlay", "end", "timed", "--when", "reset:codex", "--at", "2026-12-11T13:00:00Z", "--source", "reading-1", "--json")),
+            ("when with empty name", ("overlay", "end", "", "--when", "reset:codex", "--at", "2026-12-11T13:00:00Z", "--source", "reading-1", "--json")),
+            ("when with all", ("overlay", "end", "--all", "--when", "reset:codex", "--at", "2026-12-11T13:00:00Z", "--source", "reading-1", "--json")),
+            ("when bad pool", ("overlay", "end", "--when", "reset:Codex", "--at", "2026-12-11T13:00:00Z", "--source", "reading-1", "--json")),
+            ("when manual", ("overlay", "end", "--when", "manual", "--at", "2026-12-11T13:00:00Z", "--source", "reading-1", "--json")),
+            ("when time", ("overlay", "end", "--when", "time:2026-12-12T00:00:00Z", "--at", "2026-12-11T13:00:00Z", "--source", "reading-1", "--json")),
+            ("at without when", ("overlay", "end", "timed", "--at", "2026-12-11T13:00:00Z", "--words", "nope", "--json")),
+            ("empty name with all", ("overlay", "end", "", "--all", "--words", "nope", "--json")),
+            ("empty name alone", ("overlay", "end", "", "--words", "nope", "--json")),
         )
         with patch.object(overlays, "now_utc", return_value=fixed_now):
             for label, argv in cases:
@@ -1004,7 +1022,7 @@ class OverlayCliTests(CliCase):
             )
             self.assertEqual((code, err), (0, ""), out)
             self.assertEqual(json.loads(out)["overlay"]["until"], "time:2026-12-11T14:30:00Z")
-            self.assertEqual(routefile.load().overlays[0].until, "time:2026-12-11T14:30:00Z")
+            self.assertEqual(routefile.load_raw().overlays[0].until, "time:2026-12-11T14:30:00Z")
 
             # reset:POOL stores label; end --when works without --words and is idempotent.
             code, out, err = self.run_cli(
@@ -1017,20 +1035,31 @@ class OverlayCliTests(CliCase):
             self.assertEqual((code, err), (0, ""), out)
             self.assertEqual(json.loads(out)["overlay"]["until"], "reset:codex")
 
-            code, out, err = self.run_cli("overlay", "end", "--when", "reset:codex", "--source", "reading-99", "--json")
+            code, out, err = self.run_cli(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T20:00:01+08:00",
+                "--source", "reading-99", "--json",
+            )
             self.assertEqual((code, err), (0, ""), out)
             doc = json.loads(out)
             self.assertEqual([item["name"] for item in doc["ended"]], ["codex-reset"])
             self.assertEqual(doc["ended"][0]["ended_source"], "reading-99")
             self.assertEqual(doc["ended"][0]["ended_by"], "host")
             self.assertEqual(doc["ended"][0]["ended_words"], "auto: reset:codex")
+            self.assertEqual(doc["ended"][0]["ended_reason"], "pool codex reset at 2026-12-11T12:00:01Z")
             self.assertEqual([item["name"] for item in doc["overlays"]], ["timed-tz"])
 
             # Second identical call succeeds idempotently with nothing ended (text & JSON).
-            code, out, err = self.run_cli("overlay", "end", "--when", "reset:codex", "--source", "reading-99")
+            code, out, err = self.run_cli(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T12:00:01Z", "--source", "reading-99",
+            )
             self.assertEqual((code, err), (0, ""), out)
             self.assertIn("No active overlays matching reset:codex", out)
-            code, out, err = self.run_cli("overlay", "end", "--when", "reset:codex", "--source", "reading-99", "--json")
+            code, out, err = self.run_cli(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T12:00:01Z", "--source", "reading-99", "--json",
+            )
             self.assertEqual((code, err), (0, ""), out)
             self.assertEqual(json.loads(out)["ended"], [])
 

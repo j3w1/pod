@@ -593,10 +593,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   routes-only map for `profile`, where the base profile controls role, MCP and browser scope; or
   a non-empty list of unique lowercase agent names for `review-family`), `scope`
   (`host` default, or `objective:ID`), `until` (`manual` default for `host`, `closed:objective:ID`
-  default for `objective:ID` and also accepted explicitly, `time:ISO` validated as an ISO-8601
-  timestamp with timezone or `Z` and stored normalized as UTC `time:YYYY-MM-DDTHH:MM:SSZ` while
-  refusing times already in the past at set, or `reset:POOL` where `POOL` uses the lowercase
-  agent/pool charset `[a-z][a-z0-9_-]*`),
+  default for `objective:ID` and also accepted explicitly, `time:ISO` validated under the strict
+  timestamp grammar `YYYY-MM-DDTHH:MM:SS` followed by `Z` or `+HH:MM`/`-HH:MM` with offset hours
+  `00`–`23` and minutes `00`–`59` — fractional seconds and other separators are refused — and stored
+  normalized as UTC `time:YYYY-MM-DDTHH:MM:SSZ` while refusing times already in the past at set, or
+  `reset:POOL` where `POOL` uses the lowercase agent/pool charset `[a-z][a-z0-9_-]*`),
   `words` (required verbatim single-line text up to 2000 characters; only the person changes
   preferences), optional `reason` and `source` (also bounded to 2000 characters), `set_by`
   (derived from the user environment, never caller-supplied), `set_at`, and optional `set_run` /
@@ -609,7 +610,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     or `pod models overlay end --all --words '…'` removes active overlay(s) from `overlays` and
     records the ended audit entry (`ended_by`, `ended_at`, `ended_words`, and optional
     `ended_reason`, `ended_source`) in `ended_overlays` (keeping the 20 most recent and preserving
-    untouched lines and comments). Editing a base profile with `--profile` (including a role
+    untouched lines, comments and the file's original final-newline state). Editing a base profile with `--profile` (including a role
     change) under an active profile overlay updates the base only and prints that the overlay still
     masks its routes.
   - Routing uses one substitution step at the top of `resolve_dispatch()` (`effective_profiles()`,
@@ -635,24 +636,39 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     dispatch/accept/status JSON outputs and recorded `review` fact, and get `⚑ ` on their tab
     title. Per-dispatch `--words` still works as before; ending the overlay restores the Pin
     refusal immediately for new dispatches.
-  - `closed:objective:ID` and `time:ISO` end without a daemon (`skills/pod/overlays.py`): evaluated
-    at the same points whenever a Pod command reads config (`dispatch`, `--dry-run`, `--follow-up`,
-    `--retry`, `accept`, `status`, `open`, `resume`, `models`, `models status`,
-    `models overlay set|end|list`, `config` read) or closes an objective (`deliver`, `drop`,
-    `record` when closure is reached). Fast path: when no active overlay uses `closed:` or `time:`,
-    evaluation returns immediately without locking or scanning objective logs. When an overlay's
+  - `closed:objective:ID` and `time:ISO` end without a daemon (`skills/pod/overlays.py`): every
+    live preference read routes through the single loader `routefile.load()`, which runs
+    `overlays.evaluate()` first — covering `dispatch` (fresh, `--dry-run`, `--follow-up`,
+    `--retry`), `accept`, `record` (`--scope`, `--waive`, `--authorize`, `--auto-round`),
+    `status` (single objective), `open`, `resume`, `deliver` (authorization check), capacity wakes,
+    `config` (read and `config edit`), `models` (view, TUI reload, `models status`), and
+    `models overlay list` — alongside pre-edit evaluation in `models` edits and
+    `models overlay set|end`, and post-closure evaluation after `deliver`, `drop`, or `record`
+    closes an objective. Plain non-evaluating reads (`routefile.load_raw()`) are restricted to reads
+    that must never mutate `config.yaml` or contact Orca and never inspect routing: `pod doctor`
+    (read-only installation/capability diagnostic), the installer's post-install/update probe, and
+    internal locked/staged reads inside `overlays.py` and `models/edit.py`; commands that do not
+    read `config.yaml` at all (`status --all`, `models refresh`, `deliver --check`, and `record`
+    actions that neither read preferences nor close the objective) do not evaluate. Fast path: when
+    no notice is pending and no active overlay uses `closed:` or `time:`, evaluation returns
+    immediately without locking, scanning objective logs or calling Orca. When an overlay's
     objective is closed/dropped or its UTC timestamp has passed (`now >= until`), the first command
     to observe it under `.config.lock` removes it from `overlays`, appends it to `ended_overlays`
     with `ended_by: "pod"`, `ended_reason: "objective ID closed"` (or `"time YYYY-MM-DDTHH:MM:SSZ"`)
     and `ended_words: "auto: <until>"`, verifies the staged file, persists a pending end notice
-    (overlay name, `set_run`, `set_handle`, reason, body and deterministic request id) to
-    `<state home>/overlay-end-notices.json` under `overlay-end-notices.lock`, and replaces
+    (overlay generation metadata, `set_run`, `set_handle`, reason, body and a per-end random
+    request id generated on enqueue so retries keep the same id while a new generation gets a new
+    one) to `<state home>/overlay-end-notices.json` under `overlay-end-notices.lock`, and replaces
     `config.yaml` atomically. Every evaluation point first retries persisted pending notices with
     `recover=True` (`request-show` before `send`, falling back to `set_handle` before `run:ID` when
     `capacity_recipient` returns `run:ID`, and skipping `notify_run` when Orca is unavailable),
-    removing a notice only after Orca confirms delivery or returns `run_not_found`; pending notices
-    are bounded (100 entries) and pruned after 24 hours, and nothing calls Orca when no notice is
-    pending. Notice body:
+    delivering a notice only once on-disk `config.yaml` shows that overlay generation ended (in
+    `ended_overlays`, or no longer active in `overlays`); if the generation is still active on disk
+    while a writer holds `.config.lock`, the notice stays pending, and if no writer holds
+    `.config.lock` and it is still active (the commit provably failed), the notice is dropped
+    without contacting Orca. Delivered notices and `run_not_found` entries are removed; committed
+    end notices are never silently dropped by a count cap and are pruned only after 24 hours, and
+    nothing calls Orca when no notice is pending. Notice body:
     `"overlay NAME ended (objective ID closed); base routes apply"` or
     `"overlay NAME ended (time YYYY-MM-DDTHH:MM:SSZ); base routes apply"` (or the remaining overlay).
     A racing command re-reads under `.config.lock`, sees the overlay already gone, and sends no
@@ -663,19 +679,26 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   - `reset:POOL` host hook: Pod does not read quota windows (one owner per fact; quota belongs to
     the host). `until: reset:POOL` is an inert label that Pod never evaluates on its own. When the
     host observes a pool reset, it calls
-    `pod models overlay end --when reset:POOL --source '<host reading id>'`: `--source` is required,
-    `--when` is mutually exclusive with `NAME` and `--all`, and `--words` is not required because
-    the host is ending an overlay the person explicitly opted in to end on that reset — the
-    person's words are already recorded on the overlay itself, and the host has no person words
-    (manual `end NAME` and `end --all` continue to require `--words`). Under `.config.lock`, the
-    hook ends every active overlay whose `until` equals `reset:POOL` (leaving `manual`, `closed:`,
-    `time:` and other `reset:` overlays untouched), records `ended_by: "host"`, `ended_source`
-    equal to `--source`, `ended_words: "auto: reset:POOL"` (unless `--words` is supplied), and
-    `ended_reason: "pool POOL reset"` (unless `--reason` is supplied), and queues/flushes one
-    notice per ended overlay (`"overlay NAME ended (pool POOL reset); ..."`) through the same
-    persisted end-notice path. When no active overlay matches `reset:POOL`, the hook succeeds with
-    nothing ended (idempotent on host retries). Default `until` remains `manual` so overlays survive
-    resets unless the person opts in with `--until reset:POOL`.
+    `pod models overlay end --when reset:POOL --at ISO --source '<host reading id>'`: `--at` (the
+    instant the host observed the reset, using the same strict `YYYY-MM-DDTHH:MM:SS(Z|+HH:MM|-HH:MM)`
+    grammar with no fractional seconds) and `--source` are required, `--when` is mutually exclusive
+    with `NAME` and `--all` (testing argument presence, not truthiness), `--at` is refused without
+    `--when`, and `--words` is not required because the host is ending an overlay the person
+    explicitly opted in to end on that reset — the person's words are already recorded on the
+    overlay itself, and the host has no person words (manual `end NAME` and `end --all` continue to
+    require `--words`). Ordinary preflight evaluation of due `time:`/`closed:` overlays still runs
+    first, while the hook's response lists only the reset matches. Under `.config.lock`, the hook
+    ends every active overlay whose `until` equals `reset:POOL` and whose `set_at` is strictly
+    before `--at` (so replaying an older host reading cannot end an overlay set at or after that
+    reset, and `manual`, `closed:`, `time:` and other `reset:` overlays stay untouched), records
+    `ended_by: "host"`, `ended_source` equal to `--source`, `ended_words: "auto: reset:POOL"`
+    (unless `--words` is supplied), and `ended_reason: "pool POOL reset at YYYY-MM-DDTHH:MM:SSZ"`
+    (or `"<reason> (reset at YYYY-MM-DDTHH:MM:SSZ)"` when `--reason` is supplied, recording `--at`
+    without adding a field), and queues/flushes one notice per ended overlay
+    (`"overlay NAME ended (pool POOL reset at YYYY-MM-DDTHH:MM:SSZ); ..."`) through the same
+    persisted end-notice path. When no active overlay matches `reset:POOL` with `set_at < --at`,
+    the hook succeeds with nothing ended (idempotent on host retries). Default `until` remains
+    `manual` so overlays survive resets unless the person opts in with `--until reset:POOL`.
   - `pod models overlay list` and the additive `temporary` block at the top level of `pod models --json`
     show every active overlay across all scopes (profile route overrides and `review-family` allowed
     agents, each with its `scope`) together with Pod's other temporary settings (active pauses and

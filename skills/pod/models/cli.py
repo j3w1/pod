@@ -339,10 +339,11 @@ def _overlay_parser() -> argparse.ArgumentParser:
     set_p.add_argument("--source", metavar="ID", help="optional card or message id")
     set_p.add_argument("--json", action="store_true", help="print JSON instead of text")
 
-    end_p = sub.add_parser("end", help="end one named overlay, --all active overlays (requires --words), or --when reset:POOL --source ID")
+    end_p = sub.add_parser("end", help="end one named overlay, --all active overlays (requires --words), or --when reset:POOL --at ISO --source ID")
     end_p.add_argument("name", nargs="?", help="name of the active overlay to end")
     end_p.add_argument("--all", action="store_true", help="end every active overlay")
-    end_p.add_argument("--when", metavar="CONDITION", help="end active overlays matching reset:POOL (host hook; requires --source)")
+    end_p.add_argument("--when", metavar="CONDITION", help="end active overlays matching reset:POOL set before --at (host hook; requires --at and --source)")
+    end_p.add_argument("--at", metavar="ISO", help="reset observation timestamp YYYY-MM-DDTHH:MM:SS(Z|+HH:MM|-HH:MM) (required with --when)")
     end_p.add_argument("--words", metavar="TEXT", help="the person's own words authorizing ending the overlay (required for NAME and --all)")
     end_p.add_argument("--reason", metavar="TEXT", help="optional reason for ending the overlay")
     end_p.add_argument("--source", metavar="ID", help="card, message or host reading id (required with --when)")
@@ -488,11 +489,11 @@ def _overlay_set(args) -> int:
 
 def _overlay_end(args) -> int:
     if args.when is not None:
-        if args.name or args.all:
+        if args.name is not None or args.all:
             raise PodError(
                 "overlay_invalid",
                 "--when cannot be combined with an overlay name or --all.",
-                fix="run `pod models overlay end --when reset:POOL --source '<host reading id>'` on its own",
+                fix="run `pod models overlay end --when reset:POOL --at ISO --source '<host reading id>'` on its own",
             )
         if routefile.overlay_until_reset_pool(args.when) is None:
             raise PodError(
@@ -500,11 +501,25 @@ def _overlay_end(args) -> int:
                 f"Invalid --when condition {args.when!r}: must be 'reset:POOL' with a lowercase pool name.",
                 fix="pass --when reset:POOL (e.g. --when reset:codex or --when reset:claude-max)",
             )
+        if args.at is None or not args.at.strip():
+            raise PodError(
+                "overlay_invalid",
+                "--at is required when ending overlays with --when.",
+                fix="pass --at YYYY-MM-DDTHH:MM:SSZ (or +HH:MM/-HH:MM) with the reset observation instant",
+            )
+        try:
+            routefile.parse_iso_utc(args.at)
+        except ValueError as exc:
+            raise PodError(
+                "overlay_invalid",
+                f"Invalid --at timestamp: {exc}.",
+                fix="pass --at YYYY-MM-DDTHH:MM:SSZ (or +HH:MM/-HH:MM) with no fractional seconds",
+            ) from exc
         if not args.source or not args.source.strip():
             raise PodError(
                 "overlay_invalid",
                 "--source is required when ending overlays with --when.",
-                fix="pass --source '<host reading id>' alongside --when reset:POOL",
+                fix="pass --source '<host reading id>' alongside --when reset:POOL --at ISO",
             )
         try:
             source = routefile.clean_overlay_text(args.source, "source", required=True)
@@ -520,18 +535,31 @@ def _overlay_end(args) -> int:
         result, ended = overlays.end_when(
             args.when,
             source=source,
+            at=args.at,
             by="host",
-            at=_now_utc(),
+            ended_at=_now_utc(),
             words=words,
             reason=reason,
         )
     else:
-        if bool(args.name) == bool(args.all):
+        if args.at is not None:
             raise PodError(
                 "overlay_invalid",
-                "Name one overlay to end, pass --all, or pass --when reset:POOL --source ID.",
+                "--at is only valid with --when.",
+                fix="omit --at for manual overlay ends, or pass --when reset:POOL --at ISO --source '<host reading id>'",
+            )
+        if (args.name is not None) == bool(args.all):
+            raise PodError(
+                "overlay_invalid",
+                "Name one overlay to end, pass --all, or pass --when reset:POOL --at ISO --source ID.",
                 fix="run `pod models overlay end NAME --words '...'`, `pod models overlay end --all --words '...'`, "
-                    "or `pod models overlay end --when reset:POOL --source '<host reading id>'`",
+                    "or `pod models overlay end --when reset:POOL --at ISO --source '<host reading id>'`",
+            )
+        if args.name is not None and not args.name.strip():
+            raise PodError(
+                "overlay_invalid",
+                "Overlay name must not be empty.",
+                fix="pass a valid active overlay name, --all, or --when reset:POOL --at ISO --source '<host reading id>'",
             )
         if not args.words or not args.words.strip():
             raise PodError("overlay_words_required",
@@ -627,7 +655,7 @@ def _overlay_end(args) -> int:
 
 def _overlay_list(args) -> int:
     list_notes: list[str] = []
-    preferences = overlays.evaluate(notes=list_notes)
+    preferences = routefile.load(notes=list_notes)
     if preferences.status == "invalid":
         raise PodError("preferences_invalid", f"The preference file cannot be read: {preferences.problem}.",
                        fix="correct it with `pod config edit`; Pod never repairs or replaces it")
