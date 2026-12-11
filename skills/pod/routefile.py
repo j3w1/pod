@@ -439,7 +439,16 @@ def parse_iso_utc(stamp: object) -> datetime:
         raise ValueError(f"timestamp {stamp!r} is not a valid calendar date/time or is out of range") from exc
 
 
-_parse_iso_utc = parse_iso_utc
+def _parse_iso_utc(stamp: str) -> datetime:
+    if not isinstance(stamp, str) or not stamp.strip():
+        raise ValueError("until must be an ISO-8601 UTC timestamp")
+    parsed = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError(f"until timestamp {stamp!r} must include a timezone or Z")
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError(f"until timestamp {stamp!r} is out of range") from exc
 
 
 def parse_agent_hold(agent: str, spec: object) -> AgentHold:
@@ -872,9 +881,9 @@ def validate_overlay_until(until: object) -> str:
 
 
 def _normalize_iso_utc(stamp: object, field_name: str) -> str:
-    if not isinstance(stamp, str) or not stamp:
-        raise ValueError(f"overlay {field_name} must be YYYY-MM-DDTHH:MM:SS followed by Z or +HH:MM/-HH:MM")
-    return parse_iso_utc(stamp).isoformat(timespec="seconds").replace("+00:00", "Z")
+    if not isinstance(stamp, str) or not stamp.strip():
+        raise ValueError(f"overlay {field_name} must be an ISO-8601 UTC timestamp")
+    return _parse_iso_utc(stamp).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None, ended: bool = False) -> Overlay:

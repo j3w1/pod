@@ -655,20 +655,18 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     objective is closed/dropped or its UTC timestamp has passed (`now >= until`), the first command
     to observe it under `.config.lock` removes it from `overlays`, appends it to `ended_overlays`
     with `ended_by: "pod"`, `ended_reason: "objective ID closed"` (or `"time YYYY-MM-DDTHH:MM:SSZ"`)
-    and `ended_words: "auto: <until>"`, verifies the staged file, persists a pending end notice
-    (overlay generation metadata, `set_run`, `set_handle`, reason, body and a per-end random
-    request id generated on enqueue so retries keep the same id while a new generation gets a new
-    one) to `<state home>/overlay-end-notices.json` under `overlay-end-notices.lock`, and replaces
-    `config.yaml` atomically. Every evaluation point first retries persisted pending notices with
-    `recover=True` (`request-show` before `send`, falling back to `set_handle` before `run:ID` when
-    `capacity_recipient` returns `run:ID`, and skipping `notify_run` when Orca is unavailable),
-    delivering a notice only once on-disk `config.yaml` shows that overlay generation ended (in
-    `ended_overlays`, or no longer active in `overlays`); if the generation is still active on disk
-    while a writer holds `.config.lock`, the notice stays pending, and if no writer holds
-    `.config.lock` and it is still active (the commit provably failed), the notice is dropped
-    without contacting Orca. Delivered notices and `run_not_found` entries are removed; committed
-    end notices are never silently dropped by a count cap and are pruned only after 24 hours, and
-    nothing calls Orca when no notice is pending. Notice body:
+    and `ended_words: "auto: <until>"`, verifies the staged file, replaces `config.yaml` atomically,
+    and only after that replace succeeds appends a pending end notice (`set_run`, `set_handle`,
+    reason, body and a per-end random request id kept stable across retries while new generations
+    get a new one) to `<state home>/overlay-end-notices.json` under `overlay-end-notices.lock`. A
+    failed replace enqueues nothing; a crash between the two writes can lose that end's notice while
+    leaving the overlay and its audit row correct, but Pod can never send a notice for an end that
+    did not commit. Outside `.config.lock`, and at the start of every evaluation point, Pod retries
+    persisted pending notices with `recover=True` (`request-show` before `send`, falling back to
+    `set_handle` before `run:ID` when `capacity_recipient` returns `run:ID`, and skipping
+    `notify_run` when Orca is unavailable). Delivered notices and `run_not_found` entries are
+    removed; queued end notices are never silently dropped by a count cap and are pruned only after
+    24 hours, and nothing calls Orca when no notice is pending. Notice body:
     `"overlay NAME ended (objective ID closed); base routes apply"` or
     `"overlay NAME ended (time YYYY-MM-DDTHH:MM:SSZ); base routes apply"` (or the remaining overlay).
     A racing command re-reads under `.config.lock`, sees the overlay already gone, and sends no

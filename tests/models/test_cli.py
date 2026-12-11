@@ -1063,6 +1063,53 @@ class OverlayCliTests(CliCase):
             self.assertEqual((code, err), (0, ""), out)
             self.assertEqual(json.loads(out)["ended"], [])
 
+    def test_reset_hook_reason_budget_refused_before_any_write(self):
+        from datetime import datetime, timezone
+        from pod import overlays
+        target = self.write_routes(self.BASE)
+        t_set = datetime(2026, 12, 11, 11, 0, 0, tzinfo=timezone.utc)
+        t_now = datetime(2026, 12, 11, 13, 0, 0, tzinfo=timezone.utc)
+        with patch.object(overlays, "now_utc", return_value=t_set):
+            self.assertEqual(self.run_cli(
+                "overlay", "set", "due-timed",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "time:2026-12-11T12:00:00Z",
+                "--words", "expires before hook",
+            )[0], 0)
+            self.assertEqual(self.run_cli(
+                "overlay", "set", "codex-reset",
+                "--profile", "ui-light=codex/gpt-6.2-sol/high",
+                "--until", "reset:codex",
+                "--words", "reset overlay",
+            )[0], 0)
+        before = target.read_bytes()
+        with patch.object(overlays, "now_utc", return_value=t_now):
+            for length in (2000, 1969):
+                with self.subTest(reason_length=length):
+                    code, out, _ = self.run_cli(
+                        "overlay", "end", "--when", "reset:codex",
+                        "--at", "2026-12-11T13:00:00Z", "--source", "reading-1",
+                        "--reason", "r" * length, "--json",
+                    )
+                    self.assertEqual(code, 2, out)
+                    err_doc = json.loads(out)["error"]
+                    self.assertEqual(err_doc["code"], "overlay_invalid")
+                    self.assertIn("1968", err_doc["message"])
+                    self.assertEqual(target.read_bytes(), before)
+
+            # Exact remaining budget (1968 chars + 32-char suffix = 2000 chars) succeeds cleanly.
+            code, out, err = self.run_cli(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T13:00:00Z", "--source", "reading-1",
+                "--reason", "r" * 1968, "--json",
+            )
+            self.assertEqual((code, err), (0, ""), out)
+            doc = json.loads(out)
+            self.assertEqual(len(doc["ended"]), 1)
+            self.assertEqual(doc["ended"][0]["ended_reason"], "r" * 1968 + " (reset at 2026-12-11T13:00:00Z)")
+            self.assertEqual(len(doc["ended"][0]["ended_reason"]), routefile.MAX_OVERLAY_TEXT)
+            self.assertEqual(routefile.load_raw(target).status, "ok")
+
     def test_words_is_required_and_validated_verbatim_with_length_bound(self):
         target = self.write_routes(self.BASE)
         before = target.read_bytes()

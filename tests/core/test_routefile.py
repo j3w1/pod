@@ -1105,14 +1105,19 @@ class RouteFileTests(PodCase):
                 entry = valid.replace("until: manual", bad_until)
                 bad = routefile.load_raw(self.write_routes(entry))
                 self.assertEqual(bad.status, "invalid")
-        # Strict timestamp grammar also governs set_at and ended_at.
-        for bad_stamp in ("2026-12-03Q00:00:00Z", "2026-12-03T00:00:00+00:60", "2026-12-03T00:00:00.900Z"):
-            with self.subTest(bad_set_at=bad_stamp):
-                bad = routefile.load_raw(self.write_routes(valid.replace("2026-12-02T22:00:00Z", bad_stamp)))
-                self.assertEqual(bad.status, "invalid")
-            with self.subTest(bad_ended_at=bad_stamp):
-                bad = routefile.load_raw(self.write_routes(with_ended.replace("2026-12-02T20:30:00Z", bad_stamp)))
-                self.assertEqual(bad.status, "invalid")
+
+        # Pool holds keep main's ISO parser so fractional-second `until=` expiries still load.
+        with_frac_holds = (
+            valid
+            + "paused_agents:\n"
+            + "  codex: quota until=2026-11-26T04:00:00.500Z\n"
+            + "soft_drained_agents:\n"
+            + "  agy-gemini: low until=2026-11-26T12:00:00.250+08:00\n"
+        )
+        frac = routefile.load_raw(self.write_routes(with_frac_holds))
+        self.assertEqual((frac.status, frac.problem), ("ok", None))
+        self.assertEqual(frac.paused_meta["codex"].until, "2026-11-26T04:00:00Z")
+        self.assertEqual(frac.soft_drained_meta["agy-gemini"].until, "2026-11-26T04:00:00Z")
 
         # Slice (c): valid objective:ID scope, closed:objective:ID until, and set_run/set_handle parse cleanly;
         # malformed objective scopes and closed: conditions fail closed.

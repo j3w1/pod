@@ -255,8 +255,7 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
              role_caps: dict[str, str | None] | None = None,
              overlay_ops: tuple[set[int], list[routefile.Overlay]] | None = None,
              ended_overlay_ops: tuple[set[int], list[routefile.Overlay]] | None = None) -> str:
-    lines = text.split("\n")
-    ending = "\r" if lines and lines[0].endswith("\r") else ""
+    lines, ending, had_final_newline = overlays.split_lines(text)
     lines = _rewrite_mapping(lines, "routes", routes, ending)
     lines = _rewrite_mapping(lines, "default_profiles", default_profiles or {}, ending)
     lines = _rewrite_mapping(lines, "profiles", profiles or {}, ending)
@@ -283,7 +282,7 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
                 lines += [f"{name}: {written}{ending}", ""]
             else:
                 lines[block.start] = _set_line(lines[block.start], written)
-    return "\n".join(lines)
+    return overlays.join_lines(lines, ending, had_final_newline)
 
 
 def _validate_agent_list(value: object, field_name: str) -> list[str]:

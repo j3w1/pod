@@ -508,7 +508,7 @@ def _overlay_end(args) -> int:
                 fix="pass --at YYYY-MM-DDTHH:MM:SSZ (or +HH:MM/-HH:MM) with the reset observation instant",
             )
         try:
-            routefile.parse_iso_utc(args.at)
+            observed_utc = overlays.format_utc(routefile.parse_iso_utc(args.at))
         except ValueError as exc:
             raise PodError(
                 "overlay_invalid",
@@ -521,15 +521,17 @@ def _overlay_end(args) -> int:
                 "--source is required when ending overlays with --when.",
                 fix="pass --source '<host reading id>' alongside --when reset:POOL --at ISO",
             )
+        max_reason = routefile.MAX_OVERLAY_TEXT - len(overlays.reset_reason_suffix(observed_utc))
         try:
             source = routefile.clean_overlay_text(args.source, "source", required=True)
             words = routefile.clean_overlay_text(args.words, "words") if args.words is not None else None
-            reason = routefile.clean_overlay_text(args.reason, "reason") if args.reason is not None else None
+            reason = routefile.clean_overlay_text(args.reason, "reason", max_length=max_reason) if args.reason is not None else None
         except ValueError as exc:
             raise PodError(
                 "overlay_invalid",
                 str(exc),
-                fix="supply single-line printable text within 2000 characters without mixing single and double quotes",
+                fix=f"supply single-line printable text without mixing single and double quotes "
+                    f"(at most {max_reason} characters for --reason with --when, {routefile.MAX_OVERLAY_TEXT} for other fields)",
             ) from exc
         overlays.evaluate()
         result, ended = overlays.end_when(
