@@ -395,7 +395,7 @@ class EditTests(ModelCase):
             change={"build-fast": ("codex/gpt-6.1-sol/high",)},
             scope="host", until="manual", words="test", set_by="alice", set_at="2026-12-02T22:00:00Z",
         )
-        with patch.object(edit, "_rewrite_record_block", lambda lines, key, rem, app, ending: lines):
+        with patch.object(edit, "_rewrite_record_block", lambda text, key, rem, app, **kwargs: text):
             with self.assertRaises(PodError) as caught:
                 edit.apply(overlay_add=ov)
         self.assertEqual(caught.exception.code, "preferences_edit_unsafe")

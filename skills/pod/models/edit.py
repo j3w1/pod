@@ -255,20 +255,27 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
              role_caps: dict[str, str | None] | None = None,
              overlay_ops: tuple[set[int], list[routefile.Overlay]] | None = None,
              ended_overlay_ops: tuple[set[int], list[routefile.Overlay]] | None = None) -> str:
-    lines = text.split("\n")
-    ending = "\r" if lines and lines[0].endswith("\r") else ""
-    lines = _rewrite_mapping(lines, "routes", routes, ending)
-    lines = _rewrite_mapping(lines, "default_profiles", default_profiles or {}, ending)
-    lines = _rewrite_mapping(lines, "profiles", profiles or {}, ending)
-    lines = _rewrite_mapping(lines, "max_active_workers_by_role", role_caps or {}, ending, keep_removed_comments=True)
-    for key, mapping in (holds or {}).items():
-        lines = _rewrite_holds(lines, key, mapping, ending)
-    if overlay_ops is not None:
-        lines = _rewrite_record_block(lines, "overlays", overlay_ops[0], overlay_ops[1], ending)
-    if ended_overlay_ops is not None:
-        lines = _rewrite_record_block(lines, "ended_overlays", ended_overlay_ops[0], ended_overlay_ops[1], ending)
+    if routes or default_profiles or profiles or role_caps or holds:
+        lines = text.split("\n")
+        ending = "\r" if lines and lines[0].endswith("\r") else ""
+        lines = _rewrite_mapping(lines, "routes", routes, ending)
+        lines = _rewrite_mapping(lines, "default_profiles", default_profiles or {}, ending)
+        lines = _rewrite_mapping(lines, "profiles", profiles or {}, ending)
+        lines = _rewrite_mapping(lines, "max_active_workers_by_role", role_caps or {}, ending, keep_removed_comments=True)
+        for key, mapping in (holds or {}).items():
+            lines = _rewrite_holds(lines, key, mapping, ending)
+        text = "\n".join(lines)
+    if overlay_ops is not None or ended_overlay_ops is not None:
+        file_eol = overlays._dominant_eol(text.split("\n")) or "\n"
+        if overlay_ops is not None:
+            text = _rewrite_record_block(text, "overlays", overlay_ops[0], overlay_ops[1], default_eol=file_eol)
+        if ended_overlay_ops is not None:
+            text = _rewrite_record_block(text, "ended_overlays", ended_overlay_ops[0], ended_overlay_ops[1],
+                                         default_eol=file_eol)
     if scalars:
-        blocks = yamlsubset.parse("\n".join(lines))
+        lines = text.split("\n")
+        ending = "\r" if lines and lines[0].endswith("\r") else ""
+        blocks = yamlsubset.parse(text)
         for name, value in scalars.items():
             block = blocks.get(name)
             if name == "max_active_workers" and value is None:
@@ -283,7 +290,8 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
                 lines += [f"{name}: {written}{ending}", ""]
             else:
                 lines[block.start] = _set_line(lines[block.start], written)
-    return "\n".join(lines)
+        text = "\n".join(lines)
+    return text
 
 
 def _validate_agent_list(value: object, field_name: str) -> list[str]:
@@ -922,10 +930,8 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                             role_caps=cap_updates, overlay_ops=overlay_ops)
             if overlay_add is not None:
                 reserve = _OVERLAY_END_HEADER_RESERVE + len(wanted_overlays) * _OVERLAY_END_PER_ENTRY_RESERVE
-                ending = "\r" if "\r\n" in text else ""
                 without_ended = (
-                    "\n".join(_rewrite_record_block(text.split("\n"), "ended_overlays",
-                                                    set(range(len(current.ended_overlays))), [], ending))
+                    _rewrite_record_block(text, "ended_overlays", set(range(len(current.ended_overlays))), [])
                     if current.ended_overlays else text
                 )
                 if (len(text.encode("utf-8")) > routefile.MAX_BYTES

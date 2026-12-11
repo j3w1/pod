@@ -40,27 +40,92 @@ def set_line(line: str, value: str | None) -> str:
     return head + (f" {value}" if value is not None else "") + tail
 
 
-def rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
-                         append_records: list[routefile.Overlay], ending: str) -> list[str]:
+def _strip_line_break(text: str) -> str:
+    """Remove one trailing CRLF or LF without touching a lone CR."""
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith("\n"):
+        return text[:-1]
+    return text
+
+
+def _line_spans(raw_lines: list[str]) -> list[tuple[int, int, bool]]:
+    """Return `(start, end_including_lf, has_lf)` character offsets matching `text.split('\\n')`."""
+    spans: list[tuple[int, int, bool]] = []
+    pos = 0
+    last = len(raw_lines) - 1
+    for idx, raw in enumerate(raw_lines):
+        start = pos
+        pos += len(raw)
+        has_lf = idx < last
+        if has_lf:
+            pos += 1
+        spans.append((start, pos, has_lf))
+    return spans
+
+
+def _dominant_eol(raw_lines: list[str], *, indices: list[int] | None = None) -> str | None:
+    """Dominant terminated line ending (`'\\r\\n'` or `'\\n'`), or None if no targeted line has LF."""
+    last = len(raw_lines) - 1
+    crlf = 0
+    lf = 0
+    first_crlf: bool | None = None
+    target = range(last) if indices is None else (idx for idx in indices if idx < last)
+    for idx in target:
+        is_crlf = raw_lines[idx].endswith("\r")
+        if first_crlf is None:
+            first_crlf = is_crlf
+        if is_crlf:
+            crlf += 1
+        else:
+            lf += 1
+    if crlf == 0 and lf == 0:
+        return None
+    if crlf > lf:
+        return "\r\n"
+    if lf > crlf:
+        return "\n"
+    return "\r\n" if first_crlf else "\n"
+
+
+def rewrite_record_block(text: str, key: str, remove_indices: set[int],
+                         append_records: list[routefile.Overlay], *,
+                         default_eol: str | None = None) -> str:
+    """Splice only the `key:` record block (or append point when absent), leaving every other byte untouched."""
     if not remove_indices and not append_records:
-        return lines
-    blocks = yamlsubset.parse("\n".join(lines))
+        return text
+    raw_lines = text.split("\n")
+    blocks = yamlsubset.parse(text)
     block = blocks.get(key)
+    file_eol = default_eol if default_eol is not None else (_dominant_eol(raw_lines) or "\n")
     if block is None:
         if not append_records:
-            return lines
-        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending)]
-        if lines and lines[-1] == "":
-            lines.pop()
-        return lines + [f"{key}:{ending}", *formatted, ""]
+            return text
+        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, "", indent=2)]
+        rendered = [f"{key}:", *formatted]
+        if not text:
+            return file_eol.join(rendered)
+        if text.endswith("\n"):
+            return text + "".join(line + file_eol for line in rendered)
+        return text + file_eol + file_eol.join(rendered)
+
+    line_spans = _line_spans(raw_lines)
+    block_eol = _dominant_eol(raw_lines, indices=[block.start, *(i for i, _ in block.lines)]) or file_eol
+    block_start = line_spans[block.start][0]
+    block_end = line_spans[block.end - 1][1]
+    block_ends_with_lf = line_spans[block.end - 1][2]
+
     if block.value is not None:
         if not append_records:
-            return lines
-        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending)]
-        lines[block.start] = set_line(lines[block.start], None)
-        lines[block.start + 1:block.start + 1] = formatted
-        return lines
-    spans = yamlsubset.record_line_indices(block)
+            return text
+        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, "", indent=2)]
+        header = set_line(text[block_start:block_end], None)
+        if not header.endswith("\n"):
+            header += block_eol
+        replacement = header + block_eol.join(formatted) + (block_eol if block_ends_with_lf else "")
+        return text[:block_start] + replacement + text[block_end:]
+
+    record_spans = yamlsubset.record_line_indices(block)
     indent = 2
     if block.lines:
         first_content = block.lines[0][1]
@@ -68,20 +133,29 @@ def rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
     drop_lines = {
         line_idx
         for rec_idx in remove_indices
-        if 0 <= rec_idx < len(spans)
-        for line_idx in spans[rec_idx]
+        if 0 <= rec_idx < len(record_spans)
+        for line_idx in record_spans[rec_idx]
     }
-    formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending, indent=indent)]
+    if not drop_lines and not append_records:
+        return text
+    formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, "", indent=indent)]
+    kept_indices = [idx for idx in range(block.start, block.end) if idx not in drop_lines]
+    if drop_lines and not formatted and kept_indices[-1] < block.end - 1:
+        while len(kept_indices) > 1 and not raw_lines[kept_indices[-1]].strip():
+            kept_indices.pop()
+    kept_lines = [text[line_spans[idx][0]:line_spans[idx][1]] for idx in kept_indices]
+    if drop_lines and not formatted and len(remove_indices & set(range(len(record_spans)))) == len(record_spans):
+        kept_lines[0] = set_line(kept_lines[0], "[]")
     if formatted:
-        lines[block.end:block.end] = formatted
-    if drop_lines:
-        lines = [line for idx, line in enumerate(lines) if idx not in drop_lines]
-    if drop_lines and not formatted and len(remove_indices & set(range(len(spans)))) == len(spans):
-        re_blocks = yamlsubset.parse("\n".join(lines))
-        re_block = re_blocks.get(key)
-        if re_block is not None and re_block.value is None and not re_block.lines:
-            lines[re_block.start] = set_line(lines[re_block.start], "[]")
-    return lines
+        prefix = "".join(kept_lines)
+        if not prefix.endswith("\n"):
+            prefix += block_eol
+        replacement = prefix + block_eol.join(formatted) + (block_eol if block_ends_with_lf else "")
+    else:
+        replacement = "".join(kept_lines)
+        if not block_ends_with_lf:
+            replacement = _strip_line_break(replacement)
+    return text[:block_start] + replacement + text[block_end:]
 
 
 def ended_overlay_plan(existing_count: int, ended_records: list[routefile.Overlay],
@@ -241,11 +315,9 @@ def _due_candidates(preferences: routefile.Preferences, *, now: datetime | None 
 
 def _rewrite_ended(base_text: str, remove_indices: set[int],
                    ended_ops: tuple[set[int], list[routefile.Overlay]]) -> str:
-    lines = base_text.split("\n")
-    ending = "\r" if lines and lines[0].endswith("\r") else ""
-    lines = rewrite_record_block(lines, "overlays", remove_indices, [], ending)
-    lines = rewrite_record_block(lines, "ended_overlays", ended_ops[0], ended_ops[1], ending)
-    return "\n".join(lines)
+    file_eol = _dominant_eol(base_text.split("\n")) or "\n"
+    text = rewrite_record_block(base_text, "overlays", remove_indices, [], default_eol=file_eol)
+    return rewrite_record_block(text, "ended_overlays", ended_ops[0], ended_ops[1], default_eol=file_eol)
 
 
 def _apply_ended_locked(

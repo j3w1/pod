@@ -12,10 +12,11 @@ import time
 import unittest
 from unittest.mock import patch
 
-from pod import cli, commands, gate, log, maintenance, orca, overlays, paths, routefile, state
+from pod import cli, commands, gate, log, maintenance, orca, overlays, paths, routefile, state, yamlsubset
 from pod.errors import PodError
 from pod.models import cli as models_cli, edit as models_edit, view as models_view
 from tests.core.support import CoreCase
+from tests.support import PodCase
 
 REPLAY_CONFIG = """schema: pod/v2
 routes:
@@ -2090,6 +2091,488 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual([ov.name for ov in loaded_eval.overlays], ["still-active"])
         self.assertEqual([ov.name for ov in loaded_route.overlays], ["still-active"])
         self.assertEqual(old_queue.read_text(encoding="utf-8"), old_payload)
+
+
+def _overlay_block_ranges(text: str) -> dict[str, tuple[int, int]]:
+    """Return exact `(start, end)` character offsets for `overlays` and `ended_overlays` blocks."""
+    raw_lines = text.split("\n")
+    starts: list[int] = []
+    ends: list[int] = []
+    pos = 0
+    last = len(raw_lines) - 1
+    for idx, raw in enumerate(raw_lines):
+        starts.append(pos)
+        pos += len(raw)
+        if idx < last:
+            pos += 1
+        ends.append(pos)
+    blocks = yamlsubset.parse(text)
+    return {
+        key: (starts[blocks[key].start], ends[blocks[key].end - 1])
+        for key in ("overlays", "ended_overlays")
+        if key in blocks
+    }
+
+
+def _outside_ranges(text: str, ranges: list[tuple[int, int]]) -> str:
+    """Return `text` with all non-overlapping `(start, end)` spans removed."""
+    parts: list[str] = []
+    cursor = 0
+    for start, end in sorted(ranges):
+        parts.append(text[cursor:start])
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+class OverlayExactRestoreTests(PodCase):
+    """Matrix verifying exact-restore byte splicing across all overlay rewrite paths (pod#430)."""
+
+    T_NOW = datetime(2026, 12, 11, 15, 0, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        super().setUp()
+        self.config_path = paths.route_file()
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        # Create one closed objective log for `closed:objective:closed-exact` auto-ends.
+        with log.writer(log.path("acme--widgets", "closed-exact"), create=True) as writer:
+            writer.append({
+                "kind": "objective", "id": "closed-exact", "repository": "acme/widgets",
+                "text": "Closed objective for exact-restore matrix", "delivery": "none",
+            })
+            writer.append({"kind": "criterion", "id": "c1", "text": "done", "state": "met", "facts": []})
+        self.assertTrue(overlays.is_objective_closed("closed-exact"))
+
+    def run_models(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = models_cli.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def _record_lines(name: str, until: str, *, profile: str = "build-fast",
+                      route: str = "codex/gpt-6.2-sol/medium", ended: bool = False) -> list[str]:
+        lines = [
+            f"  - name: {name}",
+            "    kind: profile",
+            "    scope: host",
+            f"    until: {until}",
+            f'    words: "words for {name}"',
+            "    set_by: tester",
+            "    set_at: 2026-12-11T12:00:00Z",
+        ]
+        if ended:
+            lines += [
+                "    ended_by: tester",
+                "    ended_at: 2026-12-11T12:30:00Z",
+                '    ended_words: "earlier end"',
+            ]
+        lines += [
+            "    change:",
+            f"      {profile}: {route}",
+        ]
+        return lines
+
+    def _build_config(
+        self,
+        *,
+        eol: str,
+        final_newline: bool,
+        active_records: list[tuple[str, str]] | None = None,
+        overlays_inline: str | None = None,
+        blank_before_record: bool = False,
+        ended_mode: str = "absent",
+        ended_position: str = "below",
+        tail_lines: list[str] | None = None,
+    ) -> bytes:
+        """Build a synthetic config.yaml byte payload with exact line endings and layout."""
+        lines = REPLAY_CONFIG.rstrip("\n").split("\n")
+        ended_block: list[str] = []
+        if ended_mode == "inline_empty":
+            ended_block = ["ended_overlays: []"]
+        elif ended_mode == "existing":
+            ended_block = ["ended_overlays:", *self._record_lines("prior-ended", "manual", ended=True)]
+
+        overlay_block: list[str] = []
+        if overlays_inline is not None:
+            overlay_block = [f"overlays: {overlays_inline}"]
+        elif active_records is not None:
+            overlay_block = ["overlays:"]
+            if blank_before_record:
+                overlay_block.append("")
+            for idx, (name, until) in enumerate(active_records):
+                prof = ("build-fast", "build-deep", "ui-light")[idx % 3]
+                route = (
+                    "codex/gpt-6.2-sol/medium",
+                    "codex/gpt-6.2-sol/high",
+                    "codex/gpt-6.2-sol/high",
+                )[idx % 3]
+                overlay_block.extend(self._record_lines(name, until, profile=prof, route=route))
+
+        if ended_block and ended_position == "above":
+            lines.extend(ended_block)
+        lines.extend(overlay_block)
+        if ended_block and ended_position == "below":
+            lines.extend(ended_block)
+        if tail_lines:
+            lines.extend(tail_lines)
+
+        text = eol.join(lines) + (eol if final_newline else "")
+        return text.encode("utf-8")
+
+    def _trigger_end(self, mode: str, target_name: str = "target-ov") -> None:
+        if mode == "manual":
+            code, out, err = self.run_models("overlay", "end", target_name, "--words", "done")
+            self.assertEqual((code, err), (0, ""), out)
+        elif mode == "all":
+            code, out, err = self.run_models("overlay", "end", "--all", "--words", "done all")
+            self.assertEqual((code, err), (0, ""), out)
+        elif mode == "time":
+            overlays.evaluate(path=self.config_path, now=self.T_NOW)
+        elif mode == "closed":
+            overlays.evaluate(path=self.config_path, now=self.T_NOW)
+        elif mode == "reset":
+            code, out, err = self.run_models(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T13:00:00Z", "--source", "exact-reset",
+            )
+            self.assertEqual((code, err), (0, ""), out)
+        else:
+            raise AssertionError(f"unknown end mode: {mode}")
+
+    @staticmethod
+    def _until_for_mode(mode: str) -> str:
+        return {
+            "manual": "manual",
+            "all": "manual",
+            "time": "time:2026-12-11T14:00:00Z",
+            "closed": "closed:objective:closed-exact",
+            "reset": "reset:codex",
+        }[mode]
+
+    def _assert_exact_restore(
+        self,
+        before_bytes: bytes,
+        after_bytes: bytes,
+        *,
+        eol: str,
+        expected_active: list[str],
+        expected_ended: list[str],
+        before_prefs: routefile.Preferences,
+    ) -> None:
+        before_text = before_bytes.decode("utf-8")
+        after_text = after_bytes.decode("utf-8")
+
+        # 1. Final-newline state must be preserved verbatim.
+        self.assertEqual(
+            after_bytes.endswith(b"\n"),
+            before_bytes.endswith(b"\n"),
+            f"final newline state changed: before={before_bytes[-24:]!r} after={after_bytes[-24:]!r}",
+        )
+
+        # 2. Everything outside `overlays` and `ended_overlays` must be byte-identical.
+        before_ranges = _overlay_block_ranges(before_text)
+        after_ranges = _overlay_block_ranges(after_text)
+        adjusted_after = dict(after_ranges)
+        for key in ("overlays", "ended_overlays"):
+            if key not in before_ranges and key in adjusted_after and not before_text.endswith("\n"):
+                start, end = adjusted_after[key]
+                other_ends = [e for k, (_, e) in after_ranges.items() if k != key]
+                if start >= len(eol) and start not in other_ends and end == len(after_text):
+                    self.assertEqual(
+                        after_text[start - len(eol):start],
+                        eol,
+                        f"expected {eol!r} separator before appended {key} block",
+                    )
+                    adjusted_after[key] = (start - len(eol), end)
+        outside_before = _outside_ranges(before_text, list(before_ranges.values()))
+        outside_after = _outside_ranges(after_text, list(adjusted_after.values()))
+        self.assertEqual(
+            outside_after.encode("utf-8"),
+            outside_before.encode("utf-8"),
+            "bytes outside overlays/ended_overlays blocks changed",
+        )
+
+        # 3. Rendered overlay blocks must use the block/file line ending with no mismatched CR/LF.
+        for key, (start, end) in after_ranges.items():
+            segment = after_text[start:end]
+            if eol == "\r\n":
+                self.assertNotIn(
+                    "\n",
+                    segment.replace("\r\n", ""),
+                    f"bare LF inside CRLF {key} block: {segment!r}",
+                )
+                self.assertFalse(
+                    segment.endswith("\r"),
+                    f"dangling CR at end of CRLF {key} block: {segment!r}",
+                )
+            else:
+                self.assertNotIn(
+                    "\r\n",
+                    segment,
+                    f"unexpected CRLF inside LF {key} block: {segment!r}",
+                )
+
+        # 4. Resulting file must parse cleanly to the expected preferences.
+        loaded = routefile.load_raw(self.config_path)
+        self.assertEqual(loaded.status, "ok", loaded.problem)
+        self.assertEqual([ov.name for ov in loaded.overlays], expected_active)
+        self.assertEqual([ov.name for ov in loaded.ended_overlays], expected_ended)
+        self.assertEqual(loaded.routes, before_prefs.routes)
+        self.assertEqual(loaded.profiles, before_prefs.profiles)
+        self.assertEqual(loaded.default_profiles, before_prefs.default_profiles)
+        self.assertEqual(loaded.preferred, before_prefs.preferred)
+        self.assertEqual(loaded.pinned, before_prefs.pinned)
+        self.assertEqual(loaded.review_agents, before_prefs.review_agents)
+
+    def test_exact_restore_lf_and_crlf_with_and_without_final_newline(self):
+        for eol_name, eol in (("lf", "\n"), ("crlf", "\r\n")):
+            for final_newline in (True, False):
+                for mode in ("manual", "all", "time", "closed", "reset"):
+                    with self.subTest(eol=eol_name, final_newline=final_newline, mode=mode):
+                        raw = self._build_config(
+                            eol=eol,
+                            final_newline=final_newline,
+                            active_records=[("target-ov", self._until_for_mode(mode))],
+                        )
+                        self.config_path.write_bytes(raw)
+                        before_prefs = routefile.load_raw(self.config_path)
+                        self._trigger_end(mode)
+                        self._assert_exact_restore(
+                            raw, self.config_path.read_bytes(), eol=eol,
+                            expected_active=[], expected_ended=["target-ov"],
+                            before_prefs=before_prefs,
+                        )
+
+    def test_exact_restore_blank_line_between_overlays_and_only_record(self):
+        for eol_name, eol in (("lf", "\n"), ("crlf", "\r\n")):
+            for final_newline in (True, False):
+                for ended_mode in ("absent", "inline_empty"):
+                    for mode in ("manual", "all", "time", "closed", "reset"):
+                        with self.subTest(
+                            eol=eol_name, final_newline=final_newline,
+                            ended_mode=ended_mode, mode=mode,
+                        ):
+                            raw = self._build_config(
+                                eol=eol,
+                                final_newline=final_newline,
+                                active_records=[("target-ov", self._until_for_mode(mode))],
+                                blank_before_record=True,
+                                ended_mode=ended_mode,
+                                ended_position="above",
+                            )
+                            self.config_path.write_bytes(raw)
+                            before_prefs = routefile.load_raw(self.config_path)
+                            self._trigger_end(mode)
+                            self._assert_exact_restore(
+                                raw, self.config_path.read_bytes(), eol=eol,
+                                expected_active=[], expected_ended=["target-ov"],
+                                before_prefs=before_prefs,
+                            )
+
+    def test_exact_restore_unterminated_top_level_setting_after_overlays(self):
+        for eol_name, eol in (("lf", "\n"), ("crlf", "\r\n")):
+            for ended_mode, ended_pos in (
+                ("absent", "below"),
+                ("inline_empty", "above"),
+                ("existing", "below"),
+            ):
+                for mode in ("manual", "all", "time", "closed", "reset"):
+                    with self.subTest(
+                        eol=eol_name, ended_mode=ended_mode,
+                        ended_pos=ended_pos, mode=mode,
+                    ):
+                        raw = self._build_config(
+                            eol=eol,
+                            final_newline=False,
+                            active_records=[("target-ov", self._until_for_mode(mode))],
+                            ended_mode=ended_mode,
+                            ended_position=ended_pos,
+                            tail_lines=["extra_setting: kept_value"],
+                        )
+                        self.config_path.write_bytes(raw)
+                        before_prefs = routefile.load_raw(self.config_path)
+                        self._trigger_end(mode)
+                        expected_ended = (["prior-ended"] if ended_mode == "existing" else []) + ["target-ov"]
+                        self._assert_exact_restore(
+                            raw, self.config_path.read_bytes(), eol=eol,
+                            expected_active=[], expected_ended=expected_ended,
+                            before_prefs=before_prefs,
+                        )
+
+    def test_exact_restore_stray_cr_on_final_line_and_trailing_comment(self):
+        for tail_kind, tail_line in (
+            ("setting_cr", "extra_setting: untouched\r"),
+            ("comment_cr", "# trailing note with lone CR\r"),
+        ):
+            for ended_mode in ("absent", "inline_empty", "existing"):
+                for mode in ("manual", "all", "time", "closed", "reset"):
+                    with self.subTest(tail_kind=tail_kind, ended_mode=ended_mode, mode=mode):
+                        raw = self._build_config(
+                            eol="\n",
+                            final_newline=False,
+                            active_records=[("target-ov", self._until_for_mode(mode))],
+                            ended_mode=ended_mode,
+                            ended_position="above",
+                            tail_lines=[tail_line],
+                        )
+                        self.assertTrue(raw.endswith(tail_line.encode("utf-8")))
+                        self.config_path.write_bytes(raw)
+                        before_prefs = routefile.load_raw(self.config_path)
+                        self._trigger_end(mode)
+                        after = self.config_path.read_bytes()
+                        if ended_mode != "absent":
+                            self.assertTrue(after.endswith(tail_line.encode("utf-8")))
+                        else:
+                            self.assertIn((tail_line + "\nended_overlays:\n").encode("utf-8"), after)
+                        expected_ended = (["prior-ended"] if ended_mode == "existing" else []) + ["target-ov"]
+                        self._assert_exact_restore(
+                            raw, after, eol="\n",
+                            expected_active=[], expected_ended=expected_ended,
+                            before_prefs=before_prefs,
+                        )
+
+    def test_exact_restore_ended_overlays_variants_above_and_below(self):
+        for eol_name, eol in (("lf", "\n"), ("crlf", "\r\n")):
+            for final_newline in (True, False):
+                for ended_mode in ("absent", "inline_empty", "existing"):
+                    positions = ("below",) if ended_mode == "absent" else ("above", "below")
+                    for ended_pos in positions:
+                        for mode in ("manual", "all", "time", "closed", "reset"):
+                            with self.subTest(
+                                eol=eol_name, final_newline=final_newline,
+                                ended_mode=ended_mode, ended_pos=ended_pos, mode=mode,
+                            ):
+                                raw = self._build_config(
+                                    eol=eol,
+                                    final_newline=final_newline,
+                                    active_records=[("target-ov", self._until_for_mode(mode))],
+                                    ended_mode=ended_mode,
+                                    ended_position=ended_pos,
+                                )
+                                self.config_path.write_bytes(raw)
+                                before_prefs = routefile.load_raw(self.config_path)
+                                self._trigger_end(mode)
+                                expected_ended = (["prior-ended"] if ended_mode == "existing" else []) + ["target-ov"]
+                                self._assert_exact_restore(
+                                    raw, self.config_path.read_bytes(), eol=eol,
+                                    expected_active=[], expected_ended=expected_ended,
+                                    before_prefs=before_prefs,
+                                )
+
+    def test_exact_restore_remove_last_and_remove_middle_record(self):
+        for eol_name, eol in (("lf", "\n"), ("crlf", "\r\n")):
+            for final_newline in (True, False):
+                for ended_mode in ("absent", "inline_empty"):
+                    for which in ("last", "middle"):
+                        for mode in ("manual", "time", "closed", "reset"):
+                            with self.subTest(
+                                eol=eol_name, final_newline=final_newline,
+                                ended_mode=ended_mode, which=which, mode=mode,
+                            ):
+                                target_until = self._until_for_mode(mode)
+                                if which == "last":
+                                    records = [
+                                        ("first-ov", "manual"),
+                                        ("target-ov", target_until),
+                                    ]
+                                    expected_active = ["first-ov"]
+                                else:
+                                    records = [
+                                        ("first-ov", "manual"),
+                                        ("target-ov", target_until),
+                                        ("last-ov", "manual"),
+                                    ]
+                                    expected_active = ["first-ov", "last-ov"]
+                                raw = self._build_config(
+                                    eol=eol,
+                                    final_newline=final_newline,
+                                    active_records=records,
+                                    ended_mode=ended_mode,
+                                    ended_position="above",
+                                )
+                                self.config_path.write_bytes(raw)
+                                before_prefs = routefile.load_raw(self.config_path)
+                                self._trigger_end(mode)
+                                self._assert_exact_restore(
+                                    raw, self.config_path.read_bytes(), eol=eol,
+                                    expected_active=expected_active, expected_ended=["target-ov"],
+                                    before_prefs=before_prefs,
+                                )
+
+    def test_exact_restore_block_keeps_its_own_eol_and_new_block_uses_dominant_eol(self):
+        # LF file whose first line alone is CRLF: dominant EOL is LF, so new `ended_overlays:` uses LF.
+        lines = REPLAY_CONFIG.rstrip("\n").split("\n") + [
+            "overlays:",
+            *self._record_lines("target-ov", "time:2026-12-11T14:00:00Z"),
+        ]
+        raw = (lines[0] + "\r\n" + "\n".join(lines[1:])).encode("utf-8")
+        self.config_path.write_bytes(raw)
+        before_prefs = routefile.load_raw(self.config_path)
+        overlays.evaluate(path=self.config_path, now=self.T_NOW)
+        self._assert_exact_restore(
+            raw, self.config_path.read_bytes(), eol="\n",
+            expected_active=[], expected_ended=["target-ov"],
+            before_prefs=before_prefs,
+        )
+
+        # LF file whose existing `ended_overlays:` block uses CRLF: appended ended record keeps CRLF inside that block.
+        base_lf = "\n".join(REPLAY_CONFIG.rstrip("\n").split("\n"))
+        ended_crlf = "\r\n".join(["ended_overlays:", *self._record_lines("prior-ended", "manual", ended=True)])
+        overlays_lf = "\n".join(["overlays:", *self._record_lines("target-ov", "time:2026-12-11T14:00:00Z")])
+        raw_mixed = (base_lf + "\n" + ended_crlf + "\r\n" + overlays_lf).encode("utf-8")
+        self.config_path.write_bytes(raw_mixed)
+        overlays.evaluate(path=self.config_path, now=self.T_NOW)
+        after_mixed = self.config_path.read_bytes().decode("utf-8")
+        self.assertFalse(after_mixed.endswith("\n"))
+        ranges = _overlay_block_ranges(after_mixed)
+        ended_seg = after_mixed[ranges["ended_overlays"][0]:ranges["ended_overlays"][1]]
+        self.assertNotIn("\n", ended_seg.replace("\r\n", ""))
+        self.assertIn("  - name: target-ov\r\n", ended_seg)
+        self.assertEqual(after_mixed[ranges["overlays"][0]:ranges["overlays"][1]], "overlays: []")
+        self.assertEqual(after_mixed[:ranges["ended_overlays"][0]], base_lf + "\n")
+        loaded = routefile.load_raw(self.config_path)
+        self.assertEqual((loaded.status, loaded.overlays, [ov.name for ov in loaded.ended_overlays]),
+                         ("ok", [], ["prior-ended", "target-ov"]))
+
+    def test_exact_restore_overlay_set_preserves_final_newline_and_bytes(self):
+        for eol_name, eol in (("lf", "\n"), ("crlf", "\r\n")):
+            for final_newline in (True, False):
+                for layout in ("absent", "inline_empty", "existing", "stray_cr"):
+                    if layout == "stray_cr" and (eol_name != "lf" or final_newline):
+                        continue
+                    with self.subTest(eol=eol_name, final_newline=final_newline, layout=layout):
+                        if layout == "absent":
+                            raw = self._build_config(eol=eol, final_newline=final_newline)
+                            expected_active = ["added-ov"]
+                        elif layout == "inline_empty":
+                            raw = self._build_config(eol=eol, final_newline=final_newline, overlays_inline="[]")
+                            expected_active = ["added-ov"]
+                        elif layout == "existing":
+                            raw = self._build_config(
+                                eol=eol, final_newline=final_newline,
+                                active_records=[("first-ov", "manual")],
+                            )
+                            expected_active = ["first-ov", "added-ov"]
+                        else:
+                            raw = self._build_config(
+                                eol="\n", final_newline=False,
+                                tail_lines=["extra_setting: untouched\r"],
+                            )
+                            expected_active = ["added-ov"]
+                        self.config_path.write_bytes(raw)
+                        before_prefs = routefile.load_raw(self.config_path)
+                        code, out, err = self.run_models(
+                            "overlay", "set", "added-ov",
+                            "--profile", "ui-light=codex/gpt-6.2-sol/high",
+                            "--words", "add without altering unrelated bytes",
+                        )
+                        self.assertEqual((code, err), (0, ""), out)
+                        self._assert_exact_restore(
+                            raw, self.config_path.read_bytes(), eol=eol,
+                            expected_active=expected_active, expected_ended=[],
+                            before_prefs=before_prefs,
+                        )
 
 
 if __name__ == "__main__":
