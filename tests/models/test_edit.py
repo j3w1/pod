@@ -481,7 +481,7 @@ class EditTests(ModelCase):
         with self.assertRaises(PodError) as caught:
             edit.apply(overlay_add=ov_closed)
         self.assertEqual(caught.exception.code, "objective_closed")
-        self.assertEqual(len(routefile.load(target).overlays), 1)
+        self.assertEqual(len(routefile.load_raw(target).overlays), 1)
 
     def test_profile_with_on_refusal_routes_round_trips_and_rejects_malformed_specs(self):
         target = self.write_routes(ROUTES)

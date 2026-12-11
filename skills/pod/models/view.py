@@ -17,7 +17,7 @@ import re
 
 from . import adapters, registry, snapshot
 from .leaderboard import METRICS
-from .. import overlays, routefile
+from .. import routefile
 
 VALUE_TOLERANCE_POINTS = 2     # a cheaper route within this many index points beats the row
 VALUE_FLOOR_QUANTILE = 0.5     # the row's index must reach this quantile of routable routes
@@ -167,7 +167,7 @@ def build(*, models=None, shot="load", preferences=None, catalogs=None, attempt=
     shot = snapshot.load() if shot == "load" else shot
     attempt = snapshot.last_attempt() if attempt == "load" else attempt
     view_notes: list[str] = []
-    preferences = overlays.evaluate(notes=view_notes) if preferences is None else preferences
+    preferences = routefile.load(notes=view_notes) if preferences is None else preferences
     catalogs = adapters.catalogs() if catalogs is None else catalogs
     supported = {provider.casefold() for provider in registry.SUPPORTED_PROVIDERS}
     indexed = [(orig_idx, entry) for orig_idx, entry in enumerate((shot or {}).get("rows", []))

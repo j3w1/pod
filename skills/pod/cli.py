@@ -137,7 +137,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _config(edit: bool) -> dict:
-    from . import overlays, paths, routefile
+    from . import paths, routefile
     target = paths.route_file()
     if edit:
         editor = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi")
@@ -145,9 +145,7 @@ def _config(edit: bool) -> dict:
             raise PodError("config_absent", f"There is no preference file at {target}.", fix="run `pod models` to create one")
         from .models import edit as models_edit
         models_edit.edit_in_editor(target, editor)
-        found = routefile.load(target)
-    else:
-        found = overlays.evaluate(path=target)
+    found = routefile.load(target)
     return {"path": str(target), "capabilities": {"folder_no_delivery": True}, "status": found.status, **({"problem": found.problem} if found.problem else {}),
             "enabled": found.enabled(), "preferred": found.preferred, "pinned": found.pinned,
             "merge_authorization": found.merge_authorization, "review_cap": found.review_cap,

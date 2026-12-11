@@ -1067,16 +1067,57 @@ class RouteFileTests(PodCase):
         self.assertEqual((pe.status, len(pe.overlays), len(pe.ended_overlays)), ("ok", 0, 1))
         self.assertEqual((pe.ended_overlays[0].name, pe.ended_overlays[0].ended_by), ("old-ov", "bob"))
 
-        # Unsupported slice (d) values fail closed with "not yet supported".
-        for field_line in (
-            "until: time:2026-12-03T00:00:00Z",
-            "until: reset:codex",
+        # Slice (d): valid strict time:ISO (normalized to UTC Z) and reset:POOL parse cleanly; malformed values fail closed.
+        timed_z = routefile.load_raw(self.write_routes(valid.replace("until: manual", "until: time:2026-12-03T00:00:00Z")))
+        self.assertEqual((timed_z.status, timed_z.problem), ("ok", None))
+        self.assertEqual(timed_z.overlays[0].until, "time:2026-12-03T00:00:00Z")
+        timed_tz = routefile.load_raw(self.write_routes(valid.replace("until: manual", "until: time:2026-12-03T08:30:45+08:00")))
+        self.assertEqual((timed_tz.status, timed_tz.problem), ("ok", None))
+        self.assertEqual(timed_tz.overlays[0].until, "time:2026-12-03T00:30:45Z")
+        timed_neg = routefile.load_raw(self.write_routes(valid.replace("until: manual", "until: time:2026-12-03T00:00:00-23:59")))
+        self.assertEqual((timed_neg.status, timed_neg.problem), ("ok", None))
+        self.assertEqual(timed_neg.overlays[0].until, "time:2026-12-03T23:59:00Z")
+        reset_ok = routefile.load_raw(self.write_routes(valid.replace("until: manual", "until: reset:claude-max")))
+        self.assertEqual((reset_ok.status, reset_ok.problem), ("ok", None))
+        self.assertEqual(reset_ok.overlays[0].until, "reset:claude-max")
+        for bad_until in (
+            "until: time:",
+            "until: time:not-a-timestamp",
+            "until: time:2026-12-03T00:00:00",
+            "until: time:2026-12-03",
+            "until: time:2026-12-03Q00:00:00Z",
+            "until: time:2026-12-03t00:00:00Z",
+            "until: time:2026-12-03T00:00:00z",
+            "until: 'time:2026-12-03 00:00:00Z'",
+            "until: time:2026-12-03T00:00:00.900Z",
+            "until: time:2026-12-03T00:00:00.000+08:00",
+            "until: time:2026-12-03T00:00:00+00:60",
+            "until: time:2026-12-03T00:00:00+24:00",
+            "until: time:2026-12-03T00:00:00-24:00",
+            "until: time:2026-12-03T00:00:00+0800",
+            "until: reset:",
+            "until: reset:Codex",
+            "until: reset:1pool",
+            "until: reset:codex.pool",
+            "until: reset:codex/sub",
         ):
-            with self.subTest(field=field_line):
-                entry = valid.replace("until: manual", field_line)
-                bad = routefile.load(self.write_routes(entry))
+            with self.subTest(bad_until=bad_until):
+                entry = valid.replace("until: manual", bad_until)
+                bad = routefile.load_raw(self.write_routes(entry))
                 self.assertEqual(bad.status, "invalid")
-                self.assertIn("not yet supported", bad.problem)
+
+        # Pool holds keep main's ISO parser so fractional-second `until=` expiries still load.
+        with_frac_holds = (
+            valid
+            + "paused_agents:\n"
+            + "  codex: quota until=2026-11-26T04:00:00.500Z\n"
+            + "soft_drained_agents:\n"
+            + "  agy-gemini: low until=2026-11-26T12:00:00.250+08:00\n"
+        )
+        frac = routefile.load_raw(self.write_routes(with_frac_holds))
+        self.assertEqual((frac.status, frac.problem), ("ok", None))
+        self.assertEqual(frac.paused_meta["codex"].until, "2026-11-26T04:00:00Z")
+        self.assertEqual(frac.soft_drained_meta["agy-gemini"].until, "2026-11-26T04:00:00Z")
 
         # Slice (c): valid objective:ID scope, closed:objective:ID until, and set_run/set_handle parse cleanly;
         # malformed objective scopes and closed: conditions fail closed.

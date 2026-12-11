@@ -870,7 +870,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         authors = folded.author_families()
         author_routes = folded.author_routes()
         notes = _reviewer_note_lines(folded)
-    preferences = overlays.evaluate()
+    preferences = routefile.load()
     excluded = list(exclude_agents or ())
     scope_objective = folded.id if folded is not None else None
     admission = routefile.resolve_dispatch(
@@ -1019,7 +1019,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         if (role is None and profile is None) or (role is not None and role not in ROLES) or not (title or "").strip() or not spec:
             raise PodError("dispatch_incomplete", "A dispatch needs a role (or profile), a title and the task text.",
                            fix="pass --role implement|review|investigate (or --profile NAME), --title and --spec or --spec-file")
-        preferences = overlays.evaluate()
+        preferences = routefile.load()
         admission = routefile.resolve_dispatch(preferences, role=role, profile=profile, route=route, reason=reason,
                                                objective=state.id)
         if admission.error_code == "role_held":    # the admission decision comes before anything else is checked
@@ -1460,7 +1460,7 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
             effective = observed
             break
         ancestor = state.assignments.get(ancestor.get("follows"))
-    preferences = overlays.evaluate()
+    preferences = routefile.load()
     routefile.check_follow_up(preferences, effective, profile=parent.get("profile"), objective=state.id)
     counts = _check_worker_cap(preferences, role, target, state, writer=writer)
     route = effective if routefile.ROUTE.fullmatch(effective) else parent["route"]
@@ -1846,7 +1846,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
         raise PodError("start_unknown", f"Orca has yet to confirm one Task and Dispatch for {ident}'s request "
                        f"{row['request']}.", fix=fix)
     launch = receipt.get("launch") if isinstance(receipt.get("launch"), dict) else {}
-    prefs = overlays.evaluate()
+    prefs = routefile.load()
     primary_agent = prefs.review_agents[0] if prefs.status == "ok" and prefs.review_agents else None
     effective_raw = launch.get("effective")
     started_info = {"task": found, "dispatch": dispatch_, **({"effective": effective_raw} if effective_raw else {})}
@@ -1899,7 +1899,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
     with _write_objective(target) as (writer, state):
         guard(state, here)
         _require_owner(state)
-        prefs = overlays.evaluate()
+        prefs = routefile.load()
         row = state.assignments.get(ident)
         if not row:
             raise PodError("assignment_unknown", f"There is no started assignment {ident}.", fix="run `pod status` for the ids")
@@ -2748,7 +2748,7 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
         result["note"] = info["note"]
     result["criteria"] = [f"{row['id']} {row['state']}{' (after merge)' if row.get('after_merge') else ''}: {row['text'][:160]}"
                           for row in state.criteria.values()]
-    preferences = overlays.evaluate()
+    preferences = routefile.load()
     result["review_rounds"] = review_rounds(state, target, preferences.review_cap,
                                             auto_round=preferences.review_auto_round)
     if preferences.role_holds:

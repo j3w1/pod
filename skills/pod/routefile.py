@@ -115,7 +115,7 @@ class Overlay:
     kind: str                                          # "profile" or "review-family"
     change: dict[str, tuple[str, ...]] | tuple[str, ...]  # profile: {name: (route, ...)}; review-family: (agent, ...)
     scope: str = "host"                                # "host" or "objective:ID"
-    until: str = "manual"                              # "manual", "closed:objective:ID" (later: "time:ISO", "reset:POOL")
+    until: str = "manual"                              # "manual", "closed:objective:ID", "time:ISO" (UTC), or "reset:POOL"
     words: str = ""
     reason: str | None = None
     source: str | None = None
@@ -393,6 +393,50 @@ def parse_ttl(raw: str | int) -> int:
     if not match:
         raise ValueError(f"invalid ttl {raw!r}; use seconds or s/m/h/d such as 30m or 1800")
     return int(match.group(1)) * _TTL_UNITS[match.group(2)]
+
+
+_STRICT_ISO_UTC = re.compile(
+    r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"T(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+    r"(?P<tz>Z|(?P<sign>[+-])(?P<tz_hour>\d{2}):(?P<tz_minute>\d{2}))",
+    re.ASCII,
+)
+
+
+def parse_iso_utc(stamp: object) -> datetime:
+    """Parse strict `YYYY-MM-DDTHH:MM:SS` followed by `Z` or `+HH:MM`/`-HH:MM` (no fractional seconds)."""
+    if not isinstance(stamp, str) or not stamp:
+        raise ValueError("timestamp must be YYYY-MM-DDTHH:MM:SS followed by Z or +HH:MM/-HH:MM")
+    match = _STRICT_ISO_UTC.fullmatch(stamp)
+    if not match:
+        raise ValueError(
+            f"timestamp {stamp!r} must use YYYY-MM-DDTHH:MM:SS followed by Z or +HH:MM/-HH:MM "
+            "(fractional seconds and other separators are not allowed)"
+        )
+    if match.group("tz") == "Z":
+        tz = timezone.utc
+    else:
+        tz_hour = int(match.group("tz_hour"))
+        tz_minute = int(match.group("tz_minute"))
+        if tz_hour > 23 or tz_minute > 59:
+            raise ValueError(
+                f"timestamp {stamp!r} has an invalid timezone offset (hours must be 00-23, minutes 00-59)"
+            )
+        delta = timedelta(hours=tz_hour, minutes=tz_minute)
+        tz = timezone(-delta if match.group("sign") == "-" else delta)
+    try:
+        parsed = datetime(
+            int(match.group("year")),
+            int(match.group("month")),
+            int(match.group("day")),
+            int(match.group("hour")),
+            int(match.group("minute")),
+            int(match.group("second")),
+            tzinfo=tz,
+        )
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"timestamp {stamp!r} is not a valid calendar date/time or is out of range") from exc
 
 
 def _parse_iso_utc(stamp: str) -> datetime:
@@ -785,6 +829,25 @@ def overlay_until_closed_objective(until: str | None) -> str | None:
     return None
 
 
+def overlay_until_time(until: str | None) -> datetime | None:
+    """UTC expiry timestamp named by a `time:ISO` end condition, or None."""
+    if not isinstance(until, str) or not until.startswith("time:"):
+        return None
+    try:
+        return parse_iso_utc(until[len("time:"):])
+    except ValueError:
+        return None
+
+
+def overlay_until_reset_pool(until: str | None) -> str | None:
+    """Pool name named by a `reset:POOL` end condition, or None."""
+    if isinstance(until, str) and until.startswith("reset:"):
+        pool = until[len("reset:"):]
+        if AGENT.fullmatch(pool) and len(pool) <= MAX_OVERLAY_ACTOR:
+            return pool
+    return None
+
+
 def validate_overlay_scope(scope: object) -> str:
     if scope is None or scope == "host":
         return "host"
@@ -805,8 +868,15 @@ def validate_overlay_until(until: object) -> str:
         if until.startswith("closed:objective:") and OBJECTIVE_ID.fullmatch(until[len("closed:objective:"):]):
             return until
         raise ValueError(f"overlay until {until!r} must name a valid objective id as 'closed:objective:ID'")
-    if isinstance(until, str) and until.startswith(("time:", "reset:")):
-        raise ValueError(f"overlay until {until!r} is not yet supported")
+    if isinstance(until, str) and until.startswith("time:"):
+        raw = until[len("time:"):]
+        parsed = parse_iso_utc(raw)
+        return "time:" + parsed.isoformat(timespec="seconds").replace("+00:00", "Z")
+    if isinstance(until, str) and until.startswith("reset:"):
+        pool = overlay_until_reset_pool(until)
+        if pool is not None:
+            return until
+        raise ValueError(f"overlay until {until!r} must name a valid lowercase pool name as 'reset:POOL'")
     raise ValueError(f"overlay until {until!r} must be 'manual', 'time:ISO', 'closed:objective:ID' or 'reset:POOL'")
 
 
@@ -2102,7 +2172,8 @@ def resolve_dispatch(
     return res
 
 
-def load(path: Path | None = None) -> Preferences:
+def load_raw(path: Path | None = None) -> Preferences:
+    """Read and parse the preference file directly without evaluating overlays or contacting Orca."""
     path = paths.route_file() if path is None else path
     result = Preferences(path)
     try:
@@ -2210,3 +2281,10 @@ def load(path: Path | None = None) -> Preferences:
         result.default_profiles, result.role_holds, result.overlays, result.ended_overlays = {}, {}, [], []
         result.max_active_workers, result.max_active_workers_by_role = None, {}
     return result
+
+
+def load(path: Path | None = None, *, notes: list[str] | None = None,
+         now: datetime | None = None) -> Preferences:
+    """Load the live preference file after evaluating due overlays and flushing committed end notices."""
+    from . import overlays
+    return overlays.evaluate(path=path, notes=notes, now=now)
