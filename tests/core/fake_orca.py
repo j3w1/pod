@@ -105,6 +105,11 @@ def dispatch(argv, env, read_stdin):
             subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", f"worker/{number}", place,
                             option(args, "--base-branch")], check=True, capture_output=True, env=dict(env))
             state.setdefault("worktrees", {})[place] = repo
+            wt_parents = state.setdefault("worktree_parents", {})
+            if where == "new-child" and "new_child_parent" in state:
+                wt_parents[place] = state["new_child_parent"]
+            else:
+                wt_parents.setdefault(place, None)
         else:
             folders = {row["address"]: row["path"] for row in state.get("folders", [])}
             place = folders.get(where) or where[len("path:"):]
@@ -124,7 +129,11 @@ def dispatch(argv, env, read_stdin):
         if handle not in titles:
             titles[handle] = state["initial_title"] if "initial_title" in state else f"worker-{task}"
         route = {"agent": option(args, "--agent"), "model": option(args, "--model"), "effort": option(args, "--effort")}
-        receipt = {"taskId": task, "dispatchId": dispatch_id, "launch": {"requested": route, "effective": state.get("effective") or route}}
+        receipt = {"taskId": task, "dispatchId": dispatch_id,
+                   "launch": {"requested": route, "effective": state.get("effective") or route},
+                   **({} if state.get("omit_start_worktree") else {
+                       "effects": [{"kind": "worktree", "action": "created" if where.startswith("new-") else "reused",
+                                    "id": f"repo::{place}"}]})}
         state["requests"][request] = {"spec": spec, "receipt": receipt}
         if state.get("start_fails"):
             state["workers"][dispatch_id].update(workerState="failed", dispatchStatus="failed", lastFailure=state["start_fails"])
@@ -313,6 +322,7 @@ def dispatch(argv, env, read_stdin):
                             **({"hostScope": row["hostScope"]} if "hostScope" in row else {})}
         worker = {"dispatchId": row.get("dispatchId"), "state": row.get("workerState"),
                   "agentTerminalHandle": row.get("agentTerminalHandle"),
+                  **({"worktreeId": row["resource"]["worktreeId"]} if (row.get("resource") or {}).get("worktreeId") else {}),
                   **({"stage": row["stage"]} if row.get("stage") else {}),
                   **({"runtimeEpoch": row["runtimeEpoch"]} if row.get("runtimeEpoch") else {})}
         payload = {"dispatch": dispatch_payload, "worker": worker}
@@ -380,9 +390,15 @@ def dispatch(argv, env, read_stdin):
         rows = [row for row in state.get("folders", []) if row["id"] == held]
         return reply(True, {"terminal": {"handle": handle, "worktreeId": held,
                                          "worktreePath": rows[0]["path"] if rows else None}}, runtime_id=term_rt)
-    if args[:2] == ["worktree", "show"]:            # folder workspaces only; Git repositories never ask
+    if args[:2] == ["worktree", "show"]:
         state["shows"] = state.get("shows", 0) + 1
         wanted = option(args, "--worktree")
+        fail_cfg = state.get("worktree_show_fails")
+        if fail_cfg:
+            if isinstance(fail_cfg, dict):
+                return reply(False, fail_cfg, state)
+            if fail_cfg is True or fail_cfg == wanted:
+                return reply(False, {"code": "selector_not_found", "message": f"no worktree {wanted}"}, state)
         rows = [row for row in state.get("folders", []) if wanted in (row["address"], f"id:{row['id']}")]
         if len(rows) > 1:                           # Orca refuses an exact selector shared by several workspaces
             return reply(False, {"code": "selector_ambiguous", "message": f"{wanted} matches several workspaces"}, state)
@@ -390,7 +406,34 @@ def dispatch(argv, env, read_stdin):
             return reply(True, {"worktree": {"id": row["id"], "repoId": row["repoId"], "path": row["path"], "branch": "",
                                              "head": "", **({"instanceId": row["instanceId"]} if row.get("instanceId") else {}),
                                              "address": {"environment": "local", "worktree": row["address"]}}}, state)
+        place = (wanted[len("id:repo::"):] if wanted and wanted.startswith("id:repo::")
+                 else wanted[len("path:"):] if wanted and wanted.startswith("path:") else None)
+        folder_paths = {row["path"] for row in state.get("folders", [])}
+        if place and place not in folder_paths and (place in state.get("worktrees", {}) or os.path.exists(os.path.join(place, ".git"))):
+            wt_id = f"repo::{place}"
+            parent_id = state.get("worktree_parents", {}).get(place)
+            return reply(True, {"worktree": {"id": wt_id, "repoId": "repo", "path": place,
+                                             "parentWorktreeId": parent_id,
+                                             "address": {"environment": "local", "worktree": f"id:{wt_id}"}}}, state)
         return reply(False, {"code": "selector_not_found", "message": f"no workspace {wanted}"}, state)
+    if args[:2] == ["worktree", "set"]:
+        target = option(args, "--worktree")
+        parent = option(args, "--parent-worktree")
+        state.setdefault("worktree_set_calls", []).append({"worktree": target, "parent_worktree": parent})
+        fail_cfg = state.get("worktree_set_fails")
+        if fail_cfg:
+            if isinstance(fail_cfg, dict):
+                return reply(False, fail_cfg, state)
+            code = fail_cfg if isinstance(fail_cfg, str) else "worktree_set_failed"
+            return reply(False, {"code": code, "message": f"cannot set parent on {target}"}, state)
+        place = (target[len("id:repo::"):] if target and target.startswith("id:repo::")
+                 else target[len("path:"):] if target and target.startswith("path:") else None)
+        parent_id = (parent[len("id:"):] if parent and parent.startswith("id:")
+                     else f"repo::{parent[len('path:'):]}" if parent and parent.startswith("path:") else parent)
+        if place is None:
+            return reply(False, {"code": "selector_not_found", "message": f"no worktree {target}"}, state)
+        state.setdefault("worktree_parents", {})[place] = parent_id
+        return reply(True, {"worktree": {"id": f"repo::{place}", "parentWorktreeId": parent_id}}, state)
     if args[:2] == ["repo", "show"]:
         project = option(args, "--repo")[len("id:"):]
         if project in state.get("repos", {}):

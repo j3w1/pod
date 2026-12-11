@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import unicodedata
 
 from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, proof, routefile
@@ -1145,6 +1146,10 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                           primary_agent=preferences.review_agents[0] if preferences.review_agents else None,
                           refusal_of=refusal_of)
         capacity.wake(started=run, role=role, counts=counts, preferences=preferences)
+        if worktree == "new-child" and not in_folder:
+            parent_warning = orca.ensure_worktree_parent(started, str(root))
+            if parent_warning:
+                print(f"pod: {parent_warning}", file=sys.stderr)
         note = _rename_worker_tab(run, state, ident, started, profile=res.profile, role=role,
                                   requested_route=route,
                                   effective_route=routefile.canonical_effective(started.get("effective")) or route,

@@ -225,6 +225,28 @@ def wake_for_capacity(run: str, recipient: str, request: str, *, recover: bool) 
                       body="a worker slot is free; retry your dispatch", recover=recover)
 
 
+def _worktree_selector(ident: str) -> str:
+    return ident if ident.startswith(("folder:", "id:", "identity:", "path:")) else f"id:{ident}"
+
+
+def _worktree_id_from_effects(effects: object) -> str | None:
+    if isinstance(effects, list):
+        for item in effects:
+            if isinstance(item, dict) and item.get("kind") == "worktree":
+                ident = item.get("id")
+                if isinstance(ident, str) and ident.strip():
+                    return ident.strip()
+    return None
+
+
+def _worktree_id_from_start(result: dict) -> str | None:
+    launch = result.get("launch") if isinstance(result.get("launch"), dict) else {}
+    for candidate in (result.get("worktreeId"), launch.get("worktreeId")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return _worktree_id_from_effects(result.get("effects"))
+
+
 def start(*, run: str, spec: str, title: str, worktree: str, route: tuple[str, str, str | None], request: str,
           name: str | None = None, worktree_name: str | None = None,
           new_from: tuple[str, str] | None = None) -> dict:
@@ -246,9 +268,71 @@ def start(*, run: str, spec: str, title: str, worktree: str, route: tuple[str, s
     launch = result.get("launch") or {}
     if result.get("state") == "outcome_unknown" or not result.get("taskId"):
         raise PodError("orca_unknown", "Orca accepted the start and does not know whether the worker is running.", fix=REPEAT)
+    wt_id = _worktree_id_from_start(result)
     return {"task": result.get("taskId"), "dispatch": result.get("dispatchId"), "state": result.get("state"),
             "replayed": bool((result.get("mutation") or {}).get("replayed")),
-            "effective": launch.get("effective"), "requested": launch.get("requested")}
+            "effective": launch.get("effective"), "requested": launch.get("requested"),
+            **({"worktree_id": wt_id} if wt_id else {})}
+
+
+def worker_worktree(dispatch: str, *, timeout: int = 15) -> str | None:
+    """Read a worker Dispatch's Orca worktreeId from `worker-show`."""
+    result = call("orchestration", "worker-show", "--dispatch", dispatch, timeout=timeout)
+    if not isinstance(result, dict):
+        return None
+    worker = result.get("worker") if isinstance(result.get("worker"), dict) else {}
+    start_options = worker.get("startOptions") if isinstance(worker.get("startOptions"), dict) else {}
+    terminal_res = result.get("terminalResource") if isinstance(result.get("terminalResource"), dict) else {}
+    terminal = result.get("terminal") if isinstance(result.get("terminal"), dict) else {}
+    for candidate in (worker.get("worktreeId"), start_options.get("resolvedWorktreeId"),
+                      terminal_res.get("worktreeId"), terminal.get("worktreeId")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return _worktree_id_from_effects(worker.get("effects"))
+
+
+def worktree_show(selector: str, *, timeout: int = 15) -> dict:
+    """Read one Orca worktree record by selector."""
+    row = call("worktree", "show", "--worktree", selector, timeout=timeout).get("worktree")
+    if not isinstance(row, dict) or not row.get("id"):
+        raise PodError("orca_unknown", f"Orca did not return a worktree record for {selector}.")
+    return row
+
+
+def worktree_set_parent(selector: str, parent_selector: str, *, timeout: int = 15) -> dict:
+    """Set the Orca parent worktree for `selector`."""
+    return call("worktree", "set", "--worktree", selector, "--parent-worktree", parent_selector, timeout=timeout)
+
+
+def ensure_worktree_parent(started: dict, coordinator_root: str) -> str | None:
+    """Ensure a new-child worker's worktree has the coordinator's worktree as its Orca parent.
+
+    Returns a single-line warning string on any failure, or None when already right or updated.
+    Never raises: a parent-link failure never voids or fails a dispatch.
+    """
+    label = str(started.get("worktree_id") or started.get("dispatch") or "new-child worktree")
+    try:
+        wt_id = started.get("worktree_id")
+        if not (isinstance(wt_id, str) and wt_id.strip()):
+            dispatch_id = started.get("dispatch")
+            wt_id = worker_worktree(dispatch_id) if isinstance(dispatch_id, str) and dispatch_id else None
+        if not wt_id:
+            return f"could not set parent for new-child worktree ({label}): Orca named no worktree"
+        label = wt_id.partition("::")[2] or wt_id
+        new_row = worktree_show(_worktree_selector(wt_id))
+        new_id = str(new_row["id"])
+        label = str(new_row.get("path") or new_id)
+        coord_row = worktree_show(f"path:{coordinator_root}")
+        coord_id = str(coord_row["id"])
+        if new_id == coord_id or new_row.get("parentWorktreeId") == coord_id:
+            return None
+        worktree_set_parent(_worktree_selector(new_id), _worktree_selector(coord_id))
+    except PodError as exc:
+        reason = "outcome unknown" if exc.code == "orca_unknown" else f"{exc.code}: {exc}"
+        return f"could not set parent for new-child worktree {label} ({reason})"
+    except Exception as exc:
+        return f"could not set parent for new-child worktree {label} ({type(exc).__name__})"
+    return None
 
 
 def follow_up(*, run: str, dispatch: str, spec: str, subject: str, request: str) -> dict:

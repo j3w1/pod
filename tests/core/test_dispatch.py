@@ -958,6 +958,70 @@ class DispatchTests(CoreCase):
                                   worktree="new-child")
         self.assertEqual(self.orca()["tasks"][later["task"]]["base_branch"], "linked")
 
+    def test_new_child_sets_coordinator_as_parent_when_parent_is_null(self):
+        # PoD#1: fake Orca returns null parentWorktreeId -> Pod calls worktree set with coordinator as parent.
+        started = self.start(paths_=["docs"], worktree="new-child")
+        state_ = self.orca()
+        new_wt = state_["workers"][started["dispatch"]]["resource"]["worktreeId"]
+        new_path = new_wt.partition("::")[2]
+        self.assertEqual(state_.get("worktree_set_calls"),
+                         [{"worktree": f"id:{new_wt}", "parent_worktree": f"id:repo::{self.repo}"}])
+        self.assertEqual(state_["worktree_parents"][new_path], f"repo::{self.repo}")
+        # When worker-start omits worktree effects, Pod falls back to worker-show and still sets the parent.
+        self.set_orca(omit_start_worktree=True, worktree_set_calls=[])
+        fallback = self.start(paths_=["tests"], worktree="new-child")
+        state_ = self.orca()
+        fb_wt = state_["workers"][fallback["dispatch"]]["resource"]["worktreeId"]
+        self.assertEqual(state_.get("worktree_set_calls"),
+                         [{"worktree": f"id:{fb_wt}", "parent_worktree": f"id:repo::{self.repo}"}])
+        # From a linked worktree, the parent is the coordinator's linked worktree, not the main checkout.
+        linked = self.tmp / "linked-parent"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "linked-parent", str(linked))
+        commands.open_(linked, text="Linked work", objective="linked-parent", criteria=["it works"])
+        self.set_orca(omit_start_worktree=False, worktree_set_calls=[])
+        child = commands.dispatch(linked, None, role="implement", title="child", spec="Do it.", paths_=["src"],
+                                  worktree="new-child")
+        state_ = self.orca()
+        child_wt = state_["workers"][child["dispatch"]]["resource"]["worktreeId"]
+        self.assertEqual(state_.get("worktree_set_calls"),
+                         [{"worktree": f"id:{child_wt}", "parent_worktree": f"id:repo::{linked}"}])
+
+    def test_new_child_skips_worktree_set_when_parent_already_matches(self):
+        # PoD#2: when Orca already reports the coordinator as parent, no worktree set call is made.
+        self.set_orca(new_child_parent=f"repo::{self.repo}")
+        self.start(paths_=["docs"], worktree="new-child")
+        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
+
+    def test_new_child_parent_failure_warns_without_failing_dispatch(self):
+        # PoD#3: refused set, orca_unknown, or missing worktree leaves the assignment active and prints one warning.
+        import contextlib
+        import io
+        cases = (
+            ("refused_set", {"worktree_set_fails": True}, "a/"),
+            ("unknown_set", {"worktree_set_fails": {"code": "runtime_unavailable", "message": "orca busy"}}, "b/"),
+            ("missing_show", {"worktree_set_fails": False, "worktree_show_fails": True}, "c/"),
+        )
+        for label, flags, path in cases:
+            with self.subTest(case=label):
+                self.set_orca(**flags)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    started = self.start(paths_=[path], worktree="new-child")
+                new_path = self.orca()["workers"][started["dispatch"]]["resource"]["worktreeId"].partition("::")[2]
+                row = state.fold(self.entries("widget")).assignments[started["assignment"]]
+                self.assertFalse(row.get("void"))
+                self.assertEqual(row.get("dispatch"), started["dispatch"])
+                lines = [line for line in err.getvalue().splitlines() if line.strip()]
+                self.assertEqual(len(lines), 1, err.getvalue())
+                self.assertIn(new_path, lines[0])
+
+    def test_non_new_child_worktrees_make_no_parent_set_call(self):
+        self.start(paths_=["src"], worktree="current")
+        self.start(paths_=["docs"], worktree="new-top-level")
+        self.start(role="investigate", title="read", spec="Read.", worktree=f"path:{self.repo}")
+        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
+        self.assertEqual(self.orca().get("shows", 0), 0)
+
     def test_the_main_checkout_is_read_whole_when_its_path_holds_a_newline(self):
         odd = self.tmp / "odd\nname"
         self.git(self.tmp, "init", "-q", "-b", "main", str(odd))
