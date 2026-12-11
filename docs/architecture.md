@@ -936,6 +936,8 @@ manages temporary route overlays and shows all active temporary settings Pod own
 
 - **Registry.** An entry is an id, the public name, the agent and the efforts. One rule maps
   leaderboard row names (`Name (effort)`, optionally "with fallback" or "non-reasoning").
+  An `antigravity` model whose `id` and `provider` equal a registered model of another agent
+  also matches leaderboard rows of that model's name for its own registered efforts.
   GPT-6.3 Astra uses the Codex ID `gpt-6.3-astra` with low, medium, high, xhigh and max
   efforts, and GPT-6.2 Sol uses `gpt-6.2-sol` with low, medium, high, xhigh, max and ultra
   efforts; `gpt-6.2-astra` was removed from the registry. An enabled unregistered route
@@ -954,7 +956,11 @@ manages temporary route overlays and shows all active temporary settings Pod own
   from seconds to minutes. An explicitly expandable table requires complete grouped data.
   Earlier standalone tables are still supported. Missing or unreadable grouped records and
   snapshots exceeding the cache read limit fail the refresh before replacing the last good copy.
-  Public profiles with different fallback qualifiers remain separate. An unpublished registry
+  In plain and JSON output, when a route has no non-fallback leaderboard row for its model
+  and effort and exactly one fallback row, that sole fallback row links to the route
+  (`fallback_profile: true`, excluded from high-value) for grouped and table-only captures
+  alike; a non-fallback row wins when present, and the interactive browser view
+  (`separate_fallback=True`) keeps fallback profiles separate. An unpublished registry
   effort has no public measurements. Refresh leaves enabled routes, Preferred, Pin and merge
   authorization as the person configured them.
 - **Workspace.** The interactive browser groups public observations and routable efforts by
