@@ -1022,6 +1022,41 @@ class DispatchTests(CoreCase):
         self.assertEqual(self.orca().get("worktree_set_calls", []), [])
         self.assertEqual(self.orca().get("shows", 0), 0)
 
+    def test_retry_of_new_child_sets_coordinator_as_parent_and_skips_non_new_child(self):
+        import contextlib
+        import io
+        # Start reply lost (orca_unknown), then --retry recovers the new-child worker -> sets coordinator as parent.
+        self.set_orca(lose_reply=True)
+        problem = self.refused("orca_unknown", self.start, paths_=["docs"], worktree="new-child")
+        self.assertIn("pod dispatch --retry a1", problem.fix)
+        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
+        settled = commands.dispatch(self.repo, None, retry="a1")
+        state_ = self.orca()
+        new_wt = state_["workers"][settled["dispatch"]]["resource"]["worktreeId"]
+        new_path = new_wt.partition("::")[2]
+        self.assertEqual(state_.get("worktree_set_calls"),
+                         [{"worktree": f"id:{new_wt}", "parent_worktree": f"id:repo::{self.repo}"}])
+        self.assertEqual(state_["worktree_parents"][new_path], f"repo::{self.repo}")
+        # Parent set failure on --retry warns once on stderr without failing the retry.
+        self.set_orca(lose_reply=True, worktree_set_fails=True, worktree_set_calls=[])
+        self.refused("orca_unknown", self.start, paths_=["tests"], worktree="new-child")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            warned = commands.dispatch(self.repo, None, retry="a2")
+        warn_path = self.orca()["workers"][warned["dispatch"]]["resource"]["worktreeId"].partition("::")[2]
+        row = state.fold(self.entries("widget")).assignments["a2"]
+        self.assertFalse(row.get("void"))
+        self.assertEqual(row.get("dispatch"), warned["dispatch"])
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, err.getvalue())
+        self.assertIn(warn_path, lines[0])
+        # Retry of a non-new-child assignment makes no worktree set or show calls.
+        self.set_orca(lose_reply=True, worktree_set_fails=False, worktree_set_calls=[], shows=0)
+        self.refused("orca_unknown", self.start, paths_=["src"], worktree="new-top-level")
+        commands.dispatch(self.repo, None, retry="a3")
+        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
+        self.assertEqual(self.orca().get("shows", 0), 0)
+
     def test_the_main_checkout_is_read_whole_when_its_path_holds_a_newline(self):
         odd = self.tmp / "odd\nname"
         self.git(self.tmp, "init", "-q", "-b", "main", str(odd))
