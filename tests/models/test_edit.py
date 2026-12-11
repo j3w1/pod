@@ -146,6 +146,17 @@ class EditTests(ModelCase):
         with self.assertRaises(PodError):
             edit.apply(routes={"codex/gpt-9/low": "enabled"})
 
+    def test_removed_gpt_6_2_astra_route_parses_disables_and_refuses_re_enable(self):
+        self.write_routes(ROUTES.replace("routes:\n", "routes:\n  codex/gpt-6.2-astra/high: enabled\n"))
+        loaded = routefile.load()
+        self.assertEqual(loaded.status, "ok")
+        self.assertIn("codex/gpt-6.2-astra/high", loaded.enabled())
+        edit.apply(routes={"codex/gpt-6.2-astra/high": "disabled"})
+        self.assertEqual(routefile.load().routes["codex/gpt-6.2-astra/high"], "disabled")
+        with self.assertRaises(PodError) as caught:
+            edit.apply(routes={"codex/gpt-6.2-astra/high": "enabled"})
+        self.assertEqual(caught.exception.code, "route_not_routable")
+
     def test_a_pin_can_be_cleared_and_its_route_disabled_in_one_change(self):
         self.write_routes(ROUTES.replace("pinned: null", "pinned: codex/gpt-6.1-sol/high"))
         result = edit.apply(routes={"codex/gpt-6.1-sol/high": "disabled"}, pinned=None)

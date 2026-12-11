@@ -170,12 +170,17 @@ class CliTests(CliCase):
         code, out, err = self.run_cli("--json")
         self.assertEqual((code, err), (0, ""))
         rows = json.loads(out)["rows"]
-        for model_id in ("gpt-6.2-astra", "gpt-6.2-sol"):
-            matched = [row for row in rows if row["route"] and row["route"].startswith(f"codex/{model_id}/")]
-            self.assertEqual(len(matched), 6)
-            self.assertTrue(all(row["state"] == "routable" for row in matched))
-            measured = next(row for row in matched if row["route"].endswith("/max"))
-            self.assertTrue(measured["observed_publicly"])
+        sol = [row for row in rows if row["route"] and row["route"].startswith("codex/gpt-6.2-sol/")]
+        self.assertEqual(len(sol), 6)
+        self.assertTrue(all(row["state"] == "routable" for row in sol))
+        measured = next(row for row in sol if row["route"].endswith("/max"))
+        self.assertTrue(measured["observed_publicly"])
+        astra = [row for row in rows if row["route"] and row["route"].startswith("codex/gpt-6.3-astra/")]
+        self.assertEqual({row["route"] for row in astra},
+                         {f"codex/gpt-6.3-astra/{e}" for e in ("low", "medium", "high", "xhigh", "max")})
+        self.assertTrue(all(row["state"] == "routable" and row["provider"] == "OpenAI" and row["pool"] == "codex"
+                            for row in astra))
+        self.assertFalse(any(row["route"] and row["route"].startswith("codex/gpt-6.2-astra/") for row in rows))
         self.assertFalse(routefile.load().path.exists())
 
     def test_refresh_reports_success_and_failure_and_fetches_once(self):
@@ -273,7 +278,7 @@ class CliTests(CliCase):
         self.assertIsNone(status["snapshot"])
         self.assertEqual(status["preferences"]["enabled"], 2)
         self.assertEqual(status["adapters"], {"antigravity": "no catalog", "codex": "no catalog", "claude": "no catalog"})
-        self.assertEqual(status["registry"]["routes"], 74)
+        self.assertEqual(status["registry"]["routes"], 73)
         self.refresh_from(page(HEADERS_WITH_UNKNOWN, ROWS_WITH_UNKNOWN))
         code, out, _err = self.run_cli("status")
         self.assertIn("Columns not known to Pod, not shown: Median Tokens/s", out)

@@ -382,6 +382,11 @@ class PreferenceTests(InstallerCase):
         self.assertIn("antigravity/gemini-4-neon/high", loaded.enabled())
         self.assertIn("antigravity/claude-opus-5-5/high", loaded.enabled())
         self.assertIn("antigravity/claude-sonnet-5-5/high", loaded.enabled())
+        enabled = set(loaded.enabled())
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            self.assertIn(f"codex/gpt-6.3-astra/{effort}", enabled)
+        self.assertNotIn("codex/gpt-6.3-astra/ultra", enabled)
+        self.assertFalse(any(route.startswith("codex/gpt-6.2-astra/") for route in enabled))
         self.assertEqual(loaded.review_agents, ["codex", "antigravity", "claude"])
         self.assertEqual(loaded.default_profiles,
                          {"implement": "build-fast", "review": "review-fast", "investigate": "scout"})

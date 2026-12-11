@@ -383,37 +383,40 @@ class DrawTests(WorkspaceCase):
         self.assertIn("$/task", screen)
         self.assertIn("█", screen)
         self.assertEqual(space.current.model_id, "claude-fable-5-2")
-        space.handle("down")
-        self.assertEqual(space.current.name, "GPT-6.2 Astra (max)")
+        while space.current.model_id != "gpt-6.2-sol":
+            space.handle("down")
+        self.assertEqual(space.current.name, "GPT-6.2 Sol (max)")
         seen = {}
         for _ in range(6):
             row = space.current
             seen[row.route] = row.metrics["intelligence_index"]
             self.assertIn(row.route, "\n".join(text(space.lines(100, 28))))
             space.handle("right")
-        self.assertEqual(seen, {f"codex/gpt-6.2-astra/{effort}": 62 if effort == "max" else None
+        self.assertEqual(seen, {f"codex/gpt-6.2-sol/{effort}": 57 if effort == "max" else None
                                 for effort in ("low", "medium", "high", "xhigh", "max", "ultra")})
         self.assertEqual(space.current.effort, "max")
         space.handle("left")
         self.assertEqual(space.current.effort, "xhigh")
 
     def test_expanded_profile_scores_follow_keyboard_navigation_without_changing_routes(self):
-        self.refresh_from((FIXTURES / "leaderboard-profiles.html").read_text())
+        source = (FIXTURES / "leaderboard-profiles.html").read_text()
+        source = source.replace("GPT-6.2 Astra", "GPT-6.3 Astra").replace("gpt-6-2-astra", "gpt-6-3-astra")
+        self.refresh_from(source)
         space = tui.Workspace()
         self.assertEqual(space.current.name, "Claude Fable 5.2 (max with fallback)")
         self.assertIsNone(space.current.route)
         self.assertEqual(space.current.profile, "Max, Default Fallback")
         space.handle("down")
-        self.assertEqual(space.current.route, "codex/gpt-6.2-astra/max")
+        self.assertEqual(space.current.route, "codex/gpt-6.3-astra/max")
         space.handle("left")
-        self.assertEqual(space.current.route, "codex/gpt-6.2-astra/xhigh")
+        self.assertEqual(space.current.route, "codex/gpt-6.3-astra/xhigh")
         lines = text(space.lines(100, 28))
         self.assertIn("61.6", next(line for line in lines if line.startswith("▸")))
         space.handle("enter")
         self.assertIn("61.5602325371388", "\n".join(text(space.lines(100, 60))))
         space.handle("right")
         space.handle("right")
-        self.assertEqual(space.current.effort, "ultra")
+        self.assertEqual(space.current.effort, "low")
         self.assertIsNone(space.current.metrics["intelligence_index"])
         self.assertEqual(self.target.read_text(), ROUTES)
 

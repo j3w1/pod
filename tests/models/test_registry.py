@@ -6,19 +6,34 @@ from tests.support import PodCase
 
 
 class RegistryTests(unittest.TestCase):
-    def test_6_2_models_match_exactly_at_every_verified_effort(self):
+    def test_6_3_astra_and_6_2_sol_match_exactly_at_every_verified_effort(self):
         models = registry.load()
         routes = registry.routes(models)
-        for name, model_id in (("GPT-6.2 Astra", "gpt-6.2-astra"), ("GPT-6.2 Sol", "gpt-6.2-sol")):
-            model = registry.find(models, name)
-            self.assertIsNotNone(model)
-            self.assertEqual((model.id, model.agent, model.provider), (model_id, "codex", "OpenAI"))
-            self.assertEqual(model.efforts, ("low", "medium", "high", "xhigh", "max", "ultra"))
-            for effort in model.efforts:
-                self.assertIn(f"codex/{model_id}/{effort}", routes)
-                self.assertEqual(registry.read_name(f"{name} ({effort})").base, name)
+        astra = registry.find(models, "GPT-6.3 Astra")
+        self.assertIsNotNone(astra)
+        self.assertEqual((astra.id, astra.agent, astra.provider, astra.pool),
+                         ("gpt-6.3-astra", "codex", "OpenAI", "codex"))
+        self.assertEqual(astra.efforts, ("low", "medium", "high", "xhigh", "max"))
+        for effort in astra.efforts:
+            self.assertIn(f"codex/gpt-6.3-astra/{effort}", routes)
+            self.assertEqual(registry.read_name(f"GPT-6.3 Astra ({effort})").base, "GPT-6.3 Astra")
+        self.assertNotIn("codex/gpt-6.3-astra/ultra", routes)
+        self.assertNotIn("codex/gpt-6.3-astra/persistent", routes)
+
+        sol = registry.find(models, "GPT-6.2 Sol")
+        self.assertIsNotNone(sol)
+        self.assertEqual((sol.id, sol.agent, sol.provider, sol.pool),
+                         ("gpt-6.2-sol", "codex", "OpenAI", "codex"))
+        self.assertEqual(sol.efforts, ("low", "medium", "high", "xhigh", "max", "ultra"))
+        for effort in sol.efforts:
+            self.assertIn(f"codex/gpt-6.2-sol/{effort}", routes)
+            self.assertEqual(registry.read_name(f"GPT-6.2 Sol ({effort})").base, "GPT-6.2 Sol")
+
+        self.assertIsNone(registry.find(models, "GPT-6.2 Astra"))
+        self.assertIsNone(registry.find_by_id(models, "codex", "gpt-6.2-astra"))
+        self.assertFalse(any(route.startswith("codex/gpt-6.2-astra/") for route in routes))
         self.assertIsNone(registry.find(models, "GPT-6.2"))
-        self.assertIsNone(registry.find(models, "GPT-6.2 Astra Preview"))
+        self.assertIsNone(registry.find(models, "GPT-6.3 Astra Preview"))
 
     def test_an_entry_is_only_identity_agent_provider_pool_efforts_and_optional_wire(self):
         document = json.loads(registry.FILE.read_text())
@@ -62,7 +77,7 @@ class RegistryTests(unittest.TestCase):
                 ("antigravity", "claude-opus-5-5"),
                 ("antigravity", "claude-sonnet-5-5"),
                 ("codex", "gpt-6-astra"),
-                ("codex", "gpt-6.2-astra"),
+                ("codex", "gpt-6.3-astra"),
                 ("codex", "gpt-6.2-sol"),
                 ("codex", "gpt-6.1-sol"),
                 ("codex", "gpt-6.1-terra"),
@@ -108,12 +123,25 @@ class RegistryTests(unittest.TestCase):
                 "claude/claude-opus-5-5/medium",
             ),
         )
+        bd = routefile.parse_profile("build-deep", defaults["profiles"]["build-deep"])
+        self.assertEqual(
+            bd.routes,
+            (
+                "antigravity/gemini-4-neon/high",
+                "codex/gpt-6.2-sol/high",
+                "antigravity/claude-opus-5-5/high",
+                "codex/gpt-6.3-astra/high",
+                "claude/claude-opus-5-5/high",
+            ),
+        )
         rf = routefile.parse_profile("review-fast", defaults["profiles"]["review-fast"])
         rd = routefile.parse_profile("review-deep", defaults["profiles"]["review-deep"])
         self.assertEqual(rf.routes, ("codex/gpt-6.1-terra/high", "codex/gpt-6.2-sol/high", "antigravity/gemini-4-neon/high"))
         self.assertEqual(rf.refusal_routes, ("claude/claude-sonnet-5-5/high", "antigravity/gemini-4-neon/high"))
-        self.assertEqual(rd.routes, ("codex/gpt-6.2-sol/high", "codex/gpt-6.2-astra/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(rd.routes, ("codex/gpt-6.2-sol/high", "codex/gpt-6.3-astra/high", "antigravity/gemini-4-neon/high"))
         self.assertEqual(rd.refusal_routes, ("claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"))
+        for spec in defaults["profiles"].values():
+            self.assertNotIn("gpt-6.2-astra", spec)
         for pname in ("scout-fast", "scout", "scout-deep", "build-fast", "build-deep", "ui-light", "ui-design"):
             self.assertEqual(routefile.parse_profile(pname, defaults["profiles"][pname]).refusal_routes, ())
 
@@ -235,6 +263,18 @@ class FreshConfigScoutDeepTests(PodCase):
         fourth = routefile.resolve_dispatch(prefs, profile="scout-deep")
         self.assertTrue(fourth.ok, fourth.error_message)
         self.assertEqual(fourth.route, expected_chain[3])
+
+    def test_fresh_preferences_enable_five_gpt_6_3_astra_efforts_and_no_6_2_astra(self):
+        from pod import installer, routefile
+
+        self.write_routes(installer.default_preferences(registry.FILE.parent.parent).decode("utf-8"))
+        prefs = routefile.load()
+        self.assertEqual(prefs.status, "ok", prefs.problem)
+        enabled = set(prefs.enabled())
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            self.assertIn(f"codex/gpt-6.3-astra/{effort}", enabled)
+        self.assertNotIn("codex/gpt-6.3-astra/ultra", enabled)
+        self.assertFalse(any(route.startswith("codex/gpt-6.2-astra/") for route in enabled))
 
 
 if __name__ == "__main__":

@@ -936,8 +936,13 @@ manages temporary route overlays and shows all active temporary settings Pod own
 
 - **Registry.** An entry is an id, the public name, the agent and the efforts. One rule maps
   leaderboard row names (`Name (effort)`, optionally "with fallback" or "non-reasoning").
-  GPT-6.2 Astra and GPT-6.2 Sol use the Codex IDs `gpt-6.2-astra` and `gpt-6.2-sol`, each
-  with low, medium, high, xhigh, max and ultra efforts. Adding a model enables nothing.
+  GPT-6.3 Astra uses the Codex ID `gpt-6.3-astra` with low, medium, high, xhigh and max
+  efforts, and GPT-6.2 Sol uses `gpt-6.2-sol` with low, medium, high, xhigh, max and ultra
+  efforts; `gpt-6.2-astra` was removed from the registry. An enabled unregistered route
+  keeps its state in the preference file and can only be disabled (enabling is refused). A
+  fresh install enables every registered effort except `ultra`, so all five GPT-6.3 Astra
+  efforts are enabled on a fresh install. Adding a model to an existing install enables
+  nothing.
 - **Refresh** is explicit (`pod models refresh` or the key in the workspace): one bounded
   fetch, no retries, no credentials. Model, creator, the intelligence index and cost per task
   are required; other known columns are optional metrics that read as unavailable when absent;
