@@ -656,19 +656,17 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     to observe it under `.config.lock` removes it from `overlays`, appends it to `ended_overlays`
     with `ended_by: "pod"`, `ended_reason: "objective ID closed"` (or `"time YYYY-MM-DDTHH:MM:SSZ"`)
     and `ended_words: "auto: <until>"`, verifies the staged file, replaces `config.yaml` atomically,
-    fsyncs `config.yaml`'s parent directory, and only after that replace and directory sync succeed
-    appends a pending end notice (`set_run`, `set_handle`, reason, body and a per-end random request
-    id kept stable across retries while new generations get a new one) to
-    `<state home>/overlay-end-notices-v2.json` under `overlay-end-notices-v2.lock`. Any pre-existing
-    `<state home>/overlay-end-notices.json` written by earlier Pod versions before replacing
-    `config.yaml` is left untouched and never read or delivered. A failed replace enqueues nothing
-    and falls back as an unwritable preference file; if `os.replace` succeeds and syncing the parent
-    directory then raises, Pod treats the save as committed (returning the new config state written
-    under the lock), prints one warning on stderr that the save may not survive a crash and its
-    notices were skipped, and queues no notice for that write. A crash between the two writes can
-    lose that end's notice while leaving the overlay and its audit row correct, but Pod can never
-    send a notice for an end that did not commit. Outside `.config.lock`, and at the start of every
-    evaluation point, Pod retries
+    and only after that replace succeeds appends a pending end notice (`set_run`, `set_handle`,
+    reason, body and a per-end random request id kept stable across retries while new generations
+    get a new one) to `<state home>/overlay-end-notices-v2.json` under
+    `overlay-end-notices-v2.lock`. Any pre-existing `<state home>/overlay-end-notices.json` written
+    by earlier Pod versions before replacing `config.yaml` is left untouched and never read or
+    delivered. A failed replace enqueues nothing and falls back as an unwritable preference file. A
+    process crash between the two writes can lose that end's notice while leaving the overlay and
+    its audit row correct, without sending a notice for an end that did not commit. After a power
+    loss or OS crash (not an ordinary process crash), the file system may keep the notice queue
+    write but not the config rename, so a notice can disagree with the saved config (accepted by
+    the person). Outside `.config.lock`, and at the start of every evaluation point, Pod retries
     persisted pending notices with `recover=True` (`request-show` before `send`, falling back to
     `set_handle` before `run:ID` when `capacity_recipient` returns `run:ID`, and skipping
     `notify_run` when Orca is unavailable). Delivered notices and `run_not_found` entries are

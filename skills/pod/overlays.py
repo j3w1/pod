@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 import tempfile
 import time
 import uuid
@@ -39,24 +38,6 @@ def set_line(line: str, value: str | None) -> str:
     head = _KEY_PREFIX.match(line).group()
     tail = line[len(yamlsubset.strip_comment(line)):]
     return head + (f" {value}" if value is not None else "") + tail
-
-
-def replace_file(temporary: Path | str, path: Path) -> OSError | None:
-    """Atomically replace `path` with `temporary`, then fsync `path`'s parent directory.
-
-    Returns `None` when both succeed, or the `OSError` from the post-replace directory sync
-    once `os.replace` has already committed `path`.
-    """
-    os.replace(temporary, path)
-    try:
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    except OSError as exc:
-        return exc
-    return None
 
 
 def rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
@@ -344,7 +325,7 @@ def _apply_ended_locked(
                     or result.ended_overlays != wanted_ended):
                 raise PodError("preferences_edit_unsafe", "The overlay end could not be verified safely.",
                                fix="check the preference file with `pod config edit`")
-            sync_error = replace_file(temporary, path)
+            os.replace(temporary, path)
         except BaseException:
             try:
                 os.unlink(temporary)
@@ -352,13 +333,6 @@ def _apply_ended_locked(
                 pass
             raise
         result.path = path
-        if sync_error is not None:
-            print(
-                f"pod: warning: saved {path}, but syncing its parent directory failed ({sync_error}); "
-                "the save may not survive a crash and its overlay end notices were skipped.",
-                file=sys.stderr,
-            )
-            return result, ended_with_ctx
         pending = _build_pending_notices(result, ended_with_ctx)
         if pending:
             try:
@@ -596,13 +570,12 @@ def _save_notices(path: Path, pending: list[dict]) -> None:
             out.flush()
             os.fsync(out.fileno())
             os.chmod(temporary, 0o600)
-            sync_error = replace_file(temporary, path)
-            if sync_error is not None:
-                print(
-                    f"pod: warning: saved {path}, but syncing its parent directory failed ({sync_error}); "
-                    "the save may not survive a crash.",
-                    file=sys.stderr,
-                )
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
             temporary.unlink(missing_ok=True)
 

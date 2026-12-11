@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import sys
 import tempfile
 
 from .. import installer, overlays, paths, routefile, yamlsubset
@@ -976,7 +975,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                     or result.ended_overlays != wanted_ended):
                 raise PodError("preferences_edit_unsafe", "The change could not be written as a one-line edit.",
                                fix="make the change with `pod config edit`")
-            sync_error = overlays.replace_file(temporary, path)
+            os.replace(temporary, path)
         except BaseException:
             try:
                 os.unlink(temporary)
@@ -984,12 +983,6 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 pass
             raise
         result.path = path
-        if sync_error is not None:
-            print(
-                f"pod: warning: saved {path}, but syncing its parent directory failed ({sync_error}); "
-                "the save may not survive a crash.",
-                file=sys.stderr,
-            )
         if _ended_out is not None:
             _ended_out.extend(ended_records)
         return result
