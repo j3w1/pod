@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 
 from .. import installer, overlays, paths, routefile, yamlsubset
@@ -255,7 +256,8 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
              role_caps: dict[str, str | None] | None = None,
              overlay_ops: tuple[set[int], list[routefile.Overlay]] | None = None,
              ended_overlay_ops: tuple[set[int], list[routefile.Overlay]] | None = None) -> str:
-    lines, ending, had_final_newline = overlays.split_lines(text)
+    lines = text.split("\n")
+    ending = "\r" if lines and lines[0].endswith("\r") else ""
     lines = _rewrite_mapping(lines, "routes", routes, ending)
     lines = _rewrite_mapping(lines, "default_profiles", default_profiles or {}, ending)
     lines = _rewrite_mapping(lines, "profiles", profiles or {}, ending)
@@ -282,7 +284,7 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
                 lines += [f"{name}: {written}{ending}", ""]
             else:
                 lines[block.start] = _set_line(lines[block.start], written)
-    return overlays.join_lines(lines, had_final_newline)
+    return "\n".join(lines)
 
 
 def _validate_agent_list(value: object, field_name: str) -> list[str]:
@@ -974,7 +976,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                     or result.ended_overlays != wanted_ended):
                 raise PodError("preferences_edit_unsafe", "The change could not be written as a one-line edit.",
                                fix="make the change with `pod config edit`")
-            overlays.replace_file(temporary, path)
+            sync_error = overlays.replace_file(temporary, path)
         except BaseException:
             try:
                 os.unlink(temporary)
@@ -982,6 +984,12 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 pass
             raise
         result.path = path
+        if sync_error is not None:
+            print(
+                f"pod: warning: saved {path}, but syncing its parent directory failed ({sync_error}); "
+                "the save may not survive a crash.",
+                file=sys.stderr,
+            )
         if _ended_out is not None:
             _ended_out.extend(ended_records)
         return result

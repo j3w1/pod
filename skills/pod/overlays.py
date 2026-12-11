@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 import uuid
@@ -40,57 +41,37 @@ def set_line(line: str, value: str | None) -> str:
     return head + (f" {value}" if value is not None else "") + tail
 
 
-def split_lines(text: str) -> tuple[list[str], str, bool]:
-    """Split `text` into normalized lines ending with a `""` sentinel, plus `(ending, had_final_newline)`."""
-    had_final_newline = text.endswith("\n")
-    lines = text.split("\n")
-    ending = "\r" if lines and lines[0].endswith("\r") else ""
-    if text and not had_final_newline:
-        if ending and not lines[-1].endswith(ending):
-            lines[-1] = lines[-1] + ending
-        lines.append("")
-    return lines, ending, had_final_newline
+def replace_file(temporary: Path | str, path: Path) -> OSError | None:
+    """Atomically replace `path` with `temporary`, then fsync `path`'s parent directory.
 
-
-def replace_file(temporary: Path | str, path: Path) -> None:
-    """Atomically replace `path` with `temporary` and fsync `path`'s parent directory."""
+    Returns `None` when both succeed, or the `OSError` from the post-replace directory sync
+    once `os.replace` has already committed `path`.
+    """
     os.replace(temporary, path)
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-
-
-def join_lines(lines: list[str], had_final_newline: bool) -> str:
-    """Join normalized lines and apply the original final-newline state once."""
-    output = "\n".join(lines)
-    if not had_final_newline:
-        while output.endswith("\n"):
-            output = output[:-2] if output.endswith("\r\n") else output[:-1]
-    return output
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        return exc
+    return None
 
 
 def rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
                          append_records: list[routefile.Overlay], ending: str) -> list[str]:
     if not remove_indices and not append_records:
         return lines
-    lines = list(lines)
     blocks = yamlsubset.parse("\n".join(lines))
     block = blocks.get(key)
     if block is None:
         if not append_records:
             return lines
         formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending)]
-        if key == "ended_overlays" and "overlays" in blocks:
-            insert_at = blocks["overlays"].end
-            if any(line.strip() for line in lines[insert_at:]):
-                lines[insert_at:insert_at] = [f"{key}:{ending}", *formatted]
-                return lines
         if lines and lines[-1] == "":
             lines.pop()
-            return lines + [f"{key}:{ending}", *formatted, ""]
-        return lines + [f"{key}:{ending}", *formatted]
+        return lines + [f"{key}:{ending}", *formatted, ""]
     if block.value is not None:
         if not append_records:
             return lines
@@ -279,10 +260,11 @@ def _due_candidates(preferences: routefile.Preferences, *, now: datetime | None 
 
 def _rewrite_ended(base_text: str, remove_indices: set[int],
                    ended_ops: tuple[set[int], list[routefile.Overlay]]) -> str:
-    lines, ending, had_final_newline = split_lines(base_text)
+    lines = base_text.split("\n")
+    ending = "\r" if lines and lines[0].endswith("\r") else ""
     lines = rewrite_record_block(lines, "overlays", remove_indices, [], ending)
     lines = rewrite_record_block(lines, "ended_overlays", ended_ops[0], ended_ops[1], ending)
-    return join_lines(lines, had_final_newline)
+    return "\n".join(lines)
 
 
 def _apply_ended_locked(
@@ -362,7 +344,7 @@ def _apply_ended_locked(
                     or result.ended_overlays != wanted_ended):
                 raise PodError("preferences_edit_unsafe", "The overlay end could not be verified safely.",
                                fix="check the preference file with `pod config edit`")
-            replace_file(temporary, path)
+            sync_error = replace_file(temporary, path)
         except BaseException:
             try:
                 os.unlink(temporary)
@@ -370,6 +352,13 @@ def _apply_ended_locked(
                 pass
             raise
         result.path = path
+        if sync_error is not None:
+            print(
+                f"pod: warning: saved {path}, but syncing its parent directory failed ({sync_error}); "
+                "the save may not survive a crash and its overlay end notices were skipped.",
+                file=sys.stderr,
+            )
+            return result, ended_with_ctx
         pending = _build_pending_notices(result, ended_with_ctx)
         if pending:
             try:
@@ -607,7 +596,13 @@ def _save_notices(path: Path, pending: list[dict]) -> None:
             out.flush()
             os.fsync(out.fileno())
             os.chmod(temporary, 0o600)
-            replace_file(temporary, path)
+            sync_error = replace_file(temporary, path)
+            if sync_error is not None:
+                print(
+                    f"pod: warning: saved {path}, but syncing its parent directory failed ({sync_error}); "
+                    "the save may not survive a crash.",
+                    file=sys.stderr,
+                )
         finally:
             temporary.unlink(missing_ok=True)
 

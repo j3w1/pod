@@ -610,7 +610,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     or `pod models overlay end --all --words '…'` removes active overlay(s) from `overlays` and
     records the ended audit entry (`ended_by`, `ended_at`, `ended_words`, and optional
     `ended_reason`, `ended_source`) in `ended_overlays` (keeping the 20 most recent and preserving
-    untouched lines, comments and the file's original final-newline state). Editing a base profile with `--profile` (including a role
+    untouched lines and comments). Editing a base profile with `--profile` (including a role
     change) under an active profile overlay updates the base only and prints that the overlay still
     masks its routes.
   - Routing uses one substitution step at the top of `resolve_dispatch()` (`effective_profiles()`,
@@ -661,10 +661,14 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     id kept stable across retries while new generations get a new one) to
     `<state home>/overlay-end-notices-v2.json` under `overlay-end-notices-v2.lock`. Any pre-existing
     `<state home>/overlay-end-notices.json` written by earlier Pod versions before replacing
-    `config.yaml` is left untouched and never read or delivered. A failed replace or directory sync
-    enqueues nothing; a crash between the two writes can lose that end's notice while leaving the
-    overlay and its audit row correct, but Pod can never send a notice for an end that did not
-    commit. Outside `.config.lock`, and at the start of every evaluation point, Pod retries
+    `config.yaml` is left untouched and never read or delivered. A failed replace enqueues nothing
+    and falls back as an unwritable preference file; if `os.replace` succeeds and syncing the parent
+    directory then raises, Pod treats the save as committed (returning the new config state written
+    under the lock), prints one warning on stderr that the save may not survive a crash and its
+    notices were skipped, and queues no notice for that write. A crash between the two writes can
+    lose that end's notice while leaving the overlay and its audit row correct, but Pod can never
+    send a notice for an end that did not commit. Outside `.config.lock`, and at the start of every
+    evaluation point, Pod retries
     persisted pending notices with `recover=True` (`request-show` before `send`, falling back to
     `set_handle` before `run:ID` when `capacity_recipient` returns `run:ID`, and skipping
     `notify_run` when Orca is unavailable). Delivered notices and `run_not_found` entries are

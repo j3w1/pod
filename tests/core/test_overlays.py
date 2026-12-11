@@ -2,6 +2,7 @@
 
 import contextlib
 from datetime import datetime, timezone
+import errno
 import fcntl
 import io
 import json
@@ -1973,120 +1974,85 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual({m["subject"] for m in mail}, {f"Overlay r-{i:03d} ended" for i in range(101)})
         self.assertEqual(json.loads(overlays.notice_file().read_text())["pending"], [])
 
-    def test_exact_restore_without_final_newline_and_crlf_preservation(self):
+    def test_trailing_cr_byte_preserved_when_earlier_overlay_ends(self):
         t_after = datetime(2026, 12, 11, 15, 0, 0, tzinfo=timezone.utc)
+        commands.open_(self.repo, text="Closed CR", objective="closed-cr", criteria=["done"], delivery=False)
+        with log.writer(log.path("acme--widgets", "closed-cr")) as writer:
+            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
 
-        def make_config(until: str, *, sep: str, final_nl: bool, trailing_line: bool) -> bytes:
-            lines = REPLAY_CONFIG.rstrip("\n").split("\n") + [
+        def make_config(until: str, *, include_ended_block: bool) -> bytes:
+            lines = REPLAY_CONFIG.rstrip("\n").split("\n")
+            if include_ended_block:
+                lines.append("ended_overlays: []")
+            lines += [
                 "overlays:",
-                "  - name: nl-ov",
+                "  - name: cr-ov",
                 "    kind: profile",
                 "    scope: host",
                 f"    until: {until}",
-                '    words: "newline test"',
+                '    words: "cr byte test"',
                 "    set_by: tester",
                 "    set_at: 2026-12-11T12:00:00Z",
                 "    change:",
                 "      build-fast: codex/gpt-6.2-sol/medium",
+                "extra_key: untouched\r",
             ]
-            if trailing_line:
-                lines.append("extra_key: untouched")
-            text = sep.join(lines) + (sep if final_nl else "")
-            return text.encode("utf-8")
+            return "\n".join(lines).encode("utf-8")
 
-        # 1. LF without final newline, unrelated unterminated last line `extra_key: untouched`,
-        # ended_overlays absent: test manual end, time: auto-end, closed: auto-end, and reset: hook.
-        commands.open_(self.repo, text="Closed NL", objective="closed-nl", criteria=["done"], delivery=False)
-        with log.writer(log.path("acme--widgets", "closed-nl")) as writer:
-            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
-
-        for label, until, trigger in (
+        triggers = (
             ("manual", "manual", lambda: self.assertEqual(
-                self.run_models("overlay", "end", "nl-ov", "--words", "done")[0], 0)),
+                self.run_models("overlay", "end", "cr-ov", "--words", "done")[0], 0)),
             ("time", "time:2026-12-11T14:00:00Z", lambda: overlays.evaluate(path=self.config_path, now=t_after)),
-            ("closed", "closed:objective:closed-nl", lambda: overlays.evaluate(path=self.config_path, now=t_after)),
+            ("closed", "closed:objective:closed-cr", lambda: overlays.evaluate(path=self.config_path, now=t_after)),
             ("reset", "reset:codex", lambda: self.assertEqual(
                 self.run_models("overlay", "end", "--when", "reset:codex",
-                                "--at", "2026-12-11T13:00:00Z", "--source", "r-nl")[0], 0)),
-        ):
-            with self.subTest(mode=label):
-                raw = make_config(until, sep="\n", final_nl=False, trailing_line=True)
-                self.config_path.write_bytes(raw)
-                trigger()
-                after = self.config_path.read_bytes()
-                self.assertFalse(after.endswith(b"\n"), f"{label}: must preserve absence of final newline")
-                self.assertTrue(after.endswith(b"\nextra_key: untouched"), f"{label}: unrelated last line modified")
-                self.assertEqual(
-                    _strip_overlay_blocks(after.decode("utf-8")).encode("utf-8"),
-                    _strip_overlay_blocks(raw.decode("utf-8")).encode("utf-8"),
-                )
-                loaded = routefile.load_raw(self.config_path)
-                self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
+                                "--at", "2026-12-11T13:00:00Z", "--source", "r-cr")[0], 0)),
+        )
 
-        # 2. CRLF cases: with final CRLF, without final CRLF + trailing line, and without final CRLF + overlays last.
-        for label, final_nl, trailing_line in (
-            ("crlf-final-nl", True, True),
-            ("crlf-no-final-nl-trailing", False, True),
-            ("crlf-no-final-nl-overlays-last", False, False),
-            ("lf-no-final-nl-overlays-last", False, False),
-        ):
-            sep = "\r\n" if label.startswith("crlf") else "\n"
-            with self.subTest(case=label):
-                raw = make_config("time:2026-12-11T14:00:00Z", sep=sep, final_nl=final_nl, trailing_line=trailing_line)
-                self.config_path.write_bytes(raw)
-                overlays.evaluate(path=self.config_path, now=t_after)
-                after = self.config_path.read_bytes()
-                if final_nl:
-                    self.assertTrue(after.endswith(sep.encode("utf-8")))
-                else:
-                    self.assertFalse(after.endswith(b"\n"))
-                    self.assertFalse(after.endswith(b"\r"))
-                if sep == "\r\n":
-                    # No bare LF anywhere in a CRLF file.
-                    self.assertNotIn(b"\n", after.replace(b"\r\n", b""))
-                if trailing_line:
-                    self.assertTrue(after.endswith((sep + "extra_key: untouched" + (sep if final_nl else "")).encode("utf-8")))
-                loaded = routefile.load_raw(self.config_path)
-                self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
+        for include_ended_block in (True, False):
+            for mode, until, trigger in triggers:
+                with self.subTest(include_ended_block=include_ended_block, mode=mode):
+                    raw = make_config(until, include_ended_block=include_ended_block)
+                    self.assertTrue(raw.endswith(b"\nextra_key: untouched\r"))
+                    self.config_path.write_bytes(raw)
+                    trigger()
+                    after = self.config_path.read_bytes()
+                    if include_ended_block:
+                        self.assertTrue(
+                            after.endswith(b"\nextra_key: untouched\r"),
+                            f"{mode}: must keep trailing CR byte on unrelated last line",
+                        )
+                    else:
+                        self.assertIn(
+                            b"\nextra_key: untouched\r\nended_overlays:\n",
+                            after,
+                            f"{mode}: must keep CR byte on extra_key when appending ended_overlays (matching main)",
+                        )
+                    loaded = routefile.load_raw(self.config_path)
+                    self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
 
-    def test_unterminated_blank_line_between_overlays_and_only_record_lf_and_crlf(self):
-        t_after = datetime(2026, 12, 11, 15, 0, 0, tzinfo=timezone.utc)
-        for label, sep, until, trigger in (
-            ("lf-auto", "\n", "time:2026-12-11T14:00:00Z",
-             lambda: overlays.evaluate(path=self.config_path, now=t_after)),
-            ("crlf-auto", "\r\n", "time:2026-12-11T14:00:00Z",
-             lambda: overlays.evaluate(path=self.config_path, now=t_after)),
-            ("lf-manual", "\n", "manual",
-             lambda: self.assertEqual(self.run_models("overlay", "end", "nl-ov", "--words", "done")[0], 0)),
-            ("crlf-manual", "\r\n", "manual",
-             lambda: self.assertEqual(self.run_models("overlay", "end", "nl-ov", "--words", "done")[0], 0)),
-        ):
-            with self.subTest(case=label):
-                lines = REPLAY_CONFIG.rstrip("\n").split("\n") + [
-                    "overlays:",
-                    "",
-                    "  - name: nl-ov",
-                    "    kind: profile",
-                    "    scope: host",
-                    f"    until: {until}",
-                    '    words: "blank line test"',
-                    "    set_by: tester",
-                    "    set_at: 2026-12-11T12:00:00Z",
-                    "    change:",
-                    "      build-fast: codex/gpt-6.2-sol/medium",
-                ]
-                raw = sep.join(lines).encode("utf-8")
-                self.assertFalse(raw.endswith(b"\n"))
-                self.assertFalse(raw.endswith(b"\r"))
-                self.config_path.write_bytes(raw)
-                trigger()
-                after = self.config_path.read_bytes()
-                self.assertFalse(after.endswith(b"\n"), f"{label}: must preserve absence of final newline")
-                self.assertFalse(after.endswith(b"\r"), f"{label}: must not leave a trailing CR")
-                if sep == "\r\n":
-                    self.assertNotIn(b"\n", after.replace(b"\r\n", b""), f"{label}: bare LF in CRLF file")
-                loaded = routefile.load_raw(self.config_path)
-                self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
+        # Standard CRLF file ending with CRLF keeps CRLF line endings with no bare LF.
+        crlf_lines = REPLAY_CONFIG.rstrip("\n").split("\n") + [
+            "overlays:",
+            "  - name: crlf-ov",
+            "    kind: profile",
+            "    scope: host",
+            "    until: time:2026-12-11T14:00:00Z",
+            '    words: "crlf test"',
+            "    set_by: tester",
+            "    set_at: 2026-12-11T12:00:00Z",
+            "    change:",
+            "      build-fast: codex/gpt-6.2-sol/medium",
+            "extra_key: untouched",
+        ]
+        self.config_path.write_bytes(("\r\n".join(crlf_lines) + "\r\n").encode("utf-8"))
+        overlays.evaluate(path=self.config_path, now=t_after)
+        after_crlf = self.config_path.read_bytes()
+        self.assertTrue(after_crlf.endswith(b"\r\n"))
+        self.assertNotIn(b"\n", after_crlf.replace(b"\r\n", b""))
+        self.assertIn(b"\r\nextra_key: untouched\r\n", after_crlf)
+        loaded_crlf = routefile.load_raw(self.config_path)
+        self.assertEqual((loaded_crlf.status, loaded_crlf.overlays, len(loaded_crlf.ended_overlays)), ("ok", [], 1))
 
     def test_old_notice_file_row_with_active_overlay_is_never_sent(self):
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
@@ -2234,68 +2200,136 @@ class OverlayReplayTests(CoreCase):
         self.assertLess(reset_events.index("queue_write"), reset_events.index("fsync:notice_temp"))
         self.assertEqual(len(self.orca().get("run_mail", [])), 2)
 
-    def test_ended_overlays_above_eof_overlays_with_blank_line_and_no_final_newline(self):
+    def test_dir_fsync_eio_after_replace_counts_as_saved_and_skips_notices(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            orca.run_create("Director Run")
+        t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
         t_after = datetime(2026, 12, 11, 15, 0, 0, tzinfo=timezone.utc)
-        commands.open_(self.repo, text="Closed Blank EOF", objective="closed-blank-eof",
-                       criteria=["done"], delivery=False)
-        with log.writer(log.path("acme--widgets", "closed-blank-eof")) as writer:
-            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+        with patch.object(overlays, "now_utc", return_value=t0), patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "due-ov",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "time:2026-12-11T14:00:00Z",
+                "--words", "due overlay",
+            )[0], 0)
 
-        def make_config(until: str, *, sep: str, final_nl: bool) -> bytes:
-            lines = REPLAY_CONFIG.rstrip("\n").split("\n") + [
-                "ended_overlays: []",
-                "overlays:",
-                "",
-                "  - name: nl-ov",
-                "    kind: profile",
-                "    scope: host",
-                f"    until: {until}",
-                '    words: "blank line above sole record"',
-                "    set_by: tester",
-                "    set_at: 2026-12-11T12:00:00Z",
-                "    change:",
-                "      build-fast: codex/gpt-6.2-sol/medium",
-            ]
-            return (sep.join(lines) + (sep if final_nl else "")).encode("utf-8")
+        cfg_dir_stat = os.stat(self.config_path.parent)
+        cfg_dir_id = (cfg_dir_stat.st_dev, cfg_dir_stat.st_ino)
+        real_fsync = os.fsync
+        real_end_due_locked = overlays._end_due_locked
+        fail_cfg_dir_fsync = False
 
-        triggers = (
-            ("manual", "manual", lambda: self.assertEqual(
-                self.run_models("overlay", "end", "nl-ov", "--words", "done")[0], 0)),
-            ("closed", "closed:objective:closed-blank-eof",
-             lambda: overlays.evaluate(path=self.config_path, now=t_after)),
-            ("time", "time:2026-12-11T14:00:00Z",
-             lambda: overlays.evaluate(path=self.config_path, now=t_after)),
-            ("reset", "reset:codex", lambda: self.assertEqual(
-                self.run_models("overlay", "end", "--when", "reset:codex",
-                                "--at", "2026-12-11T13:00:00Z", "--source", "r-blank")[0], 0)),
-        )
+        def maybe_eio_fsync(fd: int):
+            st = os.fstat(fd)
+            if fail_cfg_dir_fsync and stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == cfg_dir_id:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_fsync(fd)
 
-        for sep_name, sep in (("lf", "\n"), ("crlf", "\r\n")):
-            for mode, until, trigger in triggers:
-                with self.subTest(sep=sep_name, mode=mode, final_nl=False):
-                    raw = make_config(until, sep=sep, final_nl=False)
-                    self.assertFalse(raw.endswith(b"\n"))
-                    self.assertFalse(raw.endswith(b"\r"))
-                    self.config_path.write_bytes(raw)
-                    trigger()
-                    after = self.config_path.read_bytes()
-                    self.assertFalse(after.endswith(b"\n"), f"{sep_name}/{mode}: must not end with LF")
-                    self.assertFalse(after.endswith(b"\r"), f"{sep_name}/{mode}: must not end with CR")
-                    if sep == "\r\n":
-                        self.assertNotIn(b"\n", after.replace(b"\r\n", b""), f"{sep_name}/{mode}: bare LF")
-                    loaded = routefile.load_raw(self.config_path)
-                    self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
+        # 1. Reviewer's case: `evaluate()` reads `due-ov` pre-lock, another overlay `surviving-ov` is
+        # added before the lock is acquired, `os.replace` commits, then parent-dir fsync raises EIO.
+        def add_surviving_then_fail_dir_fsync(path: Path, *, now: datetime | None = None):
+            nonlocal fail_cfg_dir_fsync
+            models_edit.apply(
+                overlay_add=routefile.Overlay(
+                    name="surviving-ov",
+                    kind="profile",
+                    change={"ui-light": ("codex/gpt-6.2-sol/high",)},
+                    scope="host",
+                    until="manual",
+                    words="added in between",
+                    set_by="tester",
+                    set_at="2026-12-11T12:05:00Z",
+                ),
+                path=path,
+            )
+            fail_cfg_dir_fsync = True
+            return real_end_due_locked(path, now=now)
 
-            with self.subTest(sep=sep_name, mode="time", final_nl=True):
-                raw = make_config("time:2026-12-11T14:00:00Z", sep=sep, final_nl=True)
-                self.config_path.write_bytes(raw)
-                overlays.evaluate(path=self.config_path, now=t_after)
-                after = self.config_path.read_bytes()
-                self.assertTrue(after.endswith(sep.encode("utf-8")))
-                if sep == "\r\n":
-                    self.assertNotIn(b"\n", after.replace(b"\r\n", b""))
-                loaded = routefile.load_raw(self.config_path)
-                self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
+        notes: list[str] = []
+        stderr_buf = io.StringIO()
+        with (patch.object(overlays, "_end_due_locked", side_effect=add_surviving_then_fail_dir_fsync),
+              patch.object(os, "fsync", side_effect=maybe_eio_fsync),
+              contextlib.redirect_stderr(stderr_buf)):
+            result = overlays.evaluate(path=self.config_path, now=t_after, notes=notes)
+        fail_cfg_dir_fsync = False
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual([ov.name for ov in result.overlays], ["surviving-ov"])
+        self.assertEqual([ov.name for ov in result.ended_overlays], ["due-ov"])
+        self.assertEqual(notes, [], "must not take pre-write unwritable fallback after os.replace succeeded")
+        self.assertFalse(overlays.notice_file().exists(), "must not queue notices when dir fsync fails")
+        self.assertEqual(self.orca().get("run_mail", []), [])
+        warning_lines = [line for line in stderr_buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(warning_lines), 1, stderr_buf.getvalue())
+        self.assertIn("may not survive a crash", warning_lines[0])
+        self.assertIn("notices were skipped", warning_lines[0])
+        on_disk = routefile.load_raw(self.config_path)
+        self.assertEqual([ov.name for ov in on_disk.overlays], ["surviving-ov"])
+        self.assertEqual([ov.name for ov in on_disk.ended_overlays], ["due-ov"])
+
+        # 2. `end_when` (reset:POOL) with EIO on parent-dir fsync counts as saved, reports post-write state,
+        # prints one warning, and queues no notice.
+        with patch.object(overlays, "now_utc", return_value=t0), patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "reset-eio",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "reset:codex",
+                "--words", "reset eio",
+            )[0], 0)
+        fail_cfg_dir_fsync = True
+        with patch.object(os, "fsync", side_effect=maybe_eio_fsync):
+            code, out, err = self.run_models(
+                "overlay", "end", "--when", "reset:codex",
+                "--at", "2026-12-11T13:00:00Z", "--source", "r-eio", "--json",
+            )
+        fail_cfg_dir_fsync = False
+        self.assertEqual(code, 0, err)
+        doc = json.loads(out)
+        self.assertEqual([ov["name"] for ov in doc["ended"]], ["reset-eio"])
+        self.assertEqual([ov["name"] for ov in doc["overlays"]], ["surviving-ov"])
+        self.assertFalse(overlays.notice_file().exists())
+        self.assertEqual(self.orca().get("run_mail", []), [])
+        reset_warnings = [line for line in err.splitlines() if line.strip()]
+        self.assertEqual(len(reset_warnings), 1, err)
+        self.assertIn("may not survive a crash", reset_warnings[0])
+        self.assertIn("notices were skipped", reset_warnings[0])
+
+        # 3. `models/edit.apply` (`overlay set`) with EIO on parent-dir fsync also counts as saved with one warning.
+        fail_cfg_dir_fsync = True
+        with patch.object(os, "fsync", side_effect=maybe_eio_fsync):
+            code, out, err = self.run_models(
+                "overlay", "set", "set-eio",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "manual",
+                "--words", "set eio",
+                "--json",
+            )
+        fail_cfg_dir_fsync = False
+        self.assertEqual(code, 0, err)
+        set_doc = json.loads(out)
+        self.assertEqual([ov["name"] for ov in set_doc["overlays"]], ["surviving-ov", "set-eio"])
+        set_warnings = [line for line in err.splitlines() if line.strip()]
+        self.assertEqual(len(set_warnings), 1, err)
+        self.assertIn("may not survive a crash", set_warnings[0])
+
+        # 4. Pre-replace `os.replace` failure still takes the unwritable fallback without printing to stderr.
+        with patch.object(overlays, "now_utc", return_value=t0):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "pre-replace-fail",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "time:2026-12-11T14:00:00Z",
+                "--words", "pre replace fail",
+            )[0], 0)
+        pre_notes: list[str] = []
+        pre_err = io.StringIO()
+        with (patch.object(os, "replace", side_effect=OSError(errno.EIO, "replace failed")),
+              contextlib.redirect_stderr(pre_err)):
+            pre_res = overlays.evaluate(path=self.config_path, now=t_after, notes=pre_notes)
+        self.assertEqual([ov.name for ov in pre_res.overlays], ["surviving-ov", "set-eio"])
+        self.assertEqual(len(pre_notes), 1)
+        self.assertIn("not writable", pre_notes[0])
+        self.assertEqual(pre_err.getvalue(), "")
+        self.assertIn("pre-replace-fail", [ov.name for ov in routefile.load_raw(self.config_path).overlays])
 
 
 if __name__ == "__main__":
