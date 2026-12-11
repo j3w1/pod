@@ -6,12 +6,14 @@ import fcntl
 import io
 import json
 import os
+from pathlib import Path
+import stat
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from pod import cli, commands, gate, log, maintenance, orca, overlays, routefile, state
+from pod import cli, commands, gate, log, maintenance, orca, overlays, paths, routefile, state
 from pod.errors import PodError
 from pod.models import cli as models_cli, edit as models_edit, view as models_view
 from tests.core.support import CoreCase
@@ -2083,6 +2085,215 @@ class OverlayReplayTests(CoreCase):
                 self.assertFalse(after.endswith(b"\r"), f"{label}: must not leave a trailing CR")
                 if sep == "\r\n":
                     self.assertNotIn(b"\n", after.replace(b"\r\n", b""), f"{label}: bare LF in CRLF file")
+                loaded = routefile.load_raw(self.config_path)
+                self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
+
+    def test_old_notice_file_row_with_active_overlay_is_never_sent(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+            code, out, err = self.run_models(
+                "overlay", "set", "still-active",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "manual",
+                "--words", "keep active",
+            )
+            self.assertEqual((code, err), (0, ""), out)
+
+        old_queue = paths.state_home() / "overlay-end-notices.json"
+        old_queue.parent.mkdir(parents=True, exist_ok=True)
+        old_payload = json.dumps({
+            "pending": [{
+                "at": time.time(),
+                "body": "overlay still-active ended (manual); base routes apply",
+                "name": "still-active",
+                "reason": "manual",
+                "request": "old-queue-req-1",
+                "set_handle": "term_director",
+                "set_run": director_run,
+                "subject": "Overlay still-active ended",
+            }]
+        })
+        old_queue.write_text(old_payload, encoding="utf-8")
+
+        overlays._flush_pending_notices()
+        with patch.object(orca, "call", side_effect=AssertionError("old notice file must never trigger Orca")):
+            loaded_eval = overlays.evaluate(path=self.config_path)
+            loaded_route = routefile.load(self.config_path)
+
+        self.assertEqual(self.orca().get("run_mail", []), [])
+        self.assertNotEqual(overlays.notice_file(), old_queue)
+        self.assertEqual(overlays.notice_file().name, "overlay-end-notices-v2.json")
+        self.assertEqual([ov.name for ov in loaded_eval.overlays], ["still-active"])
+        self.assertEqual([ov.name for ov in loaded_route.overlays], ["still-active"])
+        self.assertEqual(old_queue.read_text(encoding="utf-8"), old_payload)
+
+    def test_config_dir_fsync_precedes_notice_queue_write(self):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            director_run = orca.run_create("Director Run")
+        t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 11, 15, 0, 0, tzinfo=timezone.utc)
+        notice_path = overlays.notice_file()
+        notice_path.parent.mkdir(parents=True, exist_ok=True)
+        self.assertNotEqual(self.config_path.parent, notice_path.parent)
+        cfg_dir_stat = os.stat(self.config_path.parent)
+        cfg_dir_id = (cfg_dir_stat.st_dev, cfg_dir_stat.st_ino)
+        state_dir_stat = os.stat(notice_path.parent)
+        state_dir_id = (state_dir_stat.st_dev, state_dir_stat.st_ino)
+
+        real_fsync = os.fsync
+        real_replace = os.replace
+        real_save = overlays._save_notices
+
+        def run_and_trace(trigger, *, expect_notice: bool) -> list[str]:
+            notice_path.unlink(missing_ok=True)
+            events: list[str] = []
+
+            def traced_replace(src, dst):
+                res = real_replace(src, dst)
+                if Path(dst) == self.config_path:
+                    events.append("replace:config")
+                elif Path(dst) == notice_path:
+                    events.append("replace:notice")
+                return res
+
+            def traced_fsync(fd: int):
+                st = os.fstat(fd)
+                if stat.S_ISDIR(st.st_mode):
+                    if (st.st_dev, st.st_ino) == cfg_dir_id:
+                        events.append("fsync:config_dir")
+                        if expect_notice:
+                            self.assertFalse(notice_path.exists(), "notice queue must not exist before config dir fsync")
+                    elif (st.st_dev, st.st_ino) == state_dir_id:
+                        events.append("fsync:state_dir")
+                else:
+                    target = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                    if target.parent == self.config_path.parent:
+                        events.append("fsync:config_temp")
+                    elif target.parent == notice_path.parent:
+                        events.append("fsync:notice_temp")
+                return real_fsync(fd)
+
+            def traced_save(path: Path, pending: list[dict]):
+                events.append("queue_write")
+                return real_save(path, pending)
+
+            with (patch.object(os, "replace", side_effect=traced_replace),
+                  patch.object(os, "fsync", side_effect=traced_fsync),
+                  patch.object(overlays, "_save_notices", side_effect=traced_save)):
+                trigger()
+            return events
+
+        # 1. models/edit.apply (`overlay set`) fsyncs config.yaml's parent dir right after rename.
+        with patch.object(overlays, "now_utc", return_value=t0), patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            set_events = run_and_trace(
+                lambda: self.assertEqual(self.run_models(
+                    "overlay", "set", "dur-time",
+                    "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                    "--until", "time:2026-12-11T14:00:00Z",
+                    "--words", "durability time",
+                )[0], 0),
+                expect_notice=False,
+            )
+        self.assertIn("fsync:config_dir", set_events)
+        self.assertLess(set_events.index("fsync:config_temp"), set_events.index("replace:config"))
+        self.assertLess(set_events.index("replace:config"), set_events.index("fsync:config_dir"))
+
+        # 2. time: auto-end fsyncs config.yaml's parent dir AFTER replace and BEFORE writing the notice queue.
+        time_events = run_and_trace(
+            lambda: overlays.evaluate(path=self.config_path, now=t_after),
+            expect_notice=True,
+        )
+        self.assertIn("fsync:config_dir", time_events)
+        self.assertLess(time_events.index("fsync:config_temp"), time_events.index("replace:config"))
+        self.assertLess(time_events.index("replace:config"), time_events.index("fsync:config_dir"))
+        self.assertLess(time_events.index("fsync:config_dir"), time_events.index("queue_write"))
+        self.assertLess(time_events.index("queue_write"), time_events.index("fsync:notice_temp"))
+        self.assertLess(time_events.index("fsync:notice_temp"), time_events.index("replace:notice"))
+        self.assertLess(time_events.index("replace:notice"), time_events.index("fsync:state_dir"))
+        self.assertEqual(len(self.orca().get("run_mail", [])), 1)
+        self.assertEqual(self.orca()["run_mail"][0]["to"], f"run:{director_run}")
+
+        # 3. reset:POOL end follows the same config-replace -> config-dir-fsync -> queue-write order.
+        with patch.object(overlays, "now_utc", return_value=t0), patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
+            self.assertEqual(self.run_models(
+                "overlay", "set", "dur-reset",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "reset:codex",
+                "--words", "durability reset",
+            )[0], 0)
+        reset_events = run_and_trace(
+            lambda: overlays.end_when(
+                "reset:codex", source="r-dur", at="2026-12-11T13:00:00Z", path=self.config_path
+            ),
+            expect_notice=True,
+        )
+        self.assertIn("fsync:config_dir", reset_events)
+        self.assertLess(reset_events.index("fsync:config_temp"), reset_events.index("replace:config"))
+        self.assertLess(reset_events.index("replace:config"), reset_events.index("fsync:config_dir"))
+        self.assertLess(reset_events.index("fsync:config_dir"), reset_events.index("queue_write"))
+        self.assertLess(reset_events.index("queue_write"), reset_events.index("fsync:notice_temp"))
+        self.assertEqual(len(self.orca().get("run_mail", [])), 2)
+
+    def test_ended_overlays_above_eof_overlays_with_blank_line_and_no_final_newline(self):
+        t_after = datetime(2026, 12, 11, 15, 0, 0, tzinfo=timezone.utc)
+        commands.open_(self.repo, text="Closed Blank EOF", objective="closed-blank-eof",
+                       criteria=["done"], delivery=False)
+        with log.writer(log.path("acme--widgets", "closed-blank-eof")) as writer:
+            writer.append({"kind": "criterion", "id": "c1", "state": "met", "facts": []})
+
+        def make_config(until: str, *, sep: str, final_nl: bool) -> bytes:
+            lines = REPLAY_CONFIG.rstrip("\n").split("\n") + [
+                "ended_overlays: []",
+                "overlays:",
+                "",
+                "  - name: nl-ov",
+                "    kind: profile",
+                "    scope: host",
+                f"    until: {until}",
+                '    words: "blank line above sole record"',
+                "    set_by: tester",
+                "    set_at: 2026-12-11T12:00:00Z",
+                "    change:",
+                "      build-fast: codex/gpt-6.2-sol/medium",
+            ]
+            return (sep.join(lines) + (sep if final_nl else "")).encode("utf-8")
+
+        triggers = (
+            ("manual", "manual", lambda: self.assertEqual(
+                self.run_models("overlay", "end", "nl-ov", "--words", "done")[0], 0)),
+            ("closed", "closed:objective:closed-blank-eof",
+             lambda: overlays.evaluate(path=self.config_path, now=t_after)),
+            ("time", "time:2026-12-11T14:00:00Z",
+             lambda: overlays.evaluate(path=self.config_path, now=t_after)),
+            ("reset", "reset:codex", lambda: self.assertEqual(
+                self.run_models("overlay", "end", "--when", "reset:codex",
+                                "--at", "2026-12-11T13:00:00Z", "--source", "r-blank")[0], 0)),
+        )
+
+        for sep_name, sep in (("lf", "\n"), ("crlf", "\r\n")):
+            for mode, until, trigger in triggers:
+                with self.subTest(sep=sep_name, mode=mode, final_nl=False):
+                    raw = make_config(until, sep=sep, final_nl=False)
+                    self.assertFalse(raw.endswith(b"\n"))
+                    self.assertFalse(raw.endswith(b"\r"))
+                    self.config_path.write_bytes(raw)
+                    trigger()
+                    after = self.config_path.read_bytes()
+                    self.assertFalse(after.endswith(b"\n"), f"{sep_name}/{mode}: must not end with LF")
+                    self.assertFalse(after.endswith(b"\r"), f"{sep_name}/{mode}: must not end with CR")
+                    if sep == "\r\n":
+                        self.assertNotIn(b"\n", after.replace(b"\r\n", b""), f"{sep_name}/{mode}: bare LF")
+                    loaded = routefile.load_raw(self.config_path)
+                    self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
+
+            with self.subTest(sep=sep_name, mode="time", final_nl=True):
+                raw = make_config("time:2026-12-11T14:00:00Z", sep=sep, final_nl=True)
+                self.config_path.write_bytes(raw)
+                overlays.evaluate(path=self.config_path, now=t_after)
+                after = self.config_path.read_bytes()
+                self.assertTrue(after.endswith(sep.encode("utf-8")))
+                if sep == "\r\n":
+                    self.assertNotIn(b"\n", after.replace(b"\r\n", b""))
                 loaded = routefile.load_raw(self.config_path)
                 self.assertEqual((loaded.status, loaded.overlays, len(loaded.ended_overlays)), ("ok", [], 1))
 

@@ -282,7 +282,7 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
                 lines += [f"{name}: {written}{ending}", ""]
             else:
                 lines[block.start] = _set_line(lines[block.start], written)
-    return overlays.join_lines(lines, ending, had_final_newline)
+    return overlays.join_lines(lines, had_final_newline)
 
 
 def _validate_agent_list(value: object, field_name: str) -> list[str]:
@@ -974,7 +974,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                     or result.ended_overlays != wanted_ended):
                 raise PodError("preferences_edit_unsafe", "The change could not be written as a one-line edit.",
                                fix="make the change with `pod config edit`")
-            os.replace(temporary, path)
+            overlays.replace_file(temporary, path)
         except BaseException:
             try:
                 os.unlink(temporary)

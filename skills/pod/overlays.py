@@ -52,13 +52,23 @@ def split_lines(text: str) -> tuple[list[str], str, bool]:
     return lines, ending, had_final_newline
 
 
-def join_lines(lines: list[str], ending: str, had_final_newline: bool) -> str:
+def replace_file(temporary: Path | str, path: Path) -> None:
+    """Atomically replace `path` with `temporary` and fsync `path`'s parent directory."""
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def join_lines(lines: list[str], had_final_newline: bool) -> str:
     """Join normalized lines and apply the original final-newline state once."""
-    if not had_final_newline and lines and lines[-1] == "":
-        lines = lines[:-1]
-        if lines and ending and lines[-1].endswith(ending):
-            lines[-1] = lines[-1].removesuffix(ending)
-    return "\n".join(lines)
+    output = "\n".join(lines)
+    if not had_final_newline:
+        while output.endswith("\n"):
+            output = output[:-2] if output.endswith("\r\n") else output[:-1]
+    return output
 
 
 def rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
@@ -272,7 +282,7 @@ def _rewrite_ended(base_text: str, remove_indices: set[int],
     lines, ending, had_final_newline = split_lines(base_text)
     lines = rewrite_record_block(lines, "overlays", remove_indices, [], ending)
     lines = rewrite_record_block(lines, "ended_overlays", ended_ops[0], ended_ops[1], ending)
-    return join_lines(lines, ending, had_final_newline)
+    return join_lines(lines, had_final_newline)
 
 
 def _apply_ended_locked(
@@ -352,7 +362,7 @@ def _apply_ended_locked(
                     or result.ended_overlays != wanted_ended):
                 raise PodError("preferences_edit_unsafe", "The overlay end could not be verified safely.",
                                fix="check the preference file with `pod config edit`")
-            os.replace(temporary, path)
+            replace_file(temporary, path)
         except BaseException:
             try:
                 os.unlink(temporary)
@@ -510,7 +520,7 @@ def _end_notice_body(after_prefs: routefile.Preferences, ended_ov: routefile.Ove
 
 def notice_file() -> Path:
     """Persisted queue of pending overlay auto-end notices in Pod's state home."""
-    return paths.state_home() / "overlay-end-notices.json"
+    return paths.state_home() / "overlay-end-notices-v2.json"
 
 
 def _notice_request_id() -> str:
@@ -589,7 +599,7 @@ def _read_notices(path: Path, now: float) -> tuple[list[dict], bool]:
 def _save_notices(path: Path, pending: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, prefix=".overlay-end-notices-", delete=False
+        mode="w", encoding="utf-8", dir=path.parent, prefix=".overlay-end-notices-v2-", delete=False
     ) as out:
         temporary = Path(out.name)
         try:
@@ -597,18 +607,13 @@ def _save_notices(path: Path, pending: list[dict]) -> None:
             out.flush()
             os.fsync(out.fileno())
             os.chmod(temporary, 0o600)
-            os.replace(temporary, path)
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            replace_file(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
 
 
 def _record_pending_notices(notices: list[dict]) -> set[str]:
-    """Record new pending notices under `overlay-end-notices.lock`. Returns newly added request ids."""
+    """Record new pending notices under `overlay-end-notices-v2.lock`. Returns newly added request ids."""
     if not notices:
         return set()
     path = notice_file()
