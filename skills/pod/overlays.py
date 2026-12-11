@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 import uuid
@@ -22,6 +23,38 @@ from .errors import PodError
 _KEY_PREFIX = re.compile(r"^\s*(?:\"[^\"]*\"|'[^']*'|[^:#]+?)\s*:")
 _ORCA_CALLER_ENV = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID", "ORCA_PANE_KEY")
 NOTICE_TTL_SECONDS = 24 * 60 * 60
+# Non-row overhead when ending any subset of overlays:
+# - Absent `ended_overlays:` at unterminated EOF adds at most `\r\nended_overlays:\r\n` (19 bytes;
+#   inline `[]`/`null`/`~` adds <= 0; an existing block adds <= 2 for a separator CRLF).
+# - Clearing the last active overlay turns `overlays:` into `overlays: []` (+3 bytes).
+# Total <= 22 bytes; 32 leaves a small fixed margin.
+ENDED_HEADER_BOUND = 32
+_warned_auto_end_too_large = False
+
+
+def reset_command_warnings() -> None:
+    """Reset per-command warning deduplication at CLI entry."""
+    global _warned_auto_end_too_large
+    _warned_auto_end_too_large = False
+
+
+def _warn_auto_end_too_large(names: list[str]) -> None:
+    """Emit at most one stderr warning line per command when an auto-end cannot fit, ignoring write errors."""
+    global _warned_auto_end_too_large
+    if _warned_auto_end_too_large:
+        return
+    _warned_auto_end_too_large = True
+    noun = "Overlay" if len(names) == 1 else "Overlays"
+    verb = "remains" if len(names) == 1 else "remain"
+    try:
+        if sys.stderr is not None:
+            sys.stderr.write(
+                f"pod: warning: {noun} {', '.join(names)} could not auto-end (preference file would exceed 256 KiB); "
+                f"{verb} active. Trim comments or unused entries with `pod config edit`.\n"
+            )
+            sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
 
 
 @contextmanager
@@ -40,58 +73,203 @@ def set_line(line: str, value: str | None) -> str:
     return head + (f" {value}" if value is not None else "") + tail
 
 
-def rewrite_record_block(lines: list[str], key: str, remove_indices: set[int],
-                         append_records: list[routefile.Overlay], ending: str) -> list[str]:
+def _strip_line_break(text: str) -> str:
+    """Remove one trailing CRLF or LF without touching a lone CR."""
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith("\n"):
+        return text[:-1]
+    return text
+
+
+def _trim_eof_line_breaks(text: str) -> str:
+    """Remove trailing whitespace-only lines and line breaks at EOF without removing CR from non-blank content."""
+    while text.endswith("\n"):
+        text = _strip_line_break(text)
+        last_nl = text.rfind("\n")
+        tail = text[last_nl + 1:]
+        if last_nl >= 0 and not tail.strip():
+            text = text[:last_nl + 1]
+    return text
+
+
+def _block_indent(block: yamlsubset.Block | None) -> int:
+    """Indentation `rewrite_record_block` uses when appending records to `block` (default 2)."""
+    if block is not None and block.value is None and block.lines:
+        first_content = block.lines[0][1]
+        return len(first_content) - len(first_content.lstrip(" "))
+    return 2
+
+
+def ended_block_indent(text: str) -> int:
+    """Indentation `rewrite_record_block` will use for `ended_overlays` in `text` (2 when absent/empty)."""
+    return _block_indent(yamlsubset.parse(text).get("ended_overlays"))
+
+
+def ended_row_bound(indent: int, *, change_lines: int = 1) -> int:
+    """Proven upper bound on UTF-8 bytes one ended audit row can add at `ended_overlays` indentation `indent`.
+
+    Derivation (`yamlsubset.format_scalar` never escapes or doubles quotes; it adds at most 2 ASCII
+    quote bytes, and each validated character encodes to at most 4 UTF-8 bytes):
+    1. Five new ended-only lines (absent from `overlays:`), each `(indent + 2)` spaces + key/sep +
+       4 * field_limit + 2 quotes + 2 CRLF:
+         ended_by (10, 128*4), ended_at (10, 20), ended_words (13, 2000*4),
+         ended_reason (14, 2000*4), ended_source (14, 2000*4)
+       = 5 * indent + 24,623.
+    2. Reformatting the 12 active fixed lines (`name`, `kind`, `scope`, `until`, `reason`, `words`,
+       `source`, `set_by`, `set_at`, `set_run`, `set_handle`, `change:`) moved from `overlays:` to
+       `ended_overlays:` at `indent`:
+       existing value bytes cancel (except `set_at` ISO normalization <= +20 and omitted hand-edited
+       defaults `scope: host` +11, `until: manual` +13); re-indentation (`indent` for `name`,
+       `indent + 2` for the other 11) + <= 2 quotes on 11 scalars + <= 2 CRLF on 12 lines + <= 2 `- `
+       on `name` = 12 * indent + 110.
+    3. Reformatting `change_lines` (`len(ov.change)`) nested lines already present in `overlays:`:
+       each adds at most `(indent + 4)` indentation + 2 quotes + 2 CRLF = indent + 8.
+    """
+    ended_only = (
+        5 * (indent + 2)
+        + len("ended_by: ") + 4 * routefile.MAX_OVERLAY_ACTOR + 4
+        + len("ended_at: ") + 20 + 4
+        + len("ended_words: ") + 4 * routefile.MAX_OVERLAY_TEXT + 4
+        + len("ended_reason: ") + 4 * routefile.MAX_OVERLAY_TEXT + 4
+        + len("ended_source: ") + 4 * routefile.MAX_OVERLAY_TEXT + 4
+    )
+    active_reformat = 12 * indent + 110
+    change_reformat = max(change_lines, 0) * (indent + 8)
+    return ended_only + active_reformat + change_reformat
+
+
+def _line_spans(raw_lines: list[str]) -> list[tuple[int, int, bool]]:
+    """Return `(start, end_including_lf, has_lf)` character offsets matching `text.split('\\n')`."""
+    spans: list[tuple[int, int, bool]] = []
+    pos = 0
+    last = len(raw_lines) - 1
+    for idx, raw in enumerate(raw_lines):
+        start = pos
+        pos += len(raw)
+        has_lf = idx < last
+        if has_lf:
+            pos += 1
+        spans.append((start, pos, has_lf))
+    return spans
+
+
+def _dominant_eol(raw_lines: list[str], *, indices: list[int] | None = None) -> str | None:
+    """Dominant terminated line ending (`'\\r\\n'` or `'\\n'`), or None if no targeted line has LF."""
+    last = len(raw_lines) - 1
+    crlf = 0
+    lf = 0
+    first_crlf: bool | None = None
+    target = range(last) if indices is None else (idx for idx in indices if idx < last)
+    for idx in target:
+        is_crlf = raw_lines[idx].endswith("\r")
+        if first_crlf is None:
+            first_crlf = is_crlf
+        if is_crlf:
+            crlf += 1
+        else:
+            lf += 1
+    if crlf == 0 and lf == 0:
+        return None
+    if crlf > lf:
+        return "\r\n"
+    if lf > crlf:
+        return "\n"
+    return "\r\n" if first_crlf else "\n"
+
+
+def rewrite_record_block(text: str, key: str, remove_indices: set[int],
+                         append_records: list[routefile.Overlay], *,
+                         default_eol: str | None = None) -> str:
+    """Splice only the `key:` record block (or append point when absent), leaving every other byte untouched."""
     if not remove_indices and not append_records:
-        return lines
-    blocks = yamlsubset.parse("\n".join(lines))
+        return text
+    raw_lines = text.split("\n")
+    blocks = yamlsubset.parse(text)
     block = blocks.get(key)
+    file_eol = default_eol if default_eol is not None else (_dominant_eol(raw_lines) or "\n")
     if block is None:
         if not append_records:
-            return lines
-        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending)]
-        if lines and lines[-1] == "":
-            lines.pop()
-        return lines + [f"{key}:{ending}", *formatted, ""]
+            return text
+        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, "", indent=2)]
+        rendered = [f"{key}:", *formatted]
+        if not text:
+            return file_eol.join(rendered)
+        if text.endswith("\n"):
+            return text + "".join(line + file_eol for line in rendered)
+        return text + file_eol + file_eol.join(rendered)
+
+    line_spans = _line_spans(raw_lines)
+    block_eol = _dominant_eol(raw_lines, indices=[block.start, *(i for i, _ in block.lines)]) or file_eol
+    block_start = line_spans[block.start][0]
+    block_end = line_spans[block.end - 1][1]
+    block_ends_with_lf = line_spans[block.end - 1][2]
+
     if block.value is not None:
         if not append_records:
-            return lines
-        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending)]
-        lines[block.start] = set_line(lines[block.start], None)
-        lines[block.start + 1:block.start + 1] = formatted
-        return lines
-    spans = yamlsubset.record_line_indices(block)
-    indent = 2
-    if block.lines:
-        first_content = block.lines[0][1]
-        indent = len(first_content) - len(first_content.lstrip(" "))
+            return text
+        formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, "", indent=2)]
+        header = set_line(text[block_start:block_end], None)
+        if not header.endswith("\n"):
+            header += block_eol
+        replacement = header + block_eol.join(formatted) + (block_eol if block_ends_with_lf else "")
+        return text[:block_start] + replacement + text[block_end:]
+
+    record_spans = yamlsubset.record_line_indices(block)
+    indent = _block_indent(block)
     drop_lines = {
         line_idx
         for rec_idx in remove_indices
-        if 0 <= rec_idx < len(spans)
-        for line_idx in spans[rec_idx]
+        if 0 <= rec_idx < len(record_spans)
+        for line_idx in record_spans[rec_idx]
     }
-    formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, ending, indent=indent)]
+    if not drop_lines and not append_records:
+        return text
+    formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, "", indent=indent)]
+    kept_indices = [idx for idx in range(block.start, block.end) if idx not in drop_lines]
+    kept_lines = [text[line_spans[idx][0]:line_spans[idx][1]] for idx in kept_indices]
+    if drop_lines and not formatted and len(remove_indices & set(range(len(record_spans)))) == len(record_spans):
+        kept_lines[0] = set_line(kept_lines[0], "[]")
     if formatted:
-        lines[block.end:block.end] = formatted
-    if drop_lines:
-        lines = [line for idx, line in enumerate(lines) if idx not in drop_lines]
-    if drop_lines and not formatted and len(remove_indices & set(range(len(spans)))) == len(spans):
-        re_blocks = yamlsubset.parse("\n".join(lines))
-        re_block = re_blocks.get(key)
-        if re_block is not None and re_block.value is None and not re_block.lines:
-            lines[re_block.start] = set_line(lines[re_block.start], "[]")
-    return lines
+        prefix = "".join(kept_lines)
+        if not prefix.endswith("\n"):
+            prefix += block_eol
+        replacement = prefix + block_eol.join(formatted) + (block_eol if block_ends_with_lf else "")
+    else:
+        replacement = "".join(kept_lines)
+    updated = text[:block_start] + replacement + text[block_end:]
+    if not text.endswith("\n") and updated.endswith("\n"):
+        updated = _trim_eof_line_breaks(updated)
+    return updated
 
 
 def ended_overlay_plan(existing_count: int, ended_records: list[routefile.Overlay],
                        keep_total: int) -> tuple[set[int], list[routefile.Overlay]]:
-    if keep_total <= 0:
-        return set(range(existing_count)), []
-    if keep_total >= len(ended_records):
-        keep_existing = min(existing_count, keep_total - len(ended_records))
-        return set(range(existing_count - keep_existing)), list(ended_records)
-    return set(range(existing_count)), list(ended_records[-keep_total:])
+    if keep_total < len(ended_records):
+        raise ValueError("keep_total cannot drop newly ended overlay records")
+    keep_existing = min(existing_count, keep_total - len(ended_records))
+    return set(range(existing_count - keep_existing)), list(ended_records)
+
+
+def fit_ended_rewrite(
+    existing_ended_count: int,
+    ended_records: list[routefile.Overlay],
+    render,
+    *,
+    error_message: str,
+    error_fix: str,
+) -> tuple[str, int]:
+    """Prune prior `ended_overlays` until `render(ended_ops)` fits `MAX_BYTES`; never drop newly ended rows."""
+    min_keep = len(ended_records)
+    keep_total = max(min_keep, min(existing_ended_count + min_keep, routefile.MAX_ENDED_OVERLAYS))
+    while True:
+        ended_ops = ended_overlay_plan(existing_ended_count, ended_records, keep_total)
+        text = render(ended_ops)
+        if len(text.encode("utf-8")) <= routefile.MAX_BYTES:
+            return text, keep_total
+        if keep_total == min_keep:
+            raise PodError("preferences_too_large", error_message, fix=error_fix)
+        keep_total -= 1
 
 
 def find_objectives(obj_id: str) -> tuple[list[tuple[Path, state.State]], list[Path]]:
@@ -241,11 +419,9 @@ def _due_candidates(preferences: routefile.Preferences, *, now: datetime | None 
 
 def _rewrite_ended(base_text: str, remove_indices: set[int],
                    ended_ops: tuple[set[int], list[routefile.Overlay]]) -> str:
-    lines = base_text.split("\n")
-    ending = "\r" if lines and lines[0].endswith("\r") else ""
-    lines = rewrite_record_block(lines, "overlays", remove_indices, [], ending)
-    lines = rewrite_record_block(lines, "ended_overlays", ended_ops[0], ended_ops[1], ending)
-    return "\n".join(lines)
+    file_eol = _dominant_eol(base_text.split("\n")) or "\n"
+    text = rewrite_record_block(base_text, "overlays", remove_indices, [], default_eol=file_eol)
+    return rewrite_record_block(text, "ended_overlays", ended_ops[0], ended_ops[1], default_eol=file_eol)
 
 
 def _apply_ended_locked(
@@ -287,14 +463,14 @@ def _apply_ended_locked(
         remaining = [ov for idx, ov in enumerate(current.overlays) if idx not in remove_indices]
         base_text = path.read_bytes().decode("utf-8")
         mode = os.stat(path).st_mode & 0o7777
-        keep_total = min(len(current.ended_overlays) + len(ended_records), routefile.MAX_ENDED_OVERLAYS)
-        while True:
-            ended_ops = ended_overlay_plan(len(current.ended_overlays), ended_records, keep_total)
-            text = _rewrite_ended(base_text, remove_indices, ended_ops)
-            if len(text.encode("utf-8")) <= routefile.MAX_BYTES or keep_total == 0:
-                break
-            keep_total -= 1
-        wanted_ended = (list(current.ended_overlays) + ended_records)[-keep_total:] if keep_total > 0 else []
+        text, keep_total = fit_ended_rewrite(
+            len(current.ended_overlays),
+            ended_records,
+            lambda ended_ops: _rewrite_ended(base_text, remove_indices, ended_ops),
+            error_message="Ending the overlay would exceed the 256 KiB preference file limit without dropping its audit row.",
+            error_fix="trim comments or unused entries with `pod config edit` and retry",
+        )
+        wanted_ended = (list(current.ended_overlays) + ended_records)[-keep_total:]
         handle, temporary = tempfile.mkstemp(prefix=".config.", dir=path.parent)
         try:
             with os.fdopen(handle, "wb") as stream:
@@ -732,7 +908,10 @@ def evaluate(preferences: routefile.Preferences | None = None, *, path: Path | N
         return loaded
     try:
         result, ended = _end_due_locked(target, now=current_now)
-    except (OSError, PodError):
+    except (OSError, PodError) as exc:
+        if isinstance(exc, PodError) and exc.code == "preferences_too_large":
+            _warn_auto_end_too_large([item.overlay.name for item in due])
+            return loaded
         if notes is not None:
             names = ", ".join(item.overlay.name for item in due)
             noun = "Overlay" if len(due) == 1 else "Overlays"

@@ -359,22 +359,30 @@ class EditTests(ModelCase):
         self.assertEqual(caught.exception.code, "preferences_too_large")
         self.assertEqual(target.read_bytes(), before)
 
-        # Any admitted set near the limit can ALWAYS be ended (even with max-length 2000-char ended_* fields).
-        admitted_pad_len = routefile.MAX_BYTES - len(base) - edit._OVERLAY_END_PER_ENTRY_RESERVE - 1000
+        # Any admitted set near the limit can ALWAYS be ended (even with max-length 4-byte ended_* fields).
+        admitted_pad_len = routefile.MAX_BYTES - len(base) - 26000
         near_limit = base + ("# " + ("b" * 98) + "\n") * (admitted_pad_len // 101)
         target = self.write_routes(near_limit)
         res_set = edit.apply(overlay_add=ov_big)
         self.assertEqual([ov.name for ov in res_set.overlays], ["big"])
         res_end, ended = edit.end_overlay(
-            name="big", by="alice", at="2026-12-02T22:05:00Z",
-            words="w" * routefile.MAX_OVERLAY_TEXT,
-            reason="r" * routefile.MAX_OVERLAY_TEXT,
-            source="s" * routefile.MAX_OVERLAY_TEXT,
+            name="big", by="\U0001f600" * routefile.MAX_OVERLAY_ACTOR, at="2026-12-02T22:05:00Z",
+            words="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+            reason="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+            source="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
         )
         self.assertEqual((res_end.status, res_end.overlays, len(ended), len(res_end.ended_overlays)), ("ok", [], 1, 1))
         self.assertLessEqual(len(target.read_bytes()), routefile.MAX_BYTES)
 
         # Even if a file with an active overlay is hand-padded to the exact 256 KiB limit, end still shrinks and succeeds.
+        target = self.write_routes(base)
+        edit.apply(overlay_add=ov_big)
+        edit.end_overlay(
+            name="big", by="\U0001f600" * routefile.MAX_OVERLAY_ACTOR, at="2026-12-02T22:05:00Z",
+            words="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+            reason="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+            source="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+        )
         res_set = edit.apply(overlay_add=ov_big)
         current_bytes = target.read_bytes()
         slack = routefile.MAX_BYTES - len(current_bytes)
@@ -395,7 +403,7 @@ class EditTests(ModelCase):
             change={"build-fast": ("codex/gpt-6.1-sol/high",)},
             scope="host", until="manual", words="test", set_by="alice", set_at="2026-12-02T22:00:00Z",
         )
-        with patch.object(edit, "_rewrite_record_block", lambda lines, key, rem, app, ending: lines):
+        with patch.object(edit, "_rewrite_record_block", lambda text, key, rem, app, **kwargs: text):
             with self.assertRaises(PodError) as caught:
                 edit.apply(overlay_add=ov)
         self.assertEqual(caught.exception.code, "preferences_edit_unsafe")

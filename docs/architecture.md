@@ -588,7 +588,9 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `--exclude-agent` and a fail-closed Pin.
 - **Temporary route overlays.** An optional `overlays` list in `config.yaml` holds active named
   temporary routing rules without rewriting base `profiles`, and a separate bounded
-  `ended_overlays` list keeps the most recent 20 ended entries for audit. Each entry records
+  `ended_overlays` list keeps the most recent 20 ended entries for audit (one batch may keep more
+  than 20 rows when more overlays than that end at once, so every newly ended audit row is kept).
+  Each entry records
   `name`, `kind` (`profile` and `review-family` supported now), `change` (`NAME=<route> ...`
   routes-only map for `profile`, where the base profile controls role, MCP and browser scope; or
   a non-empty list of unique lowercase agent names for `review-family`), `scope`
@@ -609,7 +611,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     sufficient to end it within the 256 KiB config limit; `pod models overlay end NAME --words '…'`
     or `pod models overlay end --all --words '…'` removes active overlay(s) from `overlays` and
     records the ended audit entry (`ended_by`, `ended_at`, `ended_words`, and optional
-    `ended_reason`, `ended_source`) in `ended_overlays` (keeping the 20 most recent and preserving
+    `ended_reason`, `ended_source`) in `ended_overlays` (keeping the 20 most recent — or all newly
+    ended rows when a single batch ends more than 20 at once — and preserving
     untouched lines and comments). Editing a base profile with `--profile` (including a role
     change) under an active profile overlay updates the base only and prints that the overlay still
     masks its routes.
@@ -678,7 +681,10 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     duplicate notice. When `config.yaml` or `.config.lock` cannot be written (for example from a
     read-only caller), evaluation derives due overlays as ended in memory for routing and views
     without writing or printing to stderr (surfacing a note in view headers/notes when available),
-    and a later writable command performs the end. `manual` overlays never end by themselves.
+    and a later writable command performs the end. When an automatic end would exceed the 256 KiB
+    config limit even after pruning prior `ended_overlays`, evaluation leaves the overlay active
+    (still routing), queues no notice, prints at most one warning line to stderr per command, and
+    continues loading. `manual` overlays never end by themselves.
   - `reset:POOL` host hook: Pod does not read quota windows (one owner per fact; quota belongs to
     the host). `until: reset:POOL` is an inert label that Pod never evaluates on its own. When the
     host observes a pool reset, it calls

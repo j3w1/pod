@@ -17,12 +17,9 @@ from ..errors import PodError
 from . import registry
 
 KEEP = object()
-_OVERLAY_END_HEADER_RESERVE = 64
-_OVERLAY_END_PER_ENTRY_RESERVE = 6500
 _locked = overlays.config_lock
 _set_line = overlays.set_line
 _rewrite_record_block = overlays.rewrite_record_block
-_ended_overlay_plan = overlays.ended_overlay_plan
 
 
 def _regular(path: Path) -> bool:
@@ -255,20 +252,27 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
              role_caps: dict[str, str | None] | None = None,
              overlay_ops: tuple[set[int], list[routefile.Overlay]] | None = None,
              ended_overlay_ops: tuple[set[int], list[routefile.Overlay]] | None = None) -> str:
-    lines = text.split("\n")
-    ending = "\r" if lines and lines[0].endswith("\r") else ""
-    lines = _rewrite_mapping(lines, "routes", routes, ending)
-    lines = _rewrite_mapping(lines, "default_profiles", default_profiles or {}, ending)
-    lines = _rewrite_mapping(lines, "profiles", profiles or {}, ending)
-    lines = _rewrite_mapping(lines, "max_active_workers_by_role", role_caps or {}, ending, keep_removed_comments=True)
-    for key, mapping in (holds or {}).items():
-        lines = _rewrite_holds(lines, key, mapping, ending)
-    if overlay_ops is not None:
-        lines = _rewrite_record_block(lines, "overlays", overlay_ops[0], overlay_ops[1], ending)
-    if ended_overlay_ops is not None:
-        lines = _rewrite_record_block(lines, "ended_overlays", ended_overlay_ops[0], ended_overlay_ops[1], ending)
+    if routes or default_profiles or profiles or role_caps or holds:
+        lines = text.split("\n")
+        ending = "\r" if lines and lines[0].endswith("\r") else ""
+        lines = _rewrite_mapping(lines, "routes", routes, ending)
+        lines = _rewrite_mapping(lines, "default_profiles", default_profiles or {}, ending)
+        lines = _rewrite_mapping(lines, "profiles", profiles or {}, ending)
+        lines = _rewrite_mapping(lines, "max_active_workers_by_role", role_caps or {}, ending, keep_removed_comments=True)
+        for key, mapping in (holds or {}).items():
+            lines = _rewrite_holds(lines, key, mapping, ending)
+        text = "\n".join(lines)
+    if overlay_ops is not None or ended_overlay_ops is not None:
+        file_eol = overlays._dominant_eol(text.split("\n")) or "\n"
+        if overlay_ops is not None:
+            text = _rewrite_record_block(text, "overlays", overlay_ops[0], overlay_ops[1], default_eol=file_eol)
+        if ended_overlay_ops is not None:
+            text = _rewrite_record_block(text, "ended_overlays", ended_overlay_ops[0], ended_overlay_ops[1],
+                                         default_eol=file_eol)
     if scalars:
-        blocks = yamlsubset.parse("\n".join(lines))
+        lines = text.split("\n")
+        ending = "\r" if lines and lines[0].endswith("\r") else ""
+        blocks = yamlsubset.parse(text)
         for name, value in scalars.items():
             block = blocks.get(name)
             if name == "max_active_workers" and value is None:
@@ -283,7 +287,8 @@ def _rewrite(text: str, routes: dict, scalars: dict, profiles: dict | None = Non
                 lines += [f"{name}: {written}{ending}", ""]
             else:
                 lines[block.start] = _set_line(lines[block.start], written)
-    return "\n".join(lines)
+        text = "\n".join(lines)
+    return text
 
 
 def _validate_agent_list(value: object, field_name: str) -> list[str]:
@@ -908,28 +913,27 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
         base_prefs = current if current.status == "ok" else None
         overlay_ops = (overlay_remove, overlay_append) if overlays_changed else None
         if ended_records:
-            keep_total = min(len(current.ended_overlays) + len(ended_records), routefile.MAX_ENDED_OVERLAYS)
-            while True:
-                ended_ops = _ended_overlay_plan(len(current.ended_overlays), ended_records, keep_total)
-                text = _rewrite(base_text, routes, scalars, formatted_profiles, hold_updates, formatted_defaults,
-                                role_caps=cap_updates, overlay_ops=overlay_ops, ended_overlay_ops=ended_ops)
-                if len(text.encode("utf-8")) <= routefile.MAX_BYTES or keep_total == 0:
-                    break
-                keep_total -= 1
-            wanted_ended = (list(current.ended_overlays) + ended_records)[-keep_total:] if keep_total > 0 else []
+            text, keep_total = overlays.fit_ended_rewrite(
+                len(current.ended_overlays),
+                ended_records,
+                lambda ended_ops: _rewrite(base_text, routes, scalars, formatted_profiles, hold_updates,
+                                           formatted_defaults, role_caps=cap_updates,
+                                           overlay_ops=overlay_ops, ended_overlay_ops=ended_ops),
+                error_message="Ending the overlay would exceed the 256 KiB preference file limit without dropping its audit row.",
+                error_fix="trim comments or unused entries with `pod config edit` and retry",
+            )
+            wanted_ended = (list(current.ended_overlays) + ended_records)[-keep_total:]
         else:
             text = _rewrite(base_text, routes, scalars, formatted_profiles, hold_updates, formatted_defaults,
                             role_caps=cap_updates, overlay_ops=overlay_ops)
             if overlay_add is not None:
-                reserve = _OVERLAY_END_HEADER_RESERVE + len(wanted_overlays) * _OVERLAY_END_PER_ENTRY_RESERVE
-                ending = "\r" if "\r\n" in text else ""
-                without_ended = (
-                    "\n".join(_rewrite_record_block(text.split("\n"), "ended_overlays",
-                                                    set(range(len(current.ended_overlays))), [], ending))
-                    if current.ended_overlays else text
+                ended_indent = overlays.ended_block_indent(text)
+                needed = (
+                    len(text.encode("utf-8"))
+                    + overlays.ENDED_HEADER_BOUND
+                    + sum(overlays.ended_row_bound(ended_indent, change_lines=len(ov.change)) for ov in wanted_overlays)
                 )
-                if (len(text.encode("utf-8")) > routefile.MAX_BYTES
-                        or len(without_ended.encode("utf-8")) + reserve > routefile.MAX_BYTES):
+                if needed > routefile.MAX_BYTES:
                     raise PodError(
                         "preferences_too_large",
                         f"Adding overlay {overlay_add.name!r} would leave too little room under the 256 KiB "

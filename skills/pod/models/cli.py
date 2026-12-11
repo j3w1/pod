@@ -708,6 +708,7 @@ def _overlay_main(argv: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
+    overlays.reset_command_warnings()
     if argv[:1] == ["overlay"]:
         return _overlay_main(argv[1:])
     if argv[:2] == ["--json", "overlay"]:

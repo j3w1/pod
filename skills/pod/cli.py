@@ -165,6 +165,8 @@ def _config(edit: bool) -> dict:
 
 
 def execute(args: argparse.Namespace, cwd: Path) -> dict:
+    if (overlays_mod := sys.modules.get("pod.overlays")) is not None:
+        overlays_mod.reset_command_warnings()
     name = args.command
     if name == "config":
         return _config(args.action == "edit")
