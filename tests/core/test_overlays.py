@@ -2574,6 +2574,72 @@ class OverlayExactRestoreTests(PodCase):
                             before_prefs=before_prefs,
                         )
 
+    def test_exact_restore_headroom_with_space_only_line_in_ended_overlays(self):
+        prefix = REPLAY_CONFIG.rstrip("\n") + "\nended_overlays:\n"
+        suffix = "\n" + "\n".join(self._record_lines("prior-ended", "manual", ended=True)) + "\n"
+        pad_len = routefile.MAX_BYTES - 750 - len(prefix.encode("utf-8")) - len(suffix.encode("utf-8"))
+        self.assertGreater(pad_len, 0)
+        raw = (prefix + (" " * pad_len) + suffix).encode("utf-8")
+        self.assertEqual(len(raw), routefile.MAX_BYTES - 750)
+        self.config_path.write_bytes(raw)
+
+        code, out, err = self.run_models(
+            "overlay", "set", "short-ov",
+            "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+            "--words", "short manual",
+        )
+        if code != 0:
+            self.assertIn("256 KiB", err + out)
+            self.assertEqual(self.config_path.read_bytes(), raw)
+        else:
+            long_words = "a" * 2000
+            end_code, end_out, end_err = self.run_models(
+                "overlay", "end", "short-ov", "--words", long_words,
+            )
+            self.assertEqual((end_code, end_err), (0, ""), end_out)
+            after = self.config_path.read_bytes()
+            self.assertLessEqual(len(after), routefile.MAX_BYTES)
+            loaded = routefile.load_raw(self.config_path)
+            self.assertEqual(loaded.status, "ok", loaded.problem)
+            self.assertEqual(loaded.overlays, [])
+            self.assertEqual([ov.name for ov in loaded.ended_overlays], ["short-ov"])
+            self.assertEqual(loaded.ended_overlays[0].ended_words, long_words)
+
+    def test_exact_restore_whitespace_only_line_between_active_records_survives_mid_file_end(self):
+        for eol_name, eol in (("lf", "\n"), ("crlf", "\r\n")):
+            for mode in ("manual", "time", "closed", "reset"):
+                with self.subTest(eol=eol_name, mode=mode):
+                    first_rec = self._record_lines("first-ov", "manual", profile="build-fast",
+                                                   route="codex/gpt-6.2-sol/medium")
+                    target_rec = self._record_lines("target-ov", self._until_for_mode(mode),
+                                                    profile="build-deep", route="codex/gpt-6.2-sol/high")
+                    lines = [
+                        *REPLAY_CONFIG.rstrip("\n").split("\n"),
+                        "ended_overlays: []",
+                        "overlays:",
+                        *first_rec,
+                        "   ",
+                        *target_rec,
+                        "extra_setting: kept_value",
+                    ]
+                    raw = (eol.join(lines) + eol).encode("utf-8")
+                    self.config_path.write_bytes(raw)
+                    before_prefs = routefile.load_raw(self.config_path)
+                    self._trigger_end(mode)
+                    after = self.config_path.read_bytes()
+                    after_text = after.decode("utf-8")
+                    self.assertEqual(after.endswith(b"\n"), raw.endswith(b"\n"))
+                    expected_tail = f"{first_rec[-1]}{eol}   {eol}extra_setting: kept_value{eol}"
+                    self.assertTrue(after_text.endswith(expected_tail), after_text[-120:])
+                    before_prefix = raw.decode("utf-8").split("ended_overlays:", 1)[0]
+                    self.assertTrue(after_text.startswith(before_prefix))
+                    loaded = routefile.load_raw(self.config_path)
+                    self.assertEqual(loaded.status, "ok", loaded.problem)
+                    self.assertEqual([ov.name for ov in loaded.overlays], ["first-ov"])
+                    self.assertEqual([ov.name for ov in loaded.ended_overlays], ["target-ov"])
+                    self.assertEqual(loaded.routes, before_prefs.routes)
+                    self.assertEqual(loaded.profiles, before_prefs.profiles)
+
 
 if __name__ == "__main__":
     unittest.main()

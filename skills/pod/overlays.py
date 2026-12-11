@@ -139,12 +139,13 @@ def rewrite_record_block(text: str, key: str, remove_indices: set[int],
     if not drop_lines and not append_records:
         return text
     formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, "", indent=indent)]
+    clearing_all = bool(drop_lines) and len(remove_indices & set(range(len(record_spans)))) == len(record_spans)
     kept_indices = [idx for idx in range(block.start, block.end) if idx not in drop_lines]
-    if drop_lines and not formatted and kept_indices[-1] < block.end - 1:
+    if clearing_all:
         while len(kept_indices) > 1 and not raw_lines[kept_indices[-1]].strip():
             kept_indices.pop()
     kept_lines = [text[line_spans[idx][0]:line_spans[idx][1]] for idx in kept_indices]
-    if drop_lines and not formatted and len(remove_indices & set(range(len(record_spans)))) == len(record_spans):
+    if clearing_all and not formatted:
         kept_lines[0] = set_line(kept_lines[0], "[]")
     if formatted:
         prefix = "".join(kept_lines)
