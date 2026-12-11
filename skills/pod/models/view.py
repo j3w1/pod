@@ -176,10 +176,19 @@ def build(*, models=None, shot="load", preferences=None, catalogs=None, attempt=
     public = [entry for _, entry in indexed]
     names = [_public_name(entry) for entry in public]
     agents_in_registry = tuple(dict.fromkeys(model.agent for model in models))
-    matched = [[m for agent in agents_in_registry
-                if (m := registry.find(models, name.base, agent=agent)) is not None
-                and m.provider.casefold() == (entry.get("creator") or "").casefold()]
-               for entry, name in zip(public, names)]
+
+    def _matched_models(entry: dict, name: registry.RowName) -> list[registry.Model]:
+        creator = (entry.get("creator") or "").casefold()
+        direct = [m for agent in agents_in_registry
+                  if (m := registry.find(models, name.base, agent=agent)) is not None
+                  and m.provider.casefold() == creator]
+        keys = {(m.id, m.provider.casefold()) for m in direct}
+        extra = [m for m in models
+                 if m.agent == "antigravity" and m not in direct
+                 and (m.id, m.provider.casefold()) in keys]
+        return direct + extra
+
+    matched = [_matched_models(entry, name) for entry, name in zip(public, names)]
     used: set = set()
     duplicates: set = set()
     rows: list = []
@@ -213,8 +222,7 @@ def build(*, models=None, shot="load", preferences=None, catalogs=None, attempt=
                        if name.effort == effort and model in matched[index]]
             chosen = [index for index in matches if not names[index].fallback]
             if not chosen and not separate_fallback:
-                # Plain and JSON use the sole fallback result from a table-only capture.
-                chosen = [index for index in matches if "model_name" not in public[index]]
+                chosen = matches
             if len(chosen) == 1:
                 observe(row, chosen[0])
                 used.add(chosen[0])

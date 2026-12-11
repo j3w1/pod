@@ -174,21 +174,30 @@ class StateTests(ViewCase):
                          [(False, True, None), (True, False, 1.2), (True, False, 1.3)])
         self.assertNotEqual(rows[1].public_index, rows[2].public_index)
 
-    def test_structured_fable_fallback_is_a_public_profile_with_no_route(self):
+    def test_structured_fable_fallback_links_in_plain_and_stays_separate_in_browser(self):
         identity = {"model_name": "Claude Fable 5.2", "release": "claude-fable-5-2"}
         entry = public("Claude Fable 5.2 (max with fallback)", 65, 26.54, "Anthropic",
                        **identity, profile="Max, Default Fallback",
                        time_per_task_min=40.8, first_answer_token_s=221.82)
         model = self.build([entry])
         route = self.by_name(model, "Claude Fable 5.2 (max)")
-        self.assertEqual((route.observed, route.routable, route.metrics["time_per_task_min"]),
-                         (False, True, None))
-        fallback = self.by_name(model, "Claude Fable 5.2 (max with fallback)")
-        self.assertEqual((fallback.observed, fallback.routable, fallback.fallback), (True, False, True))
-        self.assertEqual(fallback.model_name, route.model_name)
-        self.assertEqual(fallback.profile, "Max, Default Fallback")
-        self.assertEqual((fallback.metrics["time_per_task_min"], fallback.metrics["first_answer_token_s"]),
+        self.assertEqual((route.observed, route.routable, route.fallback, route.profile),
+                         (True, True, True, "Max, Default Fallback"))
+        self.assertEqual((route.metrics["time_per_task_min"], route.metrics["first_answer_token_s"]),
                          (40.8, 221.82))
+        self.assertFalse(any(row.name == "Claude Fable 5.2 (max with fallback)" for row in model.rows))
+
+        browser = view.build(shot=shot([entry]), attempt=None, catalogs={}, separate_fallback=True)
+        b_route = self.by_name(browser, "Claude Fable 5.2 (max)")
+        self.assertEqual((b_route.observed, b_route.routable, b_route.metrics["time_per_task_min"]),
+                         (False, True, None))
+        b_fallback = self.by_name(browser, "Claude Fable 5.2 (max with fallback)")
+        self.assertEqual((b_fallback.observed, b_fallback.routable, b_fallback.fallback), (True, False, True))
+        self.assertEqual(b_fallback.model_name, b_route.model_name)
+        self.assertEqual(b_fallback.profile, "Max, Default Fallback")
+        self.assertEqual((b_fallback.metrics["time_per_task_min"], b_fallback.metrics["first_answer_token_s"]),
+                         (40.8, 221.82))
+
         ordinary = public("Claude Fable 5.2 (max)", 65, 26.54, "Anthropic",
                           **identity, profile="Max", time_per_task_min=47.8, first_answer_token_s=245.58)
         profiles = self.build([entry, ordinary])
@@ -198,6 +207,57 @@ class StateTests(ViewCase):
         self.assertEqual((route.release, fallback.release), (identity["release"], identity["release"]))
         self.assertEqual((route.metrics["first_answer_token_s"], fallback.metrics["first_answer_token_s"]),
                          (245.58, 221.82))
+
+    def test_grouped_sole_fallback_links_to_claude_route(self):
+        entry = public("Claude Opus 5.5 (high with fallback)", 51.8, 12.4, "Anthropic",
+                       model_name="Claude Opus 5.5", release="claude-opus-5-5", profile="High, Default Fallback")
+        model = self.build([entry])
+        route = next(row for row in model.rows if row.route == "claude/claude-opus-5-5/high")
+        payload = view.as_json(route)
+        self.assertTrue(route.observed)
+        self.assertEqual(route.metrics["intelligence_index"], 51.8)
+        self.assertTrue(payload["fallback_profile"])
+        self.assertFalse(any(row.state == "no route" and row.name == entry["name"] for row in model.rows))
+
+        dup = self.build([entry, {**entry, "intelligence_index": 52.0}])
+        dup_route = next(row for row in dup.rows if row.route == "claude/claude-opus-5-5/high")
+        self.assertFalse(dup_route.observed)
+        self.assertIsNone(dup_route.metrics["intelligence_index"])
+        self.assertTrue(any("more than once" in note for note in dup_route.notes))
+
+    def test_grouped_non_fallback_wins_over_fallback(self):
+        identity = {"model_name": "Claude Opus 5.5", "release": "claude-opus-5-5"}
+        fb = public("Claude Opus 5.5 (high with fallback)", 51.8, 12.4, "Anthropic",
+                    **identity, profile="High, Default Fallback")
+        exact = public("Claude Opus 5.5 (high)", 53.2, 13.0, "Anthropic", **identity, profile="High")
+        model = self.build([fb, exact])
+        for key in ("claude/claude-opus-5-5/high", "antigravity/claude-opus-5-5/high"):
+            row = next(row for row in model.rows if row.route == key)
+            self.assertEqual((row.observed, row.metrics["intelligence_index"], row.fallback), (True, 53.2, False))
+            self.assertFalse(view.as_json(row)["fallback_profile"])
+        extra = self.by_name(model, fb["name"])
+        self.assertEqual((extra.state, extra.fallback, extra.metrics["intelligence_index"]), ("no route", True, 51.8))
+
+    def test_antigravity_claude_route_links_to_other_agent_model_name_fallback(self):
+        identity = {"model_name": "Claude Opus 5.5", "release": "claude-opus-5-5"}
+        high = public("Claude Opus 5.5 (high with fallback)", 51.8, 12.4, "Anthropic",
+                      **identity, profile="High, Default Fallback")
+        maximum = public("Claude Opus 5.5 (max with fallback)", 55.0, 18.0, "Anthropic",
+                         **identity, profile="Max, Default Fallback")
+        model = self.build([high, maximum])
+        agy = next(row for row in model.rows if row.route == "antigravity/claude-opus-5-5/high")
+        claude = next(row for row in model.rows if row.route == "claude/claude-opus-5-5/high")
+        for row in (agy, claude):
+            self.assertEqual((row.observed, row.metrics["intelligence_index"], row.fallback), (True, 51.8, True))
+            self.assertTrue(view.as_json(row)["fallback_profile"])
+            self.assertEqual(row.notes, [])
+        self.assertFalse(any(row.route == "antigravity/claude-opus-5-5/max" for row in model.rows))
+        self.assertFalse(any(row.state == "no route" and row.name in {high["name"], maximum["name"]}
+                             for row in model.rows))
+        wrong_creator = self.build([public("Claude Opus 5.5 (high with fallback)", 51.8, 12.4, "Google",
+                                           **identity, profile="High, Default Fallback")])
+        agy_wrong = next(row for row in wrong_creator.rows if row.route == "antigravity/claude-opus-5-5/high")
+        self.assertFalse(agy_wrong.observed)
 
     def test_a_structured_model_name_that_ends_in_effort_text_stays_unqualified(self):
         entry = public("GPT-6.1 Sol (high)", 56, 1.3,
@@ -237,6 +297,17 @@ class ValueTests(ViewCase):
                 public("GPT-6.1 Terra (non-reasoning)", 60, 0.01),
                 public("GPT-6.1 Sol (low)", 59, None)]
         model = self.build(rows)
+        self.assertEqual([row.name for row in model.rows if row.value], ["GPT-6.1 Sol (max)"])
+
+    def test_grouped_fallback_linked_routes_are_never_marked_high_value(self):
+        rows = [public("GPT-6.1 Sol (max)", 60, 5.0),
+                public("Claude Opus 5.5 (high with fallback)", 70, 0.1, "Anthropic",
+                       model_name="Claude Opus 5.5", release="claude-opus-5-5", profile="High, Default Fallback")]
+        model = self.build(rows)
+        for key in ("claude/claude-opus-5-5/high", "antigravity/claude-opus-5-5/high"):
+            row = next(row for row in model.rows if row.route == key)
+            self.assertEqual((row.observed, row.fallback, row.value), (True, True, False))
+            self.assertFalse(view.as_json(row)["high_value"])
         self.assertEqual([row.name for row in model.rows if row.value], ["GPT-6.1 Sol (max)"])
 
     def test_marking_changes_no_state(self):
@@ -297,8 +368,9 @@ class SupplementalDetailsTests(ModelCase):
 
     def test_detail_displays_exact_supplemental_metrics_and_scores_for_the_selected_profile(self):
         model = view.build(shot=self.shot, attempt=None, catalogs={})
-        low = next(row for row in model.rows if row.name == "Claude Fable 5.2 (low with fallback)")
-        maximum = next(row for row in model.rows if row.name == "Claude Fable 5.2 (max with fallback)")
+        low = next(row for row in model.rows if row.route == "claude/claude-fable-5-2/low")
+        maximum = next(row for row in model.rows if row.route == "claude/claude-fable-5-2/max")
+        self.assertTrue(low.fallback and maximum.fallback)
         lines = [line.strip() for line in table.detail(low, model.snapshot)]
         for expected in (
             "Time to first token: 7.313568137324001  [seconds]",
