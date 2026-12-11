@@ -137,7 +137,7 @@ class DispatchTests(CoreCase):
                 if profile:
                     self.assertNotIn(profile, rendered)
         # Long topics and 96-character model tokens stay <= 60 chars while keeping role, topic and effort.
-        long_rev = commands._tab_title("review-deep", "review", "codex/gpt-6.2-astra/xhigh", "very " * 20)
+        long_rev = commands._tab_title("review-deep", "review", "codex/gpt-6.3-astra/xhigh", "very " * 20)
         self.assertTrue(long_rev.startswith("Reviewer (deep) │ astra/xhigh │ "))
         self.assertTrue(long_rev.endswith("…"))
         self.assertLessEqual(len(long_rev.split(" │ ")[2]), 34)
@@ -155,6 +155,7 @@ class DispatchTests(CoreCase):
             ("antigravity/gemini-4-hydrogen", "hydrogen"),
             ("codex/gpt-6.2-sol/medium", "sol/med"),
             ("codex/gpt-6.1-terra/low", "terra/low"),
+            ("codex/gpt-6.3-astra/high", "astra/high"),
             ("codex/gpt-6.2-astra/high", "astra/high"),
             ("codex/gpt-6-luna/low", "luna/low"),
             ("codex/acme-7-nova-2.1/high", "nova/high"),
@@ -163,6 +164,8 @@ class DispatchTests(CoreCase):
             ("codex/4.0-5.1/high", "4.0-5.1/high"),
         )
         self.assertEqual(commands.SHORT_MODELS["gemini-4-hydrogen"], "hydrogen")
+        self.assertEqual(commands.SHORT_MODELS["gpt-6.3-astra"], "astra")
+        self.assertEqual(commands.SHORT_MODELS["gpt-6.2-astra"], "astra")
         for route, expected_tail in model_cases:
             with self.subTest(route=route):
                 self.assertEqual(commands._tab_title("build-fast", "implement", route, "topic"),
@@ -1785,7 +1788,7 @@ class DispatchTests(CoreCase):
 
     def test_same_family_fallback_585_end_to_end_status_schema_and_retry(self):
         # PoD#1 (#585): Codex and Gemini both built the candidate on a Codex/Gemini-only profile ->
-        # review dispatches same-family (preferring different model gpt-6.2-astra over author gpt-6.2-sol),
+        # review dispatches same-family (preferring different model gpt-6.3-astra over author gpt-6.2-sol),
         # no refusal, records same_family_fallback inside assignment_records[] only (never row or unaccepted[]).
         cfg = (
             "schema: pod/v2\nroutes:\n"
@@ -1793,12 +1796,12 @@ class DispatchTests(CoreCase):
             "  antigravity/gemini-4-neon/high: enabled\n"
             "  codex/gpt-6.2-sol/medium: enabled\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
-            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  codex/gpt-6.3-astra/high: enabled\n"
             "preferred: null\npinned: null\n"
             "review_agents: [codex, antigravity]\n"
             "profiles:\n"
             "  build-fast: implement antigravity/gemini-4-neon/medium codex/gpt-6.2-sol/medium\n"
-            "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high\n"
         )
         self.write_routes(cfg)
         b1 = commands.dispatch(self.repo, None, profile="build-fast", title="part 1", spec="Build part 1.")
@@ -1815,7 +1818,7 @@ class DispatchTests(CoreCase):
 
         rev = commands.dispatch(self.repo, None, profile="review-deep", title="review 585", spec="Review.")
         self.assertEqual((rev["route"], rev["review_independence"]),
-                         ("codex/gpt-6.2-astra/high", "same_family_fallback"))
+                         ("codex/gpt-6.3-astra/high", "same_family_fallback"))
         self.assertEqual(
             [(u["route"], u["family"], u["reason"]) for u in rev["same_family_fallback"]["unusable_routes"]],
             [("antigravity/gemini-4-neon/high", "Google", "authored")],
@@ -1850,7 +1853,7 @@ class DispatchTests(CoreCase):
         self.assertEqual([ev["kind"] for ev in srec["events"]], ["dispatched", "accepted", "review_verdict"])
 
         # Lost-reply + --retry preserves same_family_fallback when receipt reports matching effective launch.
-        self.set_orca(lose_reply=True, effective={"agent": "codex", "model": "gpt-6.2-astra", "effort": "high"})
+        self.set_orca(lose_reply=True, effective={"agent": "codex", "model": "gpt-6.3-astra", "effort": "high"})
         err = self.refused("orca_unknown", commands.dispatch, self.repo, None,
                            profile="review-deep", title="retry 585", spec="Review.")
         retry_id = err.fix.split("--retry ")[1].split("`")[0]
@@ -2392,7 +2395,7 @@ class RefusalRoutingTests(CoreCase):
         "  codex/gpt-6.1-terra/low: enabled\n"
         "  codex/gpt-6.1-terra/high: enabled\n"
         "  codex/gpt-6.2-sol/high: enabled\n"
-        "  codex/gpt-6.2-astra/high: enabled\n"
+        "  codex/gpt-6.3-astra/high: enabled\n"
         "  codex/gpt-6-luna/low: enabled\n"
         "  antigravity/gemini-4-neon/low: enabled\n"
         "  antigravity/gemini-4-neon/high: enabled\n"
@@ -2407,10 +2410,10 @@ class RefusalRoutingTests(CoreCase):
         "  investigate: scout-fast\n"
         "profiles:\n"
         "  scout-fast: investigate codex/gpt-6.1-terra/low codex/gpt-6-luna/low antigravity/gemini-4-neon/low\n"
-        "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+        "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high\n"
         "  review-fast: review codex/gpt-6.1-terra/high codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
         "on-refusal claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n"
-        "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high "
+        "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high "
         "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
     )
 
@@ -2527,7 +2530,7 @@ class RefusalRoutingTests(CoreCase):
                          ("antigravity/gemini-4-neon/high", "cross_provider_fallback"))
 
         # 3. Google-authored diff, Claude paused or soft-drained -> skips Claude; untried normal-chain
-        #    codex/gpt-6.2-astra/high stays eligible as a different-family route until Codex is also held,
+        #    codex/gpt-6.3-astra/high stays eligible as a different-family route until Codex is also held,
         #    then falls back to Gemini (same_family_fallback).
         commands.drop(self.repo, "agy-claude", why="fresh objective for holds test")
         commands.open_(self.repo, text="Holds test", objective="holds", criteria=["done"])
@@ -2545,7 +2548,7 @@ class RefusalRoutingTests(CoreCase):
                 self.write_routes(self.CFG + hold_cfg)
                 dry_cross = commands.dispatch(self.repo, "holds", profile="review-deep", dry_run=True)
                 self.assertEqual((dry_cross["ok"], dry_cross["route"], dry_cross["review_independence"]),
-                                 (True, "codex/gpt-6.2-astra/high", "cross_provider_fallback"))
+                                 (True, "codex/gpt-6.3-astra/high", "cross_provider_fallback"))
                 self.write_routes(self.CFG + hold_cfg.replace("]", ", codex]"))
                 dry = commands.dispatch(self.repo, "holds", profile="review-deep", dry_run=True)
                 self.assertEqual((dry["ok"], dry["route"], dry["review_independence"]),
@@ -2568,7 +2571,7 @@ class RefusalRoutingTests(CoreCase):
         commands.accept(self.repo, "holds", h3["assignment"], refused=True)
         h4 = commands.dispatch(self.repo, "holds", profile="review-deep", title="h4", spec="Review.")
         self.assertEqual((h4["route"], h4["review_independence"]),
-                         ("codex/gpt-6.2-astra/high", "cross_provider_fallback"))
+                         ("codex/gpt-6.3-astra/high", "cross_provider_fallback"))
         self.assertEqual(h4["refusal_of"]["assignment"], h3["assignment"])
         native = self.orca()
         native["tasks"][h4["task"]]["status"] = "blocked"
@@ -2703,7 +2706,7 @@ class RefusalRoutingTests(CoreCase):
         self._stop_and_refuse(r2)
         r3 = commands.dispatch(self.repo, None, profile="review-deep", title="r3", spec="Review.")
         self.assertEqual((r3["route"], r3["review_independence"]),
-                         ("codex/gpt-6.2-astra/high", "cross_provider_fallback"))
+                         ("codex/gpt-6.3-astra/high", "cross_provider_fallback"))
         self.assertEqual(r3["refusal_of"]["assignment"], r2["assignment"])
         self._stop_and_refuse(r3)
         r4 = commands.dispatch(self.repo, None, profile="review-deep", title="r4", spec="Review.")
@@ -2715,7 +2718,7 @@ class RefusalRoutingTests(CoreCase):
             [
                 ("antigravity/claude-opus-5-5/high", "Anthropic", "refused"),
                 ("codex/gpt-6.2-sol/high", "OpenAI", "refused"),
-                ("codex/gpt-6.2-astra/high", "OpenAI", "refused"),
+                ("codex/gpt-6.3-astra/high", "OpenAI", "refused"),
             ],
         )
 
@@ -2730,7 +2733,7 @@ class RefusalRoutingTests(CoreCase):
         # Untried Codex Astra still runs cross-family first before falling back to same-family Anthropic.
         hop_astra = commands.dispatch(self.repo, "rf-claude", profile="review-deep", title="astra cross", spec="Review.")
         self.assertEqual((hop_astra["route"], hop_astra["review_independence"]),
-                         ("codex/gpt-6.2-astra/high", "cross_provider_fallback"))
+                         ("codex/gpt-6.3-astra/high", "cross_provider_fallback"))
         import json as _json
         native = self.orca()
         native["tasks"][hop_astra["task"]]["status"] = "blocked"
@@ -2746,7 +2749,7 @@ class RefusalRoutingTests(CoreCase):
             [
                 ("antigravity/gemini-4-neon/high", "Google", "paused"),
                 ("codex/gpt-6.2-sol/high", "OpenAI", "refused"),
-                ("codex/gpt-6.2-astra/high", "OpenAI", "refused"),
+                ("codex/gpt-6.3-astra/high", "OpenAI", "refused"),
             ],
         )
         self.finish(hop_cl["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
@@ -2848,7 +2851,7 @@ class RefusalRoutingTests(CoreCase):
         self.assertEqual(r2["refusal_of"]["assignment"], r1["assignment"])
         self._stop_and_refuse(r2)
         h3 = commands.dispatch(self.repo, None, profile="review-deep", title="chain h3", spec="Review.")
-        self.assertEqual(h3["route"], "codex/gpt-6.2-astra/high")
+        self.assertEqual(h3["route"], "codex/gpt-6.3-astra/high")
         self.assertEqual(h3["refusal_of"]["assignment"], r2["assignment"])
         self.finish(h3["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         commands.accept(self.repo, None, h3["assignment"])
@@ -2923,7 +2926,7 @@ class RefusalRoutingTests(CoreCase):
             "  antigravity/claude-opus-5-5/high: enabled\n"
             "  antigravity/claude-opus-5-5-high/high: enabled\n",
         ).replace(
-            "codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high "
+            "codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high "
             "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high",
             "codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
             "on-refusal antigravity/claude-opus-5-5/high antigravity/claude-opus-5-5-high/high antigravity/gemini-4-neon/high",

@@ -419,6 +419,7 @@ SHORT_MODELS = {
     "gpt-6.2-sol": "sol",
     "gpt-6.1-sol": "sol",
     "gpt-6.1-terra": "terra",
+    "gpt-6.3-astra": "astra",
     "gpt-6.2-astra": "astra",
     "gpt-6-astra": "astra",
     "gpt-6-luna": "luna",

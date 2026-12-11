@@ -634,19 +634,19 @@ class RouteFileTests(PodCase):
             "  codex/gpt-6.2-sol/medium: enabled\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
             "  codex/gpt-6.2-sol/xhigh: enabled\n"
-            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  codex/gpt-6.3-astra/high: enabled\n"
             "  claude/claude-opus-5-5/high: enabled\n"
             "preferred: null\npinned: null\nreview_agents: [codex, antigravity]\n"
             "profiles:\n"
             "  review-fast: review codex/gpt-6.1-terra/high codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high claude/claude-opus-5-5/high\n"
-            "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high\n"
             "  review-effort: review codex/gpt-6.2-sol/medium codex/gpt-6.2-sol/xhigh antigravity/gemini-4-neon/high\n"
             "  review-model-beats-effort: review codex/gpt-6.2-sol/xhigh codex/gpt-6.1-terra/high\n"
             "  review-codex: review codex/gpt-6.2-sol/high\n"
         )
         prefs = routefile.load(self.write_routes(cfg))
         # PoD#1 (#585): Codex (gpt-6.2-sol) and Gemini (gemini-4-neon) both built the candidate ->
-        # same-family fallback picks a different model (gpt-6.2-astra on review-deep, gpt-6.1-terra on review-fast),
+        # same-family fallback picks a different model (gpt-6.3-astra on review-deep, gpt-6.1-terra on review-fast),
         # records same_family_fallback and unusable other-family route with reason "authored".
         both_routes = {"codex/gpt-6.2-sol/medium", "antigravity/gemini-4-neon/medium"}
         res_deep = routefile.resolve_dispatch(
@@ -654,7 +654,7 @@ class RouteFileTests(PodCase):
             author_families={"OpenAI", "Google"}, author_routes=both_routes,
         )
         self.assertEqual((res_deep.ok, res_deep.route, res_deep.review_independence),
-                         (True, "codex/gpt-6.2-astra/high", "same_family_fallback"))
+                         (True, "codex/gpt-6.3-astra/high", "same_family_fallback"))
         self.assertEqual(
             [(u["route"], u["family"], u["reason"]) for u in res_deep.same_family_fallback["unusable_routes"]],
             [("antigravity/gemini-4-neon/high", "Google", "authored")],
@@ -1615,13 +1615,13 @@ class RouteFileTests(PodCase):
             "schema: pod/v2\n"
             "routes:\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
-            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  codex/gpt-6.3-astra/high: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
             "  claude/claude-opus-5-5/high: enabled\n"
             "preferred: null\npinned: null\n"
             "review_agents: [codex, antigravity]\n"
             "profiles:\n"
-            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high\n"
             "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
             "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
         )
@@ -1665,14 +1665,14 @@ class RouteFileTests(PodCase):
             "schema: pod/v2\n"
             "routes:\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
-            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  codex/gpt-6.3-astra/high: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
             "  antigravity/claude-opus-5-5/high: enabled\n"
             "  claude/claude-opus-5-5/high: enabled\n"
             "preferred: null\npinned: null\n"
             "review_agents: [codex, antigravity]\n"
             "profiles:\n"
-            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high\n"
             "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
             "on-refusal antigravity/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
         )
@@ -1780,25 +1780,25 @@ class RouteFileTests(PodCase):
 
     def test_on_refusal_rejected_for_implement_and_investigate_profiles_and_kept_off_refusal_chain(self):
         for role_head in ("implement", "implement+mcp", "investigate", "investigate+mcp:full"):
-            spec = f"{role_head} codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high on-refusal codex/gpt-6.2-astra/high"
+            spec = f"{role_head} codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high on-refusal codex/gpt-6.3-astra/high"
             with self.subTest(role_head=role_head), self.assertRaises(ValueError) as caught:
                 routefile.parse_profile("custom", spec)
             self.assertIn("on-refusal", str(caught.exception))
             self.assertIn("review profiles", str(caught.exception))
         # Config load rejects on-refusal on implement/investigate profiles and in overlays.
         for bad_cfg in (
-            "schema: pod/v2\nroutes:\n  codex/gpt-6.2-sol/high: enabled\n  codex/gpt-6.2-astra/high: enabled\n"
+            "schema: pod/v2\nroutes:\n  codex/gpt-6.2-sol/high: enabled\n  codex/gpt-6.3-astra/high: enabled\n"
             "preferred: null\npinned: null\nprofiles:\n"
-            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high on-refusal codex/gpt-6.2-astra/high\n",
+            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high on-refusal codex/gpt-6.3-astra/high\n",
             "schema: pod/v2\nroutes:\n  codex/gpt-6.1-terra/low: enabled\n  antigravity/gemini-4-neon/low: enabled\n"
             "preferred: null\npinned: null\nprofiles:\n"
             "  scout-fast: investigate codex/gpt-6.1-terra/low on-refusal antigravity/gemini-4-neon/low\n",
-            "schema: pod/v2\nroutes:\n  codex/gpt-6.2-sol/high: enabled\n  codex/gpt-6.2-astra/high: enabled\n"
+            "schema: pod/v2\nroutes:\n  codex/gpt-6.2-sol/high: enabled\n  codex/gpt-6.3-astra/high: enabled\n"
             "preferred: null\npinned: null\nprofiles:\n"
-            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high\n"
             "overlays:\n  - name: bad-ov\n    kind: profile\n    scope: host\n    until: manual\n"
             '    words: "try"\n    set_by: alice\n    set_at: 2026-12-04T00:00:00Z\n    change:\n'
-            "      build-deep: codex/gpt-6.2-sol/high on-refusal codex/gpt-6.2-astra/high\n",
+            "      build-deep: codex/gpt-6.2-sol/high on-refusal codex/gpt-6.3-astra/high\n",
         ):
             prefs = routefile.load(self.write_routes(bad_cfg))
             self.assertEqual(prefs.status, "invalid")
@@ -1807,16 +1807,16 @@ class RouteFileTests(PodCase):
         valid_cfg = (
             "schema: pod/v2\nroutes:\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
-            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  codex/gpt-6.3-astra/high: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
             "preferred: null\npinned: null\nprofiles:\n"
-            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high\n"
         )
         prefs = routefile.load(self.write_routes(valid_cfg))
         prefs.profiles["build-deep"] = routefile.Profile(
             name="build-deep", role="implement", mcp=False,
-            routes=("codex/gpt-6.2-sol/high", "codex/gpt-6.2-astra/high", "antigravity/gemini-4-neon/high"),
-            refusal_routes=("codex/gpt-6.2-astra/high",),
+            routes=("codex/gpt-6.2-sol/high", "codex/gpt-6.3-astra/high", "antigravity/gemini-4-neon/high"),
+            refusal_routes=("codex/gpt-6.3-astra/high",),
         )
         hop = routefile.resolve_dispatch(
             prefs, profile="build-deep", refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"},
@@ -1904,7 +1904,7 @@ class RouteFileTests(PodCase):
         cfg = (
             "schema: pod/v2\nroutes:\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
-            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  codex/gpt-6.3-astra/high: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
             "  antigravity/claude-opus-5-5/high: enabled\n"
             "preferred: null\npinned: null\n"
@@ -1912,7 +1912,7 @@ class RouteFileTests(PodCase):
             "profiles:\n"
             "  review-cross: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
             "on-refusal antigravity/claude-opus-5-5/high\n"
-            "  review-astra: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high "
+            "  review-astra: review codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high "
             "on-refusal antigravity/claude-opus-5-5/high codex/gpt-6.2-sol/high\n"
         )
         prefs = routefile.load(self.write_routes(cfg))
@@ -1933,7 +1933,7 @@ class RouteFileTests(PodCase):
             refusal_hop=True, refused_routes={"antigravity/gemini-4-neon/high"},
         )
         self.assertEqual((astra.ok, astra.route, astra.review_independence),
-                         (True, "codex/gpt-6.2-astra/high", "same_family_fallback"))
+                         (True, "codex/gpt-6.3-astra/high", "same_family_fallback"))
 
     def test_review_profile_order_wins_over_review_agents_order(self):
         cfg = (
@@ -1960,25 +1960,25 @@ class RouteFileTests(PodCase):
         cfg = (
             "schema: pod/v2\nroutes:\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
-            "  codex/gpt-6.2-astra/high: enabled\n"
+            "  codex/gpt-6.3-astra/high: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
             "  antigravity/claude-opus-5-5/high: enabled\n"
             "preferred: null\npinned: null\n"
             "review_agents: [codex, antigravity]\n"
             "paused_agents: [agy-claude]\n"
             "profiles:\n"
-            "  review-with-refusal: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high "
+            "  review-with-refusal: review codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high "
             "on-refusal antigravity/claude-opus-5-5/high\n"
-            "  review-no-refusal: review codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high\n"
+            "  review-no-refusal: review codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high\n"
         )
         prefs = routefile.load(self.write_routes(cfg))
-        # Review profile with on-refusal: untried codex/gpt-6.2-astra/high stays eligible when codex/gpt-6.2-sol/high refused.
+        # Review profile with on-refusal: untried codex/gpt-6.3-astra/high stays eligible when codex/gpt-6.2-sol/high refused.
         per_route = routefile.resolve_dispatch(
             prefs, profile="review-with-refusal", author_families={"Google"},
             refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"},
         )
         self.assertEqual((per_route.ok, per_route.route, per_route.review_independence),
-                         (True, "codex/gpt-6.2-astra/high", "cross_provider_fallback"))
+                         (True, "codex/gpt-6.3-astra/high", "cross_provider_fallback"))
         # Profile without on-refusal keeps whole-agent skip across all codex routes.
         whole_agent = routefile.resolve_dispatch(
             prefs, profile="review-no-refusal", author_families={"Anthropic"},

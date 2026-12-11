@@ -27,7 +27,7 @@ routes:
   codex/gpt-6.1-terra/high: enabled
   codex/gpt-6.2-sol/medium: enabled
   codex/gpt-6.2-sol/high: enabled
-  codex/gpt-6.2-astra/high: enabled
+  codex/gpt-6.3-astra/high: enabled
   claude/claude-sonnet-5-5/high: enabled
   claude/claude-opus-5-5/high: enabled
 preferred: null
@@ -128,7 +128,7 @@ class OverlayReplayTests(CoreCase):
         code, out, err = self.run_models(
             "overlay", "set", "codex-first",
             "--profile", "build-fast=codex/gpt-6.2-sol/medium antigravity/gemini-4-neon/medium",
-            "--profile", "build-deep=codex/gpt-6.2-sol/high codex/gpt-6.2-astra/high antigravity/gemini-4-neon/high",
+            "--profile", "build-deep=codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high",
             "--words", "Codex first until the reset",
             "--reason", "quota switch",
             "--source", "card-101",
@@ -156,16 +156,16 @@ class OverlayReplayTests(CoreCase):
         code, out, err = self.run_models(
             "overlay", "set", "ui-codex",
             "--profile", "ui-light=codex/gpt-6.2-sol/high claude/claude-sonnet-5-5/high",
-            "--profile", "ui-design=codex/gpt-6.2-astra/high claude/claude-opus-5-5/high",
+            "--profile", "ui-design=codex/gpt-6.3-astra/high claude/claude-opus-5-5/high",
             "--words", "UI builders onto Codex",
         )
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual([ov["name"] for ov in self.overlay_list_json()["overlays"]], ["codex-first", "ui-codex"])
         doc = self.models_json()
         self.assertEqual(doc["routing"]["profiles"]["ui-light"]["routes"][0], "codex/gpt-6.2-sol/high")
-        self.assertEqual(doc["routing"]["profiles"]["ui-design"]["routes"][0], "codex/gpt-6.2-astra/high")
+        self.assertEqual(doc["routing"]["profiles"]["ui-design"]["routes"][0], "codex/gpt-6.3-astra/high")
         self.dispatch_implement("ui-light", "ui2", "src/u2.py", "codex/gpt-6.2-sol/high")
-        self.dispatch_implement("ui-design", "ud2", "src/ud2.py", "codex/gpt-6.2-astra/high")
+        self.dispatch_implement("ui-design", "ud2", "src/ud2.py", "codex/gpt-6.3-astra/high")
 
         # 3. End ONLY ui-codex: UI builders return to base AGY Claude; build-fast stays Codex.
         code, out, err = self.run_models(
@@ -188,7 +188,7 @@ class OverlayReplayTests(CoreCase):
         code, out, err = self.run_models(
             "overlay", "set", "ui-codex",
             "--profile", "ui-light=codex/gpt-6.2-sol/high",
-            "--profile", "ui-design=codex/gpt-6.2-astra/high",
+            "--profile", "ui-design=codex/gpt-6.3-astra/high",
             "--words", "UI back onto Codex again",
         )
         self.assertEqual((code, err), (0, ""), out)
@@ -1369,7 +1369,7 @@ class OverlayReplayTests(CoreCase):
             # 4. reset:claude-max overlay (different pool)
             self.assertEqual(self.run_models(
                 "overlay", "set", "claude-reset",
-                "--profile", "ui-design=codex/gpt-6.2-astra/high",
+                "--profile", "ui-design=codex/gpt-6.3-astra/high",
                 "--until", "reset:claude-max",
                 "--words", "ui-design until claude resets",
             )[0], 0)
@@ -1431,7 +1431,7 @@ class OverlayReplayTests(CoreCase):
         with patch.object(overlays, "now_utc", return_value=t_mid):
             self.dispatch_implement("build-fast", "after reset", "src/r2.py", "antigravity/gemini-4-neon/medium", objective="widget")
             self.dispatch_implement("ui-light", "manual stays", "src/r3.py", "codex/gpt-6.2-sol/high", objective="widget")
-            self.dispatch_implement("ui-design", "claude-reset stays", "src/r4.py", "codex/gpt-6.2-astra/high", objective="widget")
+            self.dispatch_implement("ui-design", "claude-reset stays", "src/r4.py", "codex/gpt-6.3-astra/high", objective="widget")
         self.assertEqual(self.orca().get("run_mail", []), [
             {
                 "to": f"run:{director_run}",
@@ -1708,7 +1708,7 @@ class OverlayReplayTests(CoreCase):
             with patch.object(overlays, "now_utc", return_value=t_new):
                 self.assertEqual(self.run_models(
                     "overlay", "set", "newer-reset",
-                    "--profile", "ui-design=codex/gpt-6.2-astra/high",
+                    "--profile", "ui-design=codex/gpt-6.3-astra/high",
                     "--until", "reset:codex",
                     "--words", "set after reset",
                 )[0], 0)
