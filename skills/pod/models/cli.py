@@ -310,7 +310,7 @@ def _default_actor() -> str:
 
 
 def _now_utc() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return overlays.format_utc(overlays.now_utc())
 
 
 def _overlay_parser() -> argparse.ArgumentParser:
@@ -339,13 +339,13 @@ def _overlay_parser() -> argparse.ArgumentParser:
     set_p.add_argument("--source", metavar="ID", help="optional card or message id")
     set_p.add_argument("--json", action="store_true", help="print JSON instead of text")
 
-    end_p = sub.add_parser("end", help="end one named overlay or --all active overlays (requires --words)")
+    end_p = sub.add_parser("end", help="end one named overlay, --all active overlays (requires --words), or --when reset:POOL --source ID")
     end_p.add_argument("name", nargs="?", help="name of the active overlay to end")
     end_p.add_argument("--all", action="store_true", help="end every active overlay")
-    end_p.add_argument("--when", metavar="CONDITION", help="end overlays matching a condition such as reset:POOL (not yet supported)")
-    end_p.add_argument("--words", metavar="TEXT", help="the person's own words authorizing ending the overlay (required)")
+    end_p.add_argument("--when", metavar="CONDITION", help="end active overlays matching reset:POOL (host hook; requires --source)")
+    end_p.add_argument("--words", metavar="TEXT", help="the person's own words authorizing ending the overlay (required for NAME and --all)")
     end_p.add_argument("--reason", metavar="TEXT", help="optional reason for ending the overlay")
-    end_p.add_argument("--source", metavar="ID", help="optional card or message id")
+    end_p.add_argument("--source", metavar="ID", help="card, message or host reading id (required with --when)")
     end_p.add_argument("--json", action="store_true", help="print JSON instead of text")
 
     list_p = sub.add_parser("list", help="list active overlays and every other temporary setting Pod owns")
@@ -379,14 +379,21 @@ def _overlay_set(args) -> int:
     if args.until is None:
         until = f"closed:{scope}" if scope.startswith("objective:") else "manual"
     else:
-        if isinstance(args.until, str) and args.until.startswith(("time:", "reset:")):
-            raise PodError("overlay_unsupported", f"Overlay until {args.until!r} is not yet supported.",
-                           fix="omit --until or pass --until manual or --until closed:objective:ID")
         try:
             until = routefile.validate_overlay_until(args.until)
         except ValueError as exc:
-            raise PodError("overlay_invalid", str(exc),
-                           fix="omit --until or pass --until manual or --until closed:objective:ID") from exc
+            raise PodError(
+                "overlay_invalid",
+                str(exc),
+                fix="omit --until or pass --until manual, --until time:ISO, --until closed:objective:ID or --until reset:POOL",
+            ) from exc
+        until_dt = routefile.overlay_until_time(until)
+        if until_dt is not None and until_dt <= overlays.now_utc():
+            raise PodError(
+                "overlay_invalid",
+                f"Overlay until {until!r} is already in the past.",
+                fix="pass a future ISO-8601 timestamp with timezone or Z, e.g. --until time:2026-12-31T00:00:00Z",
+            )
     if not isinstance(args.name, str) or not routefile.OVERLAY_NAME.fullmatch(args.name):
         raise PodError("overlay_invalid",
                        f"Invalid overlay name {args.name!r}: must start with a lowercase letter and use only lowercase letters, digits, . _ -.",
@@ -481,41 +488,83 @@ def _overlay_set(args) -> int:
 
 def _overlay_end(args) -> int:
     if args.when is not None:
-        raise PodError("overlay_unsupported",
-                       f"Ending overlays with --when {args.when!r} is not yet supported.",
-                       fix="end an overlay by name or with --all, passing --words '...'")
-    if bool(args.name) == bool(args.all):
-        raise PodError("overlay_invalid", "Name one overlay to end, or pass --all.",
-                       fix="run `pod models overlay end NAME --words '...'` or `pod models overlay end --all --words '...'`")
-    if not args.words or not args.words.strip():
-        raise PodError("overlay_words_required",
-                       "Only the person changes preferences: --words is required when ending an overlay.",
-                       fix="pass --words '<the person's own words>'")
-    try:
-        words = routefile.clean_overlay_text(args.words, "words", required=True)
-        reason = routefile.clean_overlay_text(args.reason, "reason")
-        source = routefile.clean_overlay_text(args.source, "source")
-        actor = _default_actor()
-    except ValueError as exc:
-        raise PodError("overlay_invalid", str(exc),
-                       fix="supply single-line printable text within 2000 characters without mixing single and double quotes") from exc
-    overlays.evaluate()
-    result, ended = edit.end_overlay(
-        name=args.name,
-        end_all=bool(args.all),
-        by=actor,
-        at=_now_utc(),
-        words=words,
-        reason=reason,
-        source=source,
-    )
+        if args.name or args.all:
+            raise PodError(
+                "overlay_invalid",
+                "--when cannot be combined with an overlay name or --all.",
+                fix="run `pod models overlay end --when reset:POOL --source '<host reading id>'` on its own",
+            )
+        if routefile.overlay_until_reset_pool(args.when) is None:
+            raise PodError(
+                "overlay_invalid",
+                f"Invalid --when condition {args.when!r}: must be 'reset:POOL' with a lowercase pool name.",
+                fix="pass --when reset:POOL (e.g. --when reset:codex or --when reset:claude-max)",
+            )
+        if not args.source or not args.source.strip():
+            raise PodError(
+                "overlay_invalid",
+                "--source is required when ending overlays with --when.",
+                fix="pass --source '<host reading id>' alongside --when reset:POOL",
+            )
+        try:
+            source = routefile.clean_overlay_text(args.source, "source", required=True)
+            words = routefile.clean_overlay_text(args.words, "words") if args.words is not None else None
+            reason = routefile.clean_overlay_text(args.reason, "reason") if args.reason is not None else None
+        except ValueError as exc:
+            raise PodError(
+                "overlay_invalid",
+                str(exc),
+                fix="supply single-line printable text within 2000 characters without mixing single and double quotes",
+            ) from exc
+        overlays.evaluate()
+        result, ended = overlays.end_when(
+            args.when,
+            source=source,
+            by="host",
+            at=_now_utc(),
+            words=words,
+            reason=reason,
+        )
+    else:
+        if bool(args.name) == bool(args.all):
+            raise PodError(
+                "overlay_invalid",
+                "Name one overlay to end, pass --all, or pass --when reset:POOL --source ID.",
+                fix="run `pod models overlay end NAME --words '...'`, `pod models overlay end --all --words '...'`, "
+                    "or `pod models overlay end --when reset:POOL --source '<host reading id>'`",
+            )
+        if not args.words or not args.words.strip():
+            raise PodError("overlay_words_required",
+                           "Only the person changes preferences: --words is required when ending an overlay.",
+                           fix="pass --words '<the person's own words>'")
+        try:
+            words = routefile.clean_overlay_text(args.words, "words", required=True)
+            reason = routefile.clean_overlay_text(args.reason, "reason")
+            source = routefile.clean_overlay_text(args.source, "source")
+            actor = _default_actor()
+        except ValueError as exc:
+            raise PodError("overlay_invalid", str(exc),
+                           fix="supply single-line printable text within 2000 characters without mixing single and double quotes") from exc
+        overlays.evaluate()
+        result, ended = edit.end_overlay(
+            name=args.name,
+            end_all=bool(args.all),
+            by=actor,
+            at=_now_utc(),
+            words=words,
+            reason=reason,
+            source=source,
+        )
     active = [routefile.overlay_as_dict(ov) for ov in routefile.all_active_overlays(result)]
     temporary = routefile.temporary_view(result)
     ended_dicts = [routefile.overlay_as_dict(ov, include_ended=True) for ov in ended]
     if args.json:
         _emit({"ended": ended_dicts, "overlays": active, "temporary": temporary})
     elif not ended:
-        print("No active overlays to end.")
+        if args.when is not None:
+            print(f"No active overlays matching {args.when}.")
+        else:
+            print("No active overlays to end.")
     else:
         names = ", ".join(ov.name for ov in ended)
         remaining = routefile.all_active_overlays(result)

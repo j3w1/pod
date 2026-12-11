@@ -1,11 +1,12 @@
-"""Temporary overlay lifecycle: objective lookup, race-safe `closed:` auto-ending, and Orca notices.
+"""Temporary overlay lifecycle: objective lookup, race-safe `time:`/`closed:` auto-ending, `reset:POOL` hook, and Orca notices.
 
 Coordination and `pod models` both use this module. It never imports `pod.models`, so coordination
 stays free of model-catalog, terminal and network code.
 """
 
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -181,20 +182,61 @@ def setter_orca_identity() -> tuple[str | None, str | None]:
     return run_id, handle
 
 
-def _closed_candidates(preferences: routefile.Preferences) -> list[tuple[int, routefile.Overlay, str]]:
-    found: list[tuple[int, routefile.Overlay, str]] = []
-    cache: dict[str, bool] = {}
+def now_utc() -> datetime:
+    """Current UTC timestamp; patchable in tests as the overlay clock."""
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(now: datetime | None) -> datetime:
+    if now is None:
+        return now_utc()
+    return now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+
+
+def format_utc(at: datetime) -> str:
+    return at.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class _DueOverlay:
+    index: int
+    overlay: routefile.Overlay
+    reason: str
+    closed_objective: str | None = None
+
+
+def _has_auto_end(preferences: routefile.Preferences) -> bool:
+    return any(
+        ov.active and (
+            routefile.overlay_until_closed_objective(ov.until) is not None
+            or routefile.overlay_until_time(ov.until) is not None
+        )
+        for ov in preferences.overlays
+    )
+
+
+def _due_candidates(preferences: routefile.Preferences, *, now: datetime | None = None) -> list[_DueOverlay]:
+    found: list[_DueOverlay] = []
+    closed_cache: dict[str, bool] = {}
+    current_now: datetime | None = None
     for idx, ov in enumerate(preferences.overlays):
         if not ov.active:
             continue
-        obj_id = routefile.overlay_until_closed_objective(ov.until)
-        if obj_id is None:
+        until_dt = routefile.overlay_until_time(ov.until)
+        if until_dt is not None:
+            if current_now is None:
+                current_now = _as_utc(now)
+            if current_now >= until_dt:
+                stamp = ov.until[len("time:"):]
+                found.append(_DueOverlay(idx, ov, f"time {stamp}"))
             continue
-        closed = cache.get(obj_id)
-        if closed is None:
-            closed = cache[obj_id] = is_objective_closed(obj_id)
-        if closed:
-            found.append((idx, ov, obj_id))
+        obj_id = routefile.overlay_until_closed_objective(ov.until)
+        if obj_id is not None:
+            closed = closed_cache.get(obj_id)
+            if closed is None:
+                closed = closed_cache[obj_id] = is_objective_closed(obj_id)
+            if closed:
+                found.append(_DueOverlay(idx, ov, f"objective {obj_id} closed", closed_objective=obj_id))
     return found
 
 
@@ -207,29 +249,42 @@ def _rewrite_ended(base_text: str, remove_indices: set[int],
     return "\n".join(lines)
 
 
-def _end_closed_locked(path: Path) -> tuple[routefile.Preferences, list[tuple[routefile.Overlay, str]]]:
-    """Under `.config.lock`, remove active overlays whose `closed:objective:ID` objective has closed."""
+def _apply_ended_locked(
+    path: Path,
+    select_due,
+    *,
+    ended_by: str,
+    ended_at: str,
+    ended_words_for,
+    ended_source: str | None = None,
+    refuse_invalid: bool = False,
+) -> tuple[routefile.Preferences, list[tuple[routefile.Overlay, str | None]]]:
+    """Under `.config.lock`, remove selected active overlays, append audit entries, and queue notices."""
     with config_lock(path):
         current = routefile.load(path)
+        if current.status == "invalid":
+            if refuse_invalid:
+                raise PodError("preferences_invalid", f"The preference file cannot be read: {current.problem}.",
+                               fix="correct it with `pod config edit`; Pod never repairs or replaces it")
+            return current, []
         if current.status != "ok":
             return current, []
-        due = _closed_candidates(current)
+        due: list[_DueOverlay] = select_due(current)
         if not due:
             return current, []
-        remove_indices = {idx for idx, _, _ in due}
-        ended_at = log.now()
-        ended_with_ids: list[tuple[routefile.Overlay, str]] = []
-        for _, ov, obj_id in due:
+        remove_indices = {item.index for item in due}
+        ended_with_ctx: list[tuple[routefile.Overlay, str | None]] = []
+        for item in due:
             ended = replace(
-                ov,
-                ended_by="pod",
+                item.overlay,
+                ended_by=ended_by,
                 ended_at=ended_at,
-                ended_words=f"auto: {ov.until}",
-                ended_reason=f"objective {obj_id} closed",
-                ended_source=None,
+                ended_words=ended_words_for(item.overlay),
+                ended_reason=item.reason,
+                ended_source=ended_source,
             )
-            ended_with_ids.append((ended, obj_id))
-        ended_records = [ov for ov, _ in ended_with_ids]
+            ended_with_ctx.append((ended, item.closed_objective))
+        ended_records = [ov for ov, _ in ended_with_ctx]
         remaining = [ov for idx, ov in enumerate(current.overlays) if idx not in remove_indices]
         base_text = path.read_bytes().decode("utf-8")
         mode = os.stat(path).st_mode & 0o7777
@@ -269,9 +324,9 @@ def _end_closed_locked(path: Path) -> tuple[routefile.Preferences, list[tuple[ro
                     or result.default_profiles != current.default_profiles
                     or result.overlays != remaining
                     or result.ended_overlays != wanted_ended):
-                raise PodError("preferences_edit_unsafe", "The overlay auto-end could not be verified safely.",
+                raise PodError("preferences_edit_unsafe", "The overlay end could not be verified safely.",
                                fix="check the preference file with `pod config edit`")
-            pending = _build_pending_notices(result, ended_with_ids)
+            pending = _build_pending_notices(result, ended_with_ctx)
             recorded_requests = _record_pending_notices(pending) if pending else set()
             try:
                 os.replace(temporary, path)
@@ -286,12 +341,83 @@ def _end_closed_locked(path: Path) -> tuple[routefile.Preferences, list[tuple[ro
                 pass
             raise
         result.path = path
-        return result, ended_with_ids
+        return result, ended_with_ctx
 
 
-def _remaining_clause(after_prefs: routefile.Preferences, ended_ov: routefile.Overlay, obj_id: str) -> str:
+def _end_due_locked(path: Path, *, now: datetime | None = None) -> tuple[routefile.Preferences, list[tuple[routefile.Overlay, str | None]]]:
+    """Under `.config.lock`, remove active overlays whose `time:` or `closed:` condition is due."""
+    current_now = _as_utc(now)
+    return _apply_ended_locked(
+        path,
+        lambda prefs: _due_candidates(prefs, now=current_now),
+        ended_by="pod",
+        ended_at=format_utc(current_now),
+        ended_words_for=lambda ov: f"auto: {ov.until}",
+        ended_source=None,
+        refuse_invalid=False,
+    )
+
+
+def end_when(
+    when: str,
+    *,
+    source: str,
+    by: str = "host",
+    at: str | None = None,
+    words: str | None = None,
+    reason: str | None = None,
+    path: Path | None = None,
+) -> tuple[routefile.Preferences, list[routefile.Overlay]]:
+    """End every active overlay whose `until` matches `reset:POOL`, recording `ended_source` and notifying."""
+    pool = routefile.overlay_until_reset_pool(when)
+    if pool is None:
+        raise PodError(
+            "overlay_invalid",
+            f"Invalid --when condition {when!r}: must be 'reset:POOL' with a lowercase pool name.",
+            fix="pass --when reset:POOL (e.g. --when reset:codex or --when reset:claude-max)",
+        )
+    try:
+        clean_source = routefile.clean_overlay_text(source, "source", required=True)
+        clean_by = routefile.clean_overlay_text(by, "ended_by", required=True, max_length=routefile.MAX_OVERLAY_ACTOR)
+        clean_words = routefile.clean_overlay_text(words, "words") if words is not None else None
+        clean_reason = routefile.clean_overlay_text(reason, "reason") if reason is not None else None
+    except ValueError as exc:
+        raise PodError(
+            "overlay_invalid",
+            str(exc),
+            fix="supply single-line printable text within 2000 characters without mixing single and double quotes",
+        ) from exc
+    target = paths.route_file() if path is None else path
+    ended_at = at if at is not None else format_utc(now_utc())
+    label = f"reset:{pool}"
+    effective_words = clean_words or f"auto: {label}"
+    effective_reason = clean_reason or f"pool {pool} reset"
+
+    def _select_reset(prefs: routefile.Preferences) -> list[_DueOverlay]:
+        return [
+            _DueOverlay(idx, ov, effective_reason)
+            for idx, ov in enumerate(prefs.overlays)
+            if ov.active and ov.until == label
+        ]
+
+    result, ended_ctx = _apply_ended_locked(
+        target,
+        _select_reset,
+        ended_by=clean_by,
+        ended_at=ended_at,
+        ended_words_for=lambda _ov: effective_words,
+        ended_source=clean_source,
+        refuse_invalid=True,
+    )
+    if ended_ctx:
+        _flush_pending_notices()
+    return result, [ov for ov, _ in ended_ctx]
+
+
+def _remaining_clause(after_prefs: routefile.Preferences, ended_ov: routefile.Overlay,
+                      closed_obj_id: str | None = None) -> str:
     """Describe what applies after `ended_ov` ended: `base routes apply` or the remaining overlay."""
-    check_scope = "host" if ended_ov.scope == f"objective:{obj_id}" else ended_ov.scope
+    check_scope = "host" if closed_obj_id and ended_ov.scope == f"objective:{closed_obj_id}" else ended_ov.scope
     if ended_ov.kind == "profile" and isinstance(ended_ov.change, dict):
         per_profile = [
             (pname, (cov[-1].name if (cov := routefile.covering_overlays(after_prefs, pname, scope=check_scope)) else None))
@@ -323,8 +449,10 @@ def _remaining_clause(after_prefs: routefile.Preferences, ended_ov: routefile.Ov
     return "base routes apply"
 
 
-def _end_notice_body(after_prefs: routefile.Preferences, ended_ov: routefile.Overlay, obj_id: str) -> str:
-    return f"overlay {ended_ov.name} ended (objective {obj_id} closed); {_remaining_clause(after_prefs, ended_ov, obj_id)}"
+def _end_notice_body(after_prefs: routefile.Preferences, ended_ov: routefile.Overlay,
+                     closed_obj_id: str | None = None) -> str:
+    reason = ended_ov.ended_reason or (f"objective {closed_obj_id} closed" if closed_obj_id else ended_ov.until)
+    return f"overlay {ended_ov.name} ended ({reason}); {_remaining_clause(after_prefs, ended_ov, closed_obj_id)}"
 
 
 def notice_file() -> Path:
@@ -337,17 +465,18 @@ def _notice_request_id(ended_ov: routefile.Overlay) -> str:
 
 
 def _build_pending_notices(after_prefs: routefile.Preferences,
-                           ended_with_ids: list[tuple[routefile.Overlay, str]]) -> list[dict]:
+                           ended_with_ctx: list[tuple[routefile.Overlay, str | None]]) -> list[dict]:
     now = time.time()
     notices: list[dict] = []
-    for ended_ov, obj_id in ended_with_ids:
+    for ended_ov, closed_obj_id in ended_with_ctx:
         if not ended_ov.set_run and not ended_ov.set_handle:
             continue
+        reason = ended_ov.ended_reason or (f"objective {closed_obj_id} closed" if closed_obj_id else ended_ov.until)
         notices.append({
             "at": now,
-            "body": _end_notice_body(after_prefs, ended_ov, obj_id),
+            "body": _end_notice_body(after_prefs, ended_ov, closed_obj_id),
             "name": ended_ov.name,
-            "reason": ended_ov.ended_reason or f"objective {obj_id} closed",
+            "reason": reason,
             "request": _notice_request_id(ended_ov),
             "set_handle": ended_ov.set_handle,
             "set_run": ended_ov.set_run,
@@ -555,20 +684,19 @@ def _flush_pending_notices() -> None:
 
 
 def _derive_ended(preferences: routefile.Preferences,
-                  due: list[tuple[int, routefile.Overlay, str]]) -> routefile.Preferences:
+                  due: list[_DueOverlay], *, ended_at: str) -> routefile.Preferences:
     """Derive due overlays as ended in memory when `config.yaml` cannot be written."""
-    remove_indices = {idx for idx, _, _ in due}
-    ended_at = log.now()
+    remove_indices = {item.index for item in due}
     ended_records = [
         replace(
-            ov,
+            item.overlay,
             ended_by="pod",
             ended_at=ended_at,
-            ended_words=f"auto: {ov.until}",
-            ended_reason=f"objective {obj_id} closed",
+            ended_words=f"auto: {item.overlay.until}",
+            ended_reason=item.reason,
             ended_source=None,
         )
-        for _, ov, obj_id in due
+        for item in due
     ]
     remaining = [ov for idx, ov in enumerate(preferences.overlays) if idx not in remove_indices]
     wanted_ended = (list(preferences.ended_overlays) + ended_records)[-routefile.MAX_ENDED_OVERLAYS:]
@@ -576,11 +704,11 @@ def _derive_ended(preferences: routefile.Preferences,
 
 
 def evaluate(preferences: routefile.Preferences | None = None, *, path: Path | None = None,
-             notes: list[str] | None = None) -> routefile.Preferences:
-    """Retry pending notices, then auto-end any active overlay whose `closed:objective:ID` objective is closed.
+             notes: list[str] | None = None, now: datetime | None = None) -> routefile.Preferences:
+    """Retry pending notices, then auto-end any active overlay whose `time:` or `closed:` condition is due.
 
     Fast path: makes no Orca call when nothing is pending, and returns without locking or scanning logs
-    when no active overlay uses `closed:`. When two commands race, only the first winner under
+    when no active overlay uses `time:` or `closed:`. When two commands race, only the first winner under
     `.config.lock` removes the overlay and records its pending notice. When the preference file cannot
     be written, due overlays are derived as ended in memory without writing or printing to stderr.
     """
@@ -589,19 +717,20 @@ def evaluate(preferences: routefile.Preferences | None = None, *, path: Path | N
     loaded = routefile.load(target) if preferences is None else preferences
     if loaded.status != "ok" or not loaded.overlays:
         return loaded
-    if not any(ov.active and routefile.overlay_until_closed_objective(ov.until) is not None for ov in loaded.overlays):
+    if not _has_auto_end(loaded):
         return loaded
-    due = _closed_candidates(loaded)
+    current_now = _as_utc(now)
+    due = _due_candidates(loaded, now=current_now)
     if not due:
         return loaded
     try:
-        result, ended = _end_closed_locked(target)
+        result, ended = _end_due_locked(target, now=current_now)
     except (OSError, PodError):
         if notes is not None:
-            names = ", ".join(ov.name for _, ov, _ in due)
+            names = ", ".join(item.overlay.name for item in due)
             noun = "Overlay" if len(due) == 1 else "Overlays"
             notes.append(f"{noun} {names} treated as ended in memory (preference file not writable).")
-        return _derive_ended(loaded, due)
+        return _derive_ended(loaded, due, ended_at=format_utc(current_now))
     if ended:
         _flush_pending_notices()
     return result

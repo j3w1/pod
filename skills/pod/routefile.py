@@ -115,7 +115,7 @@ class Overlay:
     kind: str                                          # "profile" or "review-family"
     change: dict[str, tuple[str, ...]] | tuple[str, ...]  # profile: {name: (route, ...)}; review-family: (agent, ...)
     scope: str = "host"                                # "host" or "objective:ID"
-    until: str = "manual"                              # "manual", "closed:objective:ID" (later: "time:ISO", "reset:POOL")
+    until: str = "manual"                              # "manual", "closed:objective:ID", "time:ISO" (UTC), or "reset:POOL"
     words: str = ""
     reason: str | None = None
     source: str | None = None
@@ -785,6 +785,28 @@ def overlay_until_closed_objective(until: str | None) -> str | None:
     return None
 
 
+def overlay_until_time(until: str | None) -> datetime | None:
+    """UTC expiry timestamp named by a `time:ISO` end condition, or None."""
+    if not isinstance(until, str) or not until.startswith("time:"):
+        return None
+    raw = until[len("time:"):]
+    if not raw or raw != raw.strip() or any(ch.isspace() for ch in raw):
+        return None
+    try:
+        return _parse_iso_utc(raw)
+    except ValueError:
+        return None
+
+
+def overlay_until_reset_pool(until: str | None) -> str | None:
+    """Pool name named by a `reset:POOL` end condition, or None."""
+    if isinstance(until, str) and until.startswith("reset:"):
+        pool = until[len("reset:"):]
+        if AGENT.fullmatch(pool) and len(pool) <= MAX_OVERLAY_ACTOR:
+            return pool
+    return None
+
+
 def validate_overlay_scope(scope: object) -> str:
     if scope is None or scope == "host":
         return "host"
@@ -805,8 +827,19 @@ def validate_overlay_until(until: object) -> str:
         if until.startswith("closed:objective:") and OBJECTIVE_ID.fullmatch(until[len("closed:objective:"):]):
             return until
         raise ValueError(f"overlay until {until!r} must name a valid objective id as 'closed:objective:ID'")
-    if isinstance(until, str) and until.startswith(("time:", "reset:")):
-        raise ValueError(f"overlay until {until!r} is not yet supported")
+    if isinstance(until, str) and until.startswith("time:"):
+        raw = until[len("time:"):]
+        if not raw or raw != raw.strip() or any(ch.isspace() for ch in raw):
+            raise ValueError(
+                f"overlay until {until!r} must be 'time:ISO' with an ISO-8601 timestamp including a timezone or Z"
+            )
+        parsed = _parse_iso_utc(raw)
+        return "time:" + parsed.isoformat(timespec="seconds").replace("+00:00", "Z")
+    if isinstance(until, str) and until.startswith("reset:"):
+        pool = overlay_until_reset_pool(until)
+        if pool is not None:
+            return until
+        raise ValueError(f"overlay until {until!r} must name a valid lowercase pool name as 'reset:POOL'")
     raise ValueError(f"overlay until {until!r} must be 'manual', 'time:ISO', 'closed:objective:ID' or 'reset:POOL'")
 
 

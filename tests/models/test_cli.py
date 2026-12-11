@@ -948,24 +948,91 @@ class OverlayCliTests(CliCase):
         "  ui-light: implement antigravity/claude-sonnet-5-5/high claude/claude-sonnet-5-5/high\n"
     )
 
-    def test_unsupported_kinds_scopes_and_until_refuse_clearly(self):
+    def test_invalid_time_reset_and_when_flags_refuse_clearly(self):
+        from datetime import datetime, timezone
+        from pod import overlays
         target = self.write_routes(self.BASE)
         before = target.read_bytes()
+        fixed_now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
         cases = (
-            ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
-             "--until", "time:2026-12-03T00:00:00Z", "--words", "until midnight", "--json"),
-            ("overlay", "set", "reset", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
-             "--until", "reset:codex", "--words", "until reset", "--json"),
-            ("overlay", "end", "--when", "reset:codex", "--source", "reading-1", "--words", "reset", "--json"),
+            ("past time", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                           "--until", "time:2026-12-11T11:59:59Z", "--words", "past", "--json")),
+            ("equal time", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                            "--until", "time:2026-12-11T12:00:00Z", "--words", "now", "--json")),
+            ("bad iso", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                         "--until", "time:not-a-date", "--words", "bad", "--json")),
+            ("missing tz", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                            "--until", "time:2026-12-12T00:00:00", "--words", "no tz", "--json")),
+            ("empty time", ("overlay", "set", "timed", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                            "--until", "time:", "--words", "empty", "--json")),
+            ("bad pool upper", ("overlay", "set", "reset", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                "--until", "reset:Codex", "--words", "bad pool", "--json")),
+            ("bad pool empty", ("overlay", "set", "reset", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                                "--until", "reset:", "--words", "empty pool", "--json")),
+            ("bad pool dot", ("overlay", "set", "reset", "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                              "--until", "reset:codex.pool", "--words", "dot pool", "--json")),
+            ("when without source", ("overlay", "end", "--when", "reset:codex", "--json")),
+            ("when whitespace source", ("overlay", "end", "--when", "reset:codex", "--source", "   ", "--json")),
+            ("when with name", ("overlay", "end", "timed", "--when", "reset:codex", "--source", "reading-1", "--json")),
+            ("when with all", ("overlay", "end", "--all", "--when", "reset:codex", "--source", "reading-1", "--json")),
+            ("when bad pool", ("overlay", "end", "--when", "reset:Codex", "--source", "reading-1", "--json")),
+            ("when manual", ("overlay", "end", "--when", "manual", "--source", "reading-1", "--json")),
+            ("when time", ("overlay", "end", "--when", "time:2026-12-12T00:00:00Z", "--source", "reading-1", "--json")),
         )
-        for argv in cases:
-            with self.subTest(argv=argv):
-                code, out, _ = self.run_cli(*argv)
-                self.assertEqual(code, 2, out)
-                err = json.loads(out)["error"]
-                self.assertEqual(err["code"], "overlay_unsupported")
-                self.assertIn("not yet supported", err["message"])
+        with patch.object(overlays, "now_utc", return_value=fixed_now):
+            for label, argv in cases:
+                with self.subTest(label=label, argv=argv):
+                    code, out, _ = self.run_cli(*argv)
+                    self.assertEqual(code, 2, out)
+                    err = json.loads(out)["error"]
+                    self.assertEqual(err["code"], "overlay_invalid")
         self.assertEqual(target.read_bytes(), before)
+
+    def test_time_normalizes_to_utc_and_reset_hook_works_without_words(self):
+        from datetime import datetime, timezone
+        from pod import overlays
+        self.write_routes(self.BASE)
+        t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        with patch.object(overlays, "now_utc", return_value=t0):
+            # Non-UTC offset normalizes to UTC Z.
+            code, out, err = self.run_cli(
+                "overlay", "set", "timed-tz",
+                "--profile", "build-fast=codex/gpt-6.2-sol/medium",
+                "--until", "time:2026-12-11T22:30:00+08:00",
+                "--words", "until 22:30 China time",
+                "--json",
+            )
+            self.assertEqual((code, err), (0, ""), out)
+            self.assertEqual(json.loads(out)["overlay"]["until"], "time:2026-12-11T14:30:00Z")
+            self.assertEqual(routefile.load().overlays[0].until, "time:2026-12-11T14:30:00Z")
+
+            # reset:POOL stores label; end --when works without --words and is idempotent.
+            code, out, err = self.run_cli(
+                "overlay", "set", "codex-reset",
+                "--profile", "ui-light=codex/gpt-6.2-sol/high",
+                "--until", "reset:codex",
+                "--words", "until codex resets",
+                "--json",
+            )
+            self.assertEqual((code, err), (0, ""), out)
+            self.assertEqual(json.loads(out)["overlay"]["until"], "reset:codex")
+
+            code, out, err = self.run_cli("overlay", "end", "--when", "reset:codex", "--source", "reading-99", "--json")
+            self.assertEqual((code, err), (0, ""), out)
+            doc = json.loads(out)
+            self.assertEqual([item["name"] for item in doc["ended"]], ["codex-reset"])
+            self.assertEqual(doc["ended"][0]["ended_source"], "reading-99")
+            self.assertEqual(doc["ended"][0]["ended_by"], "host")
+            self.assertEqual(doc["ended"][0]["ended_words"], "auto: reset:codex")
+            self.assertEqual([item["name"] for item in doc["overlays"]], ["timed-tz"])
+
+            # Second identical call succeeds idempotently with nothing ended (text & JSON).
+            code, out, err = self.run_cli("overlay", "end", "--when", "reset:codex", "--source", "reading-99")
+            self.assertEqual((code, err), (0, ""), out)
+            self.assertIn("No active overlays matching reset:codex", out)
+            code, out, err = self.run_cli("overlay", "end", "--when", "reset:codex", "--source", "reading-99", "--json")
+            self.assertEqual((code, err), (0, ""), out)
+            self.assertEqual(json.loads(out)["ended"], [])
 
     def test_words_is_required_and_validated_verbatim_with_length_bound(self):
         target = self.write_routes(self.BASE)

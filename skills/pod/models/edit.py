@@ -702,11 +702,20 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
             try:
                 routefile.validate_overlay_kind(overlay_add.kind)
                 routefile.validate_overlay_scope(overlay_add.scope)
-                routefile.validate_overlay_until(overlay_add.until)
+                normalized_until = routefile.validate_overlay_until(overlay_add.until)
             except ValueError as exc:
                 raise PodError("overlay_invalid", str(exc),
                                fix="use kind 'profile' or 'review-family', scope 'host' or 'objective:ID', "
-                                   "and until 'manual' or 'closed:objective:ID'") from exc
+                                   "and until 'manual', 'time:ISO', 'closed:objective:ID' or 'reset:POOL'") from exc
+            if normalized_until != overlay_add.until:
+                overlay_add = replace(overlay_add, until=normalized_until)
+            until_dt = routefile.overlay_until_time(overlay_add.until)
+            if until_dt is not None and until_dt <= overlays.now_utc():
+                raise PodError(
+                    "overlay_invalid",
+                    f"Overlay until {overlay_add.until!r} is already in the past.",
+                    fix="pass a future ISO-8601 timestamp with timezone or Z",
+                )
             referenced_objectives = list(dict.fromkeys(
                 obj_id for obj_id in (
                     routefile.overlay_scope_objective(overlay_add.scope),
