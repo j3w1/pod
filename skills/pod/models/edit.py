@@ -17,12 +17,24 @@ from ..errors import PodError
 from . import registry
 
 KEEP = object()
-_OVERLAY_END_HEADER_RESERVE = 64
-_OVERLAY_END_PER_ENTRY_RESERVE = 6500
+_WORST_OVERLAY_CHAR = "\U0001f600"
+_WORST_ENDED_BY = _WORST_OVERLAY_CHAR * routefile.MAX_OVERLAY_ACTOR
+_WORST_ENDED_AT = "9999-12-31T23:59:59Z"
+_WORST_ENDED_TEXT = _WORST_OVERLAY_CHAR * routefile.MAX_OVERLAY_TEXT
 _locked = overlays.config_lock
 _set_line = overlays.set_line
 _rewrite_record_block = overlays.rewrite_record_block
-_ended_overlay_plan = overlays.ended_overlay_plan
+
+
+def _worst_case_ended(overlay: routefile.Overlay) -> routefile.Overlay:
+    return replace(
+        overlay,
+        ended_by=_WORST_ENDED_BY,
+        ended_at=_WORST_ENDED_AT,
+        ended_words=_WORST_ENDED_TEXT,
+        ended_reason=_WORST_ENDED_TEXT,
+        ended_source=_WORST_ENDED_TEXT,
+    )
 
 
 def _regular(path: Path) -> bool:
@@ -916,31 +928,40 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
         base_prefs = current if current.status == "ok" else None
         overlay_ops = (overlay_remove, overlay_append) if overlays_changed else None
         if ended_records:
-            keep_total = min(len(current.ended_overlays) + len(ended_records), routefile.MAX_ENDED_OVERLAYS)
-            while True:
-                ended_ops = _ended_overlay_plan(len(current.ended_overlays), ended_records, keep_total)
-                text = _rewrite(base_text, routes, scalars, formatted_profiles, hold_updates, formatted_defaults,
-                                role_caps=cap_updates, overlay_ops=overlay_ops, ended_overlay_ops=ended_ops)
-                if len(text.encode("utf-8")) <= routefile.MAX_BYTES or keep_total == 0:
-                    break
-                keep_total -= 1
-            wanted_ended = (list(current.ended_overlays) + ended_records)[-keep_total:] if keep_total > 0 else []
+            text, keep_total = overlays.fit_ended_rewrite(
+                len(current.ended_overlays),
+                ended_records,
+                lambda ended_ops: _rewrite(base_text, routes, scalars, formatted_profiles, hold_updates,
+                                           formatted_defaults, role_caps=cap_updates,
+                                           overlay_ops=overlay_ops, ended_overlay_ops=ended_ops),
+                error_message="Ending the overlay would exceed the 256 KiB preference file limit without dropping its audit row.",
+                error_fix="trim comments or unused entries with `pod config edit` and retry",
+            )
+            wanted_ended = (list(current.ended_overlays) + ended_records)[-keep_total:]
         else:
             text = _rewrite(base_text, routes, scalars, formatted_profiles, hold_updates, formatted_defaults,
                             role_caps=cap_updates, overlay_ops=overlay_ops)
             if overlay_add is not None:
-                reserve = _OVERLAY_END_HEADER_RESERVE + len(wanted_overlays) * _OVERLAY_END_PER_ENTRY_RESERVE
-                without_ended = (
-                    _rewrite_record_block(text, "ended_overlays", set(range(len(current.ended_overlays))), [])
-                    if current.ended_overlays else text
+                error_message = (
+                    f"Adding overlay {overlay_add.name!r} would leave too little room under the 256 KiB "
+                    "preference file limit to end it safely."
                 )
-                if (len(text.encode("utf-8")) > routefile.MAX_BYTES
-                        or len(without_ended.encode("utf-8")) + reserve > routefile.MAX_BYTES):
-                    raise PodError(
-                        "preferences_too_large",
-                        f"Adding overlay {overlay_add.name!r} would leave too little room under the 256 KiB "
-                        "preference file limit to end it safely.",
-                        fix="trim comments or unused entries with `pod config edit`, or end existing overlays first",
+                error_fix = "trim comments or unused entries with `pod config edit`, or end existing overlays first"
+                if len(text.encode("utf-8")) > routefile.MAX_BYTES:
+                    raise PodError("preferences_too_large", error_message, fix=error_fix)
+                worst_ended = [_worst_case_ended(ov) for ov in wanted_overlays]
+                simulations = [(set(range(len(wanted_overlays))), worst_ended)]
+                if len(wanted_overlays) > 1:
+                    simulations.append(({len(wanted_overlays) - 1}, [worst_ended[-1]]))
+                for sim_remove, sim_ended in simulations:
+                    overlays.fit_ended_rewrite(
+                        len(current.ended_overlays),
+                        sim_ended,
+                        lambda ended_ops, rem=sim_remove: _rewrite(
+                            text, {}, {}, overlay_ops=(rem, []), ended_overlay_ops=ended_ops,
+                        ),
+                        error_message=error_message,
+                        error_fix=error_fix,
                     )
         handle, temporary = tempfile.mkstemp(prefix=".config.", dir=path.parent)
         try:

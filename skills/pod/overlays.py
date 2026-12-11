@@ -139,13 +139,12 @@ def rewrite_record_block(text: str, key: str, remove_indices: set[int],
     if not drop_lines and not append_records:
         return text
     formatted = [line for ov in append_records for line in routefile.format_overlay_lines(ov, "", indent=indent)]
-    clearing_all = bool(drop_lines) and len(remove_indices & set(range(len(record_spans)))) == len(record_spans)
     kept_indices = [idx for idx in range(block.start, block.end) if idx not in drop_lines]
-    if clearing_all:
+    if drop_lines and not formatted and kept_indices[-1] < block.end - 1:
         while len(kept_indices) > 1 and not raw_lines[kept_indices[-1]].strip():
             kept_indices.pop()
     kept_lines = [text[line_spans[idx][0]:line_spans[idx][1]] for idx in kept_indices]
-    if clearing_all and not formatted:
+    if drop_lines and not formatted and len(remove_indices & set(range(len(record_spans)))) == len(record_spans):
         kept_lines[0] = set_line(kept_lines[0], "[]")
     if formatted:
         prefix = "".join(kept_lines)
@@ -161,12 +160,31 @@ def rewrite_record_block(text: str, key: str, remove_indices: set[int],
 
 def ended_overlay_plan(existing_count: int, ended_records: list[routefile.Overlay],
                        keep_total: int) -> tuple[set[int], list[routefile.Overlay]]:
-    if keep_total <= 0:
-        return set(range(existing_count)), []
-    if keep_total >= len(ended_records):
-        keep_existing = min(existing_count, keep_total - len(ended_records))
-        return set(range(existing_count - keep_existing)), list(ended_records)
-    return set(range(existing_count)), list(ended_records[-keep_total:])
+    if keep_total < len(ended_records):
+        raise ValueError("keep_total cannot drop newly ended overlay records")
+    keep_existing = min(existing_count, keep_total - len(ended_records))
+    return set(range(existing_count - keep_existing)), list(ended_records)
+
+
+def fit_ended_rewrite(
+    existing_ended_count: int,
+    ended_records: list[routefile.Overlay],
+    render,
+    *,
+    error_message: str,
+    error_fix: str,
+) -> tuple[str, int]:
+    """Prune prior `ended_overlays` until `render(ended_ops)` fits `MAX_BYTES`; never drop newly ended rows."""
+    min_keep = len(ended_records)
+    keep_total = max(min_keep, min(existing_ended_count + min_keep, routefile.MAX_ENDED_OVERLAYS))
+    while True:
+        ended_ops = ended_overlay_plan(existing_ended_count, ended_records, keep_total)
+        text = render(ended_ops)
+        if len(text.encode("utf-8")) <= routefile.MAX_BYTES:
+            return text, keep_total
+        if keep_total == min_keep:
+            raise PodError("preferences_too_large", error_message, fix=error_fix)
+        keep_total -= 1
 
 
 def find_objectives(obj_id: str) -> tuple[list[tuple[Path, state.State]], list[Path]]:
@@ -360,14 +378,14 @@ def _apply_ended_locked(
         remaining = [ov for idx, ov in enumerate(current.overlays) if idx not in remove_indices]
         base_text = path.read_bytes().decode("utf-8")
         mode = os.stat(path).st_mode & 0o7777
-        keep_total = min(len(current.ended_overlays) + len(ended_records), routefile.MAX_ENDED_OVERLAYS)
-        while True:
-            ended_ops = ended_overlay_plan(len(current.ended_overlays), ended_records, keep_total)
-            text = _rewrite_ended(base_text, remove_indices, ended_ops)
-            if len(text.encode("utf-8")) <= routefile.MAX_BYTES or keep_total == 0:
-                break
-            keep_total -= 1
-        wanted_ended = (list(current.ended_overlays) + ended_records)[-keep_total:] if keep_total > 0 else []
+        text, keep_total = fit_ended_rewrite(
+            len(current.ended_overlays),
+            ended_records,
+            lambda ended_ops: _rewrite_ended(base_text, remove_indices, ended_ops),
+            error_message="Ending the overlay would exceed the 256 KiB preference file limit without dropping its audit row.",
+            error_fix="trim comments or unused entries with `pod config edit` and retry",
+        )
+        wanted_ended = (list(current.ended_overlays) + ended_records)[-keep_total:]
         handle, temporary = tempfile.mkstemp(prefix=".config.", dir=path.parent)
         try:
             with os.fdopen(handle, "wb") as stream:
@@ -805,7 +823,9 @@ def evaluate(preferences: routefile.Preferences | None = None, *, path: Path | N
         return loaded
     try:
         result, ended = _end_due_locked(target, now=current_now)
-    except (OSError, PodError):
+    except (OSError, PodError) as exc:
+        if isinstance(exc, PodError) and exc.code == "preferences_too_large":
+            raise
         if notes is not None:
             names = ", ".join(item.overlay.name for item in due)
             noun = "Overlay" if len(due) == 1 else "Overlays"
