@@ -2364,11 +2364,24 @@ class OverlayExactRestoreTests(PodCase):
                             self.config_path.write_bytes(raw)
                             before_prefs = routefile.load_raw(self.config_path)
                             self._trigger_end(mode)
-                            self._assert_exact_restore(
-                                raw, self.config_path.read_bytes(), eol=eol,
-                                expected_active=[], expected_ended=["target-ov"],
-                                before_prefs=before_prefs,
-                            )
+                            after = self.config_path.read_bytes()
+                            if final_newline:
+                                # Only the record's own lines are deleted; the blank line stays.
+                                after_text = after.decode("utf-8")
+                                self.assertIn(f"overlays: []{eol}{eol}", after_text)
+                                adjusted = after_text.replace(f"overlays: []{eol}{eol}", f"overlays: []{eol}", 1)
+                                self._assert_exact_restore(
+                                    raw, adjusted.encode("utf-8"), eol=eol,
+                                    expected_active=[], expected_ended=["target-ov"],
+                                    before_prefs=before_prefs,
+                                )
+                            else:
+                                # Unterminated EOF trims trailing blank/line breaks so no final newline is added.
+                                self._assert_exact_restore(
+                                    raw, after, eol=eol,
+                                    expected_active=[], expected_ended=["target-ov"],
+                                    before_prefs=before_prefs,
+                                )
 
     def test_exact_restore_unterminated_top_level_setting_after_overlays(self):
         for eol_name, eol in (("lf", "\n"), ("crlf", "\r\n")):
@@ -2778,9 +2791,15 @@ class OverlayExactRestoreTests(PodCase):
                         self.assertNotEqual(code, 0, out)
                         self.assertIn("256 KiB", err + out)
                     else:
-                        with self.assertRaises(PodError) as caught:
-                            overlays.evaluate(path=self.config_path, now=self.T_NOW)
-                        self.assertEqual(caught.exception.code, "preferences_too_large")
+                        overlays.reset_command_warnings()
+                        err_buf = io.StringIO()
+                        with contextlib.redirect_stderr(err_buf):
+                            evaluated = overlays.evaluate(path=self.config_path, now=self.T_NOW)
+                            evaluated_again = overlays.evaluate(path=self.config_path, now=self.T_NOW)
+                        self.assertEqual([ov.name for ov in evaluated.overlays], ["target-ov"])
+                        self.assertEqual([ov.name for ov in evaluated_again.overlays], ["target-ov"])
+                        self.assertEqual(len(err_buf.getvalue().splitlines()), 1, err_buf.getvalue())
+                        self.assertIn("256 KiB", err_buf.getvalue())
 
                     self.assertEqual(self.config_path.read_bytes(), raw)
                     loaded = routefile.load_raw(self.config_path)
@@ -2789,6 +2808,292 @@ class OverlayExactRestoreTests(PodCase):
                     expected_ended = ["prior-ended"] if has_prior_ended else []
                     self.assertEqual([ov.name for ov in loaded.ended_overlays], expected_ended)
                     self.assertFalse(overlays.notice_file().exists())
+
+    def test_headroom_reset_subset_with_65000_space_separator_refuses_at_set(self):
+        base_lines = REPLAY_CONFIG.rstrip("\n").split("\n")
+        first_rec = self._record_lines("reset-a", "reset:codex", profile="build-fast",
+                                       route="codex/gpt-6.2-sol/medium")
+        second_rec = self._record_lines("reset-b", "reset:codex", profile="build-deep",
+                                        route="codex/gpt-6.2-sol/high")
+        tail_lines = [
+            "ended_overlays: []",
+            "overlays:",
+            *first_rec,
+            " " * 65000,
+            *second_rec,
+        ]
+        raw = self._pad_config(
+            base_lines, tail_lines, eol="\n", target_bytes=routefile.MAX_BYTES - 26000,
+        )
+        self.config_path.write_bytes(raw)
+        self.assertEqual(routefile.load_raw(self.config_path).status, "ok")
+
+        code, out, err = self.run_models(
+            "overlay", "set", "manual-tail",
+            "--profile", "ui-light=codex/gpt-6.2-sol/high",
+            "--words", "manual tail overlay",
+        )
+        self.assertNotEqual(code, 0, f"expected set refusal with 65000-space separator: {out}")
+        self.assertIn("256 KiB", err + out)
+        self.assertEqual(self.config_path.read_bytes(), raw)
+
+    def test_headroom_u1d7ce_digits_at_field_limits_refused_or_end_all_succeeds(self):
+        base_lines = REPLAY_CONFIG.rstrip("\n").split("\n")
+        tail_lines = ["ended_overlays: []"]
+        # Pick the exact size that 642a32ef's emoji simulation barely admits (within 2 bytes) so
+        # U+1D7CE all-digit quoting (+6 bytes) overflows unless set refuses or has enough room.
+        ov_preview = routefile.Overlay(
+            name="digit-ov", kind="profile",
+            change={"build-fast": ("codex/gpt-6.2-sol/medium",)},
+            scope="host", until="manual", words="short",
+            set_by="tester", set_at="2026-12-11T12:00:00Z",
+        )
+        emoji_ended = routefile.Overlay(
+            name="digit-ov", kind="profile",
+            change={"build-fast": ("codex/gpt-6.2-sol/medium",)},
+            scope="host", until="manual", words="short",
+            set_by="tester", set_at="2026-12-11T12:00:00Z",
+            ended_by="\U0001f600" * routefile.MAX_OVERLAY_ACTOR,
+            ended_at="9999-12-31T23:59:59Z",
+            ended_words="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+            ended_reason="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+            ended_source="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+        )
+        ended_bytes = len(("\n".join(routefile.format_overlay_lines(emoji_ended)) + "\n").encode("utf-8"))
+        # Accounting for `ended_overlays: []` -> `ended_overlays:` (-3 bytes) + `overlays: []\n` (+13 bytes).
+        target_bytes = routefile.MAX_BYTES - ended_bytes - 10
+        raw = self._pad_config(base_lines, tail_lines, eol="\n", target_bytes=target_bytes)
+        self.config_path.write_bytes(raw)
+        self.assertEqual(routefile.load_raw(self.config_path).status, "ok")
+
+        u1d7ce_actor = "\U0001D7CE" * routefile.MAX_OVERLAY_ACTOR
+        u1d7ce_text = "\U0001D7CE" * routefile.MAX_OVERLAY_TEXT
+        try:
+            models_edit.apply(overlay_add=ov_preview, path=self.config_path)
+        except PodError as exc:
+            self.assertEqual(exc.code, "preferences_too_large")
+            self.assertEqual(self.config_path.read_bytes(), raw)
+        else:
+            res, ended = models_edit.end_overlay(
+                end_all=True,
+                by=u1d7ce_actor,
+                at="2026-12-11T13:00:00Z",
+                words=u1d7ce_text,
+                reason=u1d7ce_text,
+                source=u1d7ce_text,
+                path=self.config_path,
+            )
+            self.assertEqual((res.status, res.overlays, len(ended)), ("ok", [], 1))
+            self.assertLessEqual(len(self.config_path.read_bytes()), routefile.MAX_BYTES)
+
+        # And right inside the admitted bound, set succeeds and ending --all with U+1D7CE at every
+        # field limit succeeds and stays within MAX_BYTES.
+        admitted_target = (
+            routefile.MAX_BYTES
+            - overlays.ENDED_HEADER_BOUND
+            - overlays.ended_row_bound(2, change_lines=1)
+            - 400
+        )
+        raw_ok = self._pad_config(base_lines, tail_lines, eol="\n", target_bytes=admitted_target)
+        self.config_path.write_bytes(raw_ok)
+        models_edit.apply(overlay_add=ov_preview, path=self.config_path)
+        res_ok, ended_ok = models_edit.end_overlay(
+            end_all=True,
+            by=u1d7ce_actor,
+            at="2026-12-11T13:00:00Z",
+            words=u1d7ce_text,
+            reason=u1d7ce_text,
+            source=u1d7ce_text,
+            path=self.config_path,
+        )
+        self.assertEqual((res_ok.status, res_ok.overlays, len(ended_ok)), ("ok", [], 1))
+        self.assertEqual(
+            (ended_ok[0].ended_by, ended_ok[0].ended_words, ended_ok[0].ended_reason, ended_ok[0].ended_source),
+            (u1d7ce_actor, u1d7ce_text, u1d7ce_text, u1d7ce_text),
+        )
+        self.assertLessEqual(len(self.config_path.read_bytes()), routefile.MAX_BYTES)
+
+    def test_overfull_readable_config_auto_end_leaves_overlay_active_across_commands(self):
+        base_lines = REPLAY_CONFIG.rstrip("\n").split("\n")
+        for kind, until in (
+            ("time", "time:2026-12-11T14:00:00Z"),
+            ("closed", "closed:objective:closed-exact"),
+        ):
+            with self.subTest(kind=kind):
+                ov_rec = self._record_lines(f"overfull-{kind}", until)
+                tail_lines = [
+                    "ended_overlays: []",
+                    "overlays:",
+                    *ov_rec,
+                ]
+                raw = self._pad_config(base_lines, tail_lines, eol="\n", target_bytes=routefile.MAX_BYTES)
+                self.config_path.write_bytes(raw)
+                self.assertEqual(routefile.load_raw(self.config_path).status, "ok")
+
+                with patch.object(overlays, "now_utc", return_value=self.T_NOW):
+                    for _ in range(2):
+                        code, out, err = self.run_models("overlay", "list", "--json")
+                        self.assertEqual(code, 0, f"overlay list failed on overfull {kind}: out={out!r} err={err!r}")
+                        doc = json.loads(out)
+                        self.assertEqual([ov["name"] for ov in doc["overlays"]], [f"overfull-{kind}"])
+                        self.assertLessEqual(len(err.splitlines()), 1, f"expected at most 1 warning line: {err!r}")
+                        self.assertEqual(self.config_path.read_bytes(), raw)
+                        self.assertFalse(overlays.notice_file().exists())
+
+                    # Loading still routes through the active overlay.
+                    loaded = routefile.load(self.config_path, now=self.T_NOW)
+                    self.assertEqual([ov.name for ov in loaded.overlays], [f"overfull-{kind}"])
+                    self.assertEqual(
+                        routefile.effective_profiles(loaded)["build-fast"].routes,
+                        ("codex/gpt-6.2-sol/medium",),
+                    )
+
+                    # Manual end reaches its own edit and reports its own refusal.
+                    end_code, end_out, end_err = self.run_models(
+                        "overlay", "end", f"overfull-{kind}", "--words", "w" * 500,
+                    )
+                    self.assertNotEqual(end_code, 0, end_out)
+                    self.assertIn("256 KiB", end_err + end_out)
+                    self.assertEqual(self.config_path.read_bytes(), raw)
+
+                    # Reset hook preflight does not fail the hook when no reset overlay matches.
+                    rst_code, rst_out, rst_err = self.run_models(
+                        "overlay", "end", "--when", "reset:codex",
+                        "--at", "2026-12-11T13:00:00Z", "--source", "probe-1", "--json",
+                    )
+                    self.assertEqual(rst_code, 0, f"reset hook failed on preflight: out={rst_out!r} err={rst_err!r}")
+                    self.assertEqual(json.loads(rst_out)["ended"], [])
+                    self.assertLessEqual(len(rst_err.splitlines()), 1, f"expected at most 1 warning line: {rst_err!r}")
+                    self.assertEqual(self.config_path.read_bytes(), raw)
+                    self.assertFalse(overlays.notice_file().exists())
+
+                    # An error writing the warning to stderr is ignored and loading still succeeds.
+                    overlays.reset_command_warnings()
+
+                    class _BrokenStderr:
+                        def write(self, _text):
+                            raise OSError("broken pipe")
+
+                        def flush(self):
+                            raise OSError("broken pipe")
+
+                    with patch("sys.stderr", _BrokenStderr()):
+                        res_broken = overlays.evaluate(path=self.config_path, now=self.T_NOW)
+                    self.assertEqual([ov.name for ov in res_broken.overlays], [f"overfull-{kind}"])
+                    self.assertEqual(self.config_path.read_bytes(), raw)
+
+    def test_ended_row_bound_never_exceeded_across_character_classes_and_indents(self):
+        char_classes = (
+            ("four_byte_emoji", "\U0001f600"),
+            ("four_byte_unicode_digit", "\U0001D7CE"),
+            ("ascii_digit", "9"),
+            ("double_quote_prefix", '"'),
+            ("single_quote_prefix", "'"),
+            ("hash_prefix", "#"),
+            ("colon_space", ": "),
+            ("backslash_prefix", "\\"),
+        )
+        base_prefix = REPLAY_CONFIG.rstrip("\n") + "\n"
+        for indent in (0, 2, 4, 400):
+            for kind, change in (
+                ("profile", {"build-fast": ("codex/gpt-6.2-sol/medium",)}),
+                ("profile", {
+                    "build-fast": ("codex/gpt-6.2-sol/medium",),
+                    "build-deep": ("codex/gpt-6.2-sol/high",),
+                    "ui-light": ("codex/gpt-6.2-sol/high",),
+                }),
+                ("review-family", ("true", "false", "null", "codex")),
+            ):
+                bound = overlays.ended_row_bound(indent, change_lines=len(change))
+                for label, token in char_classes:
+                    with self.subTest(indent=indent, kind=kind, change_len=len(change), char_class=label):
+                        if len(token) == 1:
+                            actor = (token + "\U0001f600" * (routefile.MAX_OVERLAY_ACTOR - 1)) if token in ('"', "'", "#", "\\") else token * routefile.MAX_OVERLAY_ACTOR
+                            text_val = (token + "\U0001f600" * (routefile.MAX_OVERLAY_TEXT - 1)) if token in ('"', "'", "#", "\\") else token * routefile.MAX_OVERLAY_TEXT
+                        else:
+                            actor = token + "\U0001f600" * (routefile.MAX_OVERLAY_ACTOR - len(token))
+                            text_val = token + "\U0001f600" * (routefile.MAX_OVERLAY_TEXT - len(token))
+                        self.assertEqual(len(actor), routefile.MAX_OVERLAY_ACTOR)
+                        self.assertEqual(len(text_val), routefile.MAX_OVERLAY_TEXT)
+
+                        # Build a minimal hand-edited LF active record (indent=0, omitted scope/until,
+                        # unquoted scalar words where valid, short ISO set_at) to maximize ended growth.
+                        active_lines = [
+                            "- name: " + ("a" * 64),
+                            f"  kind: {kind}",
+                            f"  reason: {yamlsubset.format_scalar(text_val)}",
+                            "  words: w",
+                            f"  source: {yamlsubset.format_scalar(text_val)}",
+                            "  set_by: u",
+                            "  set_at: 20260101T00Z",
+                            f"  set_run: {yamlsubset.format_scalar(actor)}",
+                            f"  set_handle: {yamlsubset.format_scalar(actor)}",
+                            "  change:",
+                        ]
+                        if kind == "profile":
+                            for pname, routes in change.items():
+                                active_lines.append(f"   {pname}: {' '.join(routes)}")
+                        else:
+                            for agent in change:
+                                active_lines.append(f"   - {agent}")
+                        active_bytes = len(("\n".join(active_lines) + "\n").encode("utf-8"))
+
+                        ended_ov = routefile.Overlay(
+                            name="a" * 64,
+                            kind=kind,
+                            change=change,
+                            scope="host",
+                            until="manual",
+                            reason=text_val,
+                            words="w",
+                            source=text_val,
+                            set_by="u",
+                            set_at="2026-01-01T00:00:00Z",
+                            set_run=actor,
+                            set_handle=actor,
+                            ended_by=actor,
+                            ended_at="9999-12-31T23:59:59Z",
+                            ended_words=text_val,
+                            ended_reason=text_val,
+                            ended_source=text_val,
+                        )
+                        rendered = routefile.format_overlay_lines(ended_ov, "\r", indent=indent)
+                        rendered_bytes = len(("\n".join(rendered) + "\n").encode("utf-8"))
+                        self.assertLessEqual(rendered_bytes - active_bytes, bound)
+
+                        # Also check end-to-end `_rewrite_ended` delta with CRLF `ended_overlays:` at `indent`.
+                        prior_ov = routefile.Overlay(
+                            name="prior", kind="review-family", change=("codex",),
+                            scope="host", until="manual", words="p",
+                            set_by="u", set_at="2026-01-01T00:00:00Z",
+                            ended_by="u", ended_at="2026-01-01T00:01:00Z", ended_words="p",
+                        )
+                        ended_block = "\r\n".join(
+                            ["ended_overlays:", *routefile.format_overlay_lines(prior_ov, "", indent=indent)]
+                        ) + "\r\n"
+                        before_doc = base_prefix + ended_block + "overlays:\n" + "\n".join(active_lines)
+                        after_doc = overlays._rewrite_ended(before_doc, {0}, (set(), [ended_ov]))
+                        delta = len(after_doc.encode("utf-8")) - len(before_doc.encode("utf-8"))
+                        self.assertLessEqual(delta, overlays.ENDED_HEADER_BOUND + bound)
+
+    def test_unterminated_eof_trim_preserves_content_cr_on_non_blank_line(self):
+        base_lines = REPLAY_CONFIG.rstrip("\n").split("\n")
+        target_rec = self._record_lines("target-ov", "manual")
+        raw = ("\n".join([
+            *base_lines,
+            "ended_overlays: []",
+            "overlays:",
+            "  # note with content CR\r\r",
+            "   ",
+            *target_rec,
+        ])).encode("utf-8")
+        self.assertFalse(raw.endswith(b"\n"))
+        self.config_path.write_bytes(raw)
+        code, out, err = self.run_models("overlay", "end", "target-ov", "--words", "done")
+        self.assertEqual((code, err), (0, ""), out)
+        after = self.config_path.read_bytes()
+        self.assertFalse(after.endswith(b"\n"))
+        self.assertTrue(after.endswith(b"  # note with content CR\r"), after[-40:])
 
 
 if __name__ == "__main__":

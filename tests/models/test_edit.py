@@ -375,6 +375,14 @@ class EditTests(ModelCase):
         self.assertLessEqual(len(target.read_bytes()), routefile.MAX_BYTES)
 
         # Even if a file with an active overlay is hand-padded to the exact 256 KiB limit, end still shrinks and succeeds.
+        target = self.write_routes(base)
+        edit.apply(overlay_add=ov_big)
+        edit.end_overlay(
+            name="big", by="\U0001f600" * routefile.MAX_OVERLAY_ACTOR, at="2026-12-02T22:05:00Z",
+            words="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+            reason="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+            source="\U0001f600" * routefile.MAX_OVERLAY_TEXT,
+        )
         res_set = edit.apply(overlay_add=ov_big)
         current_bytes = target.read_bytes()
         slack = routefile.MAX_BYTES - len(current_bytes)
