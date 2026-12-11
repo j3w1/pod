@@ -841,7 +841,13 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
 - **Implement concurrency.** At most one live `implement` assignment may run in the same worktree
   (`worktree_busy`); a second concurrent implementer requires `--worktree new-child`, which Orca
   creates from the objective's branch in the repository's main checkout (the one Orca registers),
-  even when Pod runs in a linked worktree. Scouts and reviewers may run concurrently.
+  even when Pod runs in a linked worktree. After a successful `new-child` start, Pod reads the new
+  worktree (`worktree show`) and the coordinator's worktree (`worktree show --worktree path:<root>`)
+  and, when `parentWorktreeId` is absent or differs from the coordinator's worktree id, sets it with
+  `orca worktree set --worktree <new> --parent-worktree <coordinator>` so the child nests under the
+  coordinator in Orca's sidebar; `current`, explicit selectors and `new-top-level` are unchanged,
+  and any failure reading or setting the parent prints one warning on stderr without voiding or
+  failing the dispatch. Scouts and reviewers may run concurrently.
 - **Host worker caps.** Optional `max_active_workers` sets the total cap. The optional
   `max_active_workers_by_role` map sets caps for `implement`, `review` and `investigate`.
   Each cap is a positive integer. Omitted caps are unlimited. The total covers implementers,

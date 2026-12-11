@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import unicodedata
 
 from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, proof, routefile
@@ -958,6 +959,13 @@ def _dispatch_run(writer, state: State, locks: ExitStack) -> str:
     return run
 
 
+def _ensure_new_child_parent(worktree: str | None, *, in_folder: bool, started: dict, root: Path | None) -> None:
+    if worktree == "new-child" and not in_folder and root is not None:
+        parent_warning = orca.ensure_worktree_parent(started, str(root))
+        if parent_warning:
+            print(f"pod: {parent_warning}", file=sys.stderr)
+
+
 def _check_worker_cap(preferences: routefile.Preferences, role: str, target: Path | None, state: State | None,
                       *, writer=None, new_run_lock: ExitStack | None = None):
     try:
@@ -1014,7 +1022,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         if state.closed:
             raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
         if retry:
-            return _settle_start(writer, state, retry)
+            return _settle_start(writer, state, retry, root=root)
         if follow_up:
             return _follow_up(writer, target, root, state, follow_up, title=title, spec=spec, commit=commit)
         if (role is None and profile is None) or (role is not None and role not in ROLES) or not (title or "").strip() or not spec:
@@ -1145,6 +1153,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                           primary_agent=preferences.review_agents[0] if preferences.review_agents else None,
                           refusal_of=refusal_of)
         capacity.wake(started=run, role=role, counts=counts, preferences=preferences)
+        _ensure_new_child_parent(worktree, in_folder=in_folder, started=started, root=root)
         note = _rename_worker_tab(run, state, ident, started, profile=res.profile, role=role,
                                   requested_route=route,
                                   effective_route=routefile.canonical_effective(started.get("effective")) or route,
@@ -1778,7 +1787,8 @@ def _discard_unbound_start(writer, ident: str, candidates: dict, workers: list[d
     return {"assignment": ident, "void": True, "decision": "discarded"}
 
 
-def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, why: str | None = None) -> dict:
+def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
+                  discarded: bool = False, why: str | None = None) -> dict:
     """Read back a lost start reply, under the objective lock. Never start a worker here."""
     row = state.assignments.get(ident)
     if not row:
@@ -1863,6 +1873,7 @@ def _settle_start(writer, state: State, ident: str, *, discarded: bool = False, 
         refusal_of=row.get("refusal_of"),
     )
     capacity.wake(started=run, preferences=prefs)
+    _ensure_new_child_parent(row.get("worktree"), in_folder=in_folder, started=started_info, root=root)
     effective_canon = routefile.canonical_effective(effective_raw)
     if effective_canon and row.get("title"):
         rename_note = _rename_worker_tab(
