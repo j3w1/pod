@@ -1,10 +1,9 @@
 from contextlib import redirect_stderr
+from copy import deepcopy
 import io
 import json
-import os
-from unittest.mock import patch
 
-from pod import commands
+from pod import commands, orca
 from tests.core.support import CoreCase, ROUTES
 
 
@@ -342,6 +341,87 @@ class AcceptTests(CoreCase):
                 self.refused("refusal_has_report", commands.accept, self.repo, None, r["assignment"], refused=True)
                 self.assertEqual(self.entries("widget"), before)
 
+    def test_closed_tab_discarded_wakes_waiter_and_allows_replacement(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        started = commands.dispatch(self.repo, "widget", role="implement", title="write", spec="Do.", paths_=["src"])
+        waiter = self.enqueue_waiter("waiter")
+        handle = self.close_worker_tab(started)
+        output = commands.accept(self.repo, "widget", started["assignment"], discarded=True)
+        proof = {"proof": "terminal_closed", "handle": handle, "exit_cause": "operator_close",
+                 "worker_stage": "process_exited"}
+        self.assertEqual((output["decision"], output["outcome"], output["runtime_ended"]),
+                         ("discarded", "unknown", proof))
+        result, = self.facts("result")
+        self.assertEqual((result["runtime_ended"], result["commit"], result["paths"]), (proof, None, []))
+        self.assertEqual([row["to"] for row in self.orca()["run_mail"]], [f"run:{waiter}"])
+        replacement = commands.dispatch(self.repo, "widget", role="implement", title="redo", spec="Redo.", paths_=["src"])
+        self.assertEqual(replacement["assignment"], "a2")
+
+    def test_closed_tab_refused_retries_failed_wake_on_replay(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        started = commands.dispatch(self.repo, "widget", role="implement", title="write", spec="Do.")
+        waiter = self.enqueue_waiter("waiter")
+        handle = self.close_worker_tab(started)
+        self.set_orca(wake_refuses=True)
+        with redirect_stderr(io.StringIO()):
+            output = commands.accept(self.repo, "widget", started["assignment"], refused=True)
+        self.assertEqual((output["decision"], output["void"], output["refusal"]), ("refused", True, "provider_refusal"))
+        self.assertEqual(output["runtime_ended"], {"proof": "terminal_closed", "handle": handle,
+                                                   "exit_cause": "operator_close", "worker_stage": "process_exited"})
+        self.assertEqual(self.facts("result")[0]["runtime_ended"], output["runtime_ended"])
+        self.assertEqual(self.orca().get("run_mail", []), [])
+        before = self.entries("widget")
+        self.set_orca(wake_refuses=False, terminal_show_unavailable=True)
+        repeat = commands.accept(self.repo, "widget", started["assignment"], refused=True)
+        self.assertTrue(repeat["already"])
+        self.assertEqual(self.entries("widget"), before)
+        self.assertEqual([row["to"] for row in self.orca()["run_mail"]], [f"run:{waiter}"])
+
+    def test_closed_tab_requires_discard_or_refusal_and_positive_exit_proof(self):
+        started = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do.")
+        handle = self.close_worker_tab(started)
+        args = (commands.accept, self.repo, None, started["assignment"])
+        before = self.entries("widget")
+        for flags in ({}, {"integrated": "HEAD"}, {"integrated": "HEAD", "discarded": True}):
+            with self.subTest(flags=flags):
+                self.refused("not_finished", *args, **flags)
+
+        state = self.orca()
+        for name, change in (
+            ("connected", lambda w, t: t.update(connected=True)),
+            ("missing connection", lambda w, t: t.pop("connected")),
+            ("non-boolean connection", lambda w, t: t.update(connected=0)),
+            ("missing cause", lambda w, t: t.pop("exitCause")),
+            ("malformed cause", lambda w, t: t.update(exitCause="operator_close")),
+            ("empty kind", lambda w, t: t.update(exitCause={"kind": " "})),
+            ("different handle", lambda w, t: t.update(handle="term_other")),
+            ("wrong stage", lambda w, t: w.update(stage="terminal_missing")),
+            ("remote", lambda w, t: w.update(hostScope={"kind": "remote"})),
+            ("abandoned", lambda w, t: w.update(workerState="abandoned")),
+        ):
+            with self.subTest(name=name):
+                case = deepcopy(state)
+                change(case["workers"][started["dispatch"]], case["terminal_show_replies"][handle]["terminal"])
+                self.set_orca(**case)
+                error = self.refused("not_finished", *args, discarded=True)
+                if name == "abandoned":
+                    self.assertIn("abandonment does not prove process exit", error.fix)
+        self.set_orca(**state, terminal_show_unavailable=True)
+        self.refused("orca_unknown", *args, discarded=True)
+        self.assertEqual(self.entries("widget"), before)
+
+    def test_closed_tab_checks_worker_show_even_when_worker_list_matches(self):
+        started = commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
+        self.close_worker_tab(started)
+        shown = orca.call("orchestration", "worker-show", "--dispatch", started["dispatch"])
+        for field, change in (("dispatch", {"id": "ctx_other"}), ("worker", {"dispatchId": "ctx_other"}),
+                              ("worker", {"state": "abandoned"}), ("worker", {"agentTerminalHandle": None}),
+                              ("worker", {"agentTerminalHandle": " "}), ("dispatch", {"hostScope": "local"})):
+            with self.subTest(field=field, change=change):
+                self.set_orca(worker_show_reply={**shown, field: {**shown[field], **change}})
+                self.refused("not_finished", commands.accept, self.repo, None, started["assignment"], refused=True)
+        self.assertEqual(self.facts("result"), [])
+
     def _simulate_runtime_restart(self, started, *, shape="a", live_runtime="rt-2", stale=True, live_terminal=False,
                                   drop_endpoint_id=False):
         state = self.orca()
@@ -579,12 +659,6 @@ class AcceptTests(CoreCase):
     def test_runtime_ended_repeat_accept_is_idempotent_and_wakes_capacity(self):
         self.write_routes(ROUTES + "max_active_workers: 1\n")
 
-        def enqueue_waiter(name):
-            with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=f"term_{name}"):
-                commands.open_(self.repo, objective=name, text=f"Waiter {name}")
-                self.refused("worker_cap", commands.dispatch, self.repo, name, role="implement", title="w", spec="Do.")
-            return next(row["run"] for row in reversed(self.entries(name)) if row.get("run"))
-
         def mark_liveness_unknown(dispatch):
             state = self.orca()
             state["workers"][dispatch]["projection"] = {"host": {"kind": "local"}, "liveness": {"verdict": "unknown"}}
@@ -592,7 +666,7 @@ class AcceptTests(CoreCase):
 
         # 1. First settle via runtime_ended fires capacity wake, and repeating accept returns already with no new log write.
         first = commands.dispatch(self.repo, "widget", role="implement", title="w1", spec="Do.", paths_=["src"])
-        waiter1 = enqueue_waiter("waiter1")
+        waiter1 = self.enqueue_waiter("waiter1")
         self._simulate_runtime_restart(first, shape="a", live_runtime="rt-2")
         mark_liveness_unknown(first["dispatch"])
         settled1 = commands.accept(self.repo, "widget", first["assignment"], discarded=True)
@@ -607,7 +681,7 @@ class AcceptTests(CoreCase):
         # 2. If the first wake failed, an already-accepted retry on a runtime_ended settlement still wakes the waiter
         #    without writing any new log entry.
         second = commands.dispatch(self.repo, "widget", role="implement", title="w2", spec="Do.", paths_=["src"])
-        waiter2 = enqueue_waiter("waiter2")
+        waiter2 = self.enqueue_waiter("waiter2")
         self._simulate_runtime_restart(second, shape="a", live_runtime="rt-3")
         mark_liveness_unknown(second["dispatch"])
         self.set_orca(wake_refuses=True)

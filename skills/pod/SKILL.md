@@ -76,13 +76,13 @@ requiring `--words` on a `--seat` objective); a workspace Orca still lists is re
 
 Repeating `pod accept` for an accepted assignment is idempotent: it returns the recorded
 decision without reading another result or changing the earlier facts and findings.
-An unfinished assignment (stopped, abandoned, or stuck after an Orca restart) can be settled with
-`pod accept A --discarded` or `--refused` (never `--integrated`) when Orca shows the worker
-`stopped`, or when live Orca proves its launching runtime ended (the live `_meta.runtimeId` differs
-from the worker's launching runtime in `terminalResource.endpointId` or `worker.runtimeEpoch`, and
-`orca terminal show` refuses its terminal handle as `terminal_handle_stale`); Pod records that proof
-as `runtime_ended` on the `result` fact and refuses with `not_finished` whenever either observation
-is missing or the terminal is still live.
+Use `pod accept A --discarded` or `--refused` to settle an unfinished assignment when Orca
+shows the worker `stopped` or proves its local agent has exited. After a tab close, Pod requires
+`process_exited` and the worker's own disconnected terminal with a recorded exit cause.
+After a runtime change, Pod requires the new runtime to report the agent terminal handle as
+`terminal_handle_stale`. An abandoned worker requires this runtime-change proof. Pod records
+either proof as `runtime_ended` on the `result` fact. Without a confirmed stop or proof, or
+with `--integrated`, Pod refuses with `not_finished`.
 
 ## Review
 

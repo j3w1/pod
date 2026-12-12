@@ -207,6 +207,28 @@ class CoreCase(PodCase):
                     worker["resource"]["retainedReason"] = "user_requested"
         self.orca_file.write_text(json.dumps(state))
 
+    def close_worker_tab(self, started: dict) -> str:
+        """Orca retained the agent terminal after a tab close with no worker report."""
+        state = self.orca()
+        state["tasks"][started["task"]]["status"] = "ready"
+        row = state["workers"][started["dispatch"]]
+        handle = row["agentTerminalHandle"]
+        runtime = state.setdefault("runtime_id", "rt-1")
+        row.update(workerState="failed", dispatchStatus="failed", terminalState="retained",
+                   projection={"liveness": {"verdict": "unverifiable"}}, stage="process_exited",
+                   runtimeEpoch=runtime, endpointId=runtime, liveTerminal={"handle": handle})
+        state.setdefault("terminal_show_replies", {})[handle] = {
+            "terminal": {"handle": handle, "connected": False, "exitCause": {"kind": "operator_close"}}}
+        self.orca_file.write_text(json.dumps(state))
+        return handle
+
+    def enqueue_waiter(self, name: str) -> str:
+        from pod import commands
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=f"term_{name}"):
+            commands.open_(self.repo, objective=name, text=f"Waiter {name}")
+            self.refused("worker_cap", commands.dispatch, self.repo, name, role="implement", title="w", spec="Do.")
+        return next(row["run"] for row in reversed(self.entries(name)) if row.get("run"))
+
     def entries(self, objective: str) -> list[dict]:
         from pod import log
         return log.read(log.path("acme--widgets", objective))

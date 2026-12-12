@@ -384,6 +384,8 @@ def dispatch(argv, env, read_stdin):
             return reply(False, {"code": "terminal_handle_stale", "message": "terminal_handle_stale"}, runtime_id=term_rt)
         if handle in state.get("live_terminals", []):
             return reply(True, {"terminal": {"handle": handle, "connected": True}}, runtime_id=term_rt)
+        if handle in state.get("terminal_show_replies", {}):
+            return reply(True, state["terminal_show_replies"][handle], runtime_id=term_rt)
         held = state.get("terminals", {}).get(handle)
         if held is None:
             return reply(False, {"code": "terminal_not_found", "message": "no such terminal"}, runtime_id=term_rt)

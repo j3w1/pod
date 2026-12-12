@@ -109,6 +109,19 @@ class FolderWorkspaceTests(CoreCase):
         self.finish(scout["task"], {"outcome": "succeeded", "commit": None, "summary": "read"})
         self.assertEqual(commands.accept(self.folder, None, scout["assignment"])["decision"], "read")
 
+    def test_closed_tab_discarded_in_folder_wakes_waiter(self):
+        self.write_routes(ROUTES + PROFILES + "max_active_workers: 1\n")
+        self.opened()
+        started = commands.dispatch(self.folder, "layout", profile="ui-design", title="draw", spec="Draw.")
+        waiter = self.enqueue_waiter("waiter")
+        handle = self.close_worker_tab(started)
+        output = commands.accept(self.folder, "layout", started["assignment"], discarded=True)
+        self.assertEqual((output["decision"], output["outcome"]), ("discarded", "unknown"))
+        result = self.folder_entries()[output["facts"][0]]
+        self.assertEqual(result["runtime_ended"], {"proof": "terminal_closed", "handle": handle,
+                                                   "exit_cause": "operator_close", "worker_stage": "process_exited"})
+        self.assertEqual([row["to"] for row in self.orca()["run_mail"]], [f"run:{waiter}"])
+
     def test_a_folder_follow_up_refuses_an_active_drain(self):
         self.opened()
         scout = commands.dispatch(self.folder, "layout", profile="scout", title="read the map", spec="Read it.")
