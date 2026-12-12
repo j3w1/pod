@@ -326,10 +326,13 @@ def dispatch(argv, env, read_stdin):
                   **({"stage": row["stage"]} if row.get("stage") else {}),
                   **({"runtimeEpoch": row["runtimeEpoch"]} if row.get("runtimeEpoch") else {})}
         payload = {"dispatch": dispatch_payload, "worker": worker}
+        if "observation" in row:
+            payload["observation"] = row["observation"]
         if row.get("endpointId") is not None or row.get("terminalResourceHandle") is not None:
             payload["terminalResource"] = {
                 "terminalHandle": row.get("terminalResourceHandle", row.get("agentTerminalHandle")),
                 **({"endpointId": row["endpointId"]} if row.get("endpointId") else {}),
+                **({"endpointIncarnation": row["endpointIncarnation"]} if "endpointIncarnation" in row else {}),
             }
         if row.get("projection") is not None:
             payload["projection"] = row["projection"]
@@ -384,6 +387,8 @@ def dispatch(argv, env, read_stdin):
             return reply(False, {"code": "terminal_handle_stale", "message": "terminal_handle_stale"}, runtime_id=term_rt)
         if handle in state.get("live_terminals", []):
             return reply(True, {"terminal": {"handle": handle, "connected": True}}, runtime_id=term_rt)
+        if handle in state.get("terminal_show_replies", {}):
+            return reply(True, state["terminal_show_replies"][handle], runtime_id=term_rt)
         held = state.get("terminals", {}).get(handle)
         if held is None:
             return reply(False, {"code": "terminal_not_found", "message": "no such terminal"}, runtime_id=term_rt)

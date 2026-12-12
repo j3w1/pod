@@ -557,6 +557,23 @@ def _meta_runtime_id(reply: dict) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def _local_worker(result: dict, dispatch: str) -> dict | None:
+    """Match the Dispatch and its worker before using the local agent terminal handle."""
+    dispatch_row = result.get("dispatch")
+    worker = result.get("worker")
+    if not isinstance(dispatch_row, dict) or not isinstance(worker, dict):
+        return None
+    if dispatch_row.get("id") != dispatch or worker.get("dispatchId") != dispatch:
+        return None
+    host_scope = dispatch_row.get("hostScope")
+    if not isinstance(host_scope, dict) or host_scope.get("kind") != "local":
+        return None
+    handle = worker.get("agentTerminalHandle")
+    if not isinstance(handle, str) or not handle.strip() or "\x00" in handle:
+        return None
+    return worker
+
+
 def runtime_ended(dispatch: str) -> dict | None:
     """Prove from live Orca that a local worker's launching runtime ended.
 
@@ -579,17 +596,11 @@ def runtime_ended(dispatch: str) -> dict | None:
     result = reply.get("result")
     if not live_runtime or not isinstance(result, dict) or result.get("terminal") is not None:
         return None
-    dispatch_row = result.get("dispatch")
-    worker_row = result.get("worker")
+    worker_row = _local_worker(result, dispatch)
+    if worker_row is None:
+        return None
     terminal_resource = result.get("terminalResource")
     projection = result.get("projection")
-    if not isinstance(dispatch_row, dict) or not isinstance(worker_row, dict):
-        return None
-    if dispatch_row.get("id") != dispatch or worker_row.get("dispatchId") != dispatch:
-        return None
-    host_scope = dispatch_row.get("hostScope")
-    if not isinstance(host_scope, dict) or host_scope.get("kind") != "local":
-        return None
     if projection is not None:
         if not isinstance(projection, dict):
             return None
@@ -598,10 +609,7 @@ def runtime_ended(dispatch: str) -> dict | None:
             return None
     if terminal_resource is not None and not isinstance(terminal_resource, dict):
         return None
-    raw_handle = worker_row.get("agentTerminalHandle")
-    if not isinstance(raw_handle, str) or not raw_handle.strip():
-        return None
-    handle = raw_handle.strip()
+    handle = worker_row["agentTerminalHandle"].strip()
     endpoint_id = None
     if terminal_resource is not None:
         res_handle = terminal_resource.get("terminalHandle")
@@ -640,10 +648,84 @@ def runtime_ended(dispatch: str) -> dict | None:
         "handle": handle,
         "terminal_error": code,
     }
-    raw_incarnation = dispatch_row.get("processIncarnation")
+    raw_incarnation = result["dispatch"].get("processIncarnation")
     if isinstance(raw_incarnation, str) and raw_incarnation.strip():
         proof["process_incarnation"] = raw_incarnation.strip()
     return proof
+
+
+def _same_agent_terminal(result: dict, terminal: dict) -> bool:
+    """Reject a reused handle or any disagreement with worker-show's process identity."""
+    dispatch = result["dispatch"]
+    observed = result.get("terminal", {})
+    resource = result.get("terminalResource")
+    if resource is None:
+        resource = {}
+    if not isinstance(observed, dict) or not isinstance(resource, dict):
+        return False
+    if "connected" in observed and observed["connected"] is not False:
+        return False
+    if "exitCause" in observed and observed["exitCause"] != terminal["exitCause"]:
+        return False
+    if any("verdict" in row and row["verdict"] != "exited" for row in (observed, terminal)):
+        return False
+    for field in ("handle", "ptyId", "incarnationId", "tabId", "leafId", "worktreeId", "executionHostId"):
+        if field in observed and field in terminal and observed[field] != terminal[field]:
+            return False
+    handle = terminal["handle"]
+    if dispatch.get("assigneeHandle", handle) != handle or resource.get("terminalHandle", handle) != handle:
+        return False
+    if resource.get("ownerDispatchId", dispatch["id"]) != dispatch["id"]:
+        return False
+    if "worktreeId" in terminal:
+        for row in (result["worker"], resource):
+            if "worktreeId" in row and row["worktreeId"] != terminal["worktreeId"]:
+                return False
+    # Orca stores the pane and process as composite IDs on the Dispatch.
+    if terminal.get("tabId") and terminal.get("leafId"):
+        pane = f"{terminal['tabId']}:{terminal['leafId']}"
+        if dispatch.get("assigneePaneKey", pane) != pane:
+            return False
+    if terminal.get("ptyId") and terminal.get("incarnationId"):
+        process = f"{terminal['ptyId']}:{terminal['incarnationId']}"
+        if dispatch.get("processIncarnation", process) != process or resource.get("endpointIncarnation", process) != process:
+            return False
+    return True
+
+
+def terminal_closed(dispatch: str) -> dict | None:
+    """Prove that a local worker exited and Orca recorded its own agent terminal closing."""
+    if not isinstance(dispatch, str) or not dispatch:
+        return None
+    reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    result = reply.get("result")
+    if reply["ok"] is not True or not isinstance(result, dict):
+        return None
+    worker = _local_worker(result, dispatch)
+    if worker is None or worker.get("state") == "abandoned" or worker.get("stage") != "process_exited":
+        return None
+    observation = result.get("observation")
+    if (not isinstance(observation, dict) or observation.get("status") != "exited"
+            or observation.get("exactWorker") is not True):
+        return None
+    handle = worker["agentTerminalHandle"]
+    term_reply = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
+    shown = term_reply.get("result")
+    if term_reply["ok"] is not True or not isinstance(shown, dict):
+        return None
+    terminal = shown.get("terminal")
+    if not isinstance(terminal, dict) or terminal.get("handle") != handle or terminal.get("connected") is not False:
+        return None
+    cause = terminal.get("exitCause")
+    kind = cause.get("kind") if isinstance(cause, dict) else None
+    # Orca's TerminalExitCause includes unknown exits such as stop_unverified and host_lost.
+    if kind not in ("operator_close", "signaled", "exited"):
+        return None
+    if _meta_runtime_id(reply) != _meta_runtime_id(term_reply):
+        return None
+    if not _same_agent_terminal(result, terminal):
+        return None
+    return {"proof": "terminal_closed", "handle": handle, "exit_cause": kind, "worker_stage": worker["stage"]}
 
 
 def workers(run: str, timeout: int = 90, until: str | None = None) -> list[dict]:

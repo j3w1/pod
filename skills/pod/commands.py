@@ -1943,14 +1943,15 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
         worker_stopped = False
         runtime_ended: dict | None = None
         if not task or task["status"] not in ("completed", "failed"):
-            # Orca blocks the Task of a worker it is stopping; only a stopped worker or runtime-ended proof
-            # (launching runtime != live runtime and stale terminal handle) proves the work can no longer
-            # change, and then only to be discarded or settled as refused. A hold, a stop in progress or an unproven stop is not that.
+            # Discard or refuse only after a confirmed stop, runtime change with a stale handle,
+            # or recorded process exit and terminal closure. Abandonment still needs the restart proof.
             asked = bool(task and (discarded or refused) and not integrated and row.get("dispatch"))
             worker = next((item for item in orca.workers(run) if item["dispatch"] == row.get("dispatch")), {}) if asked else {}
             worker_stopped = worker.get("state") == "stopped"
             if not worker_stopped and asked and worker:
                 runtime_ended = orca.runtime_ended(row["dispatch"])
+                if runtime_ended is None and worker.get("state") != "abandoned":
+                    runtime_ended = orca.terminal_closed(row["dispatch"])
             if not worker_stopped and not runtime_ended:
                 fix = ("wait for Orca to wake you, or stop the worker through Orca and, once Orca shows it "
                        "stopped, accept with --discarded or --refused")
