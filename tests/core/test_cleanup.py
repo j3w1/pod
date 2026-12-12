@@ -34,6 +34,15 @@ class CleanupCase(GateCase):
         commands.record(self.repo, None, met=["c1", "c2"], why="seen", authorize=True, words="merge it")
         self.pull_request()
 
+    def failed_worker(self, *, worktree="current", closed=False):
+        started = commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.", worktree=worktree)
+        if closed:
+            self.close_worker_tab(started)
+        state = self.orca()
+        state["workers"][started["dispatch"]].update(dispatchStatus="failed", workerState="failed", terminalState="reclaimable")
+        self.orca_file.write_text(json.dumps(state))
+        return started
+
     def cleanups(self):
         return [entry for entry in self.entries("issue-5") if entry.get("effect") == "cleanup"]
 
@@ -57,6 +66,35 @@ class CleanupTests(CleanupCase):
         self.assertEqual((sorted(intent["remove"]), sorted(outcome["removed"])), (sorted([str(one), str(two)]),) * 2)
         self.assertLess(intent["n"], outcome["n"])
         self.assertNotIn("pr checks", [" ".join(call[:2]) for call in self.gh()["calls"][calls_before:]][-3:])
+
+    def test_deliver_releases_a_worker_with_terminal_closed_proof(self):
+        started = self.failed_worker(closed=True)
+        result = commands.accept(self.repo, None, started["assignment"], discarded=True)
+        self.assertEqual(result["runtime_ended"]["proof"], "terminal_closed")
+        self.ready()
+        cleanup = gate.deliver(self.repo, None)["cleanup"]
+        self.assertIn(started["dispatch"], cleanup["released"])
+        self.assertEqual(self.orca()["workers"][started["dispatch"]]["terminalState"], "released")
+
+    def test_deliver_releases_a_worker_with_runtime_change_proof_and_removes_its_worktree(self):
+        started = self.failed_worker(worktree="new-child")
+        worker = self.orca()["workers"][started["dispatch"]]
+        place = Path(worker["resource"]["worktreeId"].partition("::")[2])
+        self.set_orca(runtime_id="rt-2", stale_terminals=[worker["agentTerminalHandle"]])
+        result = commands.accept(self.repo, None, started["assignment"], discarded=True)
+        self.assertEqual(result["runtime_ended"]["live_runtime"], "rt-2")
+        self.ready()
+        cleanup = gate.deliver(self.repo, None)["cleanup"]
+        self.assertIn(started["dispatch"], cleanup["released"])
+        self.assertEqual(cleanup["removed"], [str(place)])
+        self.assertFalse(place.exists())
+
+    def test_deliver_keeps_a_failed_worker_without_exit_proof(self):
+        started = self.failed_worker()
+        self.ready()
+        cleanup = gate.deliver(self.repo, None)["cleanup"]
+        self.assertIn("a1 (look): Orca does not show that it finished (failed, failed)", cleanup["kept"])
+        self.assertEqual(self.orca()["workers"][started["dispatch"]]["terminalState"], "reclaimable")
 
     def test_repeating_it_is_safe_and_does_nothing_twice(self):
         self.worker({"src/a.py": "a\n"}, paths=["src"])
