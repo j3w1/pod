@@ -654,6 +654,45 @@ def runtime_ended(dispatch: str) -> dict | None:
     return proof
 
 
+def _same_agent_terminal(result: dict, terminal: dict) -> bool:
+    """Reject a reused handle or any disagreement with worker-show's process identity."""
+    dispatch = result["dispatch"]
+    observed = result.get("terminal", {})
+    resource = result.get("terminalResource")
+    if resource is None:
+        resource = {}
+    if not isinstance(observed, dict) or not isinstance(resource, dict):
+        return False
+    if "connected" in observed and observed["connected"] is not False:
+        return False
+    if "exitCause" in observed and observed["exitCause"] != terminal["exitCause"]:
+        return False
+    if any("verdict" in row and row["verdict"] != "exited" for row in (observed, terminal)):
+        return False
+    for field in ("handle", "ptyId", "incarnationId", "tabId", "leafId", "worktreeId", "executionHostId"):
+        if field in observed and field in terminal and observed[field] != terminal[field]:
+            return False
+    handle = terminal["handle"]
+    if dispatch.get("assigneeHandle", handle) != handle or resource.get("terminalHandle", handle) != handle:
+        return False
+    if resource.get("ownerDispatchId", dispatch["id"]) != dispatch["id"]:
+        return False
+    if "worktreeId" in terminal:
+        for row in (result["worker"], resource):
+            if "worktreeId" in row and row["worktreeId"] != terminal["worktreeId"]:
+                return False
+    # Orca stores the pane and process as composite IDs on the Dispatch.
+    if terminal.get("tabId") and terminal.get("leafId"):
+        pane = f"{terminal['tabId']}:{terminal['leafId']}"
+        if dispatch.get("assigneePaneKey", pane) != pane:
+            return False
+    if terminal.get("ptyId") and terminal.get("incarnationId"):
+        process = f"{terminal['ptyId']}:{terminal['incarnationId']}"
+        if dispatch.get("processIncarnation", process) != process or resource.get("endpointIncarnation", process) != process:
+            return False
+    return True
+
+
 def terminal_closed(dispatch: str) -> dict | None:
     """Prove that a local worker exited and Orca recorded its own agent terminal closing."""
     if not isinstance(dispatch, str) or not dispatch:
@@ -665,6 +704,10 @@ def terminal_closed(dispatch: str) -> dict | None:
     worker = _local_worker(result, dispatch)
     if worker is None or worker.get("state") == "abandoned" or worker.get("stage") != "process_exited":
         return None
+    observation = result.get("observation")
+    if (not isinstance(observation, dict) or observation.get("status") != "exited"
+            or observation.get("exactWorker") is not True):
+        return None
     handle = worker["agentTerminalHandle"]
     term_reply = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
     shown = term_reply.get("result")
@@ -675,7 +718,12 @@ def terminal_closed(dispatch: str) -> dict | None:
         return None
     cause = terminal.get("exitCause")
     kind = cause.get("kind") if isinstance(cause, dict) else None
-    if not isinstance(kind, str) or not kind.strip():
+    # Orca's TerminalExitCause includes unknown exits such as stop_unverified and host_lost.
+    if kind not in ("operator_close", "signaled", "exited"):
+        return None
+    if _meta_runtime_id(reply) != _meta_runtime_id(term_reply):
+        return None
+    if not _same_agent_terminal(result, terminal):
         return None
     return {"proof": "terminal_closed", "handle": handle, "exit_cause": kind, "worker_stage": worker["stage"]}
 

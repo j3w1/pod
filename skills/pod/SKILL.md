@@ -78,7 +78,8 @@ Repeating `pod accept` for an accepted assignment is idempotent: it returns the 
 decision without reading another result or changing the earlier facts and findings.
 Use `pod accept A --discarded` or `--refused` to settle an unfinished assignment when Orca
 shows the worker `stopped` or proves its local agent has exited. After a tab close, Pod requires
-`process_exited` and the worker's own disconnected terminal with a recorded exit cause.
+`process_exited`, an `exited` observation with `exactWorker: true` and the same disconnected
+agent terminal with exit cause `operator_close`, `signaled` or `exited`.
 After a runtime change, Pod requires the new runtime to report the agent terminal handle as
 `terminal_handle_stale`. An abandoned worker requires this runtime-change proof. Pod records
 either proof as `runtime_ended` on the `result` fact. Without a confirmed stop or proof, or

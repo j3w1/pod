@@ -214,11 +214,17 @@ class CoreCase(PodCase):
         row = state["workers"][started["dispatch"]]
         handle = row["agentTerminalHandle"]
         runtime = state.setdefault("runtime_id", "rt-1")
+        pty = row["resource"]["worktreeId"] + "@@pty"
+        incarnation = started["dispatch"]
+        terminal = {"handle": handle, "ptyId": pty, "incarnationId": incarnation,
+                    "executionHostId": "local", "worktreeId": row["resource"]["worktreeId"],
+                    "tabId": "tab", "leafId": "leaf", "connected": False, "exitCause": {"kind": "operator_close"}}
         row.update(workerState="failed", dispatchStatus="failed", terminalState="retained",
                    projection={"liveness": {"verdict": "unverifiable"}}, stage="process_exited",
-                   runtimeEpoch=runtime, endpointId=runtime, liveTerminal={"handle": handle})
-        state.setdefault("terminal_show_replies", {})[handle] = {
-            "terminal": {"handle": handle, "connected": False, "exitCause": {"kind": "operator_close"}}}
+                   observation={"status": "exited", "exactWorker": True},
+                   processIncarnation=f"{pty}:{incarnation}", endpointIncarnation=f"{pty}:{incarnation}",
+                   runtimeEpoch=runtime, endpointId=runtime, liveTerminal=terminal)
+        state.setdefault("terminal_show_replies", {})[handle] = {"terminal": terminal}
         self.orca_file.write_text(json.dumps(state))
         return handle
 

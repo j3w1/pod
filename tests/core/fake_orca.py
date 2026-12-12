@@ -326,10 +326,13 @@ def dispatch(argv, env, read_stdin):
                   **({"stage": row["stage"]} if row.get("stage") else {}),
                   **({"runtimeEpoch": row["runtimeEpoch"]} if row.get("runtimeEpoch") else {})}
         payload = {"dispatch": dispatch_payload, "worker": worker}
+        if "observation" in row:
+            payload["observation"] = row["observation"]
         if row.get("endpointId") is not None or row.get("terminalResourceHandle") is not None:
             payload["terminalResource"] = {
                 "terminalHandle": row.get("terminalResourceHandle", row.get("agentTerminalHandle")),
                 **({"endpointId": row["endpointId"]} if row.get("endpointId") else {}),
+                **({"endpointIncarnation": row["endpointIncarnation"]} if "endpointIncarnation" in row else {}),
             }
         if row.get("projection") is not None:
             payload["projection"] = row["projection"]

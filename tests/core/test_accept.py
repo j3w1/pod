@@ -377,6 +377,23 @@ class AcceptTests(CoreCase):
         self.assertEqual(self.entries("widget"), before)
         self.assertEqual([row["to"] for row in self.orca()["run_mail"]], [f"run:{waiter}"])
 
+    def test_closed_tab_accepts_only_observed_exit_kinds(self):
+        started = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do.")
+        handle = self.close_worker_tab(started)
+        state = self.orca()
+        for cause in ({"kind": "unknown", "reason": "stop_unverified"}, {"kind": "unknown", "reason": "host_lost"},
+                      {"kind": "stop_unverified"}, {"kind": "host_lost"}, {"kind": "future_kind"},
+                      {"kind": "signaled", "signal": 15}, {"kind": "exited", "exitCode": 0}):
+            with self.subTest(cause=cause):
+                state["workers"][started["dispatch"]]["liveTerminal"]["exitCause"] = cause
+                state["terminal_show_replies"][handle]["terminal"]["exitCause"] = cause
+                self.set_orca(**state)
+                if cause["kind"] in ("signaled", "exited"):
+                    self.assertEqual(orca.terminal_closed(started["dispatch"])["exit_cause"], cause["kind"])
+                else:
+                    self.refused("not_finished", commands.accept, self.repo, None, started["assignment"], discarded=True)
+        self.assertEqual(self.facts("result"), [])
+
     def test_closed_tab_requires_discard_or_refusal_and_positive_exit_proof(self):
         started = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do.")
         handle = self.close_worker_tab(started)
@@ -395,6 +412,20 @@ class AcceptTests(CoreCase):
             ("malformed cause", lambda w, t: t.update(exitCause="operator_close")),
             ("empty kind", lambda w, t: t.update(exitCause={"kind": " "})),
             ("different handle", lambda w, t: t.update(handle="term_other")),
+            ("missing observation", lambda w, t: w.pop("observation")),
+            ("missing status", lambda w, t: w["observation"].pop("status")),
+            ("missing exact", lambda w, t: w["observation"].pop("exactWorker")),
+            ("changed identity", lambda w, t: w["observation"].update(status="identity_changed")),
+            ("not exact", lambda w, t: w["observation"].update(exactWorker=False)),
+            ("non-boolean exact", lambda w, t: w["observation"].update(exactWorker=1)),
+            ("live process", lambda w, t: w["observation"].update(status="live")),
+            ("unverifiable process", lambda w, t: w["observation"].update(status="unverifiable")),
+            ("changed incarnation", lambda w, t: t.update(incarnationId="other")),
+            ("changed pty", lambda w, t: t.update(ptyId="other")),
+            ("changed pane", lambda w, t: t.update(leafId="other")),
+            ("connected in worker-show", lambda w, t: w["liveTerminal"].update(connected=True)),
+            ("conflicting cause", lambda w, t: w["liveTerminal"].update(exitCause={"kind": "unknown", "reason": "host_lost"})),
+            ("live terminal verdict", lambda w, t: t.update(verdict="live")),
             ("wrong stage", lambda w, t: w.update(stage="terminal_missing")),
             ("remote", lambda w, t: w.update(hostScope={"kind": "remote"})),
             ("abandoned", lambda w, t: w.update(workerState="abandoned")),
@@ -406,6 +437,8 @@ class AcceptTests(CoreCase):
                 error = self.refused("not_finished", *args, discarded=True)
                 if name == "abandoned":
                     self.assertIn("abandonment does not prove process exit", error.fix)
+        self.set_orca(**state, terminal_show_runtime_id="rt-other")
+        self.refused("not_finished", *args, discarded=True)
         self.set_orca(**state, terminal_show_unavailable=True)
         self.refused("orca_unknown", *args, discarded=True)
         self.assertEqual(self.entries("widget"), before)
@@ -416,7 +449,12 @@ class AcceptTests(CoreCase):
         shown = orca.call("orchestration", "worker-show", "--dispatch", started["dispatch"])
         for field, change in (("dispatch", {"id": "ctx_other"}), ("worker", {"dispatchId": "ctx_other"}),
                               ("worker", {"state": "abandoned"}), ("worker", {"agentTerminalHandle": None}),
-                              ("worker", {"agentTerminalHandle": " "}), ("dispatch", {"hostScope": "local"})):
+                              ("worker", {"agentTerminalHandle": " "}), ("dispatch", {"hostScope": "local"}),
+                              ("dispatch", {"assigneeHandle": "term_other"}), ("dispatch", {"assigneePaneKey": "other:leaf"}),
+                              ("dispatch", {"processIncarnation": "other"}), ("terminal", {"handle": "term_other"}),
+                              ("terminal", {"incarnationId": "other"}), ("terminalResource", {"terminalHandle": "term_other"}),
+                              ("terminalResource", {"endpointIncarnation": "other"}),
+                              ("terminalResource", {"ownerDispatchId": "ctx_other"}), ("worker", {"worktreeId": "other"})):
             with self.subTest(field=field, change=change):
                 self.set_orca(worker_show_reply={**shown, field: {**shown[field], **change}})
                 self.refused("not_finished", commands.accept, self.repo, None, started["assignment"], refused=True)

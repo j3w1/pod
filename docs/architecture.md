@@ -370,10 +370,13 @@ no longer change files, in this order.
    `process_incarnation`. An abandoned worker still requires this proof.
 2. **Agent terminal closed.** Even within the same runtime, `orca orchestration worker-show`
    can show a local Dispatch and worker whose IDs both match the assignment's Dispatch,
-   with worker stage `process_exited`. Pod reads `orca terminal show` for the worker's
-   nonempty `agentTerminalHandle` and requires the same handle, `connected: false` and an
-   `exitCause` object with a nonempty string `kind`. It records `proof: "terminal_closed"`,
-   `handle`, `exit_cause` (the kind) and `worker_stage`.
+   with worker stage `process_exited`. Its live `observation` must report `status: "exited"`
+   and `exactWorker: true`. Pod reads `orca terminal show` for the worker's nonempty
+   `agentTerminalHandle`. Both replies must agree on the handle and any shared terminal
+   and process identifiers. The terminal must have `connected: false` and an `exitCause.kind`
+   of `operator_close`, `signaled` or `exited`. An unverified stop or a lost host proves
+   nothing. Pod records `proof: "terminal_closed"`, `handle`, `exit_cause` (the kind)
+   and `worker_stage`.
 
 Pod stores either proof in `runtime_ended` on the `result` fact. Both permit a capacity wake,
 including a retry on repeated acceptance. Without a confirmed stop or proof, Pod refuses with
