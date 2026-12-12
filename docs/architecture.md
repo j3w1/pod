@@ -409,14 +409,19 @@ person authorizes again.
 
 ## Cleanup when an objective ends
 
+Cleanup counts a worker as finished when Orca reports a completed dispatch with worker state
+`succeeded` or `failed`, or when the assignment's `result` fact contains either `runtime_ended`
+proof. Orca must still list the worker. If Orca shows it as live, cleanup keeps its terminal
+and worktree even with a recorded exit proof.
+
 Pod plans nothing and keeps no list of resources (`skills/pod/cleanup.py`). The command that
 ends an objective (`deliver`, a `record` after which no criterion is open and the objective is
 closed, or `drop`) reads the objective's workers from Orca and:
 
-- asks Orca to release each worker Orca shows as finished whose terminal it reports as
+- asks Orca to release each finished worker whose terminal it reports as
   reclaimable and still its own to release;
 - asks Orca to remove each worktree the objective itself asked Orca to create for an assignment
-  (`pod dispatch --worktree new-…`), when its worker is shown as finished, Git shows it is
+  (`pod dispatch --worktree new-…`), when its worker is finished, Git shows it is
   clean and every commit it holds was delivered or is on the target, no other worker,
   objective or terminal is using it, and Orca has confirmed the release of its worker's
   terminal; it then deletes that worktree's branch.
@@ -425,7 +430,7 @@ Orca keeps the terminal of a worker that got its own worktree open and reports i
 one a person kept open, so that terminal goes with its worktree and is released only when the
 worktree may be removed. Any other terminal kept open is never released.
 
-Nothing is forced. A worker still running or not shown as finished, a terminal that is not
+Nothing is forced. A worker without proof of completion or exit, a terminal that is not
 Orca's to release, a worktree with uncommitted, untracked or undelivered work or in use by
 anyone else, and anything Orca cannot be read about are left exactly as they are and named
 with the reason. The objective's own worktree and branch and everything belonging to another
