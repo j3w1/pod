@@ -411,7 +411,8 @@ person authorizes again.
 
 Cleanup counts a worker as finished when Orca reports a completed dispatch with worker state
 `succeeded` or `failed`, or when the assignment's `result` fact contains either `runtime_ended`
-proof. Orca must still list the worker.
+proof. Orca must still list the worker. If Orca shows it as live, cleanup keeps its terminal
+and worktree even with a recorded exit proof.
 
 Pod plans nothing and keeps no list of resources (`skills/pod/cleanup.py`). The command that
 ends an objective (`deliver`, a `record` after which no criterion is open and the objective is

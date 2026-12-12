@@ -89,6 +89,23 @@ class CleanupTests(CleanupCase):
         self.assertEqual(cleanup["removed"], [str(place)])
         self.assertFalse(place.exists())
 
+    def test_deliver_keeps_a_live_worker_despite_exit_proof(self):
+        started = self.failed_worker(worktree="new-child", closed=True)
+        result = commands.accept(self.repo, None, started["assignment"], discarded=True)
+        self.assertEqual(result["runtime_ended"]["proof"], "terminal_closed")
+        self.ready()
+        state = self.orca()
+        worker = state["workers"][started["dispatch"]]
+        place = Path(worker["resource"]["worktreeId"].partition("::")[2])
+        worker.update(dispatchStatus="dispatched", workerState="running")
+        self.orca_file.write_text(json.dumps(state))
+
+        cleanup = gate.deliver(self.repo, None)["cleanup"]
+        self.assertIn("a1 (look): still running", cleanup.get("kept", []))
+        self.assertEqual(self.orca()["workers"][started["dispatch"]]["terminalState"], "reclaimable")
+        self.assertEqual(self.orca().get("removal_attempts", 0), 0)
+        self.assertTrue(place.exists())
+
     def test_deliver_keeps_a_failed_worker_without_exit_proof(self):
         started = self.failed_worker()
         self.ready()

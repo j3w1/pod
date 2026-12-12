@@ -41,7 +41,7 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
         name = f"{row['id']} ({row['title'][:40]})"
         if worker and orca.start_attempt_settled(worker):
             settled.append(row["dispatch"])
-        if worker is None or (not _finished(worker) and not (state.result(row["id"]) or {}).get("runtime_ended")):
+        if worker is None or orca.live(worker) or (not _finished(worker) and not (state.result(row["id"]) or {}).get("runtime_ended")):
             kept.append(f"{name}: " + ("Orca does not list it" if worker is None else "still running" if orca.live(worker)
                                        else f"Orca does not show that it finished ({worker['status']}, {worker['state']})"))
             continue
