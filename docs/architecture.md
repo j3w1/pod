@@ -179,6 +179,12 @@ positively proves its bound workspace instance is gone. That proof, recorded wit
 lets the objective be stopped and safely tidied when its workspace can no longer host a
 coordinator.
 
+For a Run-bound objective, if ownership fails with `not_current_owner`, only `pod drop`
+checks `orca orchestration run-show --id RUN` for a missing Run. Only `run_not_found`
+permits the drop. A listed Run or any other error keeps the original refusal. The drop
+records `run_gone` with the Run id and Orca's error code. Seat objectives still require
+`--words`. Cleanup reports that the Run is gone and leaves all resources untouched.
+
 A non-owner (such as a repository lead) running from an open objective's own worktree or folder
 workspace may record that a provider refused the Run's coordinator with
 `pod record --coordinator-refused --run RUN --terminal HANDLE --why TEXT` (another Git worktree

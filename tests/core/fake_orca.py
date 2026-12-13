@@ -64,6 +64,8 @@ def dispatch(argv, env, read_stdin):
         state["bound"][me] = run
         return reply(True, {"run": state["runs"][run]}, state)
     if command in ("run-use", "run-show"):
+        if command == "run-show" and state.get("run_show_error"):
+            return reply(False, {"code": state["run_show_error"], "message": "cannot read Run"})
         if command == "run-show" and "run_show_reply" in state:
             return reply(True, state["run_show_reply"])
         run = state["runs"].get(option(args, "--id"))
