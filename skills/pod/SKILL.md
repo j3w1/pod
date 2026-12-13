@@ -217,6 +217,8 @@ Workers run only on routes the person enabled; the Pin, when set, is the only ro
 `pod dispatch` accepts `--profile NAME` (which sets role, ordered fallback routes, optional
 `on-refusal` routes (review profiles only), and optional `+mcp` or `+mcp:none|readonly|full` to also give the worker that browser scope; nothing else gives one), `--route` (which requires `--reason TEXT` whenever the route is outside every configured
 profile), `--exclude-agent AGENT`, and `--dry-run` (read-only routing and worker-cap preview).
+For `implement`, Pod refuses `--exclude-agent` if an excluded agent or pool matches any route in
+the named or default profile. Omit the flag and let review routing prefer a different family.
 Without `--profile` or `--route`, it uses the Pin, else the role's
 default profile (`default_profiles`, defaulting to `build-fast`, `review-fast` and `scout` when
 present), else `preferred` on pre-profile configs. Host-wide `paused_agents` and

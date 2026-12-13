@@ -1308,8 +1308,8 @@ class DispatchTests(CoreCase):
         self.assertEqual(mismatch["route_mismatch"],
                          "asked for antigravity/gemini-4-neon/high, Orca started antigravity/gemini-4-neon/low")
 
-    def test_profile_dispatch_dry_run_paused_agents_and_review_tags_end_to_end(self):
-        cfg = (
+    def profile_routes(self):
+        return (
             "schema: pod/v2\nroutes:\n"
             "  antigravity/gemini-4-neon/medium: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
@@ -1322,6 +1322,47 @@ class DispatchTests(CoreCase):
             "  build-deep: implement antigravity/gemini-4-neon/high codex/gpt-6.1-terra/high\n"
             "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high on-refusal claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n"
         )
+
+    def assert_implement_exclusion_refused(self, **options):
+        self.write_routes(self.profile_routes() + "default_profiles:\n  implement: build-deep\n")
+        before = self.entries("widget")
+        with self.subTest(dry_run=True):
+            dry = commands.dispatch(self.repo, None, **options, dry_run=True)
+            self.assertFalse(dry["pass"])
+            self.assertEqual(dry["profile"], "build-deep")
+            self.assertEqual(dry["refused"]["code"], "exclude_agent_implement")
+            self.assertIn("omit --exclude-agent", dry["refused"]["fix"])
+            self.assertEqual(dry["trace"], [])
+        with self.subTest(dry_run=False):
+            error = self.refused("exclude_agent_implement", commands.dispatch, self.repo, None,
+                                 **options, title="build", spec="Build it.")
+            self.assertIn("omit --exclude-agent", error.fix)
+            self.assertEqual(self.entries("widget"), before)
+            self.assertFalse(self.orca_file.exists())
+
+    def test_implement_exclusion_agent(self):
+        self.assert_implement_exclusion_refused(profile="build-deep", exclude_agents=["codex"])
+
+    def test_implement_exclusion_pool(self):
+        self.assert_implement_exclusion_refused(profile="build-deep", exclude_agents=["agy-gemini"])
+
+    def test_implement_exclusion_default_profile(self):
+        self.assert_implement_exclusion_refused(role="implement", exclude_agents=["claude", "codex"])
+
+    def test_exclusions_preserve_unaffected_profiles_and_explicit_routes(self):
+        self.write_routes(self.profile_routes() +
+                          "  ui-design: implement claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/high\n")
+        for selection, expected in (
+            ({"profile": "ui-design"}, "claude/claude-sonnet-5-5/high"),
+            ({"profile": "review-fast"}, "antigravity/gemini-4-neon/high"),
+            ({"role": "implement", "route": "antigravity/gemini-4-neon/high"}, "antigravity/gemini-4-neon/high"),
+        ):
+            with self.subTest(selection=selection):
+                dry = commands.dispatch(self.repo, None, **selection, exclude_agents=["codex"], dry_run=True)
+                self.assertEqual(dry["route"], expected)
+
+    def test_profile_dispatch_dry_run_paused_agents_and_review_tags_end_to_end(self):
+        cfg = self.profile_routes()
         self.write_routes(cfg)
         before_entries = self.entries("widget")
         dry = commands.dispatch(self.repo, None, profile="scout", exclude_agents=["antigravity"], dry_run=True)

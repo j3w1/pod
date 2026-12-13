@@ -1675,9 +1675,15 @@ def _resolve_dispatch_once(
                               "agent_invalid", f"{item!r} is not a valid agent or pool name.",
                               "pass a plain agent or pool name such as codex, claude, antigravity, agy-gemini or agy-claude",
                               author_families=sorted_authors, reviewer_notes=kept_notes)
+    excluded = set(excluded_list)
+    if role == "implement" and prof and excluded and any(_matched_exclude(r, excluded) for r in prof.routes):
+        return Resolution(False, role, None, None, profile, mcp, None, [],
+                          "exclude_agent_implement",
+                          f"--exclude-agent would skip a route in implement profile {profile!r}.",
+                          "omit --exclude-agent. Review routing prefers a different family when available",
+                          author_families=sorted_authors, reviewer_notes=kept_notes)
     paused = active_holds(preferences.paused_meta, agents=preferences.paused_agents, now=now)
     drained = active_holds(preferences.soft_drained_meta, agents=preferences.soft_drained_agents, now=now)
-    excluded = set(excluded_list)
     profile_routes = {
         item for prof_item in profiles.values()
         for item in (*prof_item.routes, *prof_item.refusal_routes)
