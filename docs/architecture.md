@@ -180,10 +180,19 @@ lets the objective be stopped and safely tidied when its workspace can no longer
 coordinator.
 
 For a Run-bound objective, if ownership fails with `not_current_owner`, only `pod drop`
-checks `orca orchestration run-show --id RUN` for a missing Run. Only `run_not_found`
-permits the drop. A listed Run or any other error keeps the original refusal. The drop
-records `run_gone` with the Run id and Orca's error code. Seat objectives still require
-`--words`. Cleanup reports that the Run is gone and leaves all resources untouched.
+checks `orca orchestration run-show --id RUN`. Two positive Orca answers permit the drop:
+
+- `run_not_found` permits dropping any objective; the drop records
+  `run_gone: {"run": RUN, "orca": "run_not_found"}` and cleanup reports that the Run is gone,
+  leaving all resources untouched.
+- For a seat objective only, a complete Run record for the exact Run whose `coordinator_handle`
+  is explicitly null (`None`) permits dropping with `--words`; the drop records
+  `run_unowned: {"run": RUN, "orca": "no_coordinator"}` and cleanup reports that the Run has no
+  coordinator, leaving the workspace and all resources untouched.
+
+A non-seat objective with an unowned Run, any coordinator handle present, an unreadable or
+missing `coordinator_handle`, Orca unavailable or any other error keeps the original
+`not_current_owner` refusal. Seat objectives always require `--words` before dropping.
 
 A non-owner (such as a repository lead) running from an open objective's own worktree or folder
 workspace may record that a provider refused the Run's coordinator with
