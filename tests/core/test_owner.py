@@ -112,6 +112,23 @@ class OwnerTests(CoreCase):
         self.refused("not_current_owner", commands.drop, self.repo, "widget", why="stop", words="end this")
         self.assertEqual(self.entries("widget"), before)
 
+    def test_repeat_drop_unowned_run_still_requires_seat_words(self):
+        self.opened(run=orca.run_create("widget"), delivery=False, seat=True)
+        commands.drop(self.repo, "widget", why="initial drop", words="end this seat")
+        runs = self.orca()["runs"]
+        runs["run_1"]["coordinator_handle"] = None
+        self.set_orca(runs=runs)
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        before = self.entries("widget")
+        for words in (None, "", "   "):
+            with self.subTest(words=words):
+                self.refused("seat_words_required", commands.drop, self.repo, "widget", why="repeat", words=words)
+                self.assertEqual(self.entries("widget"), before)
+        result = commands.drop(self.repo, "widget", why="repeat", words="end this seat")
+        self.assertEqual(result["state"], "dropped")
+        self.assertEqual(result["cleanup"]["kept"], ["everything: Run run_1 has no coordinator"])
+        self.assertEqual(self.entries("widget"), before)
+
     def test_mutations_refuse_a_fenced_twin_and_unknown_binding_before_any_effect(self):
         self.project("schema: pod-project/v1\nreview: none\n")
         self.write_routes(ROUTES + "merge_authorization: coordinator\n")
