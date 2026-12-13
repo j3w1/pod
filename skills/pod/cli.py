@@ -52,7 +52,7 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--route", metavar="AGENT/MODEL/EFFORT", help="default: the Pin, else the profile or default profile")
     one.add_argument("--reason", metavar="TEXT", help="required when --route is outside every configured profile")
     one.add_argument("--exclude-agent", action="append", metavar="AGENT",
-                     help="exclude an agent from route selection (repeatable)")
+                     help="exclude an agent or pool (repeatable). Cannot skip an implement profile route")
     one.add_argument("--dry-run", action="store_true",
                      help="preview routing and worker cap admission without starting a worker")
     one.add_argument("--paths", action="extend", type=_list, metavar="A,B",

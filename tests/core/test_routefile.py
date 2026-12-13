@@ -232,7 +232,7 @@ class RouteFileTests(PodCase):
             "review_agents: [codex, claude, antigravity]\n"
             "profiles:\n"
             "  scout-fast: investigate antigravity/gemini-4-neon/low codex/gpt-6.1-terra/low\n"
-            "  ui-design: implement claude/claude-opus-5-5/high claude/claude-sonnet-5-5/high\n"
+            "  scout-claude: investigate claude/claude-opus-5-5/high claude/claude-sonnet-5-5/high\n"
             "  review-fast: review codex/gpt-6.1-terra/high codex/gpt-6.2-sol/high claude/claude-sonnet-5-5/high claude/claude-opus-5-5/high antigravity/gemini-4-neon/high\n"
         )
         prefs = routefile.load(self.write_routes(cfg))
@@ -242,7 +242,7 @@ class RouteFileTests(PodCase):
         self.assertEqual(res.route, "codex/gpt-6.1-terra/low")
         self.assertEqual([step.code for step in res.trace], ["excluded_agent", "selected"])
         # Clean pause when zero candidates remain
-        paused = routefile.resolve_dispatch(prefs, profile="ui-design", exclude_agents=["claude"])
+        paused = routefile.resolve_dispatch(prefs, profile="scout-claude", exclude_agents=["claude"])
         self.assertFalse(paused.ok)
         self.assertEqual(paused.error_code, "no_eligible_route")
         self.assertIn("Paused:", paused.error_message)
@@ -1317,13 +1317,13 @@ class RouteFileTests(PodCase):
         res = routefile.resolve_dispatch(unpaused_prefs, profile="build-fast", now=now)
         self.assertTrue(res.ok)
         self.assertEqual(res.route, "codex/gpt-6.2-sol/high")
-        # Existing mechanisms still apply on top: Pin beats overlay, role hold beats overlay, --exclude-agent skips.
+        # Existing mechanisms still apply on top: Pin beats overlay, role hold beats overlay, implement exclusions still refuse.
         pinned_prefs = routefile.load(self.write_routes(unpaused_cfg.replace("pinned: null", "pinned: claude/claude-sonnet-5-5/high")))
         self.assertEqual(routefile.resolve_dispatch(pinned_prefs, profile="build-fast", now=now).route,
                          "claude/claude-sonnet-5-5/high")
         self.assertEqual(routefile.resolve_dispatch(unpaused_prefs, role="review", now=now).error_code, "role_held")
         self.assertEqual(routefile.resolve_dispatch(unpaused_prefs, profile="build-fast", exclude_agents=["codex"], now=now).error_code,
-                         "no_eligible_route")
+                         "exclude_agent_implement")
         # routing_policy keeps profiles=effective and does NOT repeat base_profiles, overlays or temporary.
         policy = routefile.routing_policy(prefs, now=now)
         self.assertEqual(policy["profiles"]["build-fast"]["routes"], ["codex/gpt-6.2-sol/high"])

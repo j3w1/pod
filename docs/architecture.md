@@ -609,7 +609,10 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `resolve_dispatch()` function. It and follow-up admission respect active `paused_agents` and `soft_drained_agents`
   holds (by quota pool id such as `agy-gemini`, `agy-claude`, `codex`, `claude-max`, or by agent
   name, with optional reason and TTL/`until` expiry). For fresh dispatches it also respects
-  `--exclude-agent` and a fail-closed Pin.
+  `--exclude-agent` and a fail-closed Pin. Before trying routes, an `implement` dispatch refuses
+  `--exclude-agent` with `exclude_agent_implement` if any excluded agent or pool matches a route
+  in the effective named or default profile. Unmatched exclusions, explicit routes without a
+  profile, and `investigate` and `review` dispatches follow the usual exclusion rules.
 - **Temporary route overlays.** An optional `overlays` list in `config.yaml` holds active named
   temporary routing rules without rewriting base `profiles`, and a separate bounded
   `ended_overlays` list keeps the most recent 20 ended entries for audit (one batch may keep more

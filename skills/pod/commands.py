@@ -877,11 +877,12 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
     scope_objective = folded.id if folded is not None else None
     admission = routefile.resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason,
-        author_families=authors, author_routes=author_routes, reviewer_notes=notes, objective=scope_objective)
+        exclude_agents=excluded, author_families=authors, author_routes=author_routes, reviewer_notes=notes,
+        objective=scope_objective)
     refused_override: dict | None = None
     preview_note: str | None = None
     refusal_of: dict | None = None
-    if admission.error_code == "role_held":    # the admission decision comes before Git and folder checks
+    if admission.error_code in ("role_held", "exclude_agent_implement"):    # the admission decision comes before Git and folder checks
         res = admission
     else:
         declared_paths = gitio.declared(paths_)
@@ -1029,9 +1030,10 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
             raise PodError("dispatch_incomplete", "A dispatch needs a role (or profile), a title and the task text.",
                            fix="pass --role implement|review|investigate (or --profile NAME), --title and --spec or --spec-file")
         preferences = routefile.load()
+        excluded = list(exclude_agents or ())
         admission = routefile.resolve_dispatch(preferences, role=role, profile=profile, route=route, reason=reason,
-                                               objective=state.id)
-        if admission.error_code == "role_held":    # the admission decision comes before anything else is checked
+                                               exclude_agents=excluded, objective=state.id)
+        if admission.error_code in ("role_held", "exclude_agent_implement"):    # the admission decision comes before anything else is checked
             raise PodError(admission.error_code, admission.error_message, fix=admission.error_fix)
         authors = state.author_families()
         author_routes = state.author_routes()
@@ -1041,7 +1043,6 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
             worktree = _folder_worktree(state, worktree, commit)
         base = None if in_folder else gitio.commit(root, commit or "HEAD")
         notes = _reviewer_note_lines(state)
-        excluded = list(exclude_agents or ())
         paths_ = gitio.declared(paths_)
         context = gitio.declared(context, keep_root=True)
         match_paths = paths_
