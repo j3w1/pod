@@ -55,6 +55,63 @@ class OwnerTests(CoreCase):
         self.assertEqual(result["cleanup"]["kept"], ["everything: Run run_1 is gone"])
         self.assertEqual(self.entries("widget")[-1]["words"], "end this seat")
 
+    def test_drop_records_unowned_run_for_seat_with_words_and_keeps_resources(self):
+        self.opened(delivery=False, seat=True)
+        worker = self.scout()
+        self.finish(worker["task"], {"outcome": "succeeded"})
+        runs = self.orca()["runs"]
+        runs["run_1"]["coordinator_handle"] = None
+        self.set_orca(runs=runs)
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        self.refused("not_current_owner", commands.record, self.repo, "widget", note="still fenced")
+        before = self.orca()
+        result = commands.drop(self.repo, "widget", why="orphaned seat", words="end this seat")
+        self.assertEqual(result["state"], "dropped")
+        self.assertEqual(result["cleanup"]["kept"], ["everything: Run run_1 has no coordinator"])
+        self.assertEqual(self.orca(), before)
+        entry = self.entries("widget")[-1]
+        self.assertTrue(entry["dropped"])
+        self.assertEqual(entry["run_unowned"], {"run": "run_1", "orca": "no_coordinator"})
+        self.assertEqual(entry["words"], "end this seat")
+
+    def test_drop_unowned_run_refuses_without_words_or_positive_proof_or_non_seat(self):
+        self.opened(run=orca.run_create("widget"), delivery=False, seat=True)
+        runs = self.orca()["runs"]
+        runs["run_1"]["coordinator_handle"] = None
+        self.set_orca(runs=runs)
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        before = self.entries("widget")
+        for words in (None, "", "   "):
+            with self.subTest(case="no_words", words=words):
+                self.refused("seat_words_required", commands.drop, self.repo, "widget", why="stop", words=words)
+                self.assertEqual(self.entries("widget"), before)
+        for error in ("orca_unavailable", "orca_unknown", "permission_denied"):
+            with self.subTest(case="orca_error", error=error):
+                self.set_orca(run_show_error=error)
+                self.refused("not_current_owner", commands.drop, self.repo, "widget", why="stop", words="end this seat")
+                self.assertEqual(self.entries("widget"), before)
+        self.set_orca(run_show_error=None)
+        for bad_reply in (
+            {"run": {"id": "run_1", "consumer_generation": 1}},
+            {"run": {"id": "run_1", "coordinator_handle": "", "consumer_generation": 1}},
+            {"run": {"id": "run_2", "coordinator_handle": None, "consumer_generation": 1}},
+            {"run": {"id": "run_1", "coordinator_handle": "term_one", "consumer_generation": 1}},
+        ):
+            with self.subTest(case="bad_reply", reply=bad_reply):
+                self.set_orca(run_show_reply=bad_reply)
+                self.refused("not_current_owner", commands.drop, self.repo, "widget", why="stop", words="end this seat")
+                self.assertEqual(self.entries("widget"), before)
+
+    def test_drop_unowned_run_still_refuses_non_seat_objective(self):
+        self.opened(run=orca.run_create("widget"))
+        runs = self.orca()["runs"]
+        runs["run_1"]["coordinator_handle"] = None
+        self.set_orca(runs=runs)
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        before = self.entries("widget")
+        self.refused("not_current_owner", commands.drop, self.repo, "widget", why="stop", words="end this")
+        self.assertEqual(self.entries("widget"), before)
+
     def test_mutations_refuse_a_fenced_twin_and_unknown_binding_before_any_effect(self):
         self.project("schema: pod-project/v1\nreview: none\n")
         self.write_routes(ROUTES + "merge_authorization: coordinator\n")

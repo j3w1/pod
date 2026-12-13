@@ -3014,7 +3014,7 @@ def _gone_workspace(state: State, here: dict | None, *, command: str = "drop") -
 
 
 def _drop_proof(state: State, here: dict | None) -> dict:
-    """Require ownership unless Orca proves the workspace or Run gone now."""
+    """Require ownership unless Orca proves the workspace or Run gone, or a seat Run unowned, now."""
     gone = _gone_workspace(state, here, command="drop")
     if gone:
         return {"workspace_gone": gone}
@@ -3025,10 +3025,14 @@ def _drop_proof(state: State, here: dict | None) -> dict:
         if refusal.code != "not_current_owner" or not run:
             raise
         try:
-            orca.run_show(run)
+            shown = orca.run_show(run)
         except PodError as exc:
             if exc.code == "run_not_found":
                 return {"run_gone": {"run": run, "orca": exc.code}}
+        else:
+            if (state.seat and isinstance(shown, dict) and shown.get("id") == run
+                    and "coordinator_handle" in shown and shown["coordinator_handle"] is None):
+                return {"run_unowned": {"run": run, "orca": "no_coordinator"}}
         raise
     return {}
 
@@ -3054,6 +3058,8 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
         result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_gone']['run']} is gone"]}
+        elif "run_unowned" in proof:
+            result["cleanup"] = {"kept": [f"everything: Run {proof['run_unowned']['run']} has no coordinator"]}
         else:
             state = fold(writer.entries)
             result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
