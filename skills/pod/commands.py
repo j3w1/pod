@@ -3012,6 +3012,26 @@ def _gone_workspace(state: State, here: dict | None, *, command: str = "drop") -
     return {"workspace_id": bound, "instance_id": instance, "orca": proof}
 
 
+def _drop_proof(state: State, here: dict | None) -> dict:
+    """Require ownership unless Orca proves the workspace or Run gone now."""
+    gone = _gone_workspace(state, here, command="drop")
+    if gone:
+        return {"workspace_gone": gone}
+    try:
+        _require_owner(guard(state, here))
+    except PodError as refusal:
+        run = state.objective.get("run")
+        if refusal.code != "not_current_owner" or not run:
+            raise
+        try:
+            orca.run_show(run)
+        except PodError as exc:
+            if exc.code == "run_not_found":
+                return {"run_gone": {"run": run, "orca": exc.code}}
+        raise
+    return {}
+
+
 def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None) -> dict:
     """Stop an objective. Its settled workers are released; unfinished or unmerged work is left where it is.
 
@@ -3019,9 +3039,7 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
     that proof is recorded with the drop."""
     target, root, here = _drop_target(cwd, objective)
     with _write_objective(target) as (writer, state):
-        gone = _gone_workspace(state, here, command="drop")
-        if gone is None:
-            _require_owner(guard(state, here))
+        proof = _drop_proof(state, here)
         if not state.dropped:
             seat_words = _seat_words(words) if state.seat else {}
             if state.seat and not seat_words:
@@ -3031,11 +3049,13 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
                     fix=f'ask j3w1 or the Director, then run `pod drop --objective {state.id} --why "…" --words "<j3w1\'s or the Director\'s words>"`',
                 )
             writer.append({"kind": "objective", "dropped": True, "why": why,
-                           **({"workspace_gone": gone} if gone else {}),
-                           **seat_words})
-        state = fold(writer.entries)
-        result = {"objective": state.id, "state": "dropped",
-                  **cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
-                                 again=f"pod drop --objective {state.id} --why …")}
+                           **proof, **seat_words})
+        result = {"objective": state.id, "state": "dropped"}
+        if "run_gone" in proof:
+            result["cleanup"] = {"kept": [f"everything: Run {proof['run_gone']['run']} is gone"]}
+        else:
+            state = fold(writer.entries)
+            result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
+                                       again=f"pod drop --objective {state.id} --why …"))
     overlays.evaluate()
     return result

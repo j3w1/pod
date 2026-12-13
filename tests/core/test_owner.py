@@ -18,6 +18,43 @@ class OwnerTests(CoreCase):
     def scout(self, **options):
         return commands.dispatch(self.repo, "widget", role="investigate", title="look", spec="Look.", **options)
 
+    def test_drop_records_missing_run_and_keeps_worker_resources(self):
+        self.opened()
+        worker = self.scout()
+        self.finish(worker["task"], {"outcome": "succeeded"})
+        self.set_orca(runs={})
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        self.refused("not_current_owner", commands.record, self.repo, "widget", note="still fenced")
+        before = self.orca()
+        result = commands.drop(self.repo, "widget", why="already shipped")
+        self.assertEqual(result["state"], "dropped")
+        self.assertEqual(result["cleanup"]["kept"], ["everything: Run run_1 is gone"])
+        self.assertEqual(self.orca(), before)
+        entry = self.entries("widget")[-1]
+        self.assertTrue(entry["dropped"])
+        self.assertEqual(entry["run_gone"], {"run": "run_1", "orca": "run_not_found"})
+
+    def test_drop_requires_positive_proof_of_missing_run(self):
+        self.opened(run=orca.run_create("widget"))
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        before = self.entries("widget")
+        for error in (None, "orca_unavailable", "orca_unknown", "permission_denied"):
+            with self.subTest(error=error):
+                self.set_orca(run_show_error=error)
+                self.refused("not_current_owner", commands.drop, self.repo, "widget", why="stop")
+                self.assertEqual(self.entries("widget"), before)
+
+    def test_drop_missing_run_still_requires_seat_words(self):
+        self.opened(run=orca.run_create("widget"), delivery=False, seat=True)
+        self.set_orca(runs={})
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        before = self.entries("widget")
+        self.refused("seat_words_required", commands.drop, self.repo, "widget", why="stop")
+        self.assertEqual(self.entries("widget"), before)
+        result = commands.drop(self.repo, "widget", why="stop", words="end this seat")
+        self.assertEqual(result["cleanup"]["kept"], ["everything: Run run_1 is gone"])
+        self.assertEqual(self.entries("widget")[-1]["words"], "end this seat")
+
     def test_mutations_refuse_a_fenced_twin_and_unknown_binding_before_any_effect(self):
         self.project("schema: pod-project/v1\nreview: none\n")
         self.write_routes(ROUTES + "merge_authorization: coordinator\n")
@@ -52,16 +89,19 @@ class OwnerTests(CoreCase):
             return real_call(*args, **kwargs)
 
         entries, github, native = self.entries("widget"), self.gh(), self.orca()
-        for name, call, args, kwargs in calls:
+        for name, action, args, kwargs in calls:
             for code, terminal in (("not_current_owner", "term_one"), ("orca_unknown", "term_two")):
                 with self.subTest(command=name, refusal=code), patch.object(orca, "call", side_effect=check_lock) as native_call:
                     os.environ["ORCA_TERMINAL_HANDLE"] = terminal
                     if code == "orca_unknown":
                         self.set_orca(fail="run-current")
-                    problem = self.refused(code, call, *args, **kwargs)
+                    problem = self.refused(code, action, *args, **kwargs)
                     if code == "not_current_owner":
                         self.assertIn("pod resume --objective widget", problem.fix)
-                    native_call.assert_called_once_with("orchestration", "run-current")
+                    expected = [call("orchestration", "run-current")]
+                    if name == "drop" and code == "not_current_owner":
+                        expected.append(call("orchestration", "run-show", "--id", "run_1"))
+                    self.assertEqual(native_call.call_args_list, expected)
                     self.assertEqual(self.entries("widget"), entries)
                     self.assertEqual(self.gh(), github)
                     self.assertEqual(self.orca(), native)
