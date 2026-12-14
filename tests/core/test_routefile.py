@@ -929,8 +929,22 @@ class RouteFileTests(PodCase):
                 )
                 self.assertEqual(routefile.load(self.write_routes(entry)).status, "invalid")
 
-        # Active review-family overlays are refused; ended review-family audit rows still read cleanly.
-        ended_rf = base + (
+        # Legacy review-family overlays (active or ended, 0.23.61 agent-list shape) still read cleanly;
+        # malformed shapes fail closed and validate_overlay_kind still refuses creating new ones.
+        legacy_rf = base + (
+            "overlays:\n"
+            "  - name: codex-reviews\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    reason: "same family"\n'
+            '    words: "builders and reviews should also be on codex"\n'
+            "    source: card-99\n"
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      - codex\n"
+            "      - antigravity\n"
             "ended_overlays:\n"
             "  - name: old-rf\n"
             "    kind: review-family\n"
@@ -945,11 +959,23 @@ class RouteFileTests(PodCase):
             "    change:\n"
             "      - codex\n"
         )
-        prf = routefile.load(self.write_routes(ended_rf))
+        prf = routefile.load(self.write_routes(legacy_rf))
         self.assertEqual((prf.status, prf.problem), ("ok", None))
+        self.assertEqual(len(prf.overlays), 1)
+        self.assertEqual((prf.overlays[0].kind, prf.overlays[0].change), ("review-family", ("codex", "antigravity")))
         self.assertEqual((prf.ended_overlays[0].kind, prf.ended_overlays[0].change), ("review-family", ("codex",)))
-        active_rf = valid.replace("kind: profile", "kind: review-family")
-        self.assertEqual(routefile.load(self.write_routes(active_rf)).status, "invalid")
+        with self.assertRaises(ValueError):
+            routefile.validate_overlay_kind("review-family")
+        for label, bad_rf in (
+            ("mapping change on review-family", valid.replace("kind: profile", "kind: review-family")),
+            ("list change on profile", legacy_rf.replace("kind: review-family", "kind: profile")),
+            ("empty list change", legacy_rf.replace("      - codex\n      - antigravity\n", "").replace("    change:\n", "    change: []\n", 1)),
+            ("invalid agent name", legacy_rf.replace("      - antigravity\n", "      - Codex\n")),
+            ("duplicate agent", legacy_rf.replace("      - antigravity\n", "      - codex\n")),
+        ):
+            with self.subTest(bad_rf=label):
+                bad = routefile.load(self.write_routes(bad_rf))
+                self.assertEqual((bad.status, bad.overlays), ("invalid", []))
 
         # Overlay specs take routes only; role, +mcp and browser options are refused.
         for bad_spec in (
@@ -1721,3 +1747,63 @@ class RouteFileTests(PodCase):
         scout = routefile.resolve_dispatch(held_non_claude, profile="scout")
         self.assertEqual((scout.ok, scout.route, scout.review_independence, scout.claude_last_fallback),
                          (True, "antigravity/claude-opus-5-5/high", None, None))
+
+    def test_active_legacy_review_family_overlay_parses_and_routing_ignores_it(self):
+        """An active 0.23.61 review-family overlay still loads after upgrade, never breaks routing, and grants no exception."""
+        cfg = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: codex/gpt-6.2-sol/high\n"
+            "pinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  build-fast: implement codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
+            "  review-deep: review claude/claude-opus-5-5/high codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
+            "overlays:\n"
+            "  - name: allow-codex-reviews\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    reason: "same family"\n'
+            '    words: "allow codex and claude reviews"\n'
+            "    source: card-99\n"
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    set_run: run_1\n"
+            "    set_handle: term_1\n"
+            "    change:\n"
+            "      - codex\n"
+            "      - claude\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        self.assertEqual((prefs.status, prefs.problem), ("ok", None))
+        self.assertEqual(len(prefs.overlays), 1)
+        self.assertEqual(
+            (prefs.overlays[0].name, prefs.overlays[0].kind, prefs.overlays[0].change),
+            ("allow-codex-reviews", "review-family", ("codex", "claude")),
+        )
+
+        # Dispatching implement and review still works (never fails with routes_unavailable).
+        impl = routefile.resolve_dispatch(prefs, profile="build-fast")
+        self.assertEqual((impl.ok, impl.route), (True, "codex/gpt-6.2-sol/high"))
+        rev = routefile.resolve_dispatch(prefs, profile="review-deep", author_families={"OpenAI"})
+        self.assertEqual((rev.ok, rev.route, rev.review_independence, rev.claude_last_fallback),
+                         (True, "codex/gpt-6.2-sol/high", "same_provider", None))
+
+        # The legacy entry grants no routing exception: claude is still refused outside review_agents and deferred last.
+        explicit_claude = routefile.resolve_dispatch(prefs, profile="review-deep", route="claude/claude-opus-5-5/high")
+        self.assertEqual((explicit_claude.ok, explicit_claude.error_code), (False, "reviewer_agent_not_allowed"))
+        self.assertEqual(routefile.effective_profiles(prefs), prefs.profiles)
+
+        # An expired legacy review-family overlay auto-ends cleanly and preserves its agent list in ended_overlays.
+        expiring_cfg = cfg.replace("until: manual", "until: time:2026-12-03T00:00:00Z")
+        target = self.write_routes(expiring_cfg)
+        after = routefile.load(target, now=datetime(2026, 12, 3, 1, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual((after.status, after.overlays, len(after.ended_overlays)), ("ok", [], 1))
+        self.assertEqual(
+            (after.ended_overlays[0].name, after.ended_overlays[0].kind, after.ended_overlays[0].change),
+            ("allow-codex-reviews", "review-family", ("codex", "claude")),
+        )

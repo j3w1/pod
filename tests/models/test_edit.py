@@ -420,9 +420,20 @@ class EditTests(ModelCase):
         self.assertEqual(caught.exception.code, "preferences_edit_unsafe")
         self.assertEqual(target.read_bytes(), before)
 
-    def test_review_family_overlay_kind_is_refused_and_historical_ended_entry_reads(self):
+    def test_review_family_overlay_kind_is_refused_and_legacy_entries_read_and_end(self):
         target = self.write_routes(
             ROUTES + "profiles:\n  build-fast: implement codex/gpt-6.1-sol/high\n"
+            "overlays:\n"
+            "  - name: active-rf\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "active 0.23.61 allowance"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T21:00:00Z\n"
+            "    change:\n"
+            "      - codex\n"
+            "      - antigravity\n"
             "ended_overlays:\n"
             "  - name: old-rf\n"
             "    kind: review-family\n"
@@ -437,8 +448,9 @@ class EditTests(ModelCase):
             "      - codex\n"
         )
         loaded = routefile.load(target)
-        self.assertEqual((loaded.status, len(loaded.ended_overlays), loaded.ended_overlays[0].kind),
-                         ("ok", 1, "review-family"))
+        self.assertEqual((loaded.status, len(loaded.overlays), loaded.overlays[0].kind, loaded.overlays[0].change),
+                         ("ok", 1, "review-family", ("codex", "antigravity")))
+        self.assertEqual((len(loaded.ended_overlays), loaded.ended_overlays[0].kind), (1, "review-family"))
         before = target.read_bytes()
         bad_ov = routefile.Overlay(
             name="codex-reviews", kind="review-family", change=("codex",),
@@ -449,6 +461,14 @@ class EditTests(ModelCase):
             edit.apply(overlay_add=bad_ov)
         self.assertEqual(caught.exception.code, "overlay_invalid")
         self.assertEqual(target.read_bytes(), before)
+
+        ended_prefs, ended = edit.end_overlay(
+            name="active-rf", by="bob", at="2026-12-03T00:00:00Z", words="clean up legacy overlay",
+        )
+        self.assertEqual((ended_prefs.status, ended_prefs.overlays, len(ended)), ("ok", [], 1))
+        self.assertEqual(ended[0].change, ("codex", "antigravity"))
+        self.assertEqual(ended_prefs.ended_overlays[-1].name, "active-rf")
+        self.assertEqual(ended_prefs.ended_overlays[-1].change, ("codex", "antigravity"))
 
     def test_objective_scoped_overlay_validates_open_objective_and_preserves_setter_fields(self):
         from pod import log

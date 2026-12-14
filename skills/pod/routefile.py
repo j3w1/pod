@@ -887,7 +887,7 @@ def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None, en
     if not isinstance(name, str) or not OVERLAY_NAME.fullmatch(name):
         raise ValueError(f"overlay name {name!r} must start with a lowercase letter and use only lowercase letters, digits, . _ -")
     raw_kind = raw.get("kind")
-    if ended and raw_kind == "review-family":
+    if raw_kind == "review-family":
         kind = "review-family"
     else:
         kind = validate_overlay_kind(raw_kind)
@@ -920,8 +920,11 @@ def parse_overlay(raw: object, *, profiles: dict[str, Profile] | None = None, en
                 raise ValueError(f"overlay {name!r} references unknown profile {pname!r}")
             parsed_change[pname] = routes
     else:
-        if not isinstance(raw_change, (list, tuple)) or not raw_change or not all(isinstance(item, str) for item in raw_change):
+        if (not isinstance(raw_change, (list, tuple)) or not raw_change
+                or not all(isinstance(item, str) and AGENT.fullmatch(item) for item in raw_change)):
             raise ValueError(f"overlay {name!r} must list at least one agent in change")
+        if len(set(raw_change)) != len(raw_change):
+            raise ValueError(f"overlay {name!r} lists an agent more than once")
         parsed_change = tuple(raw_change)
     return Overlay(
         name=name, kind=kind, change=parsed_change, scope=scope, until=until,
@@ -984,6 +987,9 @@ def format_overlay_lines(overlay: Overlay, ending: str = "", *, indent: int = 2)
     if isinstance(overlay.change, dict):
         for pname, routes in overlay.change.items():
             lines.append(f"{cpad}{pname}: {format_overlay_routes(routes)}{ending}")
+    else:
+        for item in overlay.change:
+            lines.append(f"{cpad}- {yamlsubset.format_scalar(str(item))}{ending}")
     return lines
 
 
