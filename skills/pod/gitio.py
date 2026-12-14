@@ -104,7 +104,7 @@ def is_ancestor(cwd: Path, older: str, newer: str) -> bool:
 
 def changed(cwd: Path, base: str, head: str) -> list[str]:
     """Every path whose content differs between two commits; a rename is both of its paths."""
-    out = git(cwd, "diff", "--name-only", "--no-renames", "-z", base, head).stdout.decode(errors="surrogateescape")
+    out = git(cwd, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base, head).stdout.decode(errors="surrogateescape")
     return sorted(item for item in out.split("\0") if item)
 
 

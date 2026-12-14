@@ -1,4 +1,4 @@
-from pod import commands, gate, proof
+from pod import commands, gate, gitio, proof
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
 
@@ -230,3 +230,44 @@ class ProofTests(CoreCase):
         needs = gate.evaluate(self.repo, fold(self.entries("widget")), remote=False)["needs"]
         self.assertTrue(any("independent passing review of 1 changed paths: src/a.py" in need for need in needs), needs)
         self.assertTrue(any("finding a2.1" in need for need in needs), needs)
+
+    def _move_submodule_gitlink(self, *, gitmodules_ignore: bool = False, diff_config_ignore: bool = False) -> tuple[str, str]:
+        sub_origin = self.tmp / "sub-origin"
+        self.git(self.tmp, "init", "-q", "-b", "main", str(sub_origin))
+        (sub_origin / "a.txt").write_text("v1\n")
+        self.git(sub_origin, "add", "-A")
+        self.git(sub_origin, "commit", "-q", "-m", "v1")
+
+        self.git(self.repo, "switch", "-q", "main")
+        self.git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "vendor/sub")
+        if gitmodules_ignore:
+            self.git(self.repo, "config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "all")
+            self.git(self.repo, "add", ".gitmodules")
+        self.git(self.repo, "commit", "-q", "-m", "add submodule")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.git(self.repo, "reset", "-q", "--hard", "main")
+        if diff_config_ignore:
+            self.git(self.repo, "config", "diff.ignoreSubmodules", "all")
+
+        sub = self.repo / "vendor/sub"
+        (sub / "a.txt").write_text("v2\n")
+        self.git(sub, "add", "-A")
+        self.git(sub, "commit", "-q", "-m", "v2")
+        self.git(self.repo, "add", "-f", "vendor/sub")
+        self.git(self.repo, "commit", "-q", "-m", "bump submodule")
+        return self.git(self.repo, "merge-base", "HEAD", "origin/main"), self.git(self.repo, "rev-parse", "HEAD")
+
+    def test_changed_gitlink_is_included_when_gitmodules_sets_ignore_all(self):
+        base, head = self._move_submodule_gitlink(gitmodules_ignore=True)
+        self.assertEqual(gitio.changed(self.repo, base, head), ["vendor/sub"])
+        self.assertEqual(self.uncovered(), ["vendor/sub"])
+        self.review("pass")
+        self.assertEqual(self.uncovered(), [])
+
+    def test_changed_gitlink_is_included_when_diff_ignore_submodules_is_all(self):
+        base, head = self._move_submodule_gitlink(diff_config_ignore=True)
+        self.assertEqual(gitio.changed(self.repo, base, head), ["vendor/sub"])
+        self.assertEqual(self.uncovered(), ["vendor/sub"])
+        self.review("pass")
+        self.assertEqual(self.uncovered(), [])
