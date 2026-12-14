@@ -247,43 +247,37 @@ class RouteFileTests(PodCase):
         self.assertEqual(paused.error_code, "no_eligible_route")
         self.assertIn("Paused:", paused.error_message)
         self.assertEqual(len(paused.trace), 2)
-        # Review ordering + honest factual tags:
+        # Review ordering follows profile chain order (holding back Anthropic routes without --words) + factual tags:
         # 1. Neon built diff (Google), all up -> Codex primary (cross_provider)
         r1 = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"Google"})
         self.assertEqual((r1.route, r1.review_independence), ("codex/gpt-6.1-terra/high", "cross_provider"))
-        # 2. Neon built diff (Google), Codex down -> Claude in normal chain is closed without --words (R4),
-        #    so automatic choice falls back to same-family Gemini (same_family_fallback); --words opens Claude Sonnet.
+        # 2. Neon built diff (Google), Codex excluded -> Claude in normal chain is held back without --words,
+        #    so automatic choice picks Gemini in chain order (same_provider_fallback); --words opens Claude Sonnet.
         r2_fb = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"Google"},
                                            exclude_agents=["codex"])
-        self.assertEqual((r2_fb.ok, r2_fb.route, r2_fb.review_independence),
-                         (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
-        self.assertIsNotNone(r2_fb.same_family_fallback)
+        self.assertEqual((r2_fb.ok, r2_fb.route, r2_fb.review_independence, r2_fb.review_fallback_reason),
+                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback", None))
         r2 = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"Google"},
                                         exclude_agents=["codex"], allow_review_exception=True)
         self.assertEqual((r2.route, r2.review_independence), ("claude/claude-sonnet-5-5/high", "cross_provider_fallback"))
-        # 3. Claude built diff (Anthropic), Codex down -> AGY Neon beats Claude (cross_provider_fallback)
+        # 3. Claude built diff (Anthropic), Codex excluded -> AGY Neon (Claude held back without --words)
         r3 = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"Anthropic"},
                                         exclude_agents=["codex"])
         self.assertEqual((r3.route, r3.review_independence), ("antigravity/gemini-4-neon/high", "cross_provider_fallback"))
-        # 4. Codex built diff (OpenAI), all up -> skips OpenAI author and Claude (R4) -> AGY Neon (cross_provider_fallback)
+        # 4. Codex built diff (OpenAI), all up -> picks Codex first in chain order (same_provider, no author_family skip)
         r4 = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"OpenAI"})
-        self.assertEqual((r4.route, r4.review_independence), ("antigravity/gemini-4-neon/high", "cross_provider_fallback"))
-        # 5. Mixed authorship {Google, OpenAI} -> without --words Claude stays closed (R4), falls back same-family; --words opens Claude Sonnet
-        r5_fb = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"Google", "OpenAI"})
-        self.assertEqual((r5_fb.ok, r5_fb.route, r5_fb.review_independence),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
-        r5 = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"Google", "OpenAI"},
-                                        allow_review_exception=True)
-        self.assertEqual((r5.route, r5.review_independence), ("claude/claude-sonnet-5-5/high", "cross_provider_fallback"))
-        # 6. Neon built diff (Google), Codex & Claude down -> automatic same-family fallback picks Gemini; --words still works
-        r6_fb = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"Google"},
-                                           exclude_agents=["codex", "claude"])
-        self.assertEqual((r6_fb.ok, r6_fb.route, r6_fb.review_independence),
-                         (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
-        r6 = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"Google"},
-                                        exclude_agents=["codex", "claude"], allow_review_exception=True)
-        self.assertEqual((r6.ok, r6.route, r6.review_independence),
-                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback"))
+        self.assertEqual((r4.route, r4.review_independence, r4.review_fallback_reason),
+                         ("codex/gpt-6.1-terra/high", "same_provider", None))
+        self.assertFalse(any(step.code == "author_family" for step in r4.trace))
+        # 5. Mixed authorship {Google, OpenAI} -> picks first usable route in chain order (Codex, same_provider)
+        r5 = routefile.resolve_dispatch(prefs, profile="review-fast", author_families={"Google", "OpenAI"})
+        self.assertEqual((r5.ok, r5.route, r5.review_independence, r5.review_fallback_reason),
+                         (True, "codex/gpt-6.1-terra/high", "same_provider", None))
+        # 6. Same-family manual Pin dispatches without --words.
+        same_pin_prefs = routefile.load(self.write_routes(cfg.replace("pinned: null", "pinned: codex/gpt-6.1-terra/high")))
+        same_pin = routefile.resolve_dispatch(same_pin_prefs, role="review", author_families={"OpenAI"})
+        self.assertEqual((same_pin.ok, same_pin.route, same_pin.review_independence),
+                         (True, "codex/gpt-6.1-terra/high", "same_provider"))
         # Pin fail-closed when pinned agent is paused or excluded
         pin_prefs = routefile.load(self.write_routes(
             cfg.replace("pinned: null", "pinned: antigravity/gemini-4-neon/low") + "paused_agents: [antigravity]\n"
@@ -491,11 +485,11 @@ class RouteFileTests(PodCase):
         self.assertEqual((imp.ok, imp.profile, imp.route), (True, "build-fast", "antigravity/gemini-4-neon/medium"))
         inv = routefile.resolve_dispatch(prefs, role="investigate")
         self.assertEqual((inv.ok, inv.profile, inv.mcp, inv.route), (True, "scout", True, "antigravity/gemini-4-neon/low"))
-        # Role-only review filters by review_agents (skips claude) and skips author's model family.
+        # Role-only review filters by review_agents (skips claude) and picks first eligible route in chain order.
         rev_after_codex = routefile.resolve_dispatch(prefs, role="review", author_families={"OpenAI"})
         self.assertEqual((rev_after_codex.ok, rev_after_codex.profile, rev_after_codex.route, rev_after_codex.review_independence),
-                         (True, "review-fast", "antigravity/gemini-4-neon/high", "cross_provider_fallback"))
-        self.assertTrue(any(step.code == "author_family" for step in rev_after_codex.trace))
+                         (True, "review-fast", "codex/gpt-6.1-terra/high", "same_provider"))
+        self.assertFalse(any(step.code == "author_family" for step in rev_after_codex.trace))
         rev_after_neon = routefile.resolve_dispatch(prefs, role="review", author_families={"Google"})
         self.assertEqual((rev_after_neon.ok, rev_after_neon.profile, rev_after_neon.route, rev_after_neon.review_independence),
                          (True, "review-fast", "codex/gpt-6.1-terra/high", "cross_provider"))
@@ -585,7 +579,7 @@ class RouteFileTests(PodCase):
         self.assertEqual(literal_prefs.status, "ok", literal_prefs.problem)
         self.assertEqual(routefile.resolve_dispatch(literal_prefs, profile="none").route, "codex/gpt-6.2-sol/medium")
         self.assertEqual(routefile.resolve_dispatch(literal_prefs, profile="null").route, "codex/gpt-6.2-sol/medium")
-        # Wire validation runs before family filtering so unusable efforts report effort_not_supported, not reviewer_same_family.
+        # Wire validation rejects unusable efforts cleanly with effort_not_supported.
         bad_effort_prefs = routefile.load(self.write_routes(
             "schema: pod/v2\nroutes:\n  antigravity/gemini-4-neon/ultra: enabled\n"
             "preferred: antigravity/gemini-4-neon/ultra\npinned: null\n"
@@ -625,170 +619,54 @@ class RouteFileTests(PodCase):
                 invalid = routefile.load(self.write_routes(cfg + bad))
                 self.assertEqual(invalid.status, "invalid")
 
-    def test_same_family_fallback_prefers_different_model_then_higher_effort_and_never_refuses_auto(self):
-        cfg = (
-            "schema: pod/v2\nroutes:\n"
-            "  antigravity/gemini-4-neon/medium: enabled\n"
-            "  antigravity/gemini-4-neon/high: enabled\n"
-            "  codex/gpt-6.1-terra/high: enabled\n"
-            "  codex/gpt-6.2-sol/medium: enabled\n"
-            "  codex/gpt-6.2-sol/high: enabled\n"
-            "  codex/gpt-6.2-sol/xhigh: enabled\n"
-            "  codex/gpt-6.3-astra/high: enabled\n"
-            "  claude/claude-opus-5-5/high: enabled\n"
-            "preferred: null\npinned: null\nreview_agents: [codex, antigravity]\n"
-            "profiles:\n"
-            "  review-fast: review codex/gpt-6.1-terra/high codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high claude/claude-opus-5-5/high\n"
-            "  review-deep: review codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high\n"
-            "  review-effort: review codex/gpt-6.2-sol/medium codex/gpt-6.2-sol/xhigh antigravity/gemini-4-neon/high\n"
-            "  review-model-beats-effort: review codex/gpt-6.2-sol/xhigh codex/gpt-6.1-terra/high\n"
-            "  review-codex: review codex/gpt-6.2-sol/high\n"
-        )
-        prefs = routefile.load(self.write_routes(cfg))
-        # PoD#1 (#585): Codex (gpt-6.2-sol) and Gemini (gemini-4-neon) both built the candidate ->
-        # same-family fallback picks a different model (gpt-6.3-astra on review-deep, gpt-6.1-terra on review-fast),
-        # records same_family_fallback and unusable other-family route with reason "authored".
-        both_routes = {"codex/gpt-6.2-sol/medium", "antigravity/gemini-4-neon/medium"}
-        res_deep = routefile.resolve_dispatch(
-            prefs, role="review", profile="review-deep",
-            author_families={"OpenAI", "Google"}, author_routes=both_routes,
-        )
-        self.assertEqual((res_deep.ok, res_deep.route, res_deep.review_independence),
-                         (True, "codex/gpt-6.3-astra/high", "same_family_fallback"))
-        self.assertEqual(
-            [(u["route"], u["family"], u["reason"]) for u in res_deep.same_family_fallback["unusable_routes"]],
-            [("antigravity/gemini-4-neon/high", "Google", "authored")],
-        )
-        # Normal chain stays off Claude even when both OpenAI and Google authored.
-        res_fast = routefile.resolve_dispatch(
-            prefs, role="review", profile="review-fast",
-            author_families={"OpenAI", "Google"}, author_routes=both_routes,
-        )
-        self.assertEqual((res_fast.ok, res_fast.route, res_fast.review_independence),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
-        self.assertEqual(
-            [(u["route"], u["family"], u["reason"]) for u in res_fast.same_family_fallback["unusable_routes"]],
-            [
-                ("antigravity/gemini-4-neon/high", "Google", "authored"),
-                ("claude/claude-opus-5-5/high", "Anthropic", "not_allowed"),
-            ],
-        )
-        # Same model only -> prefers higher effort (xhigh > high > medium).
-        res_effort = routefile.resolve_dispatch(
-            prefs, role="review", profile="review-effort",
-            author_families={"OpenAI", "Google"}, author_routes=both_routes,
-        )
-        self.assertEqual((res_effort.ok, res_effort.route, res_effort.review_independence),
-                         (True, "codex/gpt-6.2-sol/xhigh", "same_family_fallback"))
-        # Different model takes precedence over higher effort.
-        res_mbe = routefile.resolve_dispatch(
-            prefs, role="review", profile="review-model-beats-effort",
-            author_families={"OpenAI"}, author_routes={"codex/gpt-6.2-sol/medium"},
-        )
-        self.assertEqual((res_mbe.ok, res_mbe.route, res_mbe.review_independence),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
-        # PoD#4: usable different-family route always beats same-family.
-        one = routefile.resolve_dispatch(
-            prefs, role="review", profile="review-deep",
-            author_families={"OpenAI"}, author_routes={"codex/gpt-6.2-sol/medium"},
-        )
-        self.assertEqual((one.ok, one.route, one.review_independence, one.same_family_fallback),
-                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", None))
-        # Narrow profile with only author-family routes still falls back (no reviewer_same_family).
-        narrow = routefile.resolve_dispatch(
-            prefs, role="review", profile="review-codex",
-            author_families={"OpenAI", "Anthropic"},
-        )
-        self.assertEqual((narrow.ok, narrow.route, narrow.review_independence),
-                         (True, "codex/gpt-6.2-sol/high", "same_family_fallback"))
-        self.assertEqual(narrow.same_family_fallback["unusable_routes"], [])
-
-    def test_review_same_family_quota_fallback_and_boundaries(self):
+    def test_review_chain_order_ignores_author_family_and_skips_only_unusable_routes(self):
         from datetime import datetime, timezone
         base = (
             "schema: pod/v2\n"
             "routes:\n"
-            "  antigravity/gemini-4-neon/high: enabled\n"
             "  codex/gpt-6.1-terra/high: enabled\n"
-            "  claude/claude-opus-5-5/high: enabled\n"
-            "preferred: null\n"
-            "pinned: null\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  antigravity/claude-sonnet-5-5/high: enabled\n"
+            "  claude/claude-sonnet-5-5/high: enabled\n"
+            "preferred: null\npinned: null\n"
             "review_agents: [codex, antigravity]\n"
             "profiles:\n"
-            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high claude/claude-opus-5-5/high\n"
+            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high claude/claude-sonnet-5-5/high\n"
         )
-        # 1. Both families available -> cross-family, no fallback reason.
-        both = routefile.load(self.write_routes(base))
-        codex_cross = routefile.resolve_dispatch(both, role="review", author_families={"OpenAI"})
-        self.assertEqual((codex_cross.ok, codex_cross.route, codex_cross.review_independence,
-                          codex_cross.review_fallback_reason),
-                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", None))
-        neon_cross = routefile.resolve_dispatch(both, role="review", author_families={"Google"})
-        self.assertEqual((neon_cross.ok, neon_cross.route, neon_cross.review_independence,
-                          neon_cross.review_fallback_reason),
-                         (True, "codex/gpt-6.1-terra/high", "cross_provider", None))
-
-        # 2. Codex author with antigravity paused -> Codex reviewer tagged same_family_fallback with quota reason.
-        agy_paused = routefile.load(self.write_routes(
-            base + "paused_agents:\n  antigravity: quota_exhausted until=2026-11-27T08:00:00Z\n"
-        ))
+        prefs = routefile.load(self.write_routes(base))
+        # First usable route shares author family -> picked directly in chain order, no author_family skip or fallback.
+        same = routefile.resolve_dispatch(prefs, role="review", author_families={"OpenAI"})
+        self.assertEqual((same.ok, same.route, same.review_independence, same.review_fallback_reason),
+                         (True, "codex/gpt-6.1-terra/high", "same_provider", None))
+        self.assertEqual([step.code for step in same.trace], ["selected"])
+        # Unusable first route (paused with TTL, soft-drained, disabled, excluded) skips to next in chain order.
         t_during = datetime(2026, 11, 27, 4, 0, tzinfo=timezone.utc)
         t_after = datetime(2026, 11, 27, 9, 0, tzinfo=timezone.utc)
-        fb_codex = routefile.resolve_dispatch(agy_paused, role="review", author_families={"OpenAI"}, now=t_during)
-        self.assertEqual((fb_codex.ok, fb_codex.route, fb_codex.review_independence),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
-        self.assertIsNotNone(fb_codex.review_fallback_reason)
-        self.assertIn("antigravity", fb_codex.review_fallback_reason)
-        self.assertIn("paused", fb_codex.review_fallback_reason)
-        self.assertEqual(fb_codex.same_family_fallback["unusable_routes"][0]["reason"], "quota")
-        # Decision trace does not show the chosen fallback route as both skipped and selected.
-        self.assertFalse(any(step.route == fb_codex.route and step.status == "skipped" for step in fb_codex.trace))
-        self.assertTrue(any(step.route == fb_codex.route and step.status == "selected" for step in fb_codex.trace))
-        # Once the pause expires, new reviews return to cross-family.
-        returned = routefile.resolve_dispatch(agy_paused, role="review", author_families={"OpenAI"}, now=t_after)
-        self.assertEqual((returned.ok, returned.route, returned.review_independence, returned.review_fallback_reason),
-                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", None))
-
-        # 3. Pool-level soft-drain also triggers same_family_fallback with quota reason.
-        pool_drained = routefile.load(self.write_routes(
-            base + "soft_drained_agents:\n  agy-gemini: quota_low\n"
+        codex_paused = routefile.load(self.write_routes(
+            base + "paused_agents:\n  codex: quota_exhausted until=2026-11-27T08:00:00Z\n"
         ))
-        fb_pool = routefile.resolve_dispatch(pool_drained, role="review", author_families={"OpenAI"})
-        self.assertEqual((fb_pool.ok, fb_pool.route, fb_pool.review_independence),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
-        self.assertIn("agy-gemini", fb_pool.review_fallback_reason)
-        self.assertIn("soft-drained", fb_pool.review_fallback_reason)
-        self.assertEqual(fb_pool.same_family_fallback["unusable_routes"][0]["reason"], "quota")
-
-        # 4. Neon (antigravity) author with codex paused -> antigravity reviewer tagged same_family_fallback.
-        codex_paused = routefile.load(self.write_routes(base + "paused_agents: [codex]\n"))
-        fb_neon = routefile.resolve_dispatch(codex_paused, role="review", author_families={"Google"})
-        self.assertEqual((fb_neon.ok, fb_neon.route, fb_neon.review_independence),
-                         (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
-        self.assertIn("codex", fb_neon.review_fallback_reason)
-        self.assertEqual(fb_neon.same_family_fallback["unusable_routes"][0]["reason"], "paused")
-
-        # 5. Author-family route paused too -> no_eligible_route; Claude is never chosen on normal chain.
+        held = routefile.resolve_dispatch(codex_paused, role="review", author_families={"Google"}, now=t_during)
+        self.assertEqual((held.ok, held.route, held.review_independence, held.review_fallback_reason),
+                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback", None))
+        self.assertEqual([step.code for step in held.trace], ["paused_agent", "selected"])
+        # Once pause expires, first route in chain order is chosen again.
+        resumed = routefile.resolve_dispatch(codex_paused, role="review", author_families={"Google"}, now=t_after)
+        self.assertEqual((resumed.ok, resumed.route, resumed.review_independence),
+                         (True, "codex/gpt-6.1-terra/high", "cross_provider"))
+        # Both non-Anthropic routes paused and claude outside review_agents -> no_eligible_route.
         both_paused = routefile.load(self.write_routes(base + "paused_agents: [codex, antigravity]\n"))
-        for authors in ({"OpenAI"}, {"Google"}):
-            with self.subTest(authors=authors):
-                refused = routefile.resolve_dispatch(both_paused, role="review", author_families=authors)
-                self.assertEqual((refused.ok, refused.error_code, refused.route),
-                                 (False, "no_eligible_route", None))
-
-        # 6. Preserved 0.23.2 review-fast config with Anthropic author and all non-Anthropic routes paused:
-        #    normal-chain last fallback picks the first eligible Claude route with tag claude_last_fallback
-        #    and notes same family in its reason; review_agents still gates native claude.
+        refused = routefile.resolve_dispatch(both_paused, role="review", author_families={"OpenAI"})
+        self.assertEqual((refused.ok, refused.error_code, refused.route), (False, "no_eligible_route", None))
+        # When claude is allowed and all non-Anthropic routes are paused, claude_last_fallback picks first eligible Anthropic route.
         preserved_0232 = (
-            "schema: pod/v2\n"
-            "routes:\n"
+            "schema: pod/v2\nroutes:\n"
             "  codex/gpt-6.1-terra/high: enabled\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
             "  antigravity/claude-sonnet-5-5/high: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
             "  claude/claude-sonnet-5-5/high: enabled\n"
-            "preferred: null\n"
-            "pinned: null\n"
+            "preferred: null\npinned: null\n"
             "review_agents: [codex, antigravity, claude]\n"
             "paused_agents: [codex, agy-gemini]\n"
             "profiles:\n"
@@ -801,119 +679,19 @@ class RouteFileTests(PodCase):
                          (True, "antigravity/claude-sonnet-5-5/high", "claude_last_fallback"))
         self.assertIn("same family", agy_claude_fb.review_fallback_reason)
         self.assertIsNotNone(agy_claude_fb.claude_last_fallback)
-        native_only_claude = routefile.resolve_dispatch(
-            routefile.load(self.write_routes(
-                preserved_0232.replace("antigravity/claude-sonnet-5-5/high: enabled",
-                                       "antigravity/claude-sonnet-5-5/high: disabled")
-            )),
-            role="review", author_families={"Anthropic"},
-        )
-        self.assertEqual((native_only_claude.ok, native_only_claude.route, native_only_claude.review_independence),
-                         (True, "claude/claude-sonnet-5-5/high", "claude_last_fallback"))
-        self.assertIn("same family", native_only_claude.review_fallback_reason)
-        disallowed_native = routefile.resolve_dispatch(
-            routefile.load(self.write_routes(
-                preserved_0232.replace("antigravity/claude-sonnet-5-5/high: enabled",
-                                       "antigravity/claude-sonnet-5-5/high: disabled")
-                .replace("review_agents: [codex, antigravity, claude]", "review_agents: [codex, antigravity]")
-            )),
-            role="review", author_families={"Anthropic"},
-        )
-        self.assertEqual((disallowed_native.ok, disallowed_native.error_code, disallowed_native.route),
-                         (False, "no_eligible_route", None))
-
-        # 7. Non-quota holds (maintenance, drained, disabled, excluded) ALSO fall back to same-family with exact reasons.
-        for hold_cfg, expected_reason in (
-            ("paused_agents:\n  antigravity: scheduled maintenance\n", "paused"),
-            ("soft_drained_agents:\n  agy-gemini: scheduled maintenance\n", "drained"),
-            ("paused_agents: [antigravity]\n", "paused"),
-            ("paused_agents:\n  antigravity: out of quota\n", "quota"),
-            ("paused_agents:\n  antigravity: rate_limit\n", "quota"),
-            ("soft_drained_agents:\n  agy-gemini: weekly_10pct\n", "quota"),
-        ):
-            with self.subTest(hold_cfg=hold_cfg):
-                ok_fb = routefile.resolve_dispatch(
-                    routefile.load(self.write_routes(base + hold_cfg)), role="review", author_families={"OpenAI"}
-                )
-                self.assertEqual((ok_fb.ok, ok_fb.route, ok_fb.review_independence),
-                                 (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
-                self.assertEqual(ok_fb.same_family_fallback["unusable_routes"][0]["reason"], expected_reason)
-
-        # 8. When one non-Claude independent route stays usable alongside a held one, stay cross-family.
-        usable_other_cfg = (
-            "schema: pod/v2\n"
-            "routes:\n"
-            "  codex/gpt-6.1-terra/high: enabled\n"
-            "  antigravity/gemini-4-neon/high: enabled\n"
-            "  other/model/high: enabled\n"
-            "preferred: null\n"
-            "pinned: null\n"
-            "review_agents: [codex, antigravity, other]\n"
-            "paused_agents:\n"
-            "  agy-gemini: quota\n"
-            "profiles:\n"
-            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high other/model/high\n"
-        )
-        usable_other = routefile.resolve_dispatch(
-            routefile.load(self.write_routes(usable_other_cfg)), role="review", author_families={"OpenAI"}
-        )
-        self.assertEqual((usable_other.ok, usable_other.route, usable_other.review_independence,
-                          usable_other.review_fallback_reason),
-                         (True, "other/model/high", "cross_provider_fallback", None))
-
-        # 9. Disabled or excluded other-family routes fall back same-family (reason: not_allowed); Pin keeps reviewer_same_family.
-        agy_disabled = routefile.load(self.write_routes(
-            base.replace("antigravity/gemini-4-neon/high: enabled", "antigravity/gemini-4-neon/high: disabled")
-        ))
-        dis_fb = routefile.resolve_dispatch(agy_disabled, role="review", author_families={"OpenAI"})
-        self.assertEqual((dis_fb.ok, dis_fb.route, dis_fb.review_independence),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
-        self.assertEqual(dis_fb.same_family_fallback["unusable_routes"][0]["reason"], "not_allowed")
-        excl_fb = routefile.resolve_dispatch(both, role="review", author_families={"OpenAI"},
-                                             exclude_agents=["antigravity"])
-        self.assertEqual((excl_fb.ok, excl_fb.route, excl_fb.review_independence),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback"))
-        self.assertEqual(excl_fb.same_family_fallback["unusable_routes"][0]["reason"], "not_allowed")
-        pinned_codex = routefile.load(self.write_routes(
-            base.replace("pinned: null", "pinned: codex/gpt-6.1-terra/high") + "paused_agents: [antigravity]\n"
+        # Same-family manual Pin succeeds without --words; Anthropic Pin still refuses without --words.
+        pinned_codex = routefile.load(self.write_routes(base.replace("pinned: null", "pinned: codex/gpt-6.1-terra/high")))
+        pin_ok = routefile.resolve_dispatch(pinned_codex, role="review", author_families={"OpenAI"})
+        self.assertEqual((pin_ok.ok, pin_ok.route, pin_ok.review_independence),
+                         (True, "codex/gpt-6.1-terra/high", "same_provider"))
+        pinned_claude = routefile.load(self.write_routes(
+            base.replace("review_agents: [codex, antigravity]", "review_agents: [codex, antigravity, claude]")
+            .replace("pinned: null", "pinned: claude/claude-sonnet-5-5/high")
         ))
         self.assertEqual(
-            routefile.resolve_dispatch(pinned_codex, role="review", author_families={"OpenAI"}).error_code,
-            "reviewer_same_family",
+            routefile.resolve_dispatch(pinned_claude, role="review", author_families={"OpenAI"}).error_code,
+            "reviewer_agent_not_allowed",
         )
-
-    def test_same_family_fallback_covers_mixed_authors_and_held_families_in_one_path(self):
-        base = (
-            "schema: pod/v2\n"
-            "routes:\n"
-            "  codex/gpt-6.2-sol/high: enabled\n"
-            "  antigravity/gemini-4-neon/high: enabled\n"
-            "preferred: null\n"
-            "pinned: null\n"
-            "review_agents: [codex, antigravity]\n"
-            "profiles:\n"
-            "  review-deep: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
-        )
-        mixed = {"Google", "OpenAI"}
-        for drain, expected_reason in (
-            ("soft_drained_agents:\n  agy-gemini: quota exhausted\n", "quota"),
-            ("paused_agents: [antigravity]\n", "paused"),
-            ("", "authored"),
-            ("soft_drained_agents:\n  agy-gemini: scheduled maintenance\n", "drained"),
-        ):
-            with self.subTest(drain=drain):
-                prefs = routefile.load(self.write_routes(base + drain))
-                res = routefile.resolve_dispatch(prefs, role="review", profile="review-deep", author_families=mixed)
-                self.assertEqual((res.ok, res.route, res.review_independence),
-                                 (True, "codex/gpt-6.2-sol/high", "same_family_fallback"))
-                self.assertEqual(res.same_family_fallback["unusable_routes"][0]["reason"], expected_reason)
-        # Reverse: drained Codex lets Gemini review as same_family_fallback.
-        reverse = routefile.resolve_dispatch(routefile.load(self.write_routes(
-            base + "soft_drained_agents:\n  codex: quota exhausted\n")), role="review", profile="review-deep",
-            author_families=mixed)
-        self.assertEqual((reverse.ok, reverse.route, reverse.review_independence),
-                         (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
-        self.assertEqual(reverse.same_family_fallback["unusable_routes"][0]["reason"], "quota")
 
     def test_reviewer_remediation_hint_only_names_eligible_routes(self):
         base = (
@@ -1151,8 +929,9 @@ class RouteFileTests(PodCase):
                 )
                 self.assertEqual(routefile.load(self.write_routes(entry)).status, "invalid")
 
-        # Valid review-family overlay (active and ended) parses cleanly; malformed change fails closed.
-        valid_rf = base + (
+        # Pre-0.23.62 review-family overlays (active or ended, 0.23.61 agent-list shape) still read cleanly;
+        # malformed shapes fail closed and validate_overlay_kind still refuses creating new ones.
+        legacy_rf = base + (
             "overlays:\n"
             "  - name: codex-reviews\n"
             "    kind: review-family\n"
@@ -1180,18 +959,19 @@ class RouteFileTests(PodCase):
             "    change:\n"
             "      - codex\n"
         )
-        prf = routefile.load(self.write_routes(valid_rf))
+        prf = routefile.load(self.write_routes(legacy_rf))
         self.assertEqual((prf.status, prf.problem), ("ok", None))
         self.assertEqual(len(prf.overlays), 1)
         self.assertEqual((prf.overlays[0].kind, prf.overlays[0].change), ("review-family", ("codex", "antigravity")))
         self.assertEqual((prf.ended_overlays[0].kind, prf.ended_overlays[0].change), ("review-family", ("codex",)))
+        with self.assertRaises(ValueError):
+            routefile.validate_overlay_kind("review-family")
         for label, bad_rf in (
             ("mapping change on review-family", valid.replace("kind: profile", "kind: review-family")),
-            ("list change on profile", valid_rf.replace("kind: review-family", "kind: profile")),
-            ("empty list change", valid_rf.replace("      - codex\n      - antigravity\n", "").replace("    change:\n", "    change: []\n")),
-            ("invalid agent name", valid_rf.replace("      - antigravity\n", "      - Codex\n")),
-            ("route instead of agent", valid_rf.replace("      - antigravity\n", "      - codex/gpt-6.2-sol/high\n")),
-            ("duplicate agent", valid_rf.replace("      - antigravity\n", "      - codex\n")),
+            ("list change on profile", legacy_rf.replace("kind: review-family", "kind: profile")),
+            ("empty list change", legacy_rf.replace("      - codex\n      - antigravity\n", "").replace("    change:\n", "    change: []\n", 1)),
+            ("invalid agent name", legacy_rf.replace("      - antigravity\n", "      - Codex\n")),
+            ("duplicate agent", legacy_rf.replace("      - antigravity\n", "      - codex\n")),
         ):
             with self.subTest(bad_rf=label):
                 bad = routefile.load(self.write_routes(bad_rf))
@@ -1349,117 +1129,7 @@ class RouteFileTests(PodCase):
         self.assertEqual((temp[7]["what"], temp[7]["scope"]), ("worker cap 4", "host"))
         self.assertEqual((temp[8]["what"], temp[8]["scope"]), ("worker cap implement=2", "role:implement"))
 
-    def test_review_family_overlay_lifts_only_reviewer_same_family_for_named_agents(self):
-        base = (
-            "schema: pod/v2\nroutes:\n"
-            "  codex/gpt-6.1-terra/high: enabled\n"
-            "  codex/gpt-6.2-sol/high: enabled\n"
-            "  antigravity/gemini-4-neon/high: enabled\n"
-            "  claude/claude-sonnet-5-5/high: enabled\n"
-            "preferred: null\npinned: null\n"
-            "review_agents: [codex, antigravity]\n"
-            "profiles:\n"
-            "  review-codex: review codex/gpt-6.1-terra/high codex/gpt-6.2-sol/high\n"
-            "  review-mixed: review codex/gpt-6.1-terra/high claude/claude-sonnet-5-5/high\n"
-            "  review-both: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high\n"
-            "  review-sec: review claude/claude-sonnet-5-5/high\n"
-        )
-        rf_codex = (
-            "overlays:\n"
-            "  - name: codex-ok\n"
-            "    kind: review-family\n"
-            "    scope: host\n"
-            "    until: manual\n"
-            '    reason: "codex reviews"\n'
-            '    words: "codex may review codex"\n'
-            "    set_by: alice\n"
-            "    set_at: 2026-12-02T22:00:00Z\n"
-            "    change:\n"
-            "      - codex\n"
-        )
-        rf_claude = rf_codex.replace("codex-ok", "claude-ok").replace("- codex", "- claude")
-
-        # Automatic choice (unpinned) falls back to same-family without needing a review-family overlay.
-        prefs_base = routefile.load(self.write_routes(base))
-        auto_fb = routefile.resolve_dispatch(prefs_base, profile="review-codex", author_families={"OpenAI"})
-        self.assertEqual((auto_fb.ok, auto_fb.route, auto_fb.review_independence, auto_fb.review_family_overlay),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback", None))
-
-        # Does NOT override cross-family selection when an independent reviewer is available.
-        prefs_rf = routefile.load(self.write_routes(base + rf_codex))
-        cross = routefile.resolve_dispatch(prefs_rf, profile="review-both", author_families={"OpenAI"})
-        self.assertEqual((cross.ok, cross.route, cross.review_independence, cross.review_family_overlay),
-                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", None))
-
-        # Does NOT override automatic same-family fallback on unpinned profiles.
-        quota = routefile.load(self.write_routes(base + "paused_agents:\n  antigravity: quota\n" + rf_codex))
-        qres = routefile.resolve_dispatch(quota, profile="review-both", author_families={"OpenAI"})
-        self.assertEqual((qres.ok, qres.route, qres.review_independence, qres.review_family_overlay),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback", None))
-        self.assertIsNotNone(qres.review_fallback_reason)
-
-        # NEVER lifts reviewer_agent_not_allowed (claude is outside review_agents):
-        prefs_cl = routefile.load(self.write_routes(base + rf_claude))
-        sec_res = routefile.resolve_dispatch(prefs_cl, profile="review-sec", author_families={"Anthropic"})
-        self.assertEqual((sec_res.ok, sec_res.error_code, sec_res.trace[0].code),
-                         (False, "no_eligible_route", "reviewer_agent_not_allowed"))
-        self.assertEqual(routefile.resolve_dispatch(prefs_cl, role="review", route="claude/claude-sonnet-5-5/high",
-                                                    author_families={"Anthropic"}).error_code,
-                         "reviewer_agent_not_allowed")
-
-        # Pin path: lifts reviewer_same_family for named agent only; never lifts review_agents or pause.
-        pin_base = base.replace("pinned: null", "pinned: codex/gpt-6.1-terra/high")
-        self.assertEqual(
-            routefile.resolve_dispatch(routefile.load(self.write_routes(pin_base)), role="review",
-                                       author_families={"OpenAI"}).error_code,
-            "reviewer_same_family",
-        )
-        pin_codex = routefile.load(self.write_routes(pin_base + rf_codex))
-        pres = routefile.resolve_dispatch(pin_codex, role="review", author_families={"OpenAI"})
-        self.assertEqual((pres.ok, pres.route, pres.review_independence, pres.review_family_overlay, pres.review_family_overlay_words),
-                         (True, "codex/gpt-6.1-terra/high", "same_provider", "codex-ok", "codex may review codex"))
-        pin_other = routefile.load(self.write_routes(base.replace("pinned: null", "pinned: antigravity/gemini-4-neon/high") + rf_codex))
-        self.assertEqual(routefile.resolve_dispatch(pin_other, role="review", author_families={"Google"}).error_code,
-                         "reviewer_same_family")
-        pin_disallowed = routefile.load(self.write_routes(base.replace("pinned: null", "pinned: claude/claude-sonnet-5-5/high") + rf_claude))
-        self.assertEqual(routefile.resolve_dispatch(pin_disallowed, role="review", author_families={"Anthropic"}).error_code,
-                         "reviewer_agent_not_allowed")
-
-        # Role hold, pause, exclude and disable still refuse even with overlay active.
-        held_role = routefile.load(self.write_routes(base + "role_holds:\n  review: owner=alice stop\n" + rf_codex))
-        self.assertEqual(routefile.resolve_dispatch(held_role, profile="review-codex", author_families={"OpenAI"}).error_code,
-                         "role_held")
-        self.assertEqual(routefile.resolve_dispatch(prefs_rf, profile="review-codex", author_families={"OpenAI"},
-                                                    exclude_agents=["codex"]).error_code,
-                         "no_eligible_route")
-
-        # Last set wins per agent across multiple active review-family overlays (on Pin).
-        two_rf = pin_base + rf_codex + (
-            "  - name: codex-newer\n"
-            "    kind: review-family\n"
-            "    scope: host\n"
-            "    until: manual\n"
-            '    words: "newer codex words"\n'
-            "    set_by: bob\n"
-            "    set_at: 2026-12-02T22:05:00Z\n"
-            "    change:\n"
-            "      - codex\n"
-        )
-        prefs_two = routefile.load(self.write_routes(two_rf))
-        res_two = routefile.resolve_dispatch(prefs_two, role="review", author_families={"OpenAI"})
-        self.assertEqual((res_two.ok, res_two.review_family_overlay, res_two.review_family_overlay_words),
-                         (True, "codex-newer", "newer codex words"))
-
-        # temporary_view renders review-family overlay clearly with allowed agents, why, who, since, until.
-        temp = routefile.temporary_view(prefs_rf)
-        self.assertEqual(len(temp), 1)
-        self.assertEqual(temp[0]["kind"], "overlay")
-        self.assertEqual(temp[0]["what"], "overlay codex-ok (review-family): allow same-family codex")
-        self.assertEqual(temp[0]["why"], "codex reviews (codex may review codex)")
-        self.assertEqual((temp[0]["who"], temp[0]["since"], temp[0]["until"]),
-                         ("alice", "2026-12-02T22:00:00Z", "manual"))
-
-    def test_objective_overlay_scope_precedence_for_profiles_review_family_and_follow_up(self):
+    def test_objective_overlay_scope_precedence_for_profiles_and_follow_up(self):
         base = (
             "schema: pod/v2\nroutes:\n"
             "  antigravity/gemini-4-neon/medium: enabled\n"
@@ -1505,15 +1175,6 @@ class RouteFileTests(PodCase):
             "    set_at: 2026-12-02T22:02:00Z\n"
             "    change:\n"
             "      build-fast: codex/gpt-6.2-sol/medium\n"
-            "  - name: rf-686\n"
-            "    kind: review-family\n"
-            "    scope: objective:issue-686\n"
-            "    until: closed:objective:issue-686\n"
-            '    words: "codex reviews on 686"\n'
-            "    set_by: alice\n"
-            "    set_at: 2026-12-02T22:03:00Z\n"
-            "    change:\n"
-            "      - codex\n"
         )
         prefs = routefile.load(self.write_routes(text))
         self.assertEqual(prefs.status, "ok", prefs.problem)
@@ -1530,7 +1191,7 @@ class RouteFileTests(PodCase):
             ("codex/gpt-6.2-sol/medium",),
         )
 
-        # resolve_dispatch respects objective scope for both profile and review-family overlays.
+        # resolve_dispatch respects objective scope for profile overlays.
         self.assertEqual(
             routefile.resolve_dispatch(prefs, profile="build-fast", objective="issue-686").route,
             "claude/claude-sonnet-5-5/high",
@@ -1539,13 +1200,6 @@ class RouteFileTests(PodCase):
             routefile.resolve_dispatch(prefs, profile="build-fast", objective="issue-999").route,
             "codex/gpt-6.2-sol/medium",
         )
-        # Objective-scoped review-family overlay applies on a pinned same-family route for its objective only.
-        pinned_prefs = routefile.load(self.write_routes(text.replace("pinned: null", "pinned: codex/gpt-6.1-terra/high")))
-        rev_686 = routefile.resolve_dispatch(pinned_prefs, role="review", author_families={"OpenAI"}, objective="issue-686")
-        self.assertEqual((rev_686.ok, rev_686.route, rev_686.review_family_overlay),
-                         (True, "codex/gpt-6.1-terra/high", "rf-686"))
-        rev_999 = routefile.resolve_dispatch(pinned_prefs, role="review", author_families={"OpenAI"}, objective="issue-999")
-        self.assertEqual((rev_999.ok, rev_999.error_code), (False, "reviewer_same_family"))
 
         # check_follow_up enforces objective overlay parity only for that objective.
         with self.assertRaises(PodError) as caught:
@@ -1560,7 +1214,6 @@ class RouteFileTests(PodCase):
                 ("obj-686-first", "objective:issue-686", "closed:objective:issue-686"),
                 ("obj-686-second", "objective:issue-686", "closed:objective:issue-686"),
                 ("host-later", "host", "manual"),
-                ("rf-686", "objective:issue-686", "closed:objective:issue-686"),
             ],
         )
 
@@ -1631,18 +1284,17 @@ class RouteFileTests(PodCase):
                                          refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"})
         self.assertEqual((hop.ok, hop.route, hop.review_independence),
                          (True, "claude/claude-opus-5-5/high", "cross_provider_fallback"))
-        # Claude-authored diff (Anthropic) skips Claude -> picks Gemini (cross_provider_fallback).
+        # Claude-authored diff (Anthropic) still follows on-refusal chain order -> picks Claude (same_provider_fallback).
         claude_auth = routefile.resolve_dispatch(prefs, profile="review-deep", author_families={"Anthropic"},
                                                  refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"})
         self.assertEqual((claude_auth.ok, claude_auth.route, claude_auth.review_independence),
-                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback"))
-        # Claude paused on Google-authored diff -> picks Gemini as same_family_fallback.
+                         (True, "claude/claude-opus-5-5/high", "same_provider_fallback"))
+        # Claude paused on Google-authored diff -> skips paused Claude, picks Gemini in chain order (same_provider_fallback).
         paused_claude = routefile.load(self.write_routes(cfg + "paused_agents: [claude-max]\n"))
         gem_fb = routefile.resolve_dispatch(paused_claude, profile="review-deep", author_families={"Google"},
                                             refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"})
-        self.assertEqual((gem_fb.ok, gem_fb.route, gem_fb.review_independence),
-                         (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
-        self.assertEqual(gem_fb.same_family_fallback["unusable_routes"][0]["reason"], "paused")
+        self.assertEqual((gem_fb.ok, gem_fb.route, gem_fb.review_independence, gem_fb.review_fallback_reason),
+                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback", None))
         # Both refusal routes held -> no_eligible_route.
         both_held = routefile.load(self.write_routes(cfg + "paused_agents: [claude-max, agy-gemini]\n"))
         blocked = routefile.resolve_dispatch(both_held, profile="review-deep", author_families={"Google"},
@@ -1702,21 +1354,14 @@ class RouteFileTests(PodCase):
                                                            allow_review_exception=True, allow_claude_exception=True)
                     self.assertEqual((pin_words.ok, pin_words.route), (True, claude_route))
 
-        # Inside a refusal hop, prefer non-author family; if none usable, Anthropic route is allowed as same_family_fallback with no overlay needed.
+        # Inside a refusal hop, chain order applies regardless of author family.
         paused_gem = routefile.load(self.write_routes(cfg + "paused_agents: [agy-gemini]\n"))
         anthropic_fb = routefile.resolve_dispatch(
             paused_gem, profile="review-deep", author_families={"Anthropic"},
             refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"},
         )
-        self.assertEqual((anthropic_fb.ok, anthropic_fb.route, anthropic_fb.review_independence, anthropic_fb.review_family_overlay),
-                         (True, "antigravity/claude-opus-5-5/high", "same_family_fallback", None))
-        self.assertEqual(
-            [(u["route"], u["family"], u["reason"]) for u in anthropic_fb.same_family_fallback["unusable_routes"]],
-            [
-                ("antigravity/gemini-4-neon/high", "Google", "paused"),
-                ("codex/gpt-6.2-sol/high", "OpenAI", "refused"),
-            ],
-        )
+        self.assertEqual((anthropic_fb.ok, anthropic_fb.route, anthropic_fb.review_independence),
+                         (True, "antigravity/claude-opus-5-5/high", "same_provider_fallback"))
 
         # a2.3: Review refusal hops skip per refused ROUTE, not the whole agent, so antigravity/gemini-4-neon/high
         # remains eligible after codex/gpt-6.2-sol/high and antigravity/claude-opus-5-5/high both refused.
@@ -1726,15 +1371,8 @@ class RouteFileTests(PodCase):
             refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high", "antigravity/claude-opus-5-5/high"},
         )
         self.assertEqual((second_hop.ok, second_hop.route, second_hop.review_independence),
-                         (True, "antigravity/gemini-4-neon/high", "same_family_fallback"))
-        self.assertEqual([step.code for step in second_hop.trace], ["provider_refusal", "provider_refusal", "selected"])
-        self.assertEqual(
-            [(u["route"], u["family"], u["reason"]) for u in second_hop.same_family_fallback["unusable_routes"]],
-            [
-                ("antigravity/claude-opus-5-5/high", "Anthropic", "refused"),
-                ("codex/gpt-6.2-sol/high", "OpenAI", "refused"),
-            ],
-        )
+                         (True, "antigravity/gemini-4-neon/high", "same_provider_fallback"))
+        self.assertEqual([step.code for step in second_hop.trace], ["provider_refusal", "selected"])
         # When Gemini refuses and Claude is paused on an OpenAI-authored diff, refusal hop falls back to non-refused normal-chain Codex.
         paused_claude = routefile.load(self.write_routes(cfg + "paused_agents: [agy-claude]\n"))
         codex_fb = routefile.resolve_dispatch(
@@ -1743,14 +1381,7 @@ class RouteFileTests(PodCase):
             refusal_hop=True, refused_routes={"antigravity/gemini-4-neon/high"},
         )
         self.assertEqual((codex_fb.ok, codex_fb.route, codex_fb.review_independence),
-                         (True, "codex/gpt-6.2-sol/high", "same_family_fallback"))
-        self.assertEqual(
-            [(u["route"], u["family"], u["reason"]) for u in codex_fb.same_family_fallback["unusable_routes"]],
-            [
-                ("antigravity/claude-opus-5-5/high", "Anthropic", "paused"),
-                ("antigravity/gemini-4-neon/high", "Google", "refused"),
-            ],
-        )
+                         (True, "codex/gpt-6.2-sol/high", "same_provider_fallback"))
         # Profiles without on-refusal still skip the whole refused agent.
         build_hop = routefile.resolve_dispatch(
             prefs, profile="build-deep", refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"},
@@ -1900,41 +1531,6 @@ class RouteFileTests(PodCase):
         self.assertIn("review_agents", ra_res.error_fix)
         self.assertNotIn("--words", ra_res.error_fix)
 
-    def test_refusal_hop_checks_normal_chain_before_same_family_fallback(self):
-        cfg = (
-            "schema: pod/v2\nroutes:\n"
-            "  codex/gpt-6.2-sol/high: enabled\n"
-            "  codex/gpt-6.3-astra/high: enabled\n"
-            "  antigravity/gemini-4-neon/high: enabled\n"
-            "  antigravity/claude-opus-5-5/high: enabled\n"
-            "preferred: null\npinned: null\n"
-            "review_agents: [codex, antigravity]\n"
-            "profiles:\n"
-            "  review-cross: review codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high "
-            "on-refusal antigravity/claude-opus-5-5/high\n"
-            "  review-astra: review codex/gpt-6.2-sol/high codex/gpt-6.3-astra/high antigravity/gemini-4-neon/high "
-            "on-refusal antigravity/claude-opus-5-5/high codex/gpt-6.2-sol/high\n"
-        )
-        prefs = routefile.load(self.write_routes(cfg))
-        # A usable same-family on-refusal route must NOT stop scanning the normal chain for a different-family route.
-        cross = routefile.resolve_dispatch(
-            prefs, profile="review-cross", author_families={"Anthropic"},
-            author_routes={"claude/claude-opus-5-5/high"},
-            refusal_hop=True, refused_routes={"codex/gpt-6.2-sol/high"},
-        )
-        self.assertEqual((cross.ok, cross.route, cross.review_independence, cross.same_family_fallback),
-                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", None))
-        # When on-refusal only offers the author's Sol (Claude paused, Gemini refused), normal-chain Astra wins
-        # as a different resolved model instead of stopping at Sol.
-        paused_cl = routefile.load(self.write_routes(cfg + "paused_agents: [agy-claude]\n"))
-        astra = routefile.resolve_dispatch(
-            paused_cl, profile="review-astra", author_families={"OpenAI"},
-            author_routes={"codex/gpt-6.2-sol/high"},
-            refusal_hop=True, refused_routes={"antigravity/gemini-4-neon/high"},
-        )
-        self.assertEqual((astra.ok, astra.route, astra.review_independence),
-                         (True, "codex/gpt-6.3-astra/high", "same_family_fallback"))
-
     def test_review_profile_order_wins_over_review_agents_order(self):
         cfg = (
             "schema: pod/v2\nroutes:\n"
@@ -1987,44 +1583,6 @@ class RouteFileTests(PodCase):
         self.assertEqual((whole_agent.ok, whole_agent.route), (True, "antigravity/gemini-4-neon/high"))
         self.assertEqual([step.code for step in whole_agent.trace], ["provider_refusal", "provider_refusal", "selected"])
 
-    def test_same_family_model_and_effort_ranking_uses_resolved_launch_identity(self):
-        cfg = (
-            "schema: pod/v2\nroutes:\n"
-            "  antigravity/gemini-4-neon/medium: enabled\n"
-            "  antigravity/gemini-4-neon/high: enabled\n"
-            "  antigravity/gemini-4-neon-medium/medium: enabled\n"
-            "  antigravity/gemini-4-neon-high/high: enabled\n"
-            "  antigravity/gemini-4-pro/medium: enabled\n"
-            "preferred: null\npinned: null\n"
-            "review_agents: [antigravity]\n"
-            "profiles:\n"
-            "  review-canon: review antigravity/gemini-4-neon/high antigravity/gemini-4-pro/medium\n"
-            "  review-suffix: review antigravity/gemini-4-neon-medium/medium antigravity/gemini-4-pro/medium\n"
-            "  review-effort-suffix: review antigravity/gemini-4-neon-medium/medium antigravity/gemini-4-neon-high/high\n"
-        )
-        prefs = routefile.load(self.write_routes(cfg))
-        # Suffixed author route resolves to gemini-4-neon, so genuinely different model gemini-4-pro beats neon/high.
-        res1 = routefile.resolve_dispatch(
-            prefs, profile="review-canon", author_families={"Google"},
-            author_routes={"antigravity/gemini-4-neon-medium/medium"},
-        )
-        self.assertEqual((res1.ok, res1.route, res1.review_independence),
-                         (True, "antigravity/gemini-4-pro/medium", "same_family_fallback"))
-        # Canonical author route matches suffixed candidate alias, so gemini-4-pro beats neon-medium/medium.
-        res2 = routefile.resolve_dispatch(
-            prefs, profile="review-suffix", author_families={"Google"},
-            author_routes={"antigravity/gemini-4-neon/medium"},
-        )
-        self.assertEqual((res2.ok, res2.route, res2.review_independence),
-                         (True, "antigravity/gemini-4-pro/medium", "same_family_fallback"))
-        # Same resolved model with suffixed spellings still ranks higher effort first.
-        res3 = routefile.resolve_dispatch(
-            prefs, profile="review-effort-suffix", author_families={"Google"},
-            author_routes={"antigravity/gemini-4-neon/medium"},
-        )
-        self.assertEqual((res3.ok, res3.route, res3.review_independence),
-                         (True, "antigravity/gemini-4-neon-high/high", "same_family_fallback"))
-
     def test_claude_last_fallback_selection_and_boundaries(self):
         cfg = (
             "schema: pod/v2\nroutes:\n"
@@ -2049,8 +1607,8 @@ class RouteFileTests(PodCase):
             cfg + "paused_agents:\n  codex: scheduled maintenance\nsoft_drained_agents:\n  agy-gemini: weekly_10pct\n"
         ))
         res1 = routefile.resolve_dispatch(held_non_claude, profile="review-deep", author_families={"OpenAI"})
-        self.assertEqual((res1.ok, res1.route, res1.review_independence, res1.same_family_fallback),
-                         (True, "antigravity/claude-opus-5-5/high", "claude_last_fallback", None))
+        self.assertEqual((res1.ok, res1.route, res1.review_independence),
+                         (True, "antigravity/claude-opus-5-5/high", "claude_last_fallback"))
         self.assertTrue(res1.review_fallback_reason.startswith("no non-Anthropic review route usable:"))
         self.assertIsInstance(res1.claude_last_fallback, dict)
         self.assertEqual(res1.claude_last_fallback["reason"], res1.review_fallback_reason)
@@ -2113,19 +1671,18 @@ class RouteFileTests(PodCase):
             self.assertEqual((res_open.ok, res_open.route, res_open.review_independence),
                              (True, "antigravity/claude-opus-5-5/high", "claude_last_fallback"))
 
-        # PoD#2: any non-Anthropic route usable (different family OR same family with mixed Codex+Gemini authors) -> never Claude.
+        # PoD#2: any non-Anthropic route usable -> Claude is held back; first usable non-Anthropic route in chain order wins.
         prefs = routefile.load(self.write_routes(cfg))
-        diff_fam = routefile.resolve_dispatch(
+        early_deferred = routefile.resolve_dispatch(
             prefs, profile="review-claude-early", author_families={"OpenAI"},
         )
-        self.assertEqual((diff_fam.ok, diff_fam.route, diff_fam.review_independence, diff_fam.claude_last_fallback),
-                         (True, "antigravity/gemini-4-neon/high", "cross_provider_fallback", None))
+        self.assertEqual((early_deferred.ok, early_deferred.route, early_deferred.review_independence, early_deferred.claude_last_fallback),
+                         (True, "codex/gpt-6.2-sol/high", "same_provider", None))
         self.assertEqual(
-            [(step.route, step.status, step.code) for step in diff_fam.trace],
+            [(step.route, step.status, step.code) for step in early_deferred.trace],
             [
                 ("antigravity/claude-opus-5-5/high", "skipped", "claude_last_deferred"),
-                ("codex/gpt-6.2-sol/high", "skipped", "author_family"),
-                ("antigravity/gemini-4-neon/high", "selected", "selected"),
+                ("codex/gpt-6.2-sol/high", "selected", "selected"),
             ],
         )
         mixed_same = routefile.resolve_dispatch(
@@ -2133,15 +1690,14 @@ class RouteFileTests(PodCase):
             author_routes={"codex/gpt-6.2-sol/high", "antigravity/gemini-4-neon/high"},
         )
         self.assertEqual((mixed_same.ok, mixed_same.route, mixed_same.review_independence, mixed_same.claude_last_fallback),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback", None))
-        self.assertIsNotNone(mixed_same.same_family_fallback)
+                         (True, "codex/gpt-6.2-sol/high", "same_provider", None))
         codex_only_usable = routefile.load(self.write_routes(cfg + "paused_agents: [agy-gemini]\n"))
         same_codex = routefile.resolve_dispatch(
             codex_only_usable, profile="review-deep", author_families={"OpenAI"},
             author_routes={"codex/gpt-6.2-sol/high"},
         )
         self.assertEqual((same_codex.ok, same_codex.route, same_codex.review_independence, same_codex.claude_last_fallback),
-                         (True, "codex/gpt-6.1-terra/high", "same_family_fallback", None))
+                         (True, "codex/gpt-6.2-sol/high", "same_provider", None))
 
         # PoD#3: Pin and explicit --route Claude without --words refused; refusal hop and build/scout unchanged.
         for claude_route in ("antigravity/claude-opus-5-5/high", "claude/claude-opus-5-5/high"):
@@ -2191,3 +1747,63 @@ class RouteFileTests(PodCase):
         scout = routefile.resolve_dispatch(held_non_claude, profile="scout")
         self.assertEqual((scout.ok, scout.route, scout.review_independence, scout.claude_last_fallback),
                          (True, "antigravity/claude-opus-5-5/high", None, None))
+
+    def test_active_legacy_review_family_overlay_parses_and_routing_ignores_it(self):
+        """An active 0.23.61 review-family overlay still loads after upgrade, never breaks routing, and grants no exception."""
+        cfg = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/claude-opus-5-5/high: enabled\n"
+            "preferred: codex/gpt-6.2-sol/high\n"
+            "pinned: null\n"
+            "review_agents: [codex, antigravity]\n"
+            "profiles:\n"
+            "  build-fast: implement codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
+            "  review-deep: review claude/claude-opus-5-5/high codex/gpt-6.2-sol/high antigravity/gemini-4-neon/high\n"
+            "overlays:\n"
+            "  - name: allow-codex-reviews\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    reason: "same family"\n'
+            '    words: "allow codex and claude reviews"\n'
+            "    source: card-99\n"
+            "    set_by: alice\n"
+            "    set_at: 2026-12-02T22:00:00Z\n"
+            "    set_run: run_1\n"
+            "    set_handle: term_1\n"
+            "    change:\n"
+            "      - codex\n"
+            "      - claude\n"
+        )
+        prefs = routefile.load(self.write_routes(cfg))
+        self.assertEqual((prefs.status, prefs.problem), ("ok", None))
+        self.assertEqual(len(prefs.overlays), 1)
+        self.assertEqual(
+            (prefs.overlays[0].name, prefs.overlays[0].kind, prefs.overlays[0].change),
+            ("allow-codex-reviews", "review-family", ("codex", "claude")),
+        )
+
+        # Dispatching implement and review still works (never fails with routes_unavailable).
+        impl = routefile.resolve_dispatch(prefs, profile="build-fast")
+        self.assertEqual((impl.ok, impl.route), (True, "codex/gpt-6.2-sol/high"))
+        rev = routefile.resolve_dispatch(prefs, profile="review-deep", author_families={"OpenAI"})
+        self.assertEqual((rev.ok, rev.route, rev.review_independence, rev.claude_last_fallback),
+                         (True, "codex/gpt-6.2-sol/high", "same_provider", None))
+
+        # The pre-0.23.62 entry grants no routing exception: claude is still refused outside review_agents and deferred last.
+        explicit_claude = routefile.resolve_dispatch(prefs, profile="review-deep", route="claude/claude-opus-5-5/high")
+        self.assertEqual((explicit_claude.ok, explicit_claude.error_code), (False, "reviewer_agent_not_allowed"))
+        self.assertEqual(routefile.effective_profiles(prefs), prefs.profiles)
+
+        # An expired pre-0.23.62 review-family overlay auto-ends cleanly and preserves its agent list in ended_overlays.
+        expiring_cfg = cfg.replace("until: manual", "until: time:2026-12-03T00:00:00Z")
+        target = self.write_routes(expiring_cfg)
+        after = routefile.load(target, now=datetime(2026, 12, 3, 1, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual((after.status, after.overlays, len(after.ended_overlays)), ("ok", [], 1))
+        self.assertEqual(
+            (after.ended_overlays[0].name, after.ended_overlays[0].kind, after.ended_overlays[0].change),
+            ("allow-codex-reviews", "review-family", ("codex", "claude")),
+        )

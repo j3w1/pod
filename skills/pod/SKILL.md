@@ -96,20 +96,14 @@ review by a worker that changed nothing.
 - `review_agents` filters which agents may review; profile order decides. For automatic review
   selection, Pod builds the candidate list in profile order — the `on-refusal` list followed by the
   untried normal chain during a pending refusal hop on a review profile with `on-refusal`, or the
-  normal chain otherwise — drops ineligible routes (held, excluded, disabled, already-refused
-  routes per route on review profiles with `on-refusal` or by agent without it, disallowed by
+  normal chain otherwise — drops unusable routes (held, excluded, disabled, already-refused routes
+  per route on review profiles with `on-refusal` or by agent without it, disallowed by
   `review_agents` outside `on-refusal`, and the builder's own session), holds back eligible
-  normal-chain Anthropic routes without `--words`, and chooses the first route whose model family
-  did not author the candidate. Only when no different-family route is usable — every other family
-  authored the candidate, is paused/soft-drained or quota-held, refused this work, or is not
-  allowed — Pod selects a same-family route from the remaining eligible candidates (preferring a
-  different resolved model than the authoring route(s), then higher effort, then profile order,
-  always in a fresh session) and records `same_family_fallback` with the unusable different-family
-  routes and reasons. Only when no non-Anthropic route is usable at all (neither different-family
-  nor same-family), Pod picks the first held-back eligible Anthropic route listed in the profile's
-  normal chain and records `claude_last_fallback` with the unusable non-Anthropic routes. No
-  `--words`, prompt or `review-family` overlay is needed for either automatic fallback; once
-  another family is usable again, new reviews return to cross-family.
+  normal-chain Anthropic routes without `--words`, and picks the first eligible route in chain
+  order regardless of which model family authored the candidate (always in a fresh session). Only
+  when no non-Anthropic route is usable at all, Pod picks the first held-back eligible Anthropic
+  route listed in the profile's normal chain and records `claude_last_fallback` with the unusable
+  non-Anthropic routes; no `--words` or prompt is needed for that fallback.
 - On a provider refusal (the worker stopped or failed with no report), settle it with
   `pod accept aN --refused`; never rephrase, narrow or split the refused work to get past the
   refusal. A refused attempt is void, never counts toward `review_cap`, and requires no report.
@@ -118,12 +112,10 @@ review by a worker that changed nothing.
   over `Pin`: review profiles follow the reviewer-selection rule above; `implement` and
   `investigate` profiles (which do not accept `on-refusal`) skip every route on the refused agent.
 - To use a manual `Pin` or explicit `--route` on an Anthropic review route (or to run one ahead of
-  a usable non-Anthropic route outside a refusal hop), an agent outside `review_agents`, or a
-  same-family manual `Pin`, pass the person's own `--words` (or for a non-Claude route outside
-  `review_agents` or a same-family `Pin`, `--after aN --why "…"` after a failed, void, or
-  discarded-unreported allowed assignment on the same commit without a review result; `--after`/`--why`
-  never opens a Claude route; a `review-family` overlay lifts `reviewer_same_family` on a manual `Pin`
-  without per-dispatch `--words`).
+  a usable non-Anthropic route outside a refusal hop), or an agent outside `review_agents`, pass
+  the person's own `--words` (or for a non-Claude route outside `review_agents`, `--after aN --why "…"`
+  after a failed, void, or discarded-unreported allowed assignment on the same commit without a
+  review result; `--after`/`--why` never opens a Claude route).
 - A review keeps covering a file while that file's content stays the same, and a review that
   fails still covers the files it raised nothing required on. After a correction, review only
   the changed paths (`--paths`); after merging the target branch, only files whose content
@@ -218,7 +210,7 @@ Workers run only on routes the person enabled; the Pin, when set, is the only ro
 `on-refusal` routes (review profiles only), and optional `+mcp` or `+mcp:none|readonly|full` to also give the worker that browser scope; nothing else gives one), `--route` (which requires `--reason TEXT` whenever the route is outside every configured
 profile), `--exclude-agent AGENT`, and `--dry-run` (read-only routing and worker-cap preview).
 For `implement`, Pod refuses `--exclude-agent` if an excluded agent or pool matches any route in
-the named or default profile. Omit the flag and let review routing prefer a different family.
+the named or default profile; omit the flag.
 Without `--profile` or `--route`, it uses the Pin, else the role's
 default profile (`default_profiles`, defaulting to `build-fast`, `review-fast` and `scout` when
 present), else `preferred` on pre-profile configs. Host-wide `paused_agents` and
@@ -237,7 +229,7 @@ When a host or role worker cap is configured, new dispatches and follow-ups can 
 Pod sends the wake when a later command observes available capacity. Scouts are exempt unless
 the person sets an investigate cap. `pod models status` shows the caps.
 Choose by the task: its difficulty, risk and size. `pod models` is the person's TUI (and CLI flag twins `--pause`, `--drain`, `--unpause`,
-`--profile`, `--default-profile`, `--clear-default`, plus `pod models overlay set|end|list` for temporary host or `--scope objective:ID` profile and review-family overlays with the person's `--words`, automatic `closed:objective:ID` and `time:ISO` ends, the host `end --when reset:POOL --at ISO --source ID` hook, and a unified view of temporary settings) for comparing and configuring routes,
+`--profile`, `--default-profile`, `--clear-default`, plus `pod models overlay set|end|list` for temporary host or `--scope objective:ID` profile overlays with the person's `--words`, automatic `closed:objective:ID` and `time:ISO` ends, the host `end --when reset:POOL --at ISO --source ID` hook, and a unified view of temporary settings) for comparing and configuring routes,
 profiles and pool holds; do not change their preferences without their direction.
 
 ## Document types
