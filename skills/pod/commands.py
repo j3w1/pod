@@ -1095,7 +1095,8 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         route_skips = _route_skips(res.trace)
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
-                      **({"profile": res.profile, "mcp": res.mcp} if res.profile else {}),
+                      **({"profile": res.profile, "mcp": res.mcp, "profile_routes": list(res.profile_routes)} if res.profile else {}),
+                      **({"pinned": res.pinned} if res.pinned else {}),
                       **({"tab_role": tab_role} if tab_role else {}),
                       "browser_scope": routefile.browser_scope(
                           routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
@@ -1493,6 +1494,9 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
                   "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                   "follows": parent_id,
                   **({"profile": parent["profile"], "mcp": parent.get("mcp")} if parent.get("profile") else {}),
+                  **({"profile_routes": list(parent["profile_routes"])}
+                     if isinstance(parent.get("profile_routes"), list) else {}),
+                  **({"pinned": parent["pinned"]} if parent.get("pinned") else {}),
                   **({"tab_role": parent["tab_role"]} if parent.get("tab_role") else {}),
                   "browser_scope": parent.get("browser_scope") or "none"}
     text = packet(state, assignment, spec)
@@ -2725,7 +2729,10 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
             }
         review_ind, review_fb_reason, sff, clf = _review_proof(row)
         has_route_skips = "route_skips" in row and isinstance(row["route_skips"], list)
+        has_profile_routes = "profile_routes" in row and isinstance(row["profile_routes"], list)
         records.append({"assignment": row["id"], "role": row.get("role"), "profile": row.get("profile"),
+                        **({"profile_routes": list(row["profile_routes"])} if has_profile_routes else {}),
+                        **({"pinned": row["pinned"]} if row.get("pinned") else {}),
                         **({"follows": row["follows"]} if row.get("follows") else {}),
                         **({"review_family_overlay": row["review_family_overlay"]} if row.get("review_family_overlay") else {}),
                         **({"review_independence": review_ind} if review_ind else {}),

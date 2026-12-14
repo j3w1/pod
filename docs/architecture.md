@@ -301,6 +301,13 @@ objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged
   for `detail`, empty on a first-route pick; follow-ups and older records carry none) on its
   assignment for every route skipped or blocked before the selected one, surfaced inside
   `assignment_records[]` and summarised on text `pod status` assignment lines.
+  When a manual Pin was in force and resolution chose the Pin, the assignment records
+  `pinned: "<agent/model/effort>"` (omitted when no Pin was in force, including refusal hops that
+  bypass the Pin). Whenever a dispatch resolves a profile, the assignment records
+  `profile_routes: ["agent/model/effort", …]`—that profile's effective route list at dispatch time
+  after active profile overlays—next to `profile`. Both values are captured from the resolution
+  Pod actually used (never re-derived later) and surfaced inside `assignment_records[]` of
+  `pod status --json`; older records without them stay valid and omit the keys.
   `pod config edit` edits a copy and saves under the same `.config.lock` as `pod models`: it
   refuses a symlinked or non-regular file, a failed or missing editor and an editor output that is
   not a regular file; under the lock it first checks the live file is the same file with the same
@@ -328,7 +335,8 @@ objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged
   receipt, such as a delivery without both ids or an empty message, keeps it unknown. `--retry` settles the same way from
   `request-show`, and only from Orca's receipt: no title match, and a missing or
   `outcome_unknown` receipt keeps the follow-up unknown. The follow-up is a new
-  assignment with `follows: aN` and aN's role, profile, worktree and browser scope. The assignment
+  assignment with `follows: aN` and aN's role, profile, `profile_routes` and `pinned` (when
+  recorded on aN), worktree and browser scope. The assignment
   and Task title use aN's effective route when it is a valid `agent/model/effort` route, with
   aN's requested route as the fallback. Before reading the parent's Task or logging an
   assignment, Pod refuses missing or invalid preferences with `routes_unavailable`, refuses a
