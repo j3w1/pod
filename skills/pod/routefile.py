@@ -1803,7 +1803,7 @@ def _resolve_dispatch_once(
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
                           review_family_overlay=rf_overlay.name if rf_overlay is not None else None,
                           review_family_overlay_words=rf_overlay.words if rf_overlay is not None else None,
-                          pinned=chosen,
+                          pinned=chosen if route is None else None,
                           profile_routes=prof.routes if prof is not None else ())
 
     # Ordered candidate list in profile order: explicit --route, else (during a pending refusal hop on a

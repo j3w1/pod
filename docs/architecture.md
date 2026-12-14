@@ -301,9 +301,9 @@ objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged
   for `detail`, empty on a first-route pick; follow-ups and older records carry none) on its
   assignment for every route skipped or blocked before the selected one, surfaced inside
   `assignment_records[]` and summarised on text `pod status` assignment lines.
-  When a manual Pin was in force and resolution chose the Pin, the assignment records
-  `pinned: "<agent/model/effort>"` (omitted when no Pin was in force, including refusal hops that
-  bypass the Pin). Whenever a dispatch resolves a profile, the assignment records
+  When a manual Pin was in force and selected the route, the assignment records
+  `pinned: "<agent/model/effort>"` (omitted when no Pin was in force, on refusal hops that
+  bypass the Pin, or when an explicit `--route` chose the route). Whenever a dispatch resolves a profile, the assignment records
   `profile_routes: ["agent/model/effort", …]`—that profile's effective route list at dispatch time
   after active profile overlays—next to `profile`. Both values are captured from the resolution
   Pod actually used (never re-derived later) and surfaced inside `assignment_records[]` of

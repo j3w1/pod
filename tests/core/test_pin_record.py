@@ -171,11 +171,18 @@ class PinAndProfileRoutesRecordTests(CoreCase):
         self.assertNotIn("profile_routes", r1)
         self.assertNotIn("pinned", r1)
 
-        # Pinned explicit --route without a profile: records pinned, omits profile_routes.
-        self.write_pin_config(pinned="claude/opus/high")
+        # Pinned dispatch without a profile (no investigate profile configured, no --route):
+        # Pin selects the route, so pinned is recorded while profile_routes is omitted.
+        no_investigate_profile = (
+            PIN_CONFIG
+            .replace("pinned: null\n", "pinned: claude/opus/high\n")
+            .replace("  scout: investigate antigravity/gemini-4-neon/medium codex/gpt-6.1-terra/high\n", "")
+            .replace("  investigate: scout\n", "")
+        )
+        self.write_routes(no_investigate_profile)
         pinned = commands.dispatch(
-            self.repo, None, role="investigate", route="claude/opus/high", reason="pinned check",
-            title="explicit pinned", spec="Look again.",
+            self.repo, None, role="investigate",
+            title="pinned without profile", spec="Look again.",
         )
         e2 = self.assignment_entry(pinned["assignment"])
         self.assertNotIn("profile", e2)
@@ -184,6 +191,45 @@ class PinAndProfileRoutesRecordTests(CoreCase):
         r2 = self.record_by_id(pinned["assignment"])
         self.assertNotIn("profile_routes", r2)
         self.assertEqual(r2["pinned"], "claude/opus/high")
+
+    def test_explicit_route_matching_pin_omits_pinned(self):
+        # Explicit --route equal to the configured Pin (no profile): caller chose the route,
+        # Pin only permitted it, so pinned must not be recorded.
+        self.write_pin_config(pinned="claude/opus/high")
+        prefs = routefile.load()
+        res = routefile.resolve_dispatch(
+            prefs, role="investigate", route="claude/opus/high", reason="explicit",
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.route, "claude/opus/high")
+        self.assertIsNone(res.pinned)
+
+        disp = commands.dispatch(
+            self.repo, None, role="investigate", route="claude/opus/high", reason="explicit",
+            title="explicit matching pin", spec="Check explicitly.",
+        )
+        self.assertEqual(disp["route"], "claude/opus/high")
+        e1 = self.assignment_entry(disp["assignment"])
+        self.assertNotIn("pinned", e1)
+        self.assertNotIn("profile_routes", e1)
+        r1 = self.record_by_id(disp["assignment"])
+        self.assertNotIn("pinned", r1)
+        self.assertNotIn("profile_routes", r1)
+
+        # Explicit --route equal to the configured Pin with a profile: omits pinned, keeps profile_routes.
+        self.write_pin_config(pinned="codex/gpt-6.1-terra/high")
+        disp_prof = commands.dispatch(
+            self.repo, None, profile="build-fast", route="codex/gpt-6.1-terra/high",
+            title="explicit matching pin with profile", spec="Implement explicitly.", paths_=["src/"],
+        )
+        self.assertEqual(disp_prof["route"], "codex/gpt-6.1-terra/high")
+        expected_routes = ["antigravity/gemini-4-neon/medium", "codex/gpt-6.1-terra/high"]
+        e2 = self.assignment_entry(disp_prof["assignment"])
+        self.assertNotIn("pinned", e2)
+        self.assertEqual(e2["profile_routes"], expected_routes)
+        r2 = self.record_by_id(disp_prof["assignment"])
+        self.assertNotIn("pinned", r2)
+        self.assertEqual(r2["profile_routes"], expected_routes)
 
     def test_refusal_hop_bypasses_pin_and_records_profile_routes(self):
         self.write_pin_config(pinned="codex/gpt-6.1-terra/high")
