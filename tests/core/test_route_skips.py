@@ -116,7 +116,7 @@ class RouteSkipsTests(CoreCase):
             impl_line,
         )
 
-    def test_pod1_author_family_and_refusal_skips_for_implement_investigate_and_review(self):
+    def test_pod1_chain_order_and_refusal_skips_for_implement_investigate_and_review(self):
         # Implement: first attempt refused -> second dispatch skips refused agent with provider_refusal.
         impl1 = commands.dispatch(self.repo, None, role="implement", title="impl one", spec="Build.", paths_=["src/"])
         self.assertEqual(impl1["route"], "antigravity/gemini-4-neon/medium")
@@ -140,27 +140,22 @@ class RouteSkipsTests(CoreCase):
         self.finish(inv2["task"], {"outcome": "succeeded", "summary": "read"})
         commands.accept(self.repo, None, inv2["assignment"])
 
-        # Review: author is OpenAI (codex/gpt-6.1-terra/high) -> first route codex skipped with author_family.
-        rev1 = commands.dispatch(self.repo, None, role="review", title="rev cross", spec="Review.")
-        self.assertEqual(rev1["route"], "antigravity/gemini-4-neon/high")
-        self.assertEqual(rev1["review_independence"], "cross_provider_fallback")
-        # Settle rev1 as refused -> next review hops to on-refusal chain (claude/sonnet/high), then refuse that too
-        # so the third review skips claude/sonnet/high with provider_refusal and picks antigravity/gemini-4-neon/high?
-        # Even simpler: pause claude so refusal hop skips claude (paused) and antigravity (provider_refusal),
-        # or test refusal hop skipping refused route directly:
+        # Review: author is OpenAI (codex/gpt-6.1-terra/high) -> first route codex is picked in chain order (no author_family skip).
+        rev1 = commands.dispatch(self.repo, None, role="review", title="rev chain", spec="Review.")
+        self.assertEqual(rev1["route"], "codex/gpt-6.1-terra/high")
+        self.assertEqual(rev1["review_independence"], "same_provider")
         self.stop_worker(rev1["task"])
-        commands.accept(self.repo, None, rev1["assignment"], refused=True, why="gemini refused")
+        commands.accept(self.repo, None, rev1["assignment"], refused=True, why="codex refused")
 
         rev2 = commands.dispatch(self.repo, None, role="review", title="rev hop1", spec="Review.")
         self.assertEqual(rev2["route"], "claude/sonnet/high")
         self.stop_worker(rev2["task"])
         commands.accept(self.repo, None, rev2["assignment"], refused=True, why="claude refused")
 
-        # Next hop skips claude/sonnet/high (provider_refusal), antigravity/gemini-4-neon/high (provider_refusal),
-        # and lands on codex/gpt-6.1-terra/high (same_family_fallback) with both refusal skips recorded.
+        # Next hop skips claude/sonnet/high (provider_refusal) and lands on antigravity/gemini-4-neon/high.
         rev3 = commands.dispatch(self.repo, None, role="review", title="rev hop2", spec="Review.")
-        self.assertEqual(rev3["route"], "codex/gpt-6.1-terra/high")
-        self.assertEqual(rev3["review_independence"], "same_family_fallback")
+        self.assertEqual(rev3["route"], "antigravity/gemini-4-neon/high")
+        self.assertEqual(rev3["review_independence"], "cross_provider_fallback")
 
         status_doc = commands.status(self.repo, None, remote=False, typed=True)
         impl2_skips = self.record_by_id(impl2["assignment"], typed_status=status_doc)["route_skips"]
@@ -182,14 +177,7 @@ class RouteSkipsTests(CoreCase):
             }],
         )
         rev1_rec = self.record_by_id(rev1["assignment"], typed_status=status_doc)
-        self.assertEqual(
-            rev1_rec["route_skips"],
-            [{
-                "route": "codex/gpt-6.1-terra/high",
-                "code": "author_family",
-                "detail": "same family as the work's authors",
-            }],
-        )
+        self.assertEqual(rev1_rec["route_skips"], [])
         self.assertEqual(rev1_rec["refusal"]["kind"], "provider_refusal")
 
         rev3_rec = self.record_by_id(rev3["assignment"], typed_status=status_doc)
@@ -201,17 +189,13 @@ class RouteSkipsTests(CoreCase):
                     "code": "provider_refusal",
                     "detail": "route skipped after a provider refusal",
                 },
-                {
-                    "route": "antigravity/gemini-4-neon/high",
-                    "code": "provider_refusal",
-                    "detail": "route skipped after a provider refusal",
-                },
             ],
         )
-        # Existing review fields and refusal records stay intact.
-        self.assertEqual(rev3_rec["review_independence"], "same_family_fallback")
-        self.assertEqual(rev3_rec["effective_route"]["fallback_tag"], "same_family_fallback")
-        self.assertIn("same_family_fallback", rev3_rec)
+        # Existing review fields and refusal records stay intact; removed same-family fields are absent.
+        self.assertEqual(rev3_rec["review_independence"], "cross_provider_fallback")
+        self.assertEqual(rev3_rec["effective_route"]["fallback_tag"], "cross_provider_fallback")
+        self.assertNotIn("same_family_fallback", rev3_rec)
+        self.assertNotIn("review_family_overlay", rev3_rec)
         self.assertEqual(rev3_rec["refusal_of"]["assignment"], rev2["assignment"])
 
     def test_pod2_first_route_pick_pin_explicit_route_and_older_record_distinction(self):
@@ -264,17 +248,17 @@ class RouteSkipsTests(CoreCase):
             self.assertNotIn("skipped:", line)
 
     def test_pod3_status_surface_keys_events_and_review_fields_unchanged(self):
-        # Author with OpenAI, pause Google -> same-family fallback review with skips and review fields.
-        self.write_profile_config(paused="  agy-gemini: owner=quota-monitor quota exhausted\n")
+        # Author with Google, pause codex -> review skips paused codex and picks Gemini with skips and review fields.
+        self.write_profile_config(paused="  codex: owner=quota-monitor quota exhausted\n")
         impl = commands.dispatch(self.repo, None, role="implement", title="build", spec="Build.", paths_=["src/"])
-        self.assertEqual(impl["route"], "codex/gpt-6.1-terra/high")
+        self.assertEqual(impl["route"], "antigravity/gemini-4-neon/medium")
         commit = self.commit({"src/m.py": "m = 1\n"})
         self.finish(impl["task"], {"outcome": "succeeded", "commit": commit, "summary": "done"})
         commands.accept(self.repo, None, impl["assignment"], integrated=commit)
 
         rev = commands.dispatch(self.repo, None, role="review", title="review", spec="Review.")
-        self.assertEqual(rev["route"], "codex/gpt-6.1-terra/high")
-        self.assertEqual(rev["review_independence"], "same_family_fallback")
+        self.assertEqual(rev["route"], "antigravity/gemini-4-neon/high")
+        self.assertEqual(rev["review_independence"], "same_provider_fallback")
 
         status_json = commands.status(self.repo, None, remote=False, typed=True)
         self.assertNotIn("route_skips", status_json)
@@ -305,14 +289,14 @@ class RouteSkipsTests(CoreCase):
         for rec in row["assignment_records"]:
             self.assertLessEqual({ev["kind"] for ev in rec["events"]}, {"dispatched", "accepted", "review_verdict"})
 
-        # Review fields preserved alongside route_skips inside assignment_records[].
+        # Review fields preserved alongside route_skips inside assignment_records[]; removed fields absent.
         rev_rec = next(item for item in row["assignment_records"] if item["assignment"] == rev["assignment"])
-        self.assertEqual(rev_rec["review_independence"], "same_family_fallback")
-        self.assertTrue(rev_rec["effective_route"]["fallback_reason"])
-        self.assertEqual(rev_rec["same_family_fallback"]["unusable_routes"][0]["reason"], "quota")
+        self.assertEqual(rev_rec["review_independence"], "same_provider_fallback")
+        self.assertNotIn("same_family_fallback", rev_rec)
+        self.assertNotIn("review_family_overlay", rev_rec)
         self.assertEqual(
             [(s["route"], s["code"]) for s in rev_rec["route_skips"]],
-            [("antigravity/gemini-4-neon/high", "paused_agent")],
+            [("codex/gpt-6.1-terra/high", "paused_agent")],
         )
 
     def test_retry_and_follow_up_record_their_own_resolution(self):
@@ -375,7 +359,7 @@ class RouteSkipsTests(CoreCase):
         steps = [
             routefile.TraceStep("antigravity/gemini-4-neon/medium", "skipped", "paused_agent",
                                 f"Skipped: {reason}"),
-            routefile.TraceStep("codex/gpt-6.1-terra/high", "blocked", "author_family",
+            routefile.TraceStep("codex/gpt-6.1-terra/high", "blocked", "reviewer_agent_not_allowed",
                                 f"Blocked: {win_path} secret overlay reason"),
             routefile.TraceStep("claude/opus/high", "skipped", "effort_not_supported",
                                 f"Exception text: {file_uri} /[sample]"),
@@ -396,8 +380,8 @@ class RouteSkipsTests(CoreCase):
             [
                 {"route": "antigravity/gemini-4-neon/medium", "code": "paused_agent",
                  "detail": "route held: paused"},
-                {"route": "codex/gpt-6.1-terra/high", "code": "author_family",
-                 "detail": "same family as the work's authors"},
+                {"route": "codex/gpt-6.1-terra/high", "code": "reviewer_agent_not_allowed",
+                 "detail": "route not allowed as a reviewer"},
                 {"route": "claude/opus/high", "code": "effort_not_supported",
                  "detail": "effort not supported"},
                 {"route": "antigravity/gemini-4-neon/medium", "code": "pinned_agent_excluded",
@@ -631,8 +615,8 @@ class RouteSkipsTests(CoreCase):
             "  review-codex-then-claude: review codex/gpt-6.2-sol/high antigravity/claude-opus-5-5/high claude/claude-opus-5-5/high\n"
             "  review-mixed-order: review claude/claude-sonnet-5-5/high codex/gpt-6.2-sol/high "
             "antigravity/claude-opus-5-5/high claude/claude-opus-5-5/high\n"
-            "  review-same-family-tail: review antigravity/claude-opus-5-5/high codex/gpt-6.1-terra/high "
-            "antigravity/gemini-4-neon/high claude/claude-opus-5-5/high\n"
+            "  review-deferred-tail: review antigravity/claude-opus-5-5/high antigravity/gemini-4-neon/high "
+            "codex/gpt-6.1-terra/high claude/claude-opus-5-5/high\n"
         )
         self.write_routes(cfg)
         self.commit({"src/app.py": "print('ok')\n"})
@@ -661,7 +645,7 @@ class RouteSkipsTests(CoreCase):
         self.finish(r4["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         commands.accept(self.repo, None, r4["assignment"])
 
-        # 4. Same-family non-Anthropic fallback with earlier deferred AGY Claude and later disabled Anthropic candidate ->
+        # 4. Non-Anthropic pick with earlier deferred AGY Claude, paused Gemini, and later disabled Anthropic candidate ->
         #    keeps earlier claude_last_deferred and paused Gemini, drops selected Codex and later Anthropic candidate.
         self.write_routes(cfg)
         impl = commands.dispatch(self.repo, None, profile="build-codex", title="author openai", spec="Build.", paths_=["src/"])
@@ -669,9 +653,9 @@ class RouteSkipsTests(CoreCase):
         self.finish(impl["task"], {"outcome": "succeeded", "commit": commit, "summary": "done"})
         commands.accept(self.repo, None, impl["assignment"], integrated=commit)
         self.write_routes(cfg + "paused_agents: [agy-gemini]\n")
-        r5 = commands.dispatch(self.repo, None, profile="review-same-family-tail", title="same family", spec="Review.")
+        r5 = commands.dispatch(self.repo, None, profile="review-deferred-tail", title="deferred tail", spec="Review.")
         self.assertEqual((r5["route"], r5["review_independence"]),
-                         ("codex/gpt-6.1-terra/high", "same_family_fallback"))
+                         ("codex/gpt-6.1-terra/high", "same_provider"))
 
         status_doc = commands.status(self.repo, None, remote=False, typed=True)
         self.assertEqual(

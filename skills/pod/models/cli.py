@@ -325,11 +325,8 @@ def _overlay_parser() -> argparse.ArgumentParser:
     set_p.add_argument("--profile", action="append", default=[], metavar="NAME=SPEC",
                        help="profile route override (routes only; base profile controls role, MCP and browser scope): "
                             "NAME='<route1> [<route2> ...]' (repeatable)")
-    set_p.add_argument("--allow-same-family", action="append", default=[], metavar="AGENT[,AGENT...]",
-                       help="review-family overlay: agent(s) allowed to review their own model family's work "
-                            "(comma-separated or repeatable)")
     set_p.add_argument("--kind", default=None,
-                       help="overlay kind: profile or review-family (inferred from --profile or --allow-same-family)")
+                       help="overlay kind: profile (default)")
     set_p.add_argument("--scope", default="host", help="overlay scope: host (default) or objective:ID")
     set_p.add_argument("--until", default=None,
                        help="when the overlay ends: manual (default for host), closed:objective:ID "
@@ -355,23 +352,13 @@ def _overlay_parser() -> argparse.ArgumentParser:
 
 
 def _overlay_set(args) -> int:
-    if args.profile and args.allow_same_family:
-        raise PodError("overlay_invalid",
-                       "Cannot combine --profile and --allow-same-family in the same overlay.",
-                       fix="set a profile overlay with --profile or a review-family overlay with --allow-same-family")
     if args.kind is None:
-        kind = "review-family" if args.allow_same_family else "profile"
+        kind = "profile"
     else:
         if args.kind not in routefile.OVERLAY_KINDS:
             raise PodError("overlay_invalid", f"Invalid overlay kind {args.kind!r}.",
-                           fix="omit --kind or pass --kind profile or --kind review-family")
+                           fix="omit --kind or pass --kind profile")
         kind = args.kind
-        if kind == "profile" and args.allow_same_family:
-            raise PodError("overlay_invalid", "--allow-same-family goes with kind 'review-family', not 'profile'.",
-                           fix="omit --kind or pass --kind review-family")
-        if kind == "review-family" and args.profile:
-            raise PodError("overlay_invalid", "--profile goes with kind 'profile', not 'review-family'.",
-                           fix="omit --kind or pass --kind profile, or use --allow-same-family AGENT[,AGENT...]")
     try:
         scope = routefile.validate_overlay_scope(args.scope)
     except ValueError as exc:
@@ -403,51 +390,33 @@ def _overlay_set(args) -> int:
         raise PodError("overlay_words_required",
                        "Only the person changes preferences: --words is required when setting an overlay.",
                        fix="pass --words '<the person's own words>'")
-    parsed_change: dict[str, tuple[str, ...]] | tuple[str, ...]
-    if kind == "profile":
-        if not args.profile:
-            raise PodError("overlay_invalid", "A profile overlay needs at least one --profile NAME=SPEC.",
+    if not args.profile:
+        raise PodError("overlay_invalid", "A profile overlay needs at least one --profile NAME=SPEC.",
+                       fix="pass --profile 'NAME=<agent/model/effort> [...]' (routes only; base controls role, MCP and browser scope)")
+    parsed_profiles: dict[str, tuple[str, ...]] = {}
+    for item in args.profile:
+        if "=" not in item:
+            raise PodError("profile_invalid", f"{item!r} must use NAME=SPEC format.",
                            fix="pass --profile 'NAME=<agent/model/effort> [...]' (routes only; base controls role, MCP and browser scope)")
-        parsed_profiles: dict[str, tuple[str, ...]] = {}
-        for item in args.profile:
-            if "=" not in item:
-                raise PodError("profile_invalid", f"{item!r} must use NAME=SPEC format.",
-                               fix="pass --profile 'NAME=<agent/model/effort> [...]' (routes only; base controls role, MCP and browser scope)")
-            pname, spec = item.split("=", 1)
-            pname, spec = pname.strip(), spec.strip()
-            if not pname or not spec:
-                raise PodError("profile_invalid", f"{item!r} must name both a profile and its routes.",
-                               fix="pass --profile 'NAME=<agent/model/effort> [...]' (routes only; base controls role, MCP and browser scope)")
-            if pname in parsed_profiles:
-                raise PodError("profile_invalid", f"Profile {pname!r} is named more than once in this overlay.",
-                               fix="name each profile once")
-            try:
-                parsed_profiles[pname] = routefile.parse_overlay_routes(pname, spec)
-            except ValueError as exc:
-                fix = (
-                    f"set {routefile.REFUSAL_MARKER} routes on a review base profile with `pod models --profile`, "
-                    "and pass only normal routes in an overlay"
-                    if routefile.REFUSAL_MARKER in str(exc) else
-                    "pass routes only as '<agent/model/effort> [...]'; the base profile controls role, MCP, browser scope and on-refusal routes"
-                )
-                raise PodError("profile_invalid", str(exc), fix=fix) from exc
-        parsed_change = parsed_profiles
-    else:
-        if not args.allow_same_family:
-            raise PodError("overlay_invalid", "A review-family overlay needs --allow-same-family AGENT[,AGENT...].",
-                           fix="pass --allow-same-family codex (or comma-separated lowercase agent names)")
-        raw_agents: list[str] = []
-        for item in args.allow_same_family:
-            parts = [part.strip() for part in item.split(",")]
-            if not parts or any(not part for part in parts):
-                raise PodError("agent_invalid", f"{item!r} is not a valid comma-separated list of agent names.",
-                               fix="pass plain lowercase agent names such as codex or codex,antigravity")
-            raw_agents.extend(parts)
+        pname, spec = item.split("=", 1)
+        pname, spec = pname.strip(), spec.strip()
+        if not pname or not spec:
+            raise PodError("profile_invalid", f"{item!r} must name both a profile and its routes.",
+                           fix="pass --profile 'NAME=<agent/model/effort> [...]' (routes only; base controls role, MCP and browser scope)")
+        if pname in parsed_profiles:
+            raise PodError("profile_invalid", f"Profile {pname!r} is named more than once in this overlay.",
+                           fix="name each profile once")
         try:
-            parsed_change = routefile.parse_overlay_agents(args.name, raw_agents)
+            parsed_profiles[pname] = routefile.parse_overlay_routes(pname, spec)
         except ValueError as exc:
-            raise PodError("agent_invalid", str(exc),
-                           fix="pass plain lowercase agent names such as codex or codex,antigravity (each named once)") from exc
+            fix = (
+                f"set {routefile.REFUSAL_MARKER} routes on a review base profile with `pod models --profile`, "
+                "and pass only normal routes in an overlay"
+                if routefile.REFUSAL_MARKER in str(exc) else
+                "pass routes only as '<agent/model/effort> [...]'; the base profile controls role, MCP, browser scope and on-refusal routes"
+            )
+            raise PodError("profile_invalid", str(exc), fix=fix) from exc
+    parsed_change = parsed_profiles
     try:
         words = routefile.clean_overlay_text(args.words, "words", required=True)
         reason = routefile.clean_overlay_text(args.reason, "reason")
@@ -477,13 +446,9 @@ def _overlay_set(args) -> int:
     temporary = routefile.temporary_view(result)
     if args.json:
         _emit({"overlay": routefile.overlay_as_dict(overlay), "overlays": active, "temporary": temporary})
-    elif kind == "profile" and isinstance(parsed_change, dict):
+    else:
         covered = ", ".join(parsed_change)
         print(f"Set overlay {overlay.name} (scope {overlay.scope}, until {overlay.until}): {covered}")
-    else:
-        allowed = ", ".join(parsed_change)
-        print(f"Set overlay {overlay.name} (review-family, scope {overlay.scope}, until {overlay.until}): "
-              f"allow same-family {allowed}")
     return 0
 
 
@@ -603,18 +568,8 @@ def _overlay_end(args) -> int:
         ended_profiles = list(dict.fromkeys(
             pname for ov in ended if ov.kind == "profile" and isinstance(ov.change, dict) for pname in ov.change
         ))
-        ended_agents = list(dict.fromkeys(
-            agent for ov in ended if ov.kind == "review-family" and isinstance(ov.change, tuple) for agent in ov.change
-        ))
         if not remaining:
-            if ended_profiles and ended_agents:
-                print(f"Ended overlay{'s' if len(ended) != 1 else ''}: {names}. "
-                      f"Base routes apply; same-family review refusal restored for {', '.join(ended_agents)}.")
-            elif ended_agents:
-                print(f"Ended overlay{'s' if len(ended) != 1 else ''}: {names}. "
-                      f"Same-family review refusal restored for {', '.join(ended_agents)}.")
-            else:
-                print(f"Ended overlay{'s' if len(ended) != 1 else ''}: {names}. Base routes apply.")
+            print(f"Ended overlay{'s' if len(ended) != 1 else ''}: {names}. Base routes apply.")
         else:
             rem_names = ", ".join(ov.name for ov in remaining)
             noun = "overlay" if len(remaining) == 1 else "overlays"
@@ -636,21 +591,6 @@ def _overlay_end(args) -> int:
                         for pname, ov_name in per_profile
                     )
                     parts.append(f"Active now: {details}.")
-            if ended_agents:
-                rem_rf = routefile.review_family_overlays(result, scope=check_scope)
-                per_agent = [(agent, rem_rf[agent].name if agent in rem_rf else None) for agent in ended_agents]
-                agent_covers = [ov_name for _a, ov_name in per_agent if ov_name is not None]
-                if not agent_covers:
-                    suffix = "" if ended_profiles else f" (remaining active {noun}: {rem_names})"
-                    parts.append(f"Same-family review refusal restored for {', '.join(ended_agents)}{suffix}.")
-                elif len(agent_covers) == len(per_agent) and len(set(agent_covers)) == 1:
-                    parts.append(f"Overlay {agent_covers[0]} still allows same-family reviews for {', '.join(ended_agents)}.")
-                else:
-                    details = ", ".join(
-                        f"{agent} ({f'overlay {ov_name}' if ov_name else 'refused'})"
-                        for agent, ov_name in per_agent
-                    )
-                    parts.append(f"Same-family review status: {details}.")
             print(f"Ended overlay{'s' if len(ended) != 1 else ''}: {names}. {' '.join(parts)}")
     return 0
 

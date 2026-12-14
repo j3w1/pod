@@ -420,48 +420,35 @@ class EditTests(ModelCase):
         self.assertEqual(caught.exception.code, "preferences_edit_unsafe")
         self.assertEqual(target.read_bytes(), before)
 
-    def test_review_family_overlay_add_end_validation_and_base_profile_deletes(self):
+    def test_review_family_overlay_kind_is_refused_and_historical_ended_entry_reads(self):
         target = self.write_routes(
             ROUTES + "profiles:\n  build-fast: implement codex/gpt-6.1-sol/high\n"
-            "  extra: review codex/gpt-6.1-sol/high\n"
-            "overlays: []  # keep overlay comment\n"
+            "ended_overlays:\n"
+            "  - name: old-rf\n"
+            "    kind: review-family\n"
+            "    scope: host\n"
+            "    until: manual\n"
+            '    words: "old allowance"\n'
+            "    set_by: alice\n"
+            "    set_at: 2026-12-01T22:00:00Z\n"
+            "    ended_by: bob\n"
+            "    ended_at: 2026-12-02T22:00:00Z\n"
+            "    change:\n"
+            "      - codex\n"
         )
-        ov = routefile.Overlay(
-            name="codex-reviews", kind="review-family", change=("codex", "antigravity"),
-            scope="host", until="manual", words="allow codex and agy",
-            reason="quota window", source="card-7", set_by="alice", set_at="2026-12-02T22:00:00Z",
-        )
-        res = edit.apply(overlay_add=ov)
-        self.assertEqual(len(res.overlays), 1)
-        self.assertEqual((res.overlays[0].kind, res.overlays[0].change), ("review-family", ("codex", "antigravity")))
-        self.assertIn("overlays:  # keep overlay comment\n", target.read_text())
-
-        # A review-family overlay does NOT block deleting a base profile.
-        res_del = edit.apply(profiles={"extra": None})
-        self.assertNotIn("extra", res_del.profiles)
-        self.assertEqual([item.name for item in res_del.overlays], ["codex-reviews"])
-
-        # Invalid review-family payloads are refused cleanly without touching the file.
+        loaded = routefile.load(target)
+        self.assertEqual((loaded.status, len(loaded.ended_overlays), loaded.ended_overlays[0].kind),
+                         ("ok", 1, "review-family"))
         before = target.read_bytes()
-        for bad_change in ((), ("Codex",), ("codex", "codex"), ("codex/gpt-6.1-sol/high",)):
-            with self.subTest(bad_change=bad_change):
-                bad_ov = routefile.Overlay(
-                    name="bad-rf", kind="review-family", change=bad_change,
-                    scope="host", until="manual", words="bad", set_by="alice", set_at="2026-12-02T22:01:00Z",
-                )
-                with self.assertRaises(PodError) as caught:
-                    edit.apply(overlay_add=bad_ov)
-                self.assertEqual(caught.exception.code, "agent_invalid")
-        self.assertEqual(target.read_bytes(), before)
-
-        # Ending moves it to ended_overlays and restores overlays: [].
-        res_end, ended = edit.end_overlay(
-            name="codex-reviews", by="bob", at="2026-12-02T22:30:00Z", words="revert reviews",
+        bad_ov = routefile.Overlay(
+            name="codex-reviews", kind="review-family", change=("codex",),
+            scope="host", until="manual", words="allow codex",
+            set_by="alice", set_at="2026-12-02T22:00:00Z",
         )
-        self.assertEqual((res_end.overlays, len(ended), len(res_end.ended_overlays)), ([], 1, 1))
-        self.assertEqual((res_end.ended_overlays[0].kind, res_end.ended_overlays[0].change),
-                         ("review-family", ("codex", "antigravity")))
-        self.assertIn("overlays: []  # keep overlay comment\n", target.read_text())
+        with self.assertRaises(PodError) as caught:
+            edit.apply(overlay_add=bad_ov)
+        self.assertEqual(caught.exception.code, "overlay_invalid")
+        self.assertEqual(target.read_bytes(), before)
 
     def test_objective_scoped_overlay_validates_open_objective_and_preserves_setter_fields(self):
         from pod import log

@@ -285,61 +285,38 @@ class DrawTests(WorkspaceCase):
             self.assertIn("owned by alice", self.space.message)
             self.assertEqual(self.target.read_bytes(), before)
 
-    def test_tui_profiles_tab_renders_review_quota_fallback_and_recovers_when_hold_clears(self):
+    def test_tui_profiles_tab_renders_chain_order_review_and_claude_last_fallback(self):
         cfg = (
             "schema: pod/v2\nroutes:\n"
             "  codex/gpt-6.1-terra/high: enabled\n"
             "  antigravity/gemini-4-neon/high: enabled\n"
+            "  claude/claude-sonnet-5-5/high: enabled\n"
             "preferred: null\npinned: null\n"
-            "review_agents: [codex, antigravity]\n"
+            "review_agents: [codex, antigravity, claude]\n"
             "profiles:\n"
-            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high\n"
+            "  review-fast: review codex/gpt-6.1-terra/high antigravity/gemini-4-neon/high claude/claude-sonnet-5-5/high\n"
         )
-        self.write_routes(cfg + "paused_agents:\n  agy-gemini: quota\n")
+        self.write_routes(cfg)
         self.space.reload()
         self.keys("\t", "a", "a")  # Profiles tab, author None -> Google -> OpenAI
         self.assertEqual(self.space.what_if_author, "OpenAI")
+        chain_screen = "\n".join(text(self.space.lines(120, 30)))
+        self.assertIn("What-If exclude:", chain_screen)
+        self.assertIn("Selected: codex/gpt-6.1-terra/high", chain_screen)
+        self.assertIn("Review tag: same_provider", chain_screen)
+        self.assertNotIn("Fallback:", chain_screen)
+        # Pause every non-Anthropic route -> Claude last fallback renders and recovers when cleared.
+        self.write_routes(cfg + "paused_agents:\n  codex: quota\n  agy-gemini: quota\n")
+        self.space.reload()
         held_screen = "\n".join(text(self.space.lines(120, 30)))
-        self.assertIn("What-If exclude:", held_screen)
-        self.assertIn("Review tag: same_family_fallback", held_screen)
+        self.assertIn("Selected: claude/claude-sonnet-5-5/high", held_screen)
+        self.assertIn("Review tag: claude_last_fallback", held_screen)
         self.assertIn("Fallback:", held_screen)
-        self.assertIn("agy-gemini", held_screen)
-        self.assertNotIn("Skipped codex/gpt-6.1-terra/high: model family", held_screen)
-        # Clear the hold -> returns to cross-family display.
         self.write_routes(cfg)
         self.space.reload()
         clear_screen = "\n".join(text(self.space.lines(120, 30)))
-        self.assertIn("Review tag: cross_provider_fallback", clear_screen)
-        self.assertIn("Selected: antigravity/gemini-4-neon/high", clear_screen)
+        self.assertIn("Selected: codex/gpt-6.1-terra/high", clear_screen)
         self.assertNotIn("Fallback:", clear_screen)
-
-    def test_tui_profiles_tab_renders_review_family_overlay_preview(self):
-        cfg = (
-            "schema: pod/v2\nroutes:\n"
-            "  codex/gpt-6.1-terra/high: enabled\n"
-            "preferred: null\npinned: codex/gpt-6.1-terra/high\n"
-            "review_agents: [codex]\n"
-            "profiles:\n"
-            "  review-fast: review codex/gpt-6.1-terra/high\n"
-            "overlays:\n"
-            "  - name: codex-reviews\n"
-            "    kind: review-family\n"
-            "    scope: host\n"
-            "    until: manual\n"
-            '    words: "codex may review codex"\n'
-            "    set_by: alice\n"
-            "    set_at: 2026-12-02T22:00:00Z\n"
-            "    change:\n"
-            "      - codex\n"
-        )
-        self.write_routes(cfg)
-        self.space.reload()
-        self.keys("\t", "a", "a")  # Profiles tab, author OpenAI
-        screen = "\n".join(text(self.space.lines(120, 30)))
-        self.assertIn("Active overlays: codex-reviews", screen)
-        self.assertIn("Selected: codex/gpt-6.1-terra/high", screen)
-        self.assertIn("Review tag: same_provider", screen)
-        self.assertIn("Review-family overlay: codex-reviews", screen)
 
     def test_tui_profiles_inspector_shows_effective_and_base_routes_separately_under_overlay(self):
         cfg = (

@@ -710,7 +710,7 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 normalized_until = routefile.validate_overlay_until(overlay_add.until)
             except ValueError as exc:
                 raise PodError("overlay_invalid", str(exc),
-                               fix="use kind 'profile' or 'review-family', scope 'host' or 'objective:ID', "
+                               fix="use kind 'profile', scope 'host' or 'objective:ID', "
                                    "and until 'manual', 'time:ISO', 'closed:objective:ID' or 'reset:POOL'") from exc
             if normalized_until != overlay_add.until:
                 overlay_add = replace(overlay_add, until=normalized_until)
@@ -737,12 +737,6 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                     if pname not in after_profiles:
                         raise PodError("profile_unknown", f"There is no base profile {pname!r} to overlay.",
                                        fix="choose one of: " + (", ".join(after_profiles) or "define a profile first"))
-            elif overlay_add.kind == "review-family":
-                try:
-                    routefile.parse_overlay_agents(overlay_add.name, overlay_add.change)
-                except ValueError as exc:
-                    raise PodError("agent_invalid", str(exc),
-                                   fix="pass plain lowercase agent names such as codex or codex,antigravity") from exc
             wanted_overlays.append(overlay_add)
             overlay_append.append(overlay_add)
             overlays_changed = True

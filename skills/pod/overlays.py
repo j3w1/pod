@@ -635,19 +635,6 @@ def _remaining_clause(after_prefs: routefile.Preferences, ended_ov: routefile.Ov
             for pname, ov_name in per_profile
         )
         return f"{details} apply"
-    if ended_ov.kind == "review-family" and isinstance(ended_ov.change, tuple):
-        rem_rf = routefile.review_family_overlays(after_prefs, scope=check_scope)
-        per_agent = [(agent, rem_rf[agent].name if agent in rem_rf else None) for agent in ended_ov.change]
-        agent_covers = [ov_name for _, ov_name in per_agent if ov_name is not None]
-        if not agent_covers:
-            return "base routes apply"
-        if len(agent_covers) == len(per_agent) and len(set(agent_covers)) == 1:
-            return f"overlay {agent_covers[0]} applies"
-        details = ", ".join(
-            f"{agent} ({f'overlay {ov_name}' if ov_name else 'base'})"
-            for agent, ov_name in per_agent
-        )
-        return f"{details} apply"
     return "base routes apply"
 
 
