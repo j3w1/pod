@@ -463,7 +463,7 @@ class EditTests(ModelCase):
         self.assertEqual(target.read_bytes(), before)
 
         ended_prefs, ended = edit.end_overlay(
-            name="active-rf", by="bob", at="2026-12-03T00:00:00Z", words="clean up legacy overlay",
+            name="active-rf", by="bob", at="2026-12-03T00:00:00Z", words="clean up old overlay",
         )
         self.assertEqual((ended_prefs.status, ended_prefs.overlays, len(ended)), ("ok", [], 1))
         self.assertEqual(ended[0].change, ("codex", "antigravity"))

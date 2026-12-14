@@ -929,7 +929,7 @@ class RouteFileTests(PodCase):
                 )
                 self.assertEqual(routefile.load(self.write_routes(entry)).status, "invalid")
 
-        # Legacy review-family overlays (active or ended, 0.23.61 agent-list shape) still read cleanly;
+        # Pre-0.23.62 review-family overlays (active or ended, 0.23.61 agent-list shape) still read cleanly;
         # malformed shapes fail closed and validate_overlay_kind still refuses creating new ones.
         legacy_rf = base + (
             "overlays:\n"
@@ -1793,12 +1793,12 @@ class RouteFileTests(PodCase):
         self.assertEqual((rev.ok, rev.route, rev.review_independence, rev.claude_last_fallback),
                          (True, "codex/gpt-6.2-sol/high", "same_provider", None))
 
-        # The legacy entry grants no routing exception: claude is still refused outside review_agents and deferred last.
+        # The pre-0.23.62 entry grants no routing exception: claude is still refused outside review_agents and deferred last.
         explicit_claude = routefile.resolve_dispatch(prefs, profile="review-deep", route="claude/claude-opus-5-5/high")
         self.assertEqual((explicit_claude.ok, explicit_claude.error_code), (False, "reviewer_agent_not_allowed"))
         self.assertEqual(routefile.effective_profiles(prefs), prefs.profiles)
 
-        # An expired legacy review-family overlay auto-ends cleanly and preserves its agent list in ended_overlays.
+        # An expired pre-0.23.62 review-family overlay auto-ends cleanly and preserves its agent list in ended_overlays.
         expiring_cfg = cfg.replace("until: manual", "until: time:2026-12-03T00:00:00Z")
         target = self.write_routes(expiring_cfg)
         after = routefile.load(target, now=datetime(2026, 12, 3, 1, 0, 0, tzinfo=timezone.utc))
