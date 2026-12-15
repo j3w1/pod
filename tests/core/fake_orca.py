@@ -408,7 +408,8 @@ def dispatch(argv, env, read_stdin):
         scope = state.get("capacity_scope") if terminal_state else None
         return reply(True, {"workers": rows[offset:end], "scope": {"source": scope or ("flag" if explicit else "bound" if bound else "all")},
                             "page": {"total": len(rows), "hasMore": more, "nextCursor": cursor}},
-                     state if terminal_state else None)
+                     state if terminal_state else None,
+                     exit_code=state.get("worker_list_exit_code"))
     if command == "task-list":
         hidden = ("base_branch", "repo") if "--full" in argv else ("spec", "base_branch", "repo")
         rows = [{key: value for key, value in row.items() if key not in hidden} for row in state["tasks"].values()

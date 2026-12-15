@@ -25,7 +25,7 @@ WORKER_PAGE_SIZE = 100
 WORKER_PAGE_BUDGET = 20
 
 
-def _call_reply(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> tuple[dict, int]:
+def _call_with_exit(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> tuple[dict, int]:
     """One Orca command, returning its parsed JSON envelope (with `ok`, `result`/`error` and `_meta`) and exit code."""
     what = " ".join(args[:2])
     options = {}
@@ -57,17 +57,20 @@ def _call_reply(*args: str, stdin: str | None = None, timeout: int = 90, all_run
     return reply, done.returncode
 
 
+def _call_reply(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> dict:
+    """One Orca command, returning its parsed JSON envelope (with `ok`, `result`/`error` and `_meta`)."""
+    reply, _ = _call_with_exit(*args, stdin=stdin, timeout=timeout, all_runs=all_runs)
+    return reply
+
+
 def call(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> dict:
     """One Orca command. Returns its result, or raises the refusal Orca gave."""
-    reply, exit_code = _call_reply(*args, stdin=stdin, timeout=timeout, all_runs=all_runs)
+    reply = _call_reply(*args, stdin=stdin, timeout=timeout, all_runs=all_runs)
     if not reply["ok"]:
         error = reply.get("error") or {}
         code = str(error.get("code") or "orca_refused")
         raise PodError(code, f"Orca refused: {str(error.get('message') or '')[:400]}",
                        fix=FIXES.get(code, "read Orca's message and correct the request"))
-    if exit_code != 0:
-        what = " ".join(args[:2])
-        raise PodError("orca_unknown", f"orca {what} exited {exit_code}; its outcome is unknown.", fix=REPEAT)
     return reply.get("result") or {}
 
 
@@ -592,8 +595,8 @@ def runtime_ended(dispatch: str) -> dict | None:
     """
     if not isinstance(dispatch, str) or not dispatch:
         return None
-    reply, exit_code = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
-    if exit_code != 0 or reply["ok"] is not True:
+    reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    if not reply["ok"]:
         return None
     live_runtime = _meta_runtime_id(reply)
     result = reply.get("result")
@@ -635,7 +638,7 @@ def runtime_ended(dispatch: str) -> dict | None:
         return None
     if launching_runtime == live_runtime:
         return None
-    term_reply, _ = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
+    term_reply = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
     if term_reply["ok"]:
         return None
     error = term_reply.get("error")
@@ -700,9 +703,9 @@ def terminal_closed(dispatch: str) -> dict | None:
     """Prove that a local worker exited and Orca recorded its own agent terminal closing."""
     if not isinstance(dispatch, str) or not dispatch:
         return None
-    reply, exit_code = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
     result = reply.get("result")
-    if exit_code != 0 or reply["ok"] is not True or not isinstance(result, dict):
+    if reply["ok"] is not True or not isinstance(result, dict):
         return None
     worker = _local_worker(result, dispatch)
     if worker is None or worker.get("state") == "abandoned" or worker.get("stage") != "process_exited":
@@ -712,9 +715,9 @@ def terminal_closed(dispatch: str) -> dict | None:
             or observation.get("exactWorker") is not True):
         return None
     handle = worker["agentTerminalHandle"]
-    term_reply, term_exit = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
+    term_reply = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
     shown = term_reply.get("result")
-    if term_exit != 0 or term_reply["ok"] is not True or not isinstance(shown, dict):
+    if term_reply["ok"] is not True or not isinstance(shown, dict):
         return None
     terminal = shown.get("terminal")
     if not isinstance(terminal, dict) or terminal.get("handle") != handle or terminal.get("connected") is not False:
@@ -790,9 +793,9 @@ def live_without_report(dispatch: str) -> dict | None:
     """Prove from fresh `worker-show` that a worker is live on a dispatched Dispatch with no report."""
     if not isinstance(dispatch, str) or not dispatch:
         return None
-    reply, exit_code = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
     result = reply.get("result")
-    if exit_code != 0 or reply["ok"] is not True or not isinstance(result, dict):
+    if reply["ok"] is not True or not isinstance(result, dict):
         return None
     return _live_worker_record(result, dispatch)
 
@@ -808,11 +811,9 @@ def idle_without_report(dispatch: str) -> dict | None:
 def _read_stopped_worker(dispatch: str, observed: dict | None = None) -> dict | None:
     """Confirm from fresh `worker-show` (exit 0) that `dispatch` is in state stopped."""
     try:
-        after_reply, after_exit = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
-    except PodError as exc:
-        if exc.code == "orca_unknown":
-            return None
-        raise
+        after_reply, after_exit = _call_with_exit("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    except (PodError, OSError):
+        return None
     after = after_reply.get("result")
     if after_exit != 0 or after_reply["ok"] is not True or not isinstance(after, dict):
         return None
@@ -839,11 +840,9 @@ def stop_live_worker(dispatch: str, observed: dict) -> dict | None:
     if not isinstance(dispatch, str) or not dispatch:
         return None
     try:
-        stop_reply, stop_exit = _call_reply("orchestration", "worker-stop", "--dispatch", dispatch, timeout=60)
-    except PodError as exc:
-        if exc.code == "orca_unknown":
-            return None
-        raise
+        stop_reply, stop_exit = _call_with_exit("orchestration", "worker-stop", "--dispatch", dispatch, timeout=60)
+    except (PodError, OSError):
+        return None
     if stop_exit != 0 or stop_reply["ok"] is not True:
         return None
     return _read_stopped_worker(dispatch, observed)

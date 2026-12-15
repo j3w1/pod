@@ -2,8 +2,10 @@ from contextlib import redirect_stderr
 from copy import deepcopy
 import io
 import json
+import subprocess
+from unittest.mock import patch
 
-from pod import commands, orca
+from pod import cli, commands, orca
 from tests.core.support import CoreCase, ROUTES
 
 
@@ -1127,3 +1129,78 @@ class AcceptTests(CoreCase):
         self.assertIn("a1 implement running: one", partial["assignments"])
         self.assertIn("a2 investigate idle, no report (next: pod accept a2 --refused|--discarded): two",
                       partial["assignments"])
+
+    def test_stopped_worker_with_nonzero_exit_worker_list_still_settles_without_stop(self):
+        for decision, flags in (
+            ("discarded", {"discarded": True, "why": "already stopped"}),
+            ("refused", {"refused": True, "why": "stopped on refusal"}),
+        ):
+            with self.subTest(decision=decision):
+                started = commands.dispatch(self.repo, "widget", role="investigate", title=decision, spec="Look.")
+                self.stop(started["task"])
+                self.set_orca(worker_list_exit_code=1)
+                output = commands.accept(self.repo, "widget", started["assignment"], **flags)
+                self.assertEqual((output["decision"], output["outcome"]), (decision, "unknown"))
+                self.assertNotIn("runtime_ended", output)
+                if decision == "refused":
+                    self.assertEqual((output["void"], output["refusal"]), (True, "provider_refusal"))
+                result = next(fact for fact in self.facts("result") if fact["assignment"] == started["assignment"])
+                self.assertNotIn("runtime_ended", result)
+                self.assertEqual(self.orca().get("stop_calls", []), [])
+                self.set_orca(worker_list_exit_code=None)
+
+    def test_readback_launch_failure_after_stop_exit_zero_is_unconfirmed_stop(self):
+        real_run = subprocess.run
+        cases = (
+            ("file_not_found_discarded", FileNotFoundError("orca"), {"discarded": True, "why": "lost binary"}, "discarded"),
+            ("permission_error_discarded", PermissionError("orca"), {"discarded": True, "why": "cannot exec"}, "discarded"),
+            ("readback_exit_1_stopped", "exit_1", {"discarded": True, "why": "nonzero readback"}, "discarded"),
+            ("file_not_found_refused", FileNotFoundError("orca"), {"refused": True, "why": "lost binary"}, "refused"),
+        )
+        for name, failure, flags, decision in cases:
+            with self.subTest(case=name):
+                started = commands.dispatch(self.repo, "widget", role="investigate", title=name, spec="Look.")
+                self.idle_worker(started, activity="done")
+                dispatch = started["dispatch"]
+                before = self.entries("widget")
+                seen = {"stopped": False, "intercepted": False}
+
+                def fake_run(cmd, *args, **kwargs):
+                    if seen["stopped"] and not seen["intercepted"] and cmd[:3] == ["orca", "orchestration", "worker-show"]:
+                        seen["intercepted"] = True
+                        if failure == "exit_1":
+                            done = real_run(cmd, *args, **kwargs)
+                            return subprocess.CompletedProcess(done.args, 1, done.stdout, done.stderr)
+                        raise failure
+                    done = real_run(cmd, *args, **kwargs)
+                    if cmd[:3] == ["orca", "orchestration", "worker-stop"]:
+                        self.assertEqual(done.returncode, 0)
+                        seen["stopped"] = True
+                    return done
+
+                with patch.object(orca.subprocess, "run", side_effect=fake_run):
+                    error = self.refused("not_finished", commands.accept, self.repo, "widget", started["assignment"], **flags)
+                self.assertTrue(seen["stopped"] and seen["intercepted"])
+                self.assertIn(f"orca orchestration worker-show --dispatch {dispatch}", error.fix)
+                self.assertIn("accept again once Orca shows it stopped", error.fix)
+                self.assertEqual(self.entries("widget"), before)
+                stops_after_first = list(self.orca()["stop_calls"])
+                self.assertEqual(stops_after_first.count(dispatch), 1)
+                self.assertEqual(self.orca()["workers"][dispatch]["workerState"], "stopped")
+
+                # Once Orca is reachable again, accepting settles via the stopped branch with no second stop.
+                settled = commands.accept(self.repo, "widget", started["assignment"], **flags)
+                self.assertEqual((settled["decision"], settled["outcome"]), (decision, "unknown"))
+                self.assertNotIn("runtime_ended", settled)
+                self.assertEqual(self.orca()["stop_calls"], stops_after_first)
+
+    def test_accept_help_distinguishes_stopped_from_live_worker(self):
+        accept_parser = next(
+            action.choices["accept"]
+            for action in cli.parser()._actions
+            if getattr(action, "choices", None) and "accept" in action.choices
+        )
+        helps = {opt: action.help for action in accept_parser._actions for opt in action.option_strings}
+        for flag in ("--discarded", "--refused"):
+            self.assertIn("without sending a stop", helps[flag])
+            self.assertIn("live", helps[flag])
