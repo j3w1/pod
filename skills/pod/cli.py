@@ -74,7 +74,8 @@ def parser() -> argparse.ArgumentParser:
     one = command("accept", "Read a finished worker's result and record it with your decision.")
     one.add_argument("assignment")
     one.add_argument("--integrated", metavar="COMMIT", help="the commit that now holds its work")
-    one.add_argument("--discarded", action="store_true", help="its work is not used; also settles a worker Orca shows stopped")
+    one.add_argument("--discarded", action="store_true",
+                     help="its work is not used; also stops and settles an unreported live or stopped worker")
     one.add_argument("--refused", action="store_true",
                      help="provider refused the attempt without a report; marks it void for automatic refusal routing")
     one.add_argument("--why", help="reason, when discarding or settling a refusal")

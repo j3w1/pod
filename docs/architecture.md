@@ -399,8 +399,19 @@ no longer change files, in this order.
    of `operator_close`, `signaled` or `exited`. An unverified stop or a lost host proves
    nothing. Pod records `proof: "terminal_closed"`, `handle`, `exit_cause` (the kind)
    and `worker_stage`.
+3. **Live worker without report.** When the Task has no report and fresh
+   `orca orchestration worker-show --dispatch` shows matching `dispatch.id` and `worker.dispatchId`
+   with `dispatch.status: "dispatched"` and a live `worker.state` (not terminal, `stopping`,
+   `stop_unknown` or `abandoned`, and no task report in the reply), whatever
+   `projection.stage.activity` says, Pod stops the worker through Orca
+   (`orca orchestration worker-stop --dispatch`) and reads `worker-show` again. It settles only
+   once Orca confirms `worker.state: "stopped"`, recording `proof: "worker_stopped"`,
+   `worker_state: "stopped"` and, when present, `handle` and `activity`. `pod status` hints when
+   such a live unreported worker has `worker.state: "ready"` and
+   `projection.stage.activity: "done"` by showing
+   `idle, no report (next: pod accept aN --refused|--discarded)`.
 
-Pod stores either proof in `runtime_ended` on the `result` fact. Both permit a capacity wake,
+Pod stores any of these proofs in `runtime_ended` on the `result` fact. All permit a capacity wake,
 including a retry on repeated acceptance. Without a confirmed stop or proof, Pod refuses with
 `not_finished`. An unreadable Orca reply gives `orca_unknown`.
 
@@ -432,7 +443,7 @@ person authorizes again.
 ## Cleanup when an objective ends
 
 Cleanup counts a worker as finished when Orca reports a completed dispatch with worker state
-`succeeded` or `failed`, or when the assignment's `result` fact contains either `runtime_ended`
+`succeeded` or `failed`, or when the assignment's `result` fact contains a `runtime_ended`
 proof. Orca must still list the worker. If Orca shows it as live, cleanup keeps its terminal
 and worktree even with a recorded exit proof.
 

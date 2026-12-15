@@ -728,6 +728,100 @@ def terminal_closed(dispatch: str) -> dict | None:
     return {"proof": "terminal_closed", "handle": handle, "exit_cause": kind, "worker_stage": worker["stage"]}
 
 
+_STOP_INELIGIBLE_STATES = frozenset(SETTLED) | {"stopping", "stop_unknown"}
+_NON_STOPPED_STATES = frozenset({
+    "stopping", "stop_unknown", "outcome_unknown", "running", "ready", "starting", "abandoned", "failed", "succeeded",
+})
+
+
+def _clean_handle(value: object) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() and "\x00" not in value else None
+
+
+def _live_worker_record(result: dict, dispatch: str) -> dict | None:
+    """Match a worker-show result whose Dispatch is dispatched and worker is live (not terminal/stopping)."""
+    dispatch_row = result.get("dispatch")
+    worker = result.get("worker")
+    if not (isinstance(dispatch_row, dict) and isinstance(worker, dict)):
+        return None
+    if dispatch_row.get("id") != dispatch or worker.get("dispatchId") != dispatch:
+        return None
+    if dispatch_row.get("status") != "dispatched":
+        return None
+    worker_state = worker.get("state")
+    if not isinstance(worker_state, str) or not worker_state.strip():
+        return None
+    if worker_state.strip().lower() in _STOP_INELIGIBLE_STATES:
+        return None
+    task = result.get("task")
+    if isinstance(task, dict) and (task.get("result") is not None or task.get("status") in ("completed", "failed")):
+        return None
+    projection = result.get("projection")
+    stage = projection.get("stage") if isinstance(projection, dict) else None
+    raw_activity = stage.get("activity") if isinstance(stage, dict) else None
+    activity = raw_activity.strip() if isinstance(raw_activity, str) and raw_activity.strip() else None
+    handle = _clean_handle(worker.get("agentTerminalHandle"))
+    return {
+        "worker_state": worker_state.strip(),
+        **({"activity": activity} if activity else {}),
+        **({"handle": handle} if handle else {}),
+    }
+
+
+def live_without_report(dispatch: str) -> dict | None:
+    """Prove from fresh `worker-show` that a worker is live on a dispatched Dispatch with no report."""
+    if not isinstance(dispatch, str) or not dispatch:
+        return None
+    reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    result = reply.get("result")
+    if reply["ok"] is not True or not isinstance(result, dict):
+        return None
+    return _live_worker_record(result, dispatch)
+
+
+def idle_without_report(dispatch: str) -> dict | None:
+    """Status hint: fresh `worker-show` shows a live ready worker whose projection activity is done."""
+    record = live_without_report(dispatch)
+    if record is None or record.get("worker_state") != "ready" or record.get("activity") != "done":
+        return None
+    return record
+
+
+def stop_live_worker(dispatch: str, observed: dict) -> dict | None:
+    """Stop a live unreported worker through Orca and return proof only once Orca confirms state stopped."""
+    if not isinstance(dispatch, str) or not dispatch:
+        return None
+    stop_reply = _call_reply("orchestration", "worker-stop", "--dispatch", dispatch, timeout=60)
+    stop_result = stop_reply.get("result")
+    if stop_reply["ok"] is not True or not isinstance(stop_result, dict):
+        return None
+    for key in ("state", "workerState"):
+        if stop_result.get(key) in _NON_STOPPED_STATES:
+            return None
+    stop_worker = stop_result.get("worker")
+    if isinstance(stop_worker, dict) and stop_worker.get("state") in _NON_STOPPED_STATES:
+        return None
+    after_reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    after = after_reply.get("result")
+    if after_reply["ok"] is not True or not isinstance(after, dict):
+        return None
+    after_dispatch = after.get("dispatch")
+    after_worker = after.get("worker")
+    if not (isinstance(after_dispatch, dict) and isinstance(after_worker, dict)):
+        return None
+    if after_dispatch.get("id") != dispatch or after_worker.get("dispatchId") != dispatch:
+        return None
+    if after_worker.get("state") != "stopped":
+        return None
+    handle = _clean_handle(after_worker.get("agentTerminalHandle")) or observed.get("handle")
+    return {
+        "proof": "worker_stopped",
+        "worker_state": "stopped",
+        **({"handle": handle} if handle else {}),
+        **({"activity": observed["activity"]} if observed.get("activity") else {}),
+    }
+
+
 def workers(run: str, timeout: int = 90, until: str | None = None) -> list[dict]:
     """Every worker Dispatch of the Run with its live state."""
     rows, cursor = [], None

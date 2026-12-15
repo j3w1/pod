@@ -122,6 +122,22 @@ class FolderWorkspaceTests(CoreCase):
                                                    "exit_cause": "operator_close", "worker_stage": "process_exited"})
         self.assertEqual([row["to"] for row in self.orca()["run_mail"]], [f"run:{waiter}"])
 
+    def test_idle_unreported_worker_in_folder_shown_and_settled(self):
+        self.write_routes(ROUTES + PROFILES + "max_active_workers: 1\n")
+        self.opened()
+        started = commands.dispatch(self.folder, "layout", profile="ui-design", title="draw", spec="Draw.")
+        waiter = self.enqueue_waiter("waiter")
+        handle = self.idle_worker(started, activity="done")
+        shown = commands.status(self.folder, "layout", remote=True)
+        self.assertIn("a1 implement idle, no report (next: pod accept a1 --refused|--discarded): draw",
+                      shown["assignments"])
+        output = commands.accept(self.folder, "layout", started["assignment"], discarded=True)
+        self.assertEqual((output["decision"], output["outcome"]), ("discarded", "unknown"))
+        result = self.folder_entries()[output["facts"][0]]
+        self.assertEqual(result["runtime_ended"], {"proof": "worker_stopped", "worker_state": "stopped",
+                                                   "handle": handle, "activity": "done"})
+        self.assertEqual([row["to"] for row in self.orca()["run_mail"]], [f"run:{waiter}"])
+
     def test_a_folder_follow_up_refuses_an_active_drain(self):
         self.opened()
         scout = commands.dispatch(self.folder, "layout", profile="scout", title="read the map", spec="Read it.")

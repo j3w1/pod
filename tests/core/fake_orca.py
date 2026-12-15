@@ -261,6 +261,32 @@ def dispatch(argv, env, read_stdin):
                 json.dump(state, stream)
             return 1, "", ""
         return reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
+    if command == "worker-stop":
+        dispatch_id = option(args, "--dispatch")
+        state.setdefault("stop_calls", []).append(dispatch_id)
+        if state.get("worker_stop_error"):
+            return reply(False, state["worker_stop_error"], state)
+        row = state["workers"].get(dispatch_id)
+        if not row:
+            return reply(False, {"code": "dispatch_not_found", "message": "no such Dispatch"}, state)
+        if "worker_stop_reply" in state:
+            return reply(True, state["worker_stop_reply"], state)
+        stop_state = state.get("worker_stop_state", "stopped")
+        task = state["tasks"].get(row["taskId"])
+        if task is not None:
+            task["status"] = "blocked"
+        after_state = state.get("worker_stop_after_state", stop_state)
+        row["workerState"] = after_state
+        if after_state == "stopped":
+            row["dispatchStatus"] = "failed"
+            row["terminalState"] = "retained"
+            projection = dict(row.get("projection") or {})
+            projection["liveness"] = {"verdict": "exited"}
+            row["projection"] = projection
+            if isinstance(row.get("liveTerminal"), dict):
+                row["liveTerminal"] = {**row["liveTerminal"], "connected": False}
+        return reply(True, {"dispatchId": dispatch_id, "state": stop_state,
+                            "processAction": "closed_agent_terminal" if stop_state == "stopped" else "none"}, state)
     if command == "worker-release":
         row = state["workers"][option(args, "--dispatch")]
         if row["terminalState"] not in ("reclaimable", "retained"):      # an explicit release also ends a kept terminal
@@ -326,6 +352,7 @@ def dispatch(argv, env, read_stdin):
                   "agentTerminalHandle": row.get("agentTerminalHandle"),
                   **({"worktreeId": row["resource"]["worktreeId"]} if (row.get("resource") or {}).get("worktreeId") else {}),
                   **({"stage": row["stage"]} if row.get("stage") else {}),
+                  **({"lastError": row["lastError"]} if "lastError" in row else {}),
                   **({"runtimeEpoch": row["runtimeEpoch"]} if row.get("runtimeEpoch") else {})}
         payload = {"dispatch": dispatch_payload, "worker": worker}
         if "observation" in row:
@@ -338,6 +365,11 @@ def dispatch(argv, env, read_stdin):
             }
         if row.get("projection") is not None:
             payload["projection"] = row["projection"]
+        for field in ("evidence", "nextAction", "attention"):
+            if field in row:
+                payload[field] = row[field]
+        if "workerShowTask" in row:
+            payload["task"] = row["workerShowTask"]
         if "liveTerminal" in row:
             payload["terminal"] = row["liveTerminal"]
         return reply(True, payload)

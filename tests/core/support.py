@@ -228,6 +228,32 @@ class CoreCase(PodCase):
         self.orca_file.write_text(json.dumps(state))
         return handle
 
+    def idle_worker(self, started: dict, *, activity: str = "done") -> str:
+        """Sanitized live-sample Orca shape for a connected worker sitting idle (or working) with no report."""
+        state = self.orca()
+        state["tasks"][started["task"]]["status"] = "dispatched"
+        state["tasks"][started["task"]]["result"] = None
+        row = state["workers"][started["dispatch"]]
+        handle = row["agentTerminalHandle"]
+        terminal = {"handle": handle, "connected": True}
+        row.update(
+            dispatchStatus="dispatched",
+            workerState="ready",
+            stage="input_accepted",
+            lastError=None,
+            terminalState="active",
+            projection={
+                "stage": {"activity": activity},
+                "liveness": {"verdict": "live", "source": "agent_status"},
+            },
+            evidence={"liveStatus": "fresh"},
+            nextAction={"kind": "none"},
+            attention={"categories": []},
+            liveTerminal=terminal,
+        )
+        self.orca_file.write_text(json.dumps(state))
+        return handle
+
     def enqueue_waiter(self, name: str) -> str:
         from pod import commands
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=f"term_{name}"):
