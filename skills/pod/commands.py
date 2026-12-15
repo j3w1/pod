@@ -95,13 +95,21 @@ def locate(cwd: Path, objective: str | None, *, placed: tuple | None = None) -> 
 
 def _live(state: State) -> dict:
     """Live state per assignment, read from Orca now. Unknown counts as live."""
+    live, _ = _live_workers(state)
+    return live
+
+
+def _live_workers(state: State) -> tuple[dict, dict]:
+    """Live state per pending assignment plus its Orca worker-list row when present."""
     run = state.objective.get("run")
     pending = [row for row in state.assignments.values() if not row.get("void") and not state.result(row["id"])]
     if not pending or not run:
-        return {}
+        return {}, {}
     rows = {row["dispatch"]: row for row in orca.workers(run)}
-    return {row["id"]: (orca.live(rows[row["dispatch"]]) if row.get("dispatch") in rows else not row.get("dispatch") or None)
+    live = {row["id"]: (orca.live(rows[row["dispatch"]]) if row.get("dispatch") in rows else not row.get("dispatch") or None)
             for row in pending}
+    workers = {row["id"]: rows[row["dispatch"]] for row in pending if row.get("dispatch") in rows}
+    return live, workers
 
 
 def _same_workspace(info: dict, workspace: dict) -> bool:
@@ -1897,14 +1905,23 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
         runtime_ended: dict | None = None
         if not task or task["status"] not in ("completed", "failed"):
             # Discard or refuse only after a confirmed stop, runtime change with a stale handle,
-            # or recorded process exit and terminal closure. Abandonment still needs the restart proof.
+            # recorded process exit and terminal closure, or stopping a live unreported worker
+            # through Orca once Orca confirms stopped. Abandonment still needs the restart proof.
             asked = bool(task and (discarded or refused) and not integrated and row.get("dispatch"))
             worker = next((item for item in orca.workers(run) if item["dispatch"] == row.get("dispatch")), {}) if asked else {}
             worker_stopped = worker.get("state") == "stopped"
+            stop_unconfirmed = False
             if not worker_stopped and asked and worker:
                 runtime_ended = orca.runtime_ended(row["dispatch"])
                 if runtime_ended is None and worker.get("state") != "abandoned":
                     runtime_ended = orca.terminal_closed(row["dispatch"])
+                if runtime_ended is None and worker.get("state") != "abandoned" and not task.get("report"):
+                    if (live_worker := orca.live_without_report(row["dispatch"])) is not None:
+                        runtime_ended = orca.stop_live_worker(row["dispatch"], live_worker)
+                        if runtime_ended is not None:
+                            worker_stopped = True
+                        else:
+                            stop_unconfirmed = True
             if not worker_stopped and not runtime_ended:
                 fix = ("wait for Orca to wake you, or stop the worker through Orca and, once Orca shows it "
                        "stopped, accept with --discarded or --refused")
@@ -1912,6 +1929,9 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                     fix = ("abandonment does not prove process exit; Pod cannot discard this unfinished Task; "
                            f"inspect `orca orchestration worker-show --dispatch {row['dispatch']}` and follow Orca's "
                            "recovery guidance; retain resources whose exit is unproven")
+                elif stop_unconfirmed:
+                    fix = (f"Orca did not confirm {ident} stopped; check "
+                           f"`orca orchestration worker-show --dispatch {row['dispatch']}` and accept again once Orca shows it stopped")
                 raise PodError("not_finished", f"{ident} has not reported a result (Orca says {task and task['status']}"
                                + (f", its worker {worker.get('state') or 'not listed'}" if asked else "") + ").",
                                fix=fix)
@@ -2715,14 +2735,40 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
         result["role_holds"] = routefile.role_holds_view(preferences)
     if state.closed:
         return result
-    live = _live(state) if remote else {}
+    live, live_workers = _live_workers(state) if remote else ({}, {})
+    idle_unreported: set[str] = set()
+    if live_workers:
+        ready_pending = [
+            row for row in state.assignments.values()
+            if (live.get(row["id"]) is True
+                and row["id"] in live_workers
+                and live_workers[row["id"]].get("status") == "dispatched"
+                and live_workers[row["id"]].get("state") == "ready"
+                and live_workers[row["id"]].get("liveness") in (None, "live")
+                and row.get("task") and row.get("dispatch"))
+        ]
+        if ready_pending:
+            try:
+                run_tasks = orca.tasks(state.objective["run"])
+            except PodError:
+                run_tasks = {}
+            for row in ready_pending:
+                task = run_tasks.get(row["task"])
+                if task and task.get("status") not in ("completed", "failed") and not task.get("report"):
+                    try:
+                        if orca.idle_without_report(row["dispatch"]) is not None:
+                            idle_unreported.add(row["id"])
+                    except PodError:
+                        pass
     rows = []
     for row in state.assignments.values():
         done = state.result(row["id"])
         status = ("void (refused)" if row.get("refusal") else "void" if row.get("void")
                   else f"accepted ({done['decision']}, {done['outcome']})" if done
-                  else "start unknown" if not row.get("dispatch") else "running" if live.get(row["id"]) else
-                  "finished, not accepted" if live.get(row["id"]) is False else "not read")
+                  else "start unknown" if not row.get("dispatch")
+                  else f"idle, no report (next: pod accept {row['id']} --refused|--discarded)" if row["id"] in idle_unreported
+                  else "running" if live.get(row["id"])
+                  else "finished, not accepted" if live.get(row["id"]) is False else "not read")
         follows = f" (follows {row['follows']})" if row.get("follows") else ""
         skipped = _format_route_skips(row.get("route_skips")) if show_skips else ""
         rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}{skipped}")
