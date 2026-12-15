@@ -265,22 +265,15 @@ def dispatch(argv, env, read_stdin):
         return reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
     if command == "worker-stop":
         dispatch_id = option(args, "--dispatch")
-        request = option(args, "--retry-request")
         state.setdefault("stop_calls", []).append(dispatch_id)
-        if request and request in state["requests"]:
-            first = state["requests"][request]
-            return reply(True, {**first["receipt"], "mutation": {"requestId": request, "replayed": True}}, state)
+        if "--retry-request" in args:
+            return reply(False, {"code": "unexpected_retry_request", "message": "worker-stop must not pass --retry-request"}, state)
         if state.get("worker_stop_error"):
             return reply(False, state["worker_stop_error"], state)
         row = state["workers"].get(dispatch_id)
         if not row:
             return reply(False, {"code": "dispatch_not_found", "message": "no such Dispatch"}, state)
         stop_exit = state.get("worker_stop_exit_code", 0)
-        if "worker_stop_reply" in state:
-            receipt = state["worker_stop_reply"]
-            if request and stop_exit == 0:
-                state["requests"][request] = {"receipt": receipt}
-            return reply(True, receipt, state, exit_code=stop_exit)
         stop_state = state.get("worker_stop_state", "stopped")
         task = state["tasks"].get(row["taskId"])
         if task is not None:
@@ -297,10 +290,6 @@ def dispatch(argv, env, read_stdin):
                 row["liveTerminal"] = {**row["liveTerminal"], "connected": False}
         receipt = {"dispatchId": dispatch_id, "state": stop_state,
                    "processAction": "closed_agent_terminal" if stop_state == "stopped" else "none"}
-        if "worker_stop_helpers" in state:
-            receipt["helpers"] = state["worker_stop_helpers"]
-        if request and (stop_exit == 0 or state.get("worker_stop_record_request")):
-            state["requests"][request] = {"receipt": receipt}
         if state.pop("worker_stop_lose_readback", False):
             state["fail"] = "worker-show"
         return reply(True, receipt, state, exit_code=stop_exit)

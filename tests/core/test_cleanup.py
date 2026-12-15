@@ -89,25 +89,6 @@ class CleanupTests(CleanupCase):
         self.assertIn(started["dispatch"], cleanup["released"])
         self.assertEqual(self.orca()["workers"][started["dispatch"]]["terminalState"], "released")
 
-    def test_deliver_releases_reclaimable_worker_after_lost_readback_retry(self):
-        started = commands.dispatch(self.repo, None, role="investigate", title="lost", spec="Look.")
-        self.idle_worker(started, activity="done")
-        dispatch = started["dispatch"]
-        self.set_orca(worker_stop_lose_readback=True)
-        self.refused("orca_unknown", commands.accept, self.repo, None, started["assignment"], discarded=True)
-        self.assertEqual(self.orca()["stop_calls"], [dispatch])
-
-        result = commands.accept(self.repo, None, started["assignment"], discarded=True)
-        self.assertEqual(result["runtime_ended"]["proof"], "worker_stopped")
-        self.assertEqual(self.orca()["stop_calls"], [dispatch])
-        state = self.orca()
-        state["workers"][dispatch]["terminalState"] = "reclaimable"
-        self.orca_file.write_text(json.dumps(state))
-        self.ready()
-        cleanup = gate.deliver(self.repo, None)["cleanup"]
-        self.assertIn(dispatch, cleanup["released"])
-        self.assertEqual(self.orca()["workers"][dispatch]["terminalState"], "released")
-
     def test_deliver_releases_a_worker_with_runtime_change_proof_and_removes_its_worktree(self):
         started = self.failed_worker(worktree="new-child")
         worker = self.orca()["workers"][started["dispatch"]]

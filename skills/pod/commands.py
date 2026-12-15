@@ -1911,24 +1911,13 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             worker = next((item for item in orca.workers(run) if item["dispatch"] == row.get("dispatch")), {}) if asked else {}
             worker_stopped = worker.get("state") == "stopped"
             stop_unconfirmed = False
-            stop_request = orca.stop_request_id(target.parent.name, state.id, ident, row["dispatch"]) if asked else None
-            if worker_stopped and asked:
-                pod_requested, runtime_ended = orca.confirmed_pod_stop(row["dispatch"], request=stop_request)
-                if pod_requested and runtime_ended is None:
-                    worker_stopped = False
-                    stop_unconfirmed = True
-            elif not worker_stopped and asked and worker:
+            if not worker_stopped and asked and worker:
                 runtime_ended = orca.runtime_ended(row["dispatch"])
                 if runtime_ended is None and worker.get("state") != "abandoned":
                     runtime_ended = orca.terminal_closed(row["dispatch"])
                 if runtime_ended is None and worker.get("state") != "abandoned" and not task.get("report"):
-                    pod_requested, runtime_ended = orca.confirmed_pod_stop(row["dispatch"], request=stop_request)
-                    if runtime_ended is not None:
-                        worker_stopped = True
-                    elif pod_requested:
-                        stop_unconfirmed = True
-                    elif (live_worker := orca.live_without_report(row["dispatch"])) is not None:
-                        runtime_ended = orca.stop_live_worker(row["dispatch"], live_worker, request=stop_request)
+                    if (live_worker := orca.live_without_report(row["dispatch"])) is not None:
+                        runtime_ended = orca.stop_live_worker(row["dispatch"], live_worker)
                         if runtime_ended is not None:
                             worker_stopped = True
                         else:
@@ -1941,8 +1930,8 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                            f"inspect `orca orchestration worker-show --dispatch {row['dispatch']}` and follow Orca's "
                            "recovery guidance; retain resources whose exit is unproven")
                 elif stop_unconfirmed:
-                    fix = (f"Orca did not confirm {ident} stopped; inspect "
-                           f"`orca orchestration worker-show --dispatch {row['dispatch']}` and repeat once Orca shows it stopped")
+                    fix = (f"Orca did not confirm {ident} stopped; check "
+                           f"`orca orchestration worker-show --dispatch {row['dispatch']}` and accept again once Orca shows it stopped")
                 raise PodError("not_finished", f"{ident} has not reported a result (Orca says {task and task['status']}"
                                + (f", its worker {worker.get('state') or 'not listed'}" if asked else "") + ").",
                                fix=fix)

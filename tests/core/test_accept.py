@@ -949,27 +949,27 @@ class AcceptTests(CoreCase):
         for name, changes in (
             ("stop_unknown_error", {"worker_stop_error": {"code": "stop_unknown", "message": "exit unproven"}}),
             ("stop_refused", {"worker_stop_error": {"code": "worker_not_stoppable", "message": "kept open"}}),
+            ("stop_unavailable", {"worker_stop_error": {"code": "runtime_unavailable", "message": "down"}}),
+            ("stop_invalid_json", {"fail": "worker-stop"}),
             ("stop_returns_stopping", {"worker_stop_state": "stopping"}),
             ("stop_returns_stop_unknown", {"worker_stop_state": "stop_unknown"}),
             ("readback_still_ready", {"worker_stop_state": "stopped", "worker_stop_after_state": "ready"}),
             ("readback_still_stopping", {"worker_stop_state": "stopped", "worker_stop_after_state": "stopping"}),
+            ("lost_readback", {"worker_stop_lose_readback": True}),
         ):
             with self.subTest(case=name):
                 self.orca_file.write_text(json.dumps({**deepcopy(base_state), **changes}))
                 error = self.refused("not_finished", commands.accept, self.repo, "widget", started["assignment"], discarded=True)
                 self.assertIn(f"orca orchestration worker-show --dispatch {dispatch}", error.fix)
-                self.assertEqual(self.orca()["stop_calls"], [dispatch])
+                if name != "stop_invalid_json":
+                    self.assertEqual(self.orca()["stop_calls"], [dispatch])
                 self.assertEqual(self.entries("widget"), before)
 
-        for name, changes in (
-            ("worker_stop_invalid_json", {"fail": "worker-stop"}),
-            ("worker_stop_unavailable", {"worker_stop_error": {"code": "runtime_unavailable", "message": "down"}}),
-            ("worker_show_invalid_json", {"fail": "worker-show"}),
-        ):
-            with self.subTest(case=name):
-                self.orca_file.write_text(json.dumps({**deepcopy(base_state), **changes}))
-                self.refused("orca_unknown", commands.accept, self.repo, "widget", started["assignment"], refused=True)
-                self.assertEqual(self.entries("widget"), before)
+        # Unreadable worker-show before stopping still refuses with orca_unknown without calling worker-stop.
+        self.orca_file.write_text(json.dumps({**deepcopy(base_state), "fail": "worker-show"}))
+        self.refused("orca_unknown", commands.accept, self.repo, "widget", started["assignment"], refused=True)
+        self.assertEqual(self.orca().get("stop_calls", []), [])
+        self.assertEqual(self.entries("widget"), before)
 
     def test_worker_stop_ok_envelope_with_nonzero_exit_does_not_settle(self):
         self.implement({"src/a.py": "a\n"})
@@ -980,26 +980,21 @@ class AcceptTests(CoreCase):
         base_state = self.orca()
         before = self.entries("widget")
 
-        # Orca CLI in --full mode emits an ok:true envelope with primary state 'stopped'
-        # but exits 1 when helper shutdown is unconfirmed.
-        for name, extra, flags in (
-            ("refused_unconfirmed_helper_exit_1", {
-                "worker_stop_state": "stopped",
-                "worker_stop_exit_code": 1,
-                "worker_stop_helpers": [{"dispatchId": "ctx_helper", "state": "stop_unknown"}],
-                "worker_stop_record_request": True,
-            }, {"refused": True}),
-            ("discarded_ok_envelope_exit_1_without_helpers", {
-                "worker_stop_state": "stopped",
-                "worker_stop_exit_code": 1,
-            }, {"discarded": True}),
+        # Orca CLI in --full mode can emit an ok:true envelope with state 'stopped' and exit 1.
+        for name, flags in (
+            ("refused_ok_envelope_exit_1", {"refused": True}),
+            ("discarded_ok_envelope_exit_1", {"discarded": True}),
         ):
             with self.subTest(case=name):
-                self.orca_file.write_text(json.dumps({**deepcopy(base_state), **extra}))
+                self.orca_file.write_text(json.dumps({
+                    **deepcopy(base_state),
+                    "worker_stop_state": "stopped",
+                    "worker_stop_exit_code": 1,
+                }))
                 error = self.refused("not_finished", commands.accept, self.repo, "widget", review["assignment"], **flags)
                 self.assertIn(f"orca orchestration worker-show --dispatch {dispatch}", error.fix)
                 self.assertEqual(self.orca()["stop_calls"], [dispatch])
-                # Even though the primary worker state changed to stopped, Pod recorded neither refusal nor runtime_ended.
+                # Even though the worker state changed to stopped, Pod did not settle in that accept.
                 self.assertEqual(self.orca()["workers"][dispatch]["workerState"], "stopped")
                 self.assertEqual(self.entries("widget"), before)
                 self.assertEqual([fact for fact in self.facts("result") if fact["assignment"] == review["assignment"]], [])
@@ -1063,38 +1058,46 @@ class AcceptTests(CoreCase):
                 self.assertEqual(self.orca().get("stop_calls", []), [])
         self.assertEqual(self.entries("widget"), before)
 
-    def test_lost_readback_after_successful_stop_records_proof_on_retry_without_second_stop(self):
+    def test_following_accept_after_unconfirmed_stop_settles_via_stopped_branch_without_second_stop(self):
         self.write_routes(ROUTES + "max_active_workers: 1\n")
-        for mode, flags in (
-            ("discarded", {"discarded": True, "why": "lost readback"}),
-            ("refused", {"refused": True, "why": "refusal after lost readback"}),
+        for case, stop_opts, mode, flags in (
+            ("lost_readback_discarded", {"worker_stop_lose_readback": True},
+             "discarded", {"discarded": True, "why": "lost readback"}),
+            ("exit_1_then_stopped_discarded", {"worker_stop_state": "stopped", "worker_stop_exit_code": 1},
+             "discarded", {"discarded": True, "why": "stopped after exit 1"}),
+            ("lost_readback_refused", {"worker_stop_lose_readback": True},
+             "refused", {"refused": True, "why": "refusal after lost readback"}),
         ):
-            with self.subTest(mode=mode):
-                started = commands.dispatch(self.repo, "widget", role="implement", title=f"lost-{mode}", spec="Do.",
+            with self.subTest(case=case):
+                started = commands.dispatch(self.repo, "widget", role="implement", title=case, spec="Do.",
                                             paths_=["src"])
-                waiter = self.enqueue_waiter(f"waiter-{mode}")
-                handle = self.idle_worker(started, activity="done")
+                waiter = self.enqueue_waiter(f"waiter-{case}")
+                self.idle_worker(started, activity="done")
                 dispatch = started["dispatch"]
                 before = self.entries("widget")
 
-                self.set_orca(worker_stop_lose_readback=True)
-                self.refused("orca_unknown", commands.accept, self.repo, "widget", started["assignment"], **flags)
+                self.set_orca(**stop_opts)
+                error = self.refused("not_finished", commands.accept, self.repo, "widget", started["assignment"], **flags)
+                self.assertIn(f"orca orchestration worker-show --dispatch {dispatch}", error.fix)
                 self.assertEqual(self.entries("widget"), before)
                 self.assertEqual(self.orca()["workers"][dispatch]["workerState"], "stopped")
                 stops_after_first = list(self.orca()["stop_calls"])
                 self.assertEqual(stops_after_first.count(dispatch), 1)
 
-                # Retry reads the confirmed Pod stop receipt + worker-show readback without sending a second stop.
+                # Once Orca shows the worker stopped, a following accept settles via the unchanged
+                # Orca-stopped branch with no request-show dependency and no second worker-stop.
+                self.set_orca(worker_stop_exit_code=0, fail="request-show")
                 output = commands.accept(self.repo, "widget", started["assignment"], **flags)
-                proof = {"proof": "worker_stopped", "worker_state": "stopped", "handle": handle, "activity": "done"}
-                self.assertEqual(output["decision"], mode)
-                self.assertEqual(output["runtime_ended"], proof)
+                self.assertEqual((output["decision"], output["outcome"]), (mode, "unknown"))
+                self.assertNotIn("runtime_ended", output)
                 if mode == "refused":
                     self.assertEqual((output["void"], output["refusal"]), (True, "provider_refusal"))
                 result = next(fact for fact in self.facts("result") if fact["assignment"] == started["assignment"])
-                self.assertEqual(result["runtime_ended"], proof)
+                self.assertNotIn("runtime_ended", result)
                 self.assertEqual(self.orca()["stop_calls"], stops_after_first)
+                self.assertEqual(self.orca()["fail"], "request-show")
                 self.assertIn(f"run:{waiter}", [row["to"] for row in self.orca().get("run_mail", [])])
+                self.set_orca(fail=None)
 
     def test_status_idle_hint_is_best_effort_on_task_list_and_worker_show_outages(self):
         first = commands.dispatch(self.repo, "widget", role="implement", title="one", spec="Do.", paths_=["src"])

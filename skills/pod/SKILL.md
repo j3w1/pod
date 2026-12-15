@@ -78,18 +78,21 @@ Repeating `pod accept` for an accepted assignment is idempotent: it returns the 
 decision without reading another result or changing the earlier facts and findings.
 Use `pod accept A --discarded` or `--refused` to settle an unfinished assignment when Orca
 shows the worker `stopped`, proves its local agent has exited, or shows a live worker with no
-report (`dispatch.status` `dispatched`, worker not stopped, terminal, `stopping`, `stop_unknown`
-or `abandoned`), whatever `projection.stage.activity` says. After a tab close, Pod requires
-`process_exited`, an `exited` observation with `exactWorker: true` and the same disconnected
-agent terminal with exit cause `operator_close`, `signaled` or `exited`. After a runtime change,
-Pod requires the new runtime to report the agent terminal handle as `terminal_handle_stale`. An
-abandoned worker requires this runtime-change proof. For a live worker with no report, Pod stops
-it through Orca (`worker-stop`) and settles once Orca confirms `stopped` (`pod status` hints when
-`worker.state` is `ready` and `projection.stage.activity` is `done` by showing it as idle with
-no report and the next action `pod accept aN --refused|--discarded`; a provider refusal mid-turn
-may still read `working` and send no escalation, and settles the same way). Pod records any of
-these proofs as `runtime_ended` on the `result` fact. Without a confirmed stop or proof, or with
-`--integrated`, Pod refuses with `not_finished`.
+report (`dispatch.status` `dispatched`, `projection.liveness.verdict` `live`, worker not stopped,
+terminal, `stopping`, `stop_unknown` or `abandoned`), whatever `projection.stage.activity` says.
+After a tab close, Pod requires `process_exited`, an `exited` observation with `exactWorker: true`
+and the same disconnected agent terminal with exit cause `operator_close`, `signaled` or `exited`.
+After a runtime change, Pod requires the new runtime to report the agent terminal handle as
+`terminal_handle_stale`. An abandoned worker requires this runtime-change proof. For a live worker
+with no report, Pod runs `worker-stop` once and settles in that accept only on exit 0 with an
+immediate `worker-show` readback showing `stopped`; any other outcome (nonzero exit, another
+readback state, or a lost readback) refuses with `not_finished` so you can check `worker-show`
+and accept again once Orca shows `stopped` (`pod status` hints when `worker.state` is `ready` and
+`projection.stage.activity` is `done` by showing it as idle with no report and the next action
+`pod accept aN --refused|--discarded`; a provider refusal mid-turn may still read `working` and
+send no escalation, and settles the same way). Pod records any of these proofs as `runtime_ended`
+on the `result` fact. Without a confirmed stop or proof, or with `--integrated`, Pod refuses with
+`not_finished`.
 When Orca wakes you with a "Worker stopped without reporting" escalation, read the worker's pane
 to see why it stopped, then accept with `pod accept aN --refused` (on a provider refusal) or
 `pod accept aN --discarded`, and dispatch again.

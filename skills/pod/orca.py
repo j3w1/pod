@@ -148,11 +148,6 @@ def request_id(repository: str, objective: str, assignment: str, attempt: int) -
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:{repository}:{objective}:{assignment}:{attempt}"))
 
 
-def stop_request_id(repository: str, objective: str, assignment: str, dispatch: str) -> str:
-    """Deterministic request id for stopping one assignment's Dispatch so retries read Orca's receipt."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:stop:{repository}:{objective}:{assignment}:{dispatch}"))
-
-
 def _run_binding(result: object, *, expected: str | None = None) -> dict | None:
     if isinstance(result, dict) and "run" in result:
         run = result["run"]
@@ -737,10 +732,6 @@ def terminal_closed(dispatch: str) -> dict | None:
 
 
 _STOP_INELIGIBLE_STATES = frozenset(SETTLED) | {"stopping", "stop_unknown"}
-_NON_STOPPED_STATES = frozenset({
-    "stopping", "stop_unknown", "outcome_unknown", "running", "ready", "starting", "abandoned", "failed", "succeeded",
-})
-_UNCONFIRMED_HELPER_STATES = _NON_STOPPED_STATES | {"unconfirmed", "error"}
 
 
 def _clean_handle(value: object) -> str | None:
@@ -814,48 +805,14 @@ def idle_without_report(dispatch: str) -> dict | None:
     return record
 
 
-def _stop_receipt_confirmed(result: object, dispatch: str) -> bool:
-    """Whether a worker-stop receipt confirms a stop for `dispatch` with no unconfirmed primary or helper state."""
-    if not isinstance(result, dict):
-        return False
-    if result.get("dispatchId") not in (None, dispatch):
-        return False
-    states = []
-    for key in ("state", "workerState"):
-        value = result.get(key)
-        if value is not None:
-            if value in _NON_STOPPED_STATES:
-                return False
-            states.append(value)
-    stop_worker = result.get("worker")
-    if isinstance(stop_worker, dict):
-        if stop_worker.get("dispatchId") not in (None, dispatch):
-            return False
-        worker_state = stop_worker.get("state")
-        if worker_state is not None:
-            if worker_state in _NON_STOPPED_STATES:
-                return False
-            states.append(worker_state)
-    if "stopped" not in states:
-        return False
-    helpers = result.get("helpers")
-    if helpers is not None:
-        if not isinstance(helpers, list):
-            return False
-        for helper in helpers:
-            if not isinstance(helper, dict):
-                return False
-            if helper.get("error") or helper.get("ok") is False or helper.get("confirmed") is False:
-                return False
-            for key in ("state", "workerState", "status"):
-                if helper.get(key) in _UNCONFIRMED_HELPER_STATES:
-                    return False
-    return True
-
-
 def _read_stopped_worker(dispatch: str, observed: dict | None = None) -> dict | None:
     """Confirm from fresh `worker-show` (exit 0) that `dispatch` is in state stopped."""
-    after_reply, after_exit = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    try:
+        after_reply, after_exit = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    except PodError as exc:
+        if exc.code == "orca_unknown":
+            return None
+        raise
     after = after_reply.get("result")
     if after_exit != 0 or after_reply["ok"] is not True or not isinstance(after, dict):
         return None
@@ -877,34 +834,19 @@ def _read_stopped_worker(dispatch: str, observed: dict | None = None) -> dict | 
     }
 
 
-def stop_live_worker(dispatch: str, observed: dict, *, request: str) -> dict | None:
-    """Stop a live unreported worker through Orca and return proof only on exit-0 receipt and stopped readback."""
-    if not isinstance(dispatch, str) or not dispatch or not isinstance(request, str) or not request:
+def stop_live_worker(dispatch: str, observed: dict) -> dict | None:
+    """Stop a live unreported worker once and return proof only on exit 0 and stopped readback."""
+    if not isinstance(dispatch, str) or not dispatch:
         return None
-    stop_reply, stop_exit = _call_reply(
-        "orchestration", "worker-stop", "--dispatch", dispatch, "--retry-request", request, timeout=60,
-    )
-    if stop_exit != 0 or stop_reply["ok"] is not True or not _stop_receipt_confirmed(stop_reply.get("result"), dispatch):
+    try:
+        stop_reply, stop_exit = _call_reply("orchestration", "worker-stop", "--dispatch", dispatch, timeout=60)
+    except PodError as exc:
+        if exc.code == "orca_unknown":
+            return None
+        raise
+    if stop_exit != 0 or stop_reply["ok"] is not True:
         return None
     return _read_stopped_worker(dispatch, observed)
-
-
-def confirmed_pod_stop(dispatch: str, *, request: str | None) -> tuple[bool, dict | None]:
-    """Read back a stop Pod already requested without sending a second stop.
-
-    Returns `(pod_requested, proof)`: `(True, proof)` when Orca holds a completed stop receipt for
-    `request` and `worker-show` confirms `stopped`; `(True, None)` when Orca holds that receipt but
-    `worker-show` does not confirm `stopped`; `(False, None)` when no such Pod stop receipt exists.
-    """
-    if not isinstance(dispatch, str) or not dispatch or not isinstance(request, str) or not request:
-        return False, None
-    req_reply, req_exit = _call_reply("orchestration", "request-show", "--request", request, timeout=15)
-    req_result = req_reply.get("result")
-    if req_exit != 0 or req_reply["ok"] is not True or not isinstance(req_result, dict):
-        return False, None
-    if req_result.get("state") != "completed" or not _stop_receipt_confirmed(req_result.get("receipt"), dispatch):
-        return False, None
-    return True, _read_stopped_worker(dispatch)
 
 
 def workers(run: str, timeout: int = 90, until: str | None = None) -> list[dict]:
