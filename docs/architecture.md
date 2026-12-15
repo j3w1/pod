@@ -401,15 +401,18 @@ no longer change files, in this order.
    and `worker_stage`.
 3. **Live worker without report.** When the Task has no report and fresh
    `orca orchestration worker-show --dispatch` shows matching `dispatch.id` and `worker.dispatchId`
-   with `dispatch.status: "dispatched"` and a live `worker.state` (not terminal, `stopping`,
-   `stop_unknown` or `abandoned`, and no task report in the reply), whatever
+   with `dispatch.status: "dispatched"`, positive liveness (`projection.liveness.verdict: "live"`
+   and no contradicting `observation` or disconnected `terminal`), and a live `worker.state` (not
+   terminal, `stopping`, `stop_unknown` or `abandoned`, and no task report in the reply), whatever
    `projection.stage.activity` says, Pod stops the worker through Orca
-   (`orca orchestration worker-stop --dispatch`) and reads `worker-show` again. It settles only
-   once Orca confirms `worker.state: "stopped"`, recording `proof: "worker_stopped"`,
-   `worker_state: "stopped"` and, when present, `handle` and `activity`. `pod status` hints when
-   such a live unreported worker has `worker.state: "ready"` and
-   `projection.stage.activity: "done"` by showing
-   `idle, no report (next: pod accept aN --refused|--discarded)`.
+   (`orca orchestration worker-stop --dispatch --retry-request`) and reads `worker-show` again. It
+   settles only on a successful stop receipt (exit 0) and a matching `worker.state: "stopped"`
+   readback, recording `proof: "worker_stopped"`, `worker_state: "stopped"` and, when present,
+   `handle` and `activity`. If the readback is lost after a successful stop, a retry reads Orca's
+   `request-show` receipt and `worker-show` readback to record the same `worker_stopped` proof
+   without sending a second stop. `pod status` hints on a best-effort basis when such a live
+   unreported worker has `worker.state: "ready"` and `projection.stage.activity: "done"` by
+   showing `idle, no report (next: pod accept aN --refused|--discarded)`.
 
 Pod stores any of these proofs in `runtime_ended` on the `result` fact. All permit a capacity wake,
 including a retry on repeated acceptance. Without a confirmed stop or proof, Pod refuses with

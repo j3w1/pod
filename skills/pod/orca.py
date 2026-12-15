@@ -25,8 +25,8 @@ WORKER_PAGE_SIZE = 100
 WORKER_PAGE_BUDGET = 20
 
 
-def _call_reply(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> dict:
-    """One Orca command, returning its parsed JSON envelope (with `ok`, `result`/`error` and `_meta`)."""
+def _call_reply(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> tuple[dict, int]:
+    """One Orca command, returning its parsed JSON envelope (with `ok`, `result`/`error` and `_meta`) and exit code."""
     what = " ".join(args[:2])
     options = {}
     if all_runs:
@@ -54,17 +54,20 @@ def _call_reply(*args: str, stdin: str | None = None, timeout: int = 90, all_run
         code = str(error.get("code") or "orca_refused")
         if code in UNKNOWN:
             raise PodError("orca_unknown", f"orca {what} could not say what happened ({code}).", fix=REPEAT)
-    return reply
+    return reply, done.returncode
 
 
 def call(*args: str, stdin: str | None = None, timeout: int = 90, all_runs: bool = False) -> dict:
     """One Orca command. Returns its result, or raises the refusal Orca gave."""
-    reply = _call_reply(*args, stdin=stdin, timeout=timeout, all_runs=all_runs)
+    reply, exit_code = _call_reply(*args, stdin=stdin, timeout=timeout, all_runs=all_runs)
     if not reply["ok"]:
         error = reply.get("error") or {}
         code = str(error.get("code") or "orca_refused")
         raise PodError(code, f"Orca refused: {str(error.get('message') or '')[:400]}",
                        fix=FIXES.get(code, "read Orca's message and correct the request"))
+    if exit_code != 0:
+        what = " ".join(args[:2])
+        raise PodError("orca_unknown", f"orca {what} exited {exit_code}; its outcome is unknown.", fix=REPEAT)
     return reply.get("result") or {}
 
 
@@ -143,6 +146,11 @@ def gone(selector: str, instance: str) -> str | None:
 def request_id(repository: str, objective: str, assignment: str, attempt: int) -> str:
     """The same assignment and attempt always give the same request, so a retry cannot start twice."""
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:{repository}:{objective}:{assignment}:{attempt}"))
+
+
+def stop_request_id(repository: str, objective: str, assignment: str, dispatch: str) -> str:
+    """Deterministic request id for stopping one assignment's Dispatch so retries read Orca's receipt."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:stop:{repository}:{objective}:{assignment}:{dispatch}"))
 
 
 def _run_binding(result: object, *, expected: str | None = None) -> dict | None:
@@ -589,8 +597,8 @@ def runtime_ended(dispatch: str) -> dict | None:
     """
     if not isinstance(dispatch, str) or not dispatch:
         return None
-    reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
-    if not reply["ok"]:
+    reply, exit_code = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    if exit_code != 0 or reply["ok"] is not True:
         return None
     live_runtime = _meta_runtime_id(reply)
     result = reply.get("result")
@@ -632,7 +640,7 @@ def runtime_ended(dispatch: str) -> dict | None:
         return None
     if launching_runtime == live_runtime:
         return None
-    term_reply = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
+    term_reply, _ = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
     if term_reply["ok"]:
         return None
     error = term_reply.get("error")
@@ -697,9 +705,9 @@ def terminal_closed(dispatch: str) -> dict | None:
     """Prove that a local worker exited and Orca recorded its own agent terminal closing."""
     if not isinstance(dispatch, str) or not dispatch:
         return None
-    reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    reply, exit_code = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
     result = reply.get("result")
-    if reply["ok"] is not True or not isinstance(result, dict):
+    if exit_code != 0 or reply["ok"] is not True or not isinstance(result, dict):
         return None
     worker = _local_worker(result, dispatch)
     if worker is None or worker.get("state") == "abandoned" or worker.get("stage") != "process_exited":
@@ -709,9 +717,9 @@ def terminal_closed(dispatch: str) -> dict | None:
             or observation.get("exactWorker") is not True):
         return None
     handle = worker["agentTerminalHandle"]
-    term_reply = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
+    term_reply, term_exit = _call_reply("terminal", "show", "--terminal", handle, timeout=15)
     shown = term_reply.get("result")
-    if term_reply["ok"] is not True or not isinstance(shown, dict):
+    if term_exit != 0 or term_reply["ok"] is not True or not isinstance(shown, dict):
         return None
     terminal = shown.get("terminal")
     if not isinstance(terminal, dict) or terminal.get("handle") != handle or terminal.get("connected") is not False:
@@ -732,14 +740,22 @@ _STOP_INELIGIBLE_STATES = frozenset(SETTLED) | {"stopping", "stop_unknown"}
 _NON_STOPPED_STATES = frozenset({
     "stopping", "stop_unknown", "outcome_unknown", "running", "ready", "starting", "abandoned", "failed", "succeeded",
 })
+_UNCONFIRMED_HELPER_STATES = _NON_STOPPED_STATES | {"unconfirmed", "error"}
 
 
 def _clean_handle(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() and "\x00" not in value else None
 
 
+def _activity_from_show(result: dict) -> str | None:
+    projection = result.get("projection")
+    stage = projection.get("stage") if isinstance(projection, dict) else None
+    raw_activity = stage.get("activity") if isinstance(stage, dict) else None
+    return raw_activity.strip() if isinstance(raw_activity, str) and raw_activity.strip() else None
+
+
 def _live_worker_record(result: dict, dispatch: str) -> dict | None:
-    """Match a worker-show result whose Dispatch is dispatched and worker is live (not terminal/stopping)."""
+    """Match a worker-show result whose Dispatch is dispatched and worker has positive live evidence."""
     dispatch_row = result.get("dispatch")
     worker = result.get("worker")
     if not (isinstance(dispatch_row, dict) and isinstance(worker, dict)):
@@ -757,9 +773,20 @@ def _live_worker_record(result: dict, dispatch: str) -> dict | None:
     if isinstance(task, dict) and (task.get("result") is not None or task.get("status") in ("completed", "failed")):
         return None
     projection = result.get("projection")
-    stage = projection.get("stage") if isinstance(projection, dict) else None
-    raw_activity = stage.get("activity") if isinstance(stage, dict) else None
-    activity = raw_activity.strip() if isinstance(raw_activity, str) and raw_activity.strip() else None
+    liveness = projection.get("liveness") if isinstance(projection, dict) else None
+    verdict = liveness.get("verdict") if isinstance(liveness, dict) else None
+    if verdict != "live":
+        return None
+    observation = result.get("observation")
+    if isinstance(observation, dict) and observation.get("status") not in (None, "live"):
+        return None
+    terminal = result.get("terminal")
+    if isinstance(terminal, dict):
+        if terminal.get("connected") is False:
+            return None
+        if "verdict" in terminal and terminal.get("verdict") != "live":
+            return None
+    activity = _activity_from_show(result)
     handle = _clean_handle(worker.get("agentTerminalHandle"))
     return {
         "worker_state": worker_state.strip(),
@@ -772,9 +799,9 @@ def live_without_report(dispatch: str) -> dict | None:
     """Prove from fresh `worker-show` that a worker is live on a dispatched Dispatch with no report."""
     if not isinstance(dispatch, str) or not dispatch:
         return None
-    reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+    reply, exit_code = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
     result = reply.get("result")
-    if reply["ok"] is not True or not isinstance(result, dict):
+    if exit_code != 0 or reply["ok"] is not True or not isinstance(result, dict):
         return None
     return _live_worker_record(result, dispatch)
 
@@ -787,23 +814,50 @@ def idle_without_report(dispatch: str) -> dict | None:
     return record
 
 
-def stop_live_worker(dispatch: str, observed: dict) -> dict | None:
-    """Stop a live unreported worker through Orca and return proof only once Orca confirms state stopped."""
-    if not isinstance(dispatch, str) or not dispatch:
-        return None
-    stop_reply = _call_reply("orchestration", "worker-stop", "--dispatch", dispatch, timeout=60)
-    stop_result = stop_reply.get("result")
-    if stop_reply["ok"] is not True or not isinstance(stop_result, dict):
-        return None
+def _stop_receipt_confirmed(result: object, dispatch: str) -> bool:
+    """Whether a worker-stop receipt confirms a stop for `dispatch` with no unconfirmed primary or helper state."""
+    if not isinstance(result, dict):
+        return False
+    if result.get("dispatchId") not in (None, dispatch):
+        return False
+    states = []
     for key in ("state", "workerState"):
-        if stop_result.get(key) in _NON_STOPPED_STATES:
-            return None
-    stop_worker = stop_result.get("worker")
-    if isinstance(stop_worker, dict) and stop_worker.get("state") in _NON_STOPPED_STATES:
-        return None
-    after_reply = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
+        value = result.get(key)
+        if value is not None:
+            if value in _NON_STOPPED_STATES:
+                return False
+            states.append(value)
+    stop_worker = result.get("worker")
+    if isinstance(stop_worker, dict):
+        if stop_worker.get("dispatchId") not in (None, dispatch):
+            return False
+        worker_state = stop_worker.get("state")
+        if worker_state is not None:
+            if worker_state in _NON_STOPPED_STATES:
+                return False
+            states.append(worker_state)
+    if "stopped" not in states:
+        return False
+    helpers = result.get("helpers")
+    if helpers is not None:
+        if not isinstance(helpers, list):
+            return False
+        for helper in helpers:
+            if not isinstance(helper, dict):
+                return False
+            if helper.get("error") or helper.get("ok") is False or helper.get("confirmed") is False:
+                return False
+            for key in ("state", "workerState", "status"):
+                if helper.get(key) in _UNCONFIRMED_HELPER_STATES:
+                    return False
+    return True
+
+
+def _read_stopped_worker(dispatch: str, observed: dict | None = None) -> dict | None:
+    """Confirm from fresh `worker-show` (exit 0) that `dispatch` is in state stopped."""
+    after_reply, after_exit = _call_reply("orchestration", "worker-show", "--dispatch", dispatch, timeout=15)
     after = after_reply.get("result")
-    if after_reply["ok"] is not True or not isinstance(after, dict):
+    if after_exit != 0 or after_reply["ok"] is not True or not isinstance(after, dict):
         return None
     after_dispatch = after.get("dispatch")
     after_worker = after.get("worker")
@@ -813,13 +867,44 @@ def stop_live_worker(dispatch: str, observed: dict) -> dict | None:
         return None
     if after_worker.get("state") != "stopped":
         return None
-    handle = _clean_handle(after_worker.get("agentTerminalHandle")) or observed.get("handle")
+    handle = _clean_handle(after_worker.get("agentTerminalHandle")) or (observed.get("handle") if observed else None)
+    activity = (observed.get("activity") if observed else None) or _activity_from_show(after)
     return {
         "proof": "worker_stopped",
         "worker_state": "stopped",
         **({"handle": handle} if handle else {}),
-        **({"activity": observed["activity"]} if observed.get("activity") else {}),
+        **({"activity": activity} if activity else {}),
     }
+
+
+def stop_live_worker(dispatch: str, observed: dict, *, request: str) -> dict | None:
+    """Stop a live unreported worker through Orca and return proof only on exit-0 receipt and stopped readback."""
+    if not isinstance(dispatch, str) or not dispatch or not isinstance(request, str) or not request:
+        return None
+    stop_reply, stop_exit = _call_reply(
+        "orchestration", "worker-stop", "--dispatch", dispatch, "--retry-request", request, timeout=60,
+    )
+    if stop_exit != 0 or stop_reply["ok"] is not True or not _stop_receipt_confirmed(stop_reply.get("result"), dispatch):
+        return None
+    return _read_stopped_worker(dispatch, observed)
+
+
+def confirmed_pod_stop(dispatch: str, *, request: str | None) -> tuple[bool, dict | None]:
+    """Read back a stop Pod already requested without sending a second stop.
+
+    Returns `(pod_requested, proof)`: `(True, proof)` when Orca holds a completed stop receipt for
+    `request` and `worker-show` confirms `stopped`; `(True, None)` when Orca holds that receipt but
+    `worker-show` does not confirm `stopped`; `(False, None)` when no such Pod stop receipt exists.
+    """
+    if not isinstance(dispatch, str) or not dispatch or not isinstance(request, str) or not request:
+        return False, None
+    req_reply, req_exit = _call_reply("orchestration", "request-show", "--request", request, timeout=15)
+    req_result = req_reply.get("result")
+    if req_exit != 0 or req_reply["ok"] is not True or not isinstance(req_result, dict):
+        return False, None
+    if req_result.get("state") != "completed" or not _stop_receipt_confirmed(req_result.get("receipt"), dispatch):
+        return False, None
+    return True, _read_stopped_worker(dispatch)
 
 
 def workers(run: str, timeout: int = 90, until: str | None = None) -> list[dict]:

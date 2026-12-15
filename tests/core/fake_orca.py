@@ -32,7 +32,7 @@ def dispatch(argv, env, read_stdin):
     state = _load(state_path)
     default_runtime_id = state.get("runtime_id")
 
-    def reply(ok, value, new_state=None, *, runtime_id=unset):
+    def reply(ok, value, new_state=None, *, runtime_id=unset, exit_code=None):
         if new_state is not None:
             with open(state_path, "w") as stream:
                 json.dump(new_state, stream)
@@ -40,7 +40,8 @@ def dispatch(argv, env, read_stdin):
         meta_rt = default_runtime_id if runtime_id is unset else runtime_id
         if isinstance(meta_rt, str) and meta_rt:
             body["_meta"] = {"runtimeId": meta_rt}
-        return (0 if ok else 1), json.dumps(body) + "\n", ""
+        code = (0 if ok else 1) if exit_code is None else exit_code
+        return code, json.dumps(body) + "\n", ""
     command = args[1] if args[:1] == ["orchestration"] else None
     subcommand = f"{args[0]}-{args[1]}" if len(args) >= 2 else None
     if state.get("fail") and state.get("fail") in (command, subcommand):
@@ -122,6 +123,7 @@ def dispatch(argv, env, read_stdin):
                                          "dispatchStatus": "dispatched", "terminalState": "active",
                                          "agentTerminalHandle": handle, "ownWorktree": where.startswith("new-"),
                                          "hostScope": {"kind": "local"},
+                                         "projection": {"liveness": {"verdict": "live"}},
                                          **({"runtimeEpoch": rt_id, "endpointId": rt_id,
                                              "processIncarnation": f"repo::{place}@@pty:{dispatch_id}"} if rt_id else {}),
                                          "resource": {"ownershipState": "owned", "retainedReason": None,
@@ -263,14 +265,22 @@ def dispatch(argv, env, read_stdin):
         return reply(True, {**receipt, "mutation": {"requestId": request, "replayed": False}}, state)
     if command == "worker-stop":
         dispatch_id = option(args, "--dispatch")
+        request = option(args, "--retry-request")
         state.setdefault("stop_calls", []).append(dispatch_id)
+        if request and request in state["requests"]:
+            first = state["requests"][request]
+            return reply(True, {**first["receipt"], "mutation": {"requestId": request, "replayed": True}}, state)
         if state.get("worker_stop_error"):
             return reply(False, state["worker_stop_error"], state)
         row = state["workers"].get(dispatch_id)
         if not row:
             return reply(False, {"code": "dispatch_not_found", "message": "no such Dispatch"}, state)
+        stop_exit = state.get("worker_stop_exit_code", 0)
         if "worker_stop_reply" in state:
-            return reply(True, state["worker_stop_reply"], state)
+            receipt = state["worker_stop_reply"]
+            if request and stop_exit == 0:
+                state["requests"][request] = {"receipt": receipt}
+            return reply(True, receipt, state, exit_code=stop_exit)
         stop_state = state.get("worker_stop_state", "stopped")
         task = state["tasks"].get(row["taskId"])
         if task is not None:
@@ -285,8 +295,15 @@ def dispatch(argv, env, read_stdin):
             row["projection"] = projection
             if isinstance(row.get("liveTerminal"), dict):
                 row["liveTerminal"] = {**row["liveTerminal"], "connected": False}
-        return reply(True, {"dispatchId": dispatch_id, "state": stop_state,
-                            "processAction": "closed_agent_terminal" if stop_state == "stopped" else "none"}, state)
+        receipt = {"dispatchId": dispatch_id, "state": stop_state,
+                   "processAction": "closed_agent_terminal" if stop_state == "stopped" else "none"}
+        if "worker_stop_helpers" in state:
+            receipt["helpers"] = state["worker_stop_helpers"]
+        if request and (stop_exit == 0 or state.get("worker_stop_record_request")):
+            state["requests"][request] = {"receipt": receipt}
+        if state.pop("worker_stop_lose_readback", False):
+            state["fail"] = "worker-show"
+        return reply(True, receipt, state, exit_code=stop_exit)
     if command == "worker-release":
         row = state["workers"][option(args, "--dispatch")]
         if row["terminalState"] not in ("reclaimable", "retained"):      # an explicit release also ends a kept terminal

@@ -853,7 +853,7 @@ class AcceptTests(CoreCase):
         self.assertEqual(self.orca()["stop_calls"], [review["dispatch"]])
         self.assertEqual([row["to"] for row in self.orca().get("run_mail", [])], [f"run:{waiter1}"])
 
-        # Live worker in workerState='running' with no projection also stops and settles on --discarded.
+        # Live worker in workerState='running' with no stage activity also stops and settles on --discarded.
         runner = commands.dispatch(self.repo, "widget", role="implement", title="w-run", spec="Do.", paths_=["src"])
         waiter2 = self.enqueue_waiter("waiter2")
         handle2 = self.orca()["workers"][runner["dispatch"]]["agentTerminalHandle"]
@@ -970,3 +970,157 @@ class AcceptTests(CoreCase):
                 self.orca_file.write_text(json.dumps({**deepcopy(base_state), **changes}))
                 self.refused("orca_unknown", commands.accept, self.repo, "widget", started["assignment"], refused=True)
                 self.assertEqual(self.entries("widget"), before)
+
+    def test_worker_stop_ok_envelope_with_nonzero_exit_does_not_settle(self):
+        self.implement({"src/a.py": "a\n"})
+        review = commands.dispatch(self.repo, "widget", role="review", title="r-helpers", spec="Review.",
+                                   route="codex/sol/high", reason="test review")
+        self.idle_worker(review, activity="done")
+        dispatch = review["dispatch"]
+        base_state = self.orca()
+        before = self.entries("widget")
+
+        # Orca CLI in --full mode emits an ok:true envelope with primary state 'stopped'
+        # but exits 1 when helper shutdown is unconfirmed.
+        for name, extra, flags in (
+            ("refused_unconfirmed_helper_exit_1", {
+                "worker_stop_state": "stopped",
+                "worker_stop_exit_code": 1,
+                "worker_stop_helpers": [{"dispatchId": "ctx_helper", "state": "stop_unknown"}],
+                "worker_stop_record_request": True,
+            }, {"refused": True}),
+            ("discarded_ok_envelope_exit_1_without_helpers", {
+                "worker_stop_state": "stopped",
+                "worker_stop_exit_code": 1,
+            }, {"discarded": True}),
+        ):
+            with self.subTest(case=name):
+                self.orca_file.write_text(json.dumps({**deepcopy(base_state), **extra}))
+                error = self.refused("not_finished", commands.accept, self.repo, "widget", review["assignment"], **flags)
+                self.assertIn(f"orca orchestration worker-show --dispatch {dispatch}", error.fix)
+                self.assertEqual(self.orca()["stop_calls"], [dispatch])
+                # Even though the primary worker state changed to stopped, Pod recorded neither refusal nor runtime_ended.
+                self.assertEqual(self.orca()["workers"][dispatch]["workerState"], "stopped")
+                self.assertEqual(self.entries("widget"), before)
+                self.assertEqual([fact for fact in self.facts("result") if fact["assignment"] == review["assignment"]], [])
+
+    def test_exited_liveness_verdict_is_not_idle_hint_and_never_sends_worker_stop(self):
+        started = commands.dispatch(self.repo, "widget", role="implement", title="evicted", spec="Do.", paths_=["src"])
+        handle = self.idle_worker(started, activity="done")
+        dispatch = started["dispatch"]
+        base_state = self.orca()
+        before = self.entries("widget")
+
+        # Exact evicted-worker shape: dispatched, ready, activity: done, projection.liveness.verdict: exited.
+        evicted = deepcopy(base_state)
+        evicted["workers"][dispatch]["projection"] = {
+            "stage": {"activity": "done"},
+            "liveness": {"verdict": "exited", "source": "agent_status"},
+        }
+        self.orca_file.write_text(json.dumps(evicted))
+        for shown in (
+            commands.status(self.repo, "widget", remote=True, typed=False),
+            commands.status(self.repo, "widget", remote=True, typed=True),
+            commands.resume(self.repo, "widget"),
+        ):
+            self.assertIn("a1 implement running: evicted", shown["assignments"])
+            self.assertFalse(any("idle, no report" in line for line in shown["assignments"]))
+        before = self.entries("widget")
+        self.refused("not_finished", commands.accept, self.repo, "widget", started["assignment"], discarded=True)
+        self.refused("not_finished", commands.accept, self.repo, "widget", started["assignment"], refused=True)
+        self.assertEqual(self.orca().get("stop_calls", []), [])
+        self.assertEqual(self.entries("widget"), before)
+
+        # Even when worker-list still looks live, fresh worker-show liveness evidence governs both hint and stop.
+        def show_payload(mutate):
+            payload = {
+                "dispatch": {"id": dispatch, "status": "dispatched", "lastFailure": None},
+                "worker": {"dispatchId": dispatch, "state": "ready", "agentTerminalHandle": handle,
+                           "stage": "input_accepted", "lastError": None},
+                "projection": {"stage": {"activity": "done"}, "liveness": {"verdict": "live", "source": "agent_status"}},
+                "terminal": {"handle": handle, "connected": True},
+            }
+            mutate(payload)
+            return payload
+
+        for name, mutator in (
+            ("show_verdict_exited", lambda p: p["projection"]["liveness"].update(verdict="exited")),
+            ("show_verdict_unverifiable", lambda p: p["projection"]["liveness"].update(verdict="unverifiable")),
+            ("show_verdict_unknown", lambda p: p["projection"]["liveness"].update(verdict="unknown")),
+            ("show_missing_liveness", lambda p: p["projection"].pop("liveness")),
+            ("show_observation_exited", lambda p: p.update(observation={"status": "exited", "exactWorker": True})),
+            ("show_terminal_disconnected", lambda p: p["terminal"].update(connected=False)),
+            ("show_terminal_verdict_exited", lambda p: p["terminal"].update(verdict="exited")),
+        ):
+            with self.subTest(case=name):
+                case_state = deepcopy(base_state)
+                case_state["worker_show_reply"] = show_payload(mutator)
+                self.orca_file.write_text(json.dumps(case_state))
+                shown = commands.status(self.repo, "widget", remote=True)
+                self.assertIn("a1 implement running: evicted", shown["assignments"])
+                self.refused("not_finished", commands.accept, self.repo, "widget", started["assignment"], discarded=True)
+                self.refused("not_finished", commands.accept, self.repo, "widget", started["assignment"], refused=True)
+                self.assertEqual(self.orca().get("stop_calls", []), [])
+        self.assertEqual(self.entries("widget"), before)
+
+    def test_lost_readback_after_successful_stop_records_proof_on_retry_without_second_stop(self):
+        self.write_routes(ROUTES + "max_active_workers: 1\n")
+        for mode, flags in (
+            ("discarded", {"discarded": True, "why": "lost readback"}),
+            ("refused", {"refused": True, "why": "refusal after lost readback"}),
+        ):
+            with self.subTest(mode=mode):
+                started = commands.dispatch(self.repo, "widget", role="implement", title=f"lost-{mode}", spec="Do.",
+                                            paths_=["src"])
+                waiter = self.enqueue_waiter(f"waiter-{mode}")
+                handle = self.idle_worker(started, activity="done")
+                dispatch = started["dispatch"]
+                before = self.entries("widget")
+
+                self.set_orca(worker_stop_lose_readback=True)
+                self.refused("orca_unknown", commands.accept, self.repo, "widget", started["assignment"], **flags)
+                self.assertEqual(self.entries("widget"), before)
+                self.assertEqual(self.orca()["workers"][dispatch]["workerState"], "stopped")
+                stops_after_first = list(self.orca()["stop_calls"])
+                self.assertEqual(stops_after_first.count(dispatch), 1)
+
+                # Retry reads the confirmed Pod stop receipt + worker-show readback without sending a second stop.
+                output = commands.accept(self.repo, "widget", started["assignment"], **flags)
+                proof = {"proof": "worker_stopped", "worker_state": "stopped", "handle": handle, "activity": "done"}
+                self.assertEqual(output["decision"], mode)
+                self.assertEqual(output["runtime_ended"], proof)
+                if mode == "refused":
+                    self.assertEqual((output["void"], output["refusal"]), (True, "provider_refusal"))
+                result = next(fact for fact in self.facts("result") if fact["assignment"] == started["assignment"])
+                self.assertEqual(result["runtime_ended"], proof)
+                self.assertEqual(self.orca()["stop_calls"], stops_after_first)
+                self.assertIn(f"run:{waiter}", [row["to"] for row in self.orca().get("run_mail", [])])
+
+    def test_status_idle_hint_is_best_effort_on_task_list_and_worker_show_outages(self):
+        first = commands.dispatch(self.repo, "widget", role="implement", title="one", spec="Do.", paths_=["src"])
+        second = commands.dispatch(self.repo, "widget", role="investigate", title="two", spec="Look.")
+        self.idle_worker(first, activity="done")
+        self.idle_worker(second, activity="done")
+        base_state = self.orca()
+
+        # task-list outage: status still succeeds and falls back to running.
+        self.orca_file.write_text(json.dumps({**deepcopy(base_state), "fail": "task-list"}))
+        shown = commands.status(self.repo, "widget", remote=True, typed=True)
+        self.assertIn("a1 implement running: one", shown["assignments"])
+        self.assertIn("a2 investigate running: two", shown["assignments"])
+
+        # worker-show outage: status still succeeds and falls back to running.
+        self.orca_file.write_text(json.dumps({
+            **deepcopy(base_state),
+            "worker_show_error": {"code": "runtime_unavailable", "message": "worker lookup down"},
+        }))
+        shown = commands.status(self.repo, "widget", remote=True, typed=False)
+        self.assertIn("a1 implement running: one", shown["assignments"])
+        self.assertIn("a2 investigate running: two", shown["assignments"])
+
+        # One-shot worker-show failure only degrades that assignment; the next ready assignment still gets the hint.
+        self.orca_file.write_text(json.dumps({**deepcopy(base_state), "fail": "worker-show"}))
+        partial = commands.status(self.repo, "widget", remote=True, typed=False)
+        self.assertIn("a1 implement running: one", partial["assignments"])
+        self.assertIn("a2 investigate idle, no report (next: pod accept a2 --refused|--discarded): two",
+                      partial["assignments"])

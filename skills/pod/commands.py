@@ -1911,13 +1911,24 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             worker = next((item for item in orca.workers(run) if item["dispatch"] == row.get("dispatch")), {}) if asked else {}
             worker_stopped = worker.get("state") == "stopped"
             stop_unconfirmed = False
-            if not worker_stopped and asked and worker:
+            stop_request = orca.stop_request_id(target.parent.name, state.id, ident, row["dispatch"]) if asked else None
+            if worker_stopped and asked:
+                pod_requested, runtime_ended = orca.confirmed_pod_stop(row["dispatch"], request=stop_request)
+                if pod_requested and runtime_ended is None:
+                    worker_stopped = False
+                    stop_unconfirmed = True
+            elif not worker_stopped and asked and worker:
                 runtime_ended = orca.runtime_ended(row["dispatch"])
                 if runtime_ended is None and worker.get("state") != "abandoned":
                     runtime_ended = orca.terminal_closed(row["dispatch"])
                 if runtime_ended is None and worker.get("state") != "abandoned" and not task.get("report"):
-                    if (live_worker := orca.live_without_report(row["dispatch"])) is not None:
-                        runtime_ended = orca.stop_live_worker(row["dispatch"], live_worker)
+                    pod_requested, runtime_ended = orca.confirmed_pod_stop(row["dispatch"], request=stop_request)
+                    if runtime_ended is not None:
+                        worker_stopped = True
+                    elif pod_requested:
+                        stop_unconfirmed = True
+                    elif (live_worker := orca.live_without_report(row["dispatch"])) is not None:
+                        runtime_ended = orca.stop_live_worker(row["dispatch"], live_worker, request=stop_request)
                         if runtime_ended is not None:
                             worker_stopped = True
                         else:
@@ -2744,16 +2755,22 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
                 and row["id"] in live_workers
                 and live_workers[row["id"]].get("status") == "dispatched"
                 and live_workers[row["id"]].get("state") == "ready"
+                and live_workers[row["id"]].get("liveness") in (None, "live")
                 and row.get("task") and row.get("dispatch"))
         ]
         if ready_pending:
-            run_tasks = orca.tasks(state.objective["run"])
+            try:
+                run_tasks = orca.tasks(state.objective["run"])
+            except PodError:
+                run_tasks = {}
             for row in ready_pending:
                 task = run_tasks.get(row["task"])
-                if (task and task.get("status") not in ("completed", "failed")
-                        and not task.get("report")
-                        and orca.idle_without_report(row["dispatch"]) is not None):
-                    idle_unreported.add(row["id"])
+                if task and task.get("status") not in ("completed", "failed") and not task.get("report"):
+                    try:
+                        if orca.idle_without_report(row["dispatch"]) is not None:
+                            idle_unreported.add(row["id"])
+                    except PodError:
+                        pass
     rows = []
     for row in state.assignments.values():
         done = state.result(row["id"])
