@@ -108,20 +108,32 @@ def changed(cwd: Path, base: str, head: str) -> list[str]:
     return sorted(item for item in out.split("\0") if item)
 
 
-def blobs(cwd: Path, ref: str, paths_: list[str]) -> dict:
-    """File mode and blob id per path at a commit, as one comparable value; a path absent there maps to None."""
-    result = dict.fromkeys(paths_)
-    if not paths_:
-        return result
+_TREES: dict[str, dict[str, str]] = {}      # full object id -> {path: "mode blob"}; a commit's tree never changes
+
+
+def _listing(cwd: Path, ref: str) -> dict[str, str]:
+    """Every path at a commit with its mode and blob id, read from Git once per object id in this process."""
+    known = _TREES.get(ref)
+    if known is not None:
+        return known
     out = git(cwd, "ls-tree", "-r", "-z", ref).stdout.decode(errors="surrogateescape")
-    wanted = set(paths_)
+    listing = {}
     for item in out.split("\0"):
         if not item:
             continue
         meta, _, name = item.partition("\t")
-        if name in wanted:
-            result[name] = f"{meta.split()[0]} {meta.split()[2]}"
-    return result
+        listing[name] = f"{meta.split()[0]} {meta.split()[2]}"
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ref):        # a symbolic ref can move, so only ids are kept
+        _TREES[ref] = listing
+    return listing
+
+
+def blobs(cwd: Path, ref: str, paths_: list[str]) -> dict:
+    """File mode and blob id per path at a commit, as one comparable value; a path absent there maps to None."""
+    if not paths_:
+        return dict.fromkeys(paths_)
+    listing = _listing(cwd, ref)
+    return {name: listing.get(name) for name in paths_}
 
 
 def identities(cwd: Path, ref: str, names: list[str]) -> dict:
