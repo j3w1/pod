@@ -2541,7 +2541,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                         reset = {"review_reset": True, "cleared": sorted(uncounted)}
                 elif str(given.get("words") or "").strip():      # the person's decision clears what is counted now
                     reset = {"cleared": sorted(uncounted)}
-                entries.append({"kind": "fact", "fact": kind, "text": given[kind], **_words(given), **reset})
+                entries.append({"kind": "fact", "fact": kind, "text": given[kind][:2000], **_words(given), **reset})
                 done.append(f"{kind} recorded" + (" (review rounds reset)" if reset.get("cleared") or reset.get("review_reset") else ""))
         fields = {key: given[key] for key in ("note", "pr", "branch") if given.get(key) is not None}
         if fields:
@@ -2779,17 +2779,24 @@ def _decision_status(state: State, failures: list[str], *, typed: bool) -> dict:
                 break
         pending.append(point)
 
-    # Log order resolves supersession even when both answers share a timestamp.
+    # Only decisions tied to a delegated answer are shown: each delegated answer and the person's decision
+    # that superseded it. Routine person decisions stay out, so status does not grow with them, and every
+    # row is bounded. Log order resolves supersession even when both answers share a timestamp.
     decisions = []
-    later_person = False
-    for row in reversed(state.facts):
-        if _person_decision(row):
-            later_person = True
-            decisions.append({"by": "person", "text": row["text"], "words": row["words"]})
-        elif row["fact"] == "delegated":
-            decisions.append({"by": "delegated", "kind": row["answer"], "window": row["window"],
-                              "superseded": later_person})
-    decisions.reverse()
+    awaiting = False                  # a delegated answer that no person decision has superseded yet
+    for row in state.facts:
+        if row["fact"] == "delegated":
+            window = row["window"]
+            decisions.append({"by": "delegated", "kind": row["answer"], "superseded": False,
+                              "window": {"id": window["id"][:200], "started_at": window["started_at"][:64],
+                                         "start_words": window["start_words"][:1000]}})
+            awaiting = True
+        elif awaiting and _person_decision(row):
+            for earlier in decisions:
+                if earlier["by"] == "delegated":
+                    earlier["superseded"] = True
+            decisions.append({"by": "person", "text": row["text"][:600], "words": row["words"][:1000]})
+            awaiting = False
     if typed:
         return {"pending_decisions": pending, "decisions": decisions}
     result = {}

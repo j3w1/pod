@@ -573,11 +573,16 @@ at that point. Each runs by itself.
 Single-objective `pod status --json` always includes two new top-level arrays, each
 empty when there are no corresponding decisions.
 `pending_decisions` contains `{"kind":"review_cap"}` with optional `"recommendation": "<text>"`.
-`decisions` lists answers in log order. A delegated row has `by: "delegated"`, `kind` (the answer),
-`window` as above and boolean `superseded`. A person row has `by: "person"`, `text` and `words`.
-A later `--decision TEXT --words WORDS` on the same objective with nonblank words supersedes
-earlier delegated answers. A wordless decision remains a fact and has no effect on either
-array or the count. Plain status shows the pending question and any recommendation on one line,
+`decisions` lists, in log order, only the answers tied to a delegation: each delegated answer and
+the first person decision after it, which supersedes it. Routine person decisions with no
+delegated answer before them are left out, so status does not grow with them. A delegated row
+has `by: "delegated"`, `kind` (the answer), `window` as above and boolean `superseded`. A person
+row has `by: "person"`, `text` and `words`. A later `--decision TEXT --words WORDS` on the same
+objective with nonblank words supersedes earlier delegated answers. A wordless decision remains
+a fact and has no effect on either array or the count. Every row is bounded: `text` to 600
+characters, `words` and `start_words` to 1000. A recorded decision or scope text keeps at most
+2000 characters, and the verifier's window id must be at most 200 characters and `started_at`
+at most 64. Plain status shows the pending question and any recommendation on one line,
 and labels each answer and any supersession. `status --all` is unchanged.
 
 ## Project rules

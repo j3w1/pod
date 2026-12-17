@@ -4,7 +4,7 @@ import json
 import os
 from unittest.mock import patch
 
-from pod import cli, commands, gate
+from pod import cli, commands, gate, log
 from tests.core.support import CoreCase, ROUTES, SLUG
 
 
@@ -211,3 +211,51 @@ class DelegatedTests(CoreCase):
         commands.drop(self.repo, None, why="Done.")
         self.assertEqual(commands.status(self.repo, "widget", remote=False, typed=True)["pending_decisions"], [])
         self.refused("objective_closed", commands.record, self.repo, "widget", delegated="one-more-round")
+
+    def test_routine_person_decisions_stay_out_of_status_and_rows_are_bounded(self):
+        self.opened()
+        quiet = len(json.dumps(self.status()))
+        for number in range(9):
+            commands.record(self.repo, None, decision=f"{number} " + "x" * 200_000, words="w" * 5000)
+        self.assertEqual(self.status()["decisions"], [])
+        self.assertEqual(len(json.dumps(self.status())), quiet)
+        self.assertEqual(len(self.entries("widget")[-1]["text"]), 2000)
+
+        self.fail_review("first")
+        commands.record(self.repo, None, scope="Cut the optional work.")
+        self.fail_review("second")
+        self.verify(window={**WINDOW, "start_words": "s" * 5000})
+        commands.record(self.repo, None, delegated="one-more-round")
+        commands.record(self.repo, None, decision="y" * 200_000, words="w" * 5000)
+        commands.record(self.repo, None, decision="Later routine decision.", words="Fine.")
+        delegated, person = self.status()["decisions"]
+        self.assertEqual((delegated["superseded"], len(delegated["window"]["start_words"])), (True, 1000))
+        self.assertEqual((person["by"], len(person["text"]), len(person["words"])), ("person", 600, 1000))
+        self.assertLess(len(json.dumps(self.status()["decisions"])), 3000)
+
+    def test_an_oversized_window_id_is_not_verified(self):
+        self.capped()
+        self.verify(window={**WINDOW, "id": "n" * 201})
+        before = self.entries("widget")
+        self.refused("delegation_unverified", commands.record, self.repo, None, delegated="one-more-round")
+        self.assertEqual(self.entries("widget"), before)
+
+    def test_recorded_oversized_windows_are_bounded_and_one_person_decision_supersedes_several(self):
+        self.capped()
+        self.verify()
+        commands.record(self.repo, None, delegated="one-more-round")
+        self.fail_review("third")
+        entries = self.entries("widget")
+        for entry in entries:
+            if entry.get("fact") == "delegated":
+                entry["window"] = {"id": "i" * 300_000, "started_at": "2026-12-14T20:00:00." + "0" * 300_000 + "+08:00",
+                                   "start_words": "s" * 300_000}
+        log.path("acme--widgets", "widget").write_bytes(b"".join(
+            json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+            for entry in entries))
+        self.verify("split", window={**WINDOW, "id": "night-2"})
+        commands.record(self.repo, None, delegated="split")
+        commands.record(self.repo, None, decision="Stop.", words="Please stop.")
+        older, second, person = self.status()["decisions"]
+        self.assertEqual([len(older["window"][key]) for key in ("id", "started_at", "start_words")], [200, 64, 1000])
+        self.assertEqual((older["superseded"], second["superseded"], person["by"]), (True, True, "person"))
