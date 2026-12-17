@@ -2,7 +2,7 @@ import json
 
 from unittest.mock import patch
 
-from pod import commands, gate, gitio, proof
+from pod import commands, gate, gitio, log, proof
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
 
@@ -400,6 +400,34 @@ class TreeReadTests(CoreCase):
             with patch.object(gitio, "git", side_effect=counting):
                 compute()
             self.assertEqual(listed, [head])
+
+    def test_an_unreadable_review_commit_is_tried_once_per_status(self):
+        self.project("schema: pod-project/v1\nreview: required\n")
+        self.opened()
+        self.commit({"a.py": "a"})
+        for _ in range(3):
+            self.review("pass", [{"path": "a.py", "required": False, "text": "Note."}])
+        entries = self.entries("widget")
+        missing = "0" * 40
+        for entry in entries:
+            if entry.get("fact") == "review":
+                entry["commit"] = missing
+        log.path("acme--widgets", "widget").write_bytes(b"".join(
+            json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+            for entry in entries))
+        before = commands.status(self.repo, "widget", remote=False, typed=True)
+        listed = []
+        real = gitio.git
+
+        def counting(cwd, *args, **kwargs):
+            if args[:2] == ("ls-tree", "-r"):
+                listed.append(args[-1])
+            return real(cwd, *args, **kwargs)
+
+        with patch.object(gitio, "git", side_effect=counting):
+            after = commands.status(self.repo, "widget", remote=False, typed=True)
+        self.assertEqual(listed.count(missing), 1)
+        self.assertEqual(after, before)
 
     def test_tree_listings_are_never_kept_between_computations(self):
         self.opened()
