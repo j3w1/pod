@@ -219,11 +219,12 @@ event kinds unchanged.
 
 Structured waits on an open objective are recorded with repeatable `pod record --wait TYPE:VALUE`
 and cleared with repeatable `pod record --clear-wait TYPE:VALUE` under the folder/worktree guard
-(refusing another Git worktree with `workspace_mismatch`) and usual owner check (combinable only
-with each other; combining a wait flag with another `record` action is refused before anything is
-written, with `wait_exclusive` or the other action's own exclusivity code for
-`--coordinator-refused` / `--auto-round`; closed or dropped
-objectives refuse with `objective_closed` while keeping their stored waits readable). `TYPE` must be one of `release`, `owner`, `designer`, `issue` or `parked`, and `VALUE`
+(refusing another Git worktree with `workspace_mismatch`) and usual owner check. The wait flags
+can be combined only with each other. Mixing a wait flag with another `record` action refuses
+before anything is written, with `wait_exclusive` or the other action's own exclusivity code for
+`--coordinator-refused`, `--auto-round`, `--recommend` or `--delegated`. Closed or dropped
+objectives refuse with `objective_closed` while keeping their stored waits readable.
+`TYPE` must be one of `release`, `owner`, `designer`, `issue` or `parked`, and `VALUE`
 must be non-empty, at most 120 characters, with no whitespace, control characters or invalid UTF-8; anything else
 refuses with `wait_invalid`. Clearing a wait that is not currently set refuses with `wait_not_set`,
 and setting one already set is idempotent without appending a new fact. Pod appends `wait` and
@@ -524,6 +525,61 @@ in which a closed or dropped objective holds nothing.
   `repository`, `target`, `pr` and `candidate` with `"verified": true`. Anything else is not an
   authorization.
 
+### Delegated decisions
+
+For `pod record --delegated KIND`, Pod runs the same configured `authorization_verifier`
+under the objective and Run locks. The host owns whether an away window is active and which
+answers it allows. Pod sends this JSON on stdin, using the objective's repository slug or
+its log namespace when there is no slug.
+
+```json
+{"schema":"pod-authorization/v1","action":"delegated","repository":"acme/widgets","objective":"widget","kind":"one-more-round"}
+```
+
+The command must exit successfully within 60 seconds and return one JSON object on stdout
+that repeats **every** request field, with boolean `verified: true` and a `window` object.
+
+```json
+{
+  "schema":"pod-authorization/v1", "action":"delegated", "repository":"acme/widgets",
+  "objective":"widget", "kind":"one-more-round", "verified":true,
+  "window":{"id":"night-1","started_at":"2026-12-14T20:00:00+08:00","start_words":"Away until morning."}
+}
+```
+
+All three window values must be nonblank strings. The id has no surrounding whitespace
+and the start is an ISO 8601 timestamp with a time zone. Pod retains only these three fields
+from the host. If the verifier is missing, fails, or returns a malformed or mismatched
+verdict, Pod refuses with `delegation_unverified` and appends nothing. A merge verdict cannot verify delegation or
+vice versa. Status never calls the hook.
+
+An open objective has a pending `review_cap` decision when the failed count has reached
+the cap, the line of work has used its re-scope, and no automatic round remains to be
+granted, used or settled. Two exclusive actions are available to the current coordinator
+at that point. Each runs by itself.
+
+- `pod record --recommend TEXT` records a `recommendation` fact with the trimmed proposal
+  (1–600 characters) and the current failed review ids. Only the latest proposal for that
+  exact set appears. A proposal leaves the decision pending.
+- `pod record --delegated KIND` records a `delegated` fact with `answer` and the verified
+  `window`, never a `words` field. `one-more-round` names the current failures in `cleared`
+  and resets the count across the line of work just like a person's decision. `split` and
+  `park` name them in `failed_reviews`, answering that question without clearing any failure,
+  changing scope, creating objectives or setting waits. All three remove the pending question.
+  Another cap hit on this objective with the same window id refuses with `delegation_used`,
+  even after supersession. The limit is local to the objective. A delegated answer grants
+  no merge or standing authorization, waiver, scope growth or seat closure.
+
+Single-objective `pod status --json` always includes two new top-level arrays, each
+empty when there are no corresponding decisions.
+`pending_decisions` contains `{"kind":"review_cap"}` with optional `"recommendation": "<text>"`.
+`decisions` lists answers in log order. A delegated row has `by: "delegated"`, `kind` (the answer),
+`window` as above and boolean `superseded`. A person row has `by: "person"`, `text` and `words`.
+A later `--decision TEXT --words WORDS` on the same objective with nonblank words supersedes
+earlier delegated answers. A wordless decision remains a fact and has no effect on either
+array or the count. Plain status shows the pending question and any recommendation on one line,
+and labels each answer and any supersession. `status --all` is unchanged.
+
 ## Project rules
 
 `.pod/config.yaml` on the target branch, so a change cannot relax the gate it passes through:
@@ -578,8 +634,9 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   on the order facts replay in. A `scope` recorded while the count is at the cap and the re-scope
   is unused, counting facts recorded earlier in the same `pod record` call, carries
   `review_reset: true` and clears them, once per line of work; a `scope` recorded below the
-  cap keeps that meaning even if the cap changes later. After that only a `decision` carrying the
-  person's nonblank `--words` clears what is counted when it is recorded; a decision recorded
+  cap keeps that meaning even if the cap changes later. After that a `decision` carrying the
+  person's nonblank `--words` or a [verified delegated round](#delegated-decisions) clears
+  what is counted when it is recorded. A decision recorded
   before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
   strictly before it. When `review_auto_round: true` is set by the person, once per objective
   at that person-decides cap hit (re-scope used and `failed >= review_cap`, using lineage counting)
@@ -596,8 +653,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   discarded, or same-session void), discarded (`--discarded`), or a provider refusal (`--refused`);
   any other recorded `result` fact for that assignment (even without a `review` fact) spends the
   allowance and normal counting applies with no automatic round left (a pass leaves the count
-  unchanged as today; a fail leaves the work at the person-decides point, so only
-  `--decision --words` resets). Only that bound assignment's result uses the allowance; a late
+  unchanged, a fail leaves the work at the person-decides point). Only that bound
+  assignment's result uses the allowance. A late
   failure from a review dispatched before `auto_round` counts as an ordinary failure without
   spending or blocking it. Any second `--auto-round` on the objective (or calling it when the
   preference is false or outside that cap hit) is refused with `auto_round_unavailable`. Raising
@@ -691,7 +748,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   - `closed:objective:ID` and `time:ISO` end without a daemon (`skills/pod/overlays.py`): every
     live preference read routes through the single loader `routefile.load()`, which runs
     `overlays.evaluate()` first — covering `dispatch` (fresh, `--dry-run`, `--follow-up`,
-    `--retry`), `accept`, `record` (`--scope`, `--waive`, `--authorize`, `--auto-round`),
+    `--retry`), `accept`, `record` (`--scope`, `--waive`, `--authorize`, `--auto-round`, `--recommend`, `--delegated`),
     `status` (single objective), `open`, `resume`, `deliver` (authorization check), capacity wakes,
     `config` (read and `config edit`), `models` (view, TUI reload, `models status`), and
     `models overlay list` — alongside pre-edit evaluation in `models` edits and

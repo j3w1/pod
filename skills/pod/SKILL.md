@@ -141,15 +141,26 @@ review by a worker that changed nothing.
   joined by continuing (`pod open --continues ID`, or a reopen of an issue whose last ended
   objective ended on a failed review, or ended unreviewed while carrying a line). Once per line of work you may cut the work yourself to the
   smallest change that still meets the person's existing words and record
-  `pod record --scope "<what was cut>"`. After that only the person's decision resets
-  the count: send it as a decision with options and record `pod record --decision "…" --words "…"`.
+  `pod record --scope "<what was cut>"`. To reset the count with the person's decision,
+  send them the options and record `pod record --decision "…" --words "…"`.
+  A decision without their words clears nothing.
   When the person has enabled `review_auto_round: true`, once per objective at that
   person-decides cap hit you may grant one automatic extra review assignment for a narrow,
   risk-free fix with `pod record --auto-round --why "<why the fix is narrow and risk-free>"` (on
   its own): the next review dispatch at the cap uses it (another review waits while it runs; only
   a void, discarded or provider-refused attempt frees it for a retry, while any other recorded
-  result spends the allowance, even without a review fact), and once spent only
-  `--decision --words` resets.
+  result spends the allowance, even without a review fact).
+- At the cap after the re-scope, with no automatic round available or running,
+  `pod status --json` lists `review_cap` in `pending_decisions`. To propose an answer, use
+  `pod record --recommend "…"` alone (1–600 characters). Only a recorded proposal appears
+  as `recommendation`. While the person is away, use `pod record --delegated KIND` alone
+  only if the host verifies the window. Choose `one-more-round` to clear the counted failures,
+  or `split` or `park` to record the answer and leave the count in place. Carry out a split
+  or park separately. One answer per objective per window is allowed. If verification fails
+  or the window was already used, wait for the person. Never supply their words for a
+  delegated answer. A later `--decision` with their `--words` supersedes it. Status shows
+  both in `decisions`. Delegation cannot authorize a merge, expand scope, waive a finding
+  or close a seat.
 - For a correction review, commit the fixes, use `pod dispatch --role review --paths …` on
   the corrected paths, then `pod accept` the new assignment when Orca reports completion.
   The review must cover applicable corrected content and the reviewer must have changed nothing.

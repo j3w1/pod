@@ -1324,7 +1324,7 @@ class OverlayReplayTests(CoreCase):
         expected_status_keys = {
             "objective", "state", "source", "target", "branch", "run", "pr",
             "criteria", "review_rounds", "candidate", "gate",
-            "assignment_records", "events", "coordinator_refusals", "waits",
+            "assignment_records", "events", "coordinator_refusals", "waits", "pending_decisions", "decisions",
         }
         expected_overlay_keys = {
             "name", "kind", "change", "scope", "until", "reason", "words", "source",

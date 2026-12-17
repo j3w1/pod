@@ -57,8 +57,12 @@ uses workers, or must survive the conversation.
 6. `pod deliver` runs the gate. It lists what is missing, or merges the exact reviewed
    candidate once, ticks the proved checklist items on the issue and comments the evidence.
 
-`pod status` shows the picture at any time: criteria, workers, open findings and what
-delivery still needs.
+`pod status` shows criteria, workers, open findings, pending review decisions and what
+delivery still needs. At the review cap, the coordinator can propose an answer with
+`pod record --recommend "…"`. While you're away, a host that verifies delegation can
+let the coordinator record one answer per objective per away window with
+`pod record --delegated one-more-round`, `split` or `park`. Your later decision takes
+precedence. [How delegation works](docs/architecture.md#delegated-decisions)
 
 ## Review and evidence
 
