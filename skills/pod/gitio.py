@@ -129,9 +129,14 @@ def blobs(cwd: Path, ref: str, paths_: list[str], *, trees: dict | None = None) 
     if trees is None:
         found = listing(cwd, ref)
     else:
-        found = trees.get(ref)
-        if found is None:
-            found = trees[ref] = listing(cwd, ref)
+        if ref not in trees:
+            try:
+                trees[ref] = listing(cwd, ref)
+            except PodError as exc:      # an unreadable commit is tried once per command, not once per use
+                trees[ref] = exc
+        found = trees[ref]
+        if isinstance(found, PodError):
+            raise found
     return {name: found.get(name) for name in paths_}
 
 
