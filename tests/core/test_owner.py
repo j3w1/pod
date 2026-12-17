@@ -445,6 +445,42 @@ class UnlockedExternalStepTests(CoreCase):
 
         return patch.object(subprocess, "run", side_effect=wrapped)
 
+    def test_open_holds_the_checkout_lock_after_the_objective_lock_and_before_the_run_locks(self):
+        run = orca.run_create("Open run")
+        locks = paths.state_home() / "run-locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        run_lock = locks / f"{hashlib.sha256(run.encode()).hexdigest()}.lock"
+        seen = {}
+        real_checkout_lock, real_run_current = log.checkout_lock, orca.run_current
+
+        def checkout_lock(checkout):
+            seen["entered"] = (self._is_locked(log.path("acme--widgets", "widget")),
+                               self._is_locked(locks / "rebind.lock"), self._is_locked(run_lock))
+            return real_checkout_lock(checkout)
+
+        def run_current():
+            seen["checking"] = self._is_locked(self._checkout_lock_path(self.repo))
+            return real_run_current()
+
+        with patch.object(log, "checkout_lock", side_effect=checkout_lock), \
+                patch.object(orca, "run_current", side_effect=run_current):
+            self.opened(run=run)
+        self.assertEqual(seen, {"entered": (True, False, False), "checking": True})
+        self._assert_unlocked(self._checkout_lock_path(self.repo))
+
+    def test_open_waits_for_a_host_step_holding_the_checkout_lock(self):
+        flock = fcntl.flock
+
+        def nonblocking(fd, op):
+            flock(fd, op | fcntl.LOCK_NB)
+
+        with log.checkout_lock(self.repo), patch.object(fcntl, "flock", side_effect=nonblocking):
+            with self.assertRaises(BlockingIOError):
+                self.opened()
+        self.assertEqual(log.read(log.path("acme--widgets", "widget")), [])
+        self.opened()
+        self.assertEqual(commands.status(self.repo, "widget", remote=False)["state"], "open")
+
     def test_check_keeps_objective_lock_and_releases_run_and_rebind_locks(self):
         run_shared = orca.run_create("Shared run")
         self.opened(run=run_shared)

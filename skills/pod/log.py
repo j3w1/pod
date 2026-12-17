@@ -102,10 +102,11 @@ def locked(target: Path, *, shared: bool = False):
 
 @contextmanager
 def checkout_lock(checkout: Path | str | None):
-    """Serialize `record --check` on one Git checkout.
+    """Serialize `record --check` and `open` on one Git checkout.
 
     Global lock order: objective < checkout < rebind < Run. Acquire after the objective lock
-    and before the rebinding and Run locks. Only `record --check` takes this lock.
+    and before the rebinding and Run locks. `record --check` and `open` take this lock; a host
+    step that must not race a new objective on the checkout may take it too.
     """
     if not checkout:
         yield
