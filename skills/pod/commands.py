@@ -15,7 +15,7 @@ import subprocess
 import sys
 import unicodedata
 
-from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, proof, routefile
+from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, proof, routefile, verifier
 from .errors import PodError
 from .state import ROLES, State, apply, fold
 
@@ -1082,8 +1082,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         counts = _check_worker_cap(preferences, role, target, state, writer=writer, new_run_lock=new_run_lock)
         auto_round_claim = None
         if role == "review":
-            auto_round_claim = _refuse_at_cap(state, target, preferences.review_cap,
-                                              auto_round=preferences.review_auto_round)
+            auto_round_claim = _refuse_at_cap(state, target, preferences)
         if role == "review" and in_folder:
             pass                    # a plan review reads the task text; there is no commit or change to bind it to
         elif role == "review":
@@ -1323,6 +1322,10 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
     return found + [(_log_name(path), logs[path]) for path in sorted(line - {target})]
 
 
+def _person_decision(entry: dict) -> bool:
+    return entry.get("fact") == "decision" and bool(str(entry.get("words") or "").strip())
+
+
 def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool]:
     """Failed reviews no reset cleared, as {identity: reviewed target}, and whether the re-scope was used.
 
@@ -1345,7 +1348,9 @@ def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> 
             elif entry.get("fact") == "scope" and entry.get("review_reset"):
                 rescoped = True
                 cleared.update(entry.get("cleared") or ())
-            elif entry.get("fact") == "decision" and str(entry.get("words") or "").strip():
+            elif entry.get("fact") == "delegated" and entry.get("answer") == "one-more-round":
+                cleared.update(entry["cleared"])
+            elif _person_decision(entry):
                 if "cleared" in entry:
                     cleared.update(entry["cleared"])
                 else:
@@ -1356,11 +1361,11 @@ def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> 
     return {key: row[0] for key, row in failures.items() if key not in cleared}, rescoped
 
 
-def _auto_round_allowance(state: State, target: Path) -> tuple[list[dict], dict | None]:
-    """This objective's own `auto_round` facts and allowance state (`free`, `pending`, or `spent`)."""
+def _auto_round_allowance(state: State, target: Path) -> dict | None:
+    """This objective's own automatic allowance, if granted (free, pending or spent)."""
     auto_rounds = state.of("auto_round")
     if not auto_rounds:
-        return [], None
+        return None
     grant = auto_rounds[-1]
     fact_key = f"{_log_name(target)}#{grant['n']}"
     pending_ident: str | None = None
@@ -1376,15 +1381,14 @@ def _auto_round_allowance(state: State, target: Path) -> tuple[list[dict], dict 
             continue
         if done.get("decision") in ("discarded", "refused"):
             continue
-        return auto_rounds, {"status": "spent", "fact": fact_key}
+        return {"status": "spent", "fact": fact_key}
     if pending_ident is not None:
-        return auto_rounds, {"status": "pending", "fact": fact_key, "assignment": pending_ident}
-    return auto_rounds, {"status": "free", "fact": fact_key}
+        return {"status": "pending", "fact": fact_key, "assignment": pending_ident}
+    return {"status": "free", "fact": fact_key}
 
 
-def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tuple = (), *,
-                  auto_round: bool = False) -> dict:
-    """j3w1's two-round rule, derived from recorded facts only.
+def _review_point(state: State, target: Path, preferences: routefile.Preferences) -> tuple[dict, list[str], dict | None]:
+    """Review counts, failed review ids awaiting a person decision, and any automatic allowance.
 
     A round is a distinct reviewed target (a commit, or a folder review's plan) that a review failed; two
     reviewers failing the same commit are one round. A review that covers nothing (the reviewer wrote, ran in
@@ -1393,23 +1397,32 @@ def review_rounds(state: State, target: Path, cap: int, pending: list[dict] | tu
     order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per line of
     work (`_lineage`); after that an `auto_round` fact (when enabled by the person, once per objective) allows
     one review assignment at the cap (re-usable only if void, discarded or a provider refusal; spent by any
-    other recorded result), and only a `decision` carrying the person's own words clears them.
+    other recorded result). A person's decision or a verified one-more-round clears the failures.
     """
-    uncounted, rescoped = _uncounted(state, target, pending)
-    return {
-        "failed": len(set(uncounted.values())),
-        "cap": cap,
-        "rescope_left": 0 if rescoped else 1,
-        "auto_round_left": 1 if (auto_round and not state.of("auto_round")) else 0,
-    }
-
-
-def _refuse_at_cap(state: State, target: Path, cap: int, *, auto_round: bool = False) -> str | None:
     uncounted, rescoped = _uncounted(state, target)
-    failed = len(set(uncounted.values()))
+    rounds = {
+        "failed": len(set(uncounted.values())),
+        "cap": preferences.review_cap,
+        "rescope_left": 0 if rescoped else 1,
+        "auto_round_left": 1 if (preferences.review_auto_round and not state.of("auto_round")) else 0,
+    }
+    if state.closed or rounds["failed"] < rounds["cap"]:
+        return rounds, [], None
+    allowance = _auto_round_allowance(state, target)
+    if not rescoped or rounds["auto_round_left"] or (allowance and allowance["status"] != "spent"):
+        return rounds, [], allowance
+    failures = sorted(uncounted)
+    # Split and park answer this question without resetting the count.
+    if any(row.get("failed_reviews") == failures for row in state.of("delegated")):
+        return rounds, [], allowance
+    return rounds, failures, allowance
+
+
+def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preferences) -> str | None:
+    rounds, pending, allowance = _review_point(state, target, preferences)
+    failed, cap = rounds["failed"], rounds["cap"]
     if failed < cap:
         return None
-    auto_rounds, allowance = _auto_round_allowance(state, target)
     if allowance is not None:
         if allowance["status"] == "free":
             return allowance["fact"]
@@ -1423,18 +1436,19 @@ def _refuse_at_cap(state: State, target: Path, cap: int, *, auto_round: bool = F
                     f"accept it (`pod accept {ident}`), or settle it as void before retrying",
             )
     decide = "send it to j3w1 as a decision with options and record `pod record --decision \"…\" --words \"<j3w1's words>\"`"
-    if not rescoped:
+    if rounds["rescope_left"]:
         fix = (f"cut it to the smallest change that meets j3w1's words and record `pod record --scope \"<what was cut>\"` "
                f"(the one re-scope left), or {decide}")
-    elif auto_round and not auto_rounds:
+    elif rounds["auto_round_left"]:
         fix = (f"the re-scope was used, so only j3w1 decides ({decide}), or for a narrow, risk-free fix use the one "
                'automatic extra round: `pod record --auto-round --why "<why the fix is narrow and risk-free>"`')
-    elif auto_rounds:
+    elif pending and preferences.authorization_verifier:
+        fix = f"{decide}, or during a verified away window use `pod record --delegated one-more-round`, split or park"
+    elif allowance:
         fix = f"the re-scope and automatic extra round were used, so only j3w1 decides: {decide}"
     else:
         fix = f"the re-scope was used, so only j3w1 decides: {decide}"
-    raise PodError("review_cap", f"Reviews failed {failed} rounds on this work (cap {cap}); a further round waits "
-                   "for a re-scope or j3w1's decision.", fix=fix)
+    raise PodError("review_cap", f"Reviews failed {failed} rounds on this work (cap {cap}).", fix=fix)
 
 
 FRESH = "dispatch the next step as fresh work (`pod dispatch --role …` or `--profile …`)"
@@ -2196,6 +2210,45 @@ def _record_wait(writer, state: State, root: Path, *, given: dict) -> dict:
     return {"recorded": done, "entries": [row["n"] for row in written]}
 
 
+def _record_review_answer(writer, state: State, target: Path, *, given: dict) -> dict:
+    """Bind a proposal or verified answer to the same question shown by status."""
+    action = "delegated" if given.get("delegated") is not None else "recommend"
+    if any(key != action and value is not None and value is not False and value != [] for key, value in given.items()):
+        raise PodError("decision_exclusive", f"--{action} cannot be combined with other record actions.",
+                       fix=f"run `pod record --{action}` on its own")
+    if state.closed:
+        raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
+    preferences = routefile.load()
+    _, failures, _ = _review_point(state, target, preferences)
+    if not failures:
+        raise PodError("decision_not_pending", "No review-cap decision is pending.",
+                       fix="check `pod status` for the review count and available options")
+    if action == "recommend":
+        text = given["recommend"].strip()
+        if not text or len(text) > 600:
+            raise PodError("recommendation_invalid", "A recommendation needs 1 to 600 characters.",
+                           fix="pass --recommend with a short proposal")
+        fact = {"fact": "recommendation", "text": text, "failed_reviews": failures}
+    else:
+        answer = given["delegated"]
+        if answer not in ("one-more-round", "split", "park"):
+            raise PodError("delegated_kind", "Only one-more-round, split and park can be delegated.",
+                           fix="ask the person for any other decision")
+        command = preferences.authorization_verifier
+        window = command and verifier.delegated(command, objective=state.id, kind=answer,
+                                               repository=state.objective.get("repository") or target.parent.name)
+        if not window:
+            raise PodError("delegation_unverified", "The host did not verify an away window for this decision.",
+                           fix="ask the person and record their decision with --decision and --words")
+        if any(row["window"]["id"] == window["id"] for row in state.of("delegated")):
+            raise PodError("delegation_used", "This objective already has a delegated answer in that window.",
+                           fix="wait for the person and record their decision with --decision and --words")
+        fact = {"fact": "delegated", "answer": answer, "window": window,
+                "cleared" if answer == "one-more-round" else "failed_reviews": failures}
+    written = writer.append({"kind": "fact", **fact})[0]
+    return {"recorded": [f"{fact['fact']} recorded"], "entries": [written["n"]]}
+
+
 def _record_auto_round(writer, state: State, target: Path, *, given: dict) -> dict:
     """Record the one automatic extra review round at the person-decides cap hit."""
     extra = [key for key, value in given.items()
@@ -2356,6 +2409,9 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         if given.get("auto_round"):
             _require_owner(state)
             return _record_auto_round(writer, state, target, given=given)
+        if given.get("delegated") is not None or given.get("recommend") is not None:
+            _require_owner(state)
+            return _record_review_answer(writer, state, target, given=given)
         if given.get("wait") or given.get("clear_wait"):
             return _record_wait(writer, state, root, given=given)
         before_owner = _run_binding_snapshot(_require_owner(state))
@@ -2713,8 +2769,44 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
     return records, merged
 
 
+def _decision_status(state: State, failures: list[str], *, typed: bool) -> dict:
+    pending = []
+    if failures:
+        point = {"kind": "review_cap"}
+        for row in reversed(state.of("recommendation")):
+            if row["failed_reviews"] == failures:
+                point["recommendation"] = row["text"]
+                break
+        pending.append(point)
+
+    # Log order resolves supersession even when both answers share a timestamp.
+    decisions = []
+    later_person = False
+    for row in reversed(state.facts):
+        if _person_decision(row):
+            later_person = True
+            decisions.append({"by": "person", "text": row["text"], "words": row["words"]})
+        elif row["fact"] == "delegated":
+            decisions.append({"by": "delegated", "kind": row["answer"], "window": row["window"],
+                              "superseded": later_person})
+    decisions.reverse()
+    if typed:
+        return {"pending_decisions": pending, "decisions": decisions}
+    result = {}
+    if pending:
+        proposal = pending[0].get("recommendation")
+        result["pending_decisions"] = "review_cap" + (f" (recommendation: {_line(proposal, 600)})" if proposal else "")
+    if decisions:
+        result["decisions"] = [
+            f"Person: {_line(row['text'])} (words: {_line(row['words'], 1000)})" if row["by"] == "person" else
+            f"Delegated: {row['kind']} (window {_line(row['window']['id'])})" + (" [superseded]" if row["superseded"] else "")
+            for row in decisions
+        ]
+    return result
+
+
 def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: bool = True,
-         show_skips: bool = False) -> dict:
+         status_format: str | None = None) -> dict:
     """The derived picture of one objective. `open` shows it without the gate, which has nothing to say yet."""
     from . import gate as gates
     info = state.objective
@@ -2734,8 +2826,9 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     result["criteria"] = [f"{row['id']} {row['state']}{' (after merge)' if row.get('after_merge') else ''}: {row['text'][:160]}"
                           for row in state.criteria.values()]
     preferences = routefile.load()
-    result["review_rounds"] = review_rounds(state, target, preferences.review_cap,
-                                            auto_round=preferences.review_auto_round)
+    result["review_rounds"], failures, _ = _review_point(state, target, preferences)
+    if status_format:
+        result.update(_decision_status(state, failures, typed=status_format == "json"))
     if preferences.role_holds:
         result["role_holds"] = routefile.role_holds_view(preferences)
     if state.closed:
@@ -2775,7 +2868,7 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
                   else "running" if live.get(row["id"])
                   else "finished, not accepted" if live.get(row["id"]) is False else "not read")
         follows = f" (follows {row['follows']})" if row.get("follows") else ""
-        skipped = _format_route_skips(row.get("route_skips")) if show_skips else ""
+        skipped = _format_route_skips(row.get("route_skips")) if status_format == "text" else ""
         rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}{skipped}")
     if rows:
         result["assignments"] = rows
@@ -2855,7 +2948,7 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
     folded = fold(entries)
     if _gone_workspace(folded, here, command="status") is None:
         guard(folded, here)
-    result = view(root, folded, target, remote=remote, show_skips=not typed)
+    result = view(root, folded, target, remote=remote, status_format="json" if typed else "text")
     refusals = _coordinator_refusals(folded)
     waits = _waits(folded)
     if typed:                                  # the typed projection is for `--json` readers only

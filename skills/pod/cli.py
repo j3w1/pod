@@ -102,6 +102,9 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--verdict", choices=("pass", "fail"), help="with --carried")
     one.add_argument("--scope", metavar="TEXT", help="a change of scope")
     one.add_argument("--decision", metavar="TEXT")
+    one.add_argument("--recommend", metavar="TEXT", help="propose an answer to the pending review-cap decision")
+    one.add_argument("--delegated", metavar="KIND",
+                     help="record a host-verified review-cap answer (one-more-round, split or park)")
     one.add_argument("--auto-round", action="store_true",
                      help="use the one automatic extra review round when review_auto_round is enabled")
     one.add_argument("--note", metavar="TEXT", help="the continuation note: what a fresh conversation needs to go on")

@@ -267,7 +267,7 @@ class RouteSkipsTests(CoreCase):
             {
                 "objective", "state", "source", "target", "branch", "run", "pr",
                 "criteria", "review_rounds", "assignments", "candidate", "gate",
-                "assignment_records", "events", "coordinator_refusals", "waits",
+                "assignment_records", "events", "coordinator_refusals", "waits", "pending_decisions", "decisions",
             },
         )
 

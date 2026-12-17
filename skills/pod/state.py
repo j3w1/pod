@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from .errors import PodError
 
 FACTS = ("result", "check", "review", "ci", "authorization", "waiver", "scope", "decision", "note", "takeover",
-         "coordinator_refused", "auto_round", "wait", "wait_cleared")
+         "coordinator_refused", "auto_round", "wait", "wait_cleared", "delegated", "recommendation")
 ROLES = ("implement", "review", "investigate")
 
 
