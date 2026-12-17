@@ -63,7 +63,7 @@ def _clean(review: dict, name: str, locations: dict) -> bool:
     return review["verdict"] == "pass" or bool(required)
 
 
-def findings(cwd: Path, state: State, candidate: str) -> list[dict]:
+def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = None) -> list[dict]:
     """Every finding with whether it is open for this candidate.
 
     A finding is closed by a later completed review, from a worker that changed nothing, that
@@ -73,7 +73,7 @@ def findings(cwd: Path, state: State, candidate: str) -> list[dict]:
     waiver closes it.
     """
     reviews = state.of("review")
-    trees: dict = {}                     # each commit's tree is listed once for this computation
+    trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
     locations = {review["n"]: finding_paths(cwd, review, trees=trees) for review in reviews}
     waived = {fact["finding"]: fact for fact in state.of("waiver")}
     rows = []
@@ -100,15 +100,16 @@ def _corrected(cwd: Path, raised: str, passed: str, names: list[str], candidate:
         return False
 
 
-def open_required(cwd: Path, state: State, candidate: str) -> list[dict]:
-    return [row for row in findings(cwd, state, candidate) if row["open"] and row.get("required")]
+def open_required(cwd: Path, state: State, candidate: str, *, trees: dict | None = None) -> list[dict]:
+    return [row for row in findings(cwd, state, candidate, trees=trees) if row["open"] and row.get("required")]
 
 
-def coverage(cwd: Path, state: State, candidate: str, base: str, *, final_tree: bool = False) -> dict:
+def coverage(cwd: Path, state: State, candidate: str, base: str, *, final_tree: bool = False,
+             trees: dict | None = None) -> dict:
     """Which paths changed since the merge base, and which of them no applicable review covers."""
     changed = gitio.changed(cwd, base, candidate)
     tree = gitio.tree(cwd, candidate)
-    trees: dict = {}                     # each commit's tree is listed once for this computation
+    trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
     current = gitio.blobs(cwd, candidate, changed, trees=trees)
     covered: dict = {}
     locations = {review["n"]: finding_paths(cwd, review, trees=trees) for review in state.of("review")}
