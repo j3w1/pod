@@ -18,10 +18,12 @@ SETTLE_READS, SETTLE_SECONDS = 5, 2
 
 
 def evaluate(root: Path, state: State, *, commit: str | None = None, remote: bool = True,
-             open_required: tuple[str, list[dict]] | None = None) -> dict:
+             open_required: tuple[str, list[dict]] | None = None, trees: dict | None = None) -> dict:
     """The verdict for one exact candidate. Unknown is never counted as satisfied.
 
-    `open_required` is (candidate, rows) when the caller already computed that candidate's open required findings."""
+    `open_required` is (candidate, rows) when the caller already computed that candidate's open required findings;
+    `trees` is the caller's cache of tree listings for this command over this repository."""
+    trees = {} if trees is None else trees
     info = state.objective
     slug, target = info.get("repository"), info["target"]
     candidate = gitio.commit(root, commit or "HEAD")
@@ -81,13 +83,13 @@ def evaluate(root: Path, state: State, *, commit: str | None = None, remote: boo
     if head and not merge_base:
         needs.append(f"a candidate that shares history with {target}")
     elif merge_base and rules["review"]:
-        cover = proof.coverage(root, state, candidate, merge_base, final_tree=rules["final_tree_review"])
+        cover = proof.coverage(root, state, candidate, merge_base, final_tree=rules["final_tree_review"], trees=trees)
         verdict["uncovered"] = cover["uncovered"]
         if cover["uncovered"]:
             shown = ", ".join(cover["uncovered"][:8]) + (f" and {len(cover['uncovered']) - 8} more" if len(cover["uncovered"]) > 8 else "")
             needs.append(f"an independent passing review of {len(cover['uncovered'])} changed paths: {shown}")
     known = open_required[1] if open_required and open_required[0] == candidate else None
-    for finding in proof.open_required(root, state, candidate) if known is None else known:
+    for finding in proof.open_required(root, state, candidate, trees=trees) if known is None else known:
         needs.append(f"finding {finding['id']} resolved by a review that raises nothing required on the corrected "
                      f"{finding['path'] or 'paths it covers'}, or waived")
     # 4. Every criterion that can be proved before the merge.

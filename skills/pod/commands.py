@@ -2879,9 +2879,10 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
         rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}{skipped}")
     if rows:
         result["assignments"] = rows
+    trees: dict = {}                     # one command over one repository lists each commit's tree once
     required = None if folder(state) else (gitio.commit(root),)
     if required:
-        required += (proof.open_required(root, state, required[0]),)
+        required += (proof.open_required(root, state, required[0], trees=trees),)
     found = [_format_finding(row, kind=False) for row in required[1]] if required else []
     if found:
         result["open_required_findings"] = found
@@ -2893,7 +2894,7 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     if folder(state):
         result["gate"] = "nothing to deliver: a folder workspace objective closes when no criterion is open"
         return result
-    verdict = gates.evaluate(root, state, remote=remote, open_required=required)
+    verdict = gates.evaluate(root, state, remote=remote, open_required=required, trees=trees)
     result["candidate"] = f"{verdict['candidate'][:12]} tree {verdict['tree'][:12]}" + (
         "" if not verdict.get("dirty") else f", {len(verdict['dirty'])} uncommitted paths")
     if verdict["notes"]:

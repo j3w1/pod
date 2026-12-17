@@ -348,13 +348,15 @@ class ProjectRulesTests(GateCase):
 
 class TreeReadTests(CoreCase):
     def test_status_lists_each_commit_tree_once_and_computes_findings_once(self):
+        self.project("schema: pod-project/v1\nreview: required\n")
         self.opened()
         for round_ in range(4):
             self.commit({"a.py": f"a{round_}", "b.py": f"b{round_}"})
-            self.review("pass", [{"path": name, "required": False, "text": f"Note {round_} on {name}."}
-                                 for name in ("a.py", "b.py")])
-        listed, computed = [], []
-        real_git, real_findings = gitio.git, proof.findings
+            for _ in range(2):                                   # two reviews of the same commit
+                self.review("pass", [{"path": name, "required": False, "text": f"Note {round_} on {name}."}
+                                     for name in ("a.py", "b.py")])
+        listed, computed, covered = [], [], []
+        real_git, real_findings, real_coverage = gitio.git, proof.findings, proof.coverage
 
         def counting_git(cwd, *args, **kwargs):
             if args[:2] == ("ls-tree", "-r"):
@@ -365,13 +367,17 @@ class TreeReadTests(CoreCase):
             computed.append(args)
             return real_findings(*args, **kwargs)
 
+        def counting_coverage(*args, **kwargs):
+            covered.append(args)
+            return real_coverage(*args, **kwargs)
+
         with patch.object(gitio, "git", side_effect=counting_git), \
-                patch.object(proof, "findings", side_effect=counting_findings):
+                patch.object(proof, "findings", side_effect=counting_findings), \
+                patch.object(proof, "coverage", side_effect=counting_coverage):
             commands.status(self.repo, "widget", remote=False, typed=True)
-        self.assertEqual(len(computed), 1)
-        # findings and coverage each list a commit at most once
-        self.assertLessEqual(max(listed.count(ref) for ref in listed), 2)
-        self.assertLessEqual(len(listed), 2 * len(set(listed)))
+        self.assertEqual((len(computed), len(covered)), (1, 1))
+        self.assertTrue(listed)
+        self.assertEqual(len(listed), len(set(listed)))         # findings, locations and coverage share one cache
 
     def test_findings_and_coverage_list_a_commit_once_when_reviews_share_it(self):
         self.opened()
