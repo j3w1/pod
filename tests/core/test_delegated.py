@@ -256,6 +256,6 @@ class DelegatedTests(CoreCase):
         self.verify("split", window={**WINDOW, "id": "night-2"})
         commands.record(self.repo, None, delegated="split")
         commands.record(self.repo, None, decision="Stop.", words="Please stop.")
-        legacy, second, person = self.status()["decisions"]
-        self.assertEqual([len(legacy["window"][key]) for key in ("id", "started_at", "start_words")], [200, 64, 1000])
-        self.assertEqual((legacy["superseded"], second["superseded"], person["by"]), (True, True, "person"))
+        older, second, person = self.status()["decisions"]
+        self.assertEqual([len(older["window"][key]) for key in ("id", "started_at", "start_words")], [200, 64, 1000])
+        self.assertEqual((older["superseded"], second["superseded"], person["by"]), (True, True, "person"))
