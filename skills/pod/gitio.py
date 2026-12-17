@@ -108,20 +108,36 @@ def changed(cwd: Path, base: str, head: str) -> list[str]:
     return sorted(item for item in out.split("\0") if item)
 
 
-def blobs(cwd: Path, ref: str, paths_: list[str]) -> dict:
-    """File mode and blob id per path at a commit, as one comparable value; a path absent there maps to None."""
-    result = dict.fromkeys(paths_)
-    if not paths_:
-        return result
+def listing(cwd: Path, ref: str) -> dict[str, str]:
+    """Every path at a commit with its file mode and blob id, as one comparable value."""
     out = git(cwd, "ls-tree", "-r", "-z", ref).stdout.decode(errors="surrogateescape")
-    wanted = set(paths_)
+    result = {}
     for item in out.split("\0"):
         if not item:
             continue
         meta, _, name = item.partition("\t")
-        if name in wanted:
-            result[name] = f"{meta.split()[0]} {meta.split()[2]}"
+        result[name] = f"{meta.split()[0]} {meta.split()[2]}"
     return result
+
+
+def blobs(cwd: Path, ref: str, paths_: list[str], *, trees: dict | None = None) -> dict:
+    """File mode and blob id per path at a commit, as one comparable value; a path absent there maps to None.
+
+    `trees` is a caller's own cache of listings by ref, for one computation over one repository."""
+    if not paths_:
+        return dict.fromkeys(paths_)
+    if trees is None:
+        found = listing(cwd, ref)
+    else:
+        if ref not in trees:
+            try:
+                trees[ref] = listing(cwd, ref)
+            except PodError as exc:      # an unreadable commit is tried once per command, not once per use
+                trees[ref] = exc
+        found = trees[ref]
+        if isinstance(found, PodError):
+            raise found
+    return {name: found.get(name) for name in paths_}
 
 
 def identities(cwd: Path, ref: str, names: list[str]) -> dict:

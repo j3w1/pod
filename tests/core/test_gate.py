@@ -1,6 +1,9 @@
 import json
 
-from pod import commands, gate
+from unittest.mock import patch
+
+from pod import commands, gate, gitio, log, proof
+from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
 
 REQUIRED = "schema: pod-project/v1\nreview: required\n"
@@ -341,3 +344,98 @@ class ProjectRulesTests(GateCase):
         self.gh_file.write_text(json.dumps(state))
         gate.deliver(self.repo, None)
         self.assertEqual(self.effects()[0]["method"], "squash")
+
+
+class TreeReadTests(CoreCase):
+    def test_status_lists_each_commit_tree_once_and_computes_findings_once(self):
+        self.project("schema: pod-project/v1\nreview: required\n")
+        self.opened()
+        for round_ in range(4):
+            self.commit({"a.py": f"a{round_}", "b.py": f"b{round_}"})
+            for _ in range(2):                                   # two reviews of the same commit
+                self.review("pass", [{"path": name, "required": False, "text": f"Note {round_} on {name}."}
+                                     for name in ("a.py", "b.py")])
+        listed, computed, covered = [], [], []
+        real_git, real_findings, real_coverage = gitio.git, proof.findings, proof.coverage
+
+        def counting_git(cwd, *args, **kwargs):
+            if args[:2] == ("ls-tree", "-r"):
+                listed.append(args[-1])
+            return real_git(cwd, *args, **kwargs)
+
+        def counting_findings(*args, **kwargs):
+            computed.append(args)
+            return real_findings(*args, **kwargs)
+
+        def counting_coverage(*args, **kwargs):
+            covered.append(args)
+            return real_coverage(*args, **kwargs)
+
+        with patch.object(gitio, "git", side_effect=counting_git), \
+                patch.object(proof, "findings", side_effect=counting_findings), \
+                patch.object(proof, "coverage", side_effect=counting_coverage):
+            commands.status(self.repo, "widget", remote=False, typed=True)
+        self.assertEqual((len(computed), len(covered)), (1, 1))
+        self.assertTrue(listed)
+        self.assertEqual(len(listed), len(set(listed)))         # findings, locations and coverage share one cache
+
+    def test_findings_and_coverage_list_a_commit_once_when_reviews_share_it(self):
+        self.opened()
+        self.commit({"a.py": "a", "b.py": "b"})
+        for _ in range(5):
+            self.review("pass", [{"path": "a.py", "required": False, "text": "Note."}])
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        base = self.git(self.repo, "merge-base", "HEAD", "origin/main")
+        state = fold(self.entries("widget"))
+        for compute in (lambda: proof.findings(self.repo, state, head),
+                        lambda: proof.coverage(self.repo, state, head, base)):
+            listed = []
+            real = gitio.git
+
+            def counting(cwd, *args, **kwargs):
+                if args[:2] == ("ls-tree", "-r"):
+                    listed.append(args[-1])
+                return real(cwd, *args, **kwargs)
+
+            with patch.object(gitio, "git", side_effect=counting):
+                compute()
+            self.assertEqual(listed, [head])
+
+    def test_an_unreadable_review_commit_is_tried_once_per_status(self):
+        self.project("schema: pod-project/v1\nreview: required\n")
+        self.opened()
+        self.commit({"a.py": "a"})
+        for _ in range(3):
+            self.review("pass", [{"path": "a.py", "required": False, "text": "Note."}])
+        entries = self.entries("widget")
+        missing = "0" * 40
+        for entry in entries:
+            if entry.get("fact") == "review":
+                entry["commit"] = missing
+        log.path("acme--widgets", "widget").write_bytes(b"".join(
+            json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+            for entry in entries))
+        before = commands.status(self.repo, "widget", remote=False, typed=True)
+        listed = []
+        real = gitio.git
+
+        def counting(cwd, *args, **kwargs):
+            if args[:2] == ("ls-tree", "-r"):
+                listed.append(args[-1])
+            return real(cwd, *args, **kwargs)
+
+        with patch.object(gitio, "git", side_effect=counting):
+            after = commands.status(self.repo, "widget", remote=False, typed=True)
+        self.assertEqual(listed.count(missing), 1)
+        self.assertEqual(after, before)
+
+    def test_tree_listings_are_never_kept_between_computations(self):
+        self.opened()
+        self.commit({"a.py": "a"})
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        trees = {}
+        self.assertEqual(gitio.blobs(self.repo, head, ["a.py"], trees=trees)["a.py"].split()[0], "100644")
+        other = self.tmp / "other"
+        other.mkdir()
+        self.git(other, "init", "-q")
+        self.refused("git_failed", gitio.blobs, other, head, ["a.py"])
