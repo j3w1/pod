@@ -141,12 +141,16 @@ def _run_locks(run: str | None):
 
 
 @contextmanager
-def _write_objective(target: Path, *, create: bool = False, run: str | None = None):
-    """Acquire the objective lock first so its Run cannot change while acquiring the Run lock."""
+def _write_objective(target: Path, *, create: bool = False, run: str | None = None, checkout: Path | None = None):
+    """Acquire the objective lock first so its Run cannot change while acquiring the Run lock.
+
+    With `checkout`, also hold that Git checkout's lock between the objective and Run locks,
+    in Pod's global lock order (objective < checkout < rebind < Run).
+    """
     with log.writer(target, create=create) as writer:
         state = fold(writer.entries)
         run = state.objective.get("run") if writer.entries else run
-        with _run_locks(run):
+        with log.checkout_lock(checkout), _run_locks(run):
             yield writer, state
 
 
@@ -228,7 +232,8 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
         objective = objective or (re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:32].strip("-") + "-"
                                   + hashlib.sha256(text.encode()).hexdigest()[:6])
     where = log.path(repository, objective)
-    with _write_objective(where, create=True, run=run) as (writer, state):
+    # A Git checkout's lock lets a host step (such as removing the worktree) exclude a new objective on it.
+    with _write_objective(where, create=True, run=run, checkout=None if workspace else root) as (writer, state):
         if writer.entries:
             guard(state, workspace)                                # a sibling workspace never reuses this objective
             if workspace is None and folder(state):

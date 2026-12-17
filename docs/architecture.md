@@ -115,7 +115,11 @@ including across objectives in different repositories that share a Run.
 `open`, `dispatch` (including retries and follow-ups), `accept`,
 `record`, `deliver` and `drop` check ownership with `orca orchestration run-current --json --full`
 when the objective has a Run. `open --run` on a new objective requires that
-binding before writing the objective and its criteria.
+binding before writing the objective and its criteria. `open` in a Git checkout also holds that
+checkout's exclusive per-checkout lock between the objective lock and the rebinding and Run locks,
+through its ownership check and write, so a host step that takes the same lock (such as removing
+the worktree) cannot race a new objective onto the checkout. A folder workspace has no checkout
+lock.
 
 During `pod record --check CMD`, Pod holds the objective lock and an exclusive per-checkout lock
 (keyed by the resolved Git worktree top-level path) while `CMD` runs, releasing only the shared
@@ -134,11 +138,11 @@ refusing without running `CMD` if anything changed while waiting for the checkou
 releases the rebinding and Run locks again while `CMD` runs. After `CMD` finishes it re-acquires
 the shared rebinding lock and per-Run lock in the same global order and repeats that ownership and
 binding check (refusing with `not_current_owner`, `orca_unknown` or `check_stale`, including when
-a sibling objective resumed away and back) before appending anything. No other command takes the
-checkout lock, and `pod resume` takes its destination objective lock before acquiring the
+a sibling objective resumed away and back) before appending anything. Besides `open`, no other
+command takes the checkout lock, and `pod resume` takes its destination objective lock before acquiring the
 rebinding lock exclusively. However, while a check waits for the checkout lock it holds its own
 objective lock, so a check command that itself calls Pod on that waiting objective (or starts
-another `pod record --check` on the same checkout) blocks until the check timeout. Objectives
+another `pod record --check` or a `pod open` on the same checkout) blocks until the check timeout. Objectives
 sharing a Run already behave this way when a command calls Pod on another objective held behind
 the Run lock. Git binding is unchanged: Pod binds the check to a commit only when the working
 tree was clean before `CMD` and still holds the same commit and tree with no tracked file changed
