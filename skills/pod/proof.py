@@ -73,28 +73,26 @@ def findings(cwd: Path, state: State, candidate: str) -> list[dict]:
     reviews = state.of("review")
     locations = {review["n"]: finding_paths(cwd, review) for review in reviews}
     waived = {fact["finding"]: fact for fact in state.of("waiver")}
-    rows, now = [], {}
+    rows, trees = [], {}                 # each commit's tree is listed once for this computation
     for review in reviews:
         later = [other for other in reviews if other["n"] > review["n"] and not other.get("carried")]
         for finding in review.get("findings", []):
             wanted = [locations[review["n"]][finding["path"]]] if finding.get("path") else review["paths"]
             closing = next((other for other in later if set(wanted) <= set(other["paths"])
                             and all(_clean(other, name, locations) for name in wanted)
-                            and _corrected(cwd, review["commit"], other["commit"], wanted, candidate, now)), None)
+                            and _corrected(cwd, review["commit"], other["commit"], wanted, candidate, trees)), None)
             closed = (f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived
                       else f"passed in entry {closing['n']}" if closing else None)
             rows.append({**finding, "review": review["n"], "open": closed is None, "closed": closed})
     return rows
 
 
-def _corrected(cwd: Path, raised: str, passed: str, names: list[str], candidate: str, cache: dict) -> bool:
+def _corrected(cwd: Path, raised: str, passed: str, names: list[str], candidate: str, trees: dict) -> bool:
     """The passing review saw different content than the finding did, and the candidate holds that content."""
     try:
-        key = tuple(names)
-        if key not in cache:
-            cache[key] = gitio.blobs(cwd, candidate, names)
-        then = gitio.blobs(cwd, passed, names)
-        return then != gitio.blobs(cwd, raised, names) and then == cache[key]
+        then = gitio.blobs(cwd, passed, names, trees=trees)
+        return (then != gitio.blobs(cwd, raised, names, trees=trees)
+                and then == gitio.blobs(cwd, candidate, names, trees=trees))
     except PodError:
         return False
 
@@ -107,7 +105,8 @@ def coverage(cwd: Path, state: State, candidate: str, base: str, *, final_tree: 
     """Which paths changed since the merge base, and which of them no applicable review covers."""
     changed = gitio.changed(cwd, base, candidate)
     tree = gitio.tree(cwd, candidate)
-    current = gitio.blobs(cwd, candidate, changed)
+    trees: dict = {}                     # each commit's tree is listed once for this computation
+    current = gitio.blobs(cwd, candidate, changed, trees=trees)
     covered: dict = {}
     locations = {review["n"]: finding_paths(cwd, review) for review in state.of("review")}
     for review in state.of("review"):
@@ -118,7 +117,7 @@ def coverage(cwd: Path, state: State, candidate: str, base: str, *, final_tree: 
         if not wanted:
             continue
         try:
-            then = gitio.blobs(cwd, review["commit"], wanted)
+            then = gitio.blobs(cwd, review["commit"], wanted, trees=trees)
             if context and gitio.identities(cwd, review["commit"], context) != gitio.identities(cwd, candidate, context):
                 continue             # something the review depended on changed: it no longer applies
         except PodError:         # the reviewed commit is not in this repository: it proves nothing here

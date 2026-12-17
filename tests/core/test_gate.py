@@ -2,7 +2,7 @@ import json
 
 from unittest.mock import patch
 
-from pod import commands, gate, gitio
+from pod import commands, gate, gitio, proof
 from tests.core.support import CoreCase, ROUTES
 
 REQUIRED = "schema: pod-project/v1\nreview: required\n"
@@ -346,24 +346,39 @@ class ProjectRulesTests(GateCase):
 
 
 class TreeReadTests(CoreCase):
-    def test_status_lists_each_commit_tree_once_however_many_findings(self):
+    def test_status_lists_each_commit_tree_once_and_computes_findings_once(self):
         self.opened()
         for round_ in range(4):
             self.commit({"a.py": f"a{round_}", "b.py": f"b{round_}"})
             self.review("pass", [{"path": name, "required": False, "text": f"Note {round_} on {name}."}
                                  for name in ("a.py", "b.py")])
-        commits = {row["commit"] for row in self.entries("widget") if row.get("fact") == "review"}
-        gitio._TREES.clear()
-        listed = []
-        real = gitio.git
+        listed, computed = [], []
+        real_git, real_findings = gitio.git, proof.findings
 
-        def counting(cwd, *args, **kwargs):
+        def counting_git(cwd, *args, **kwargs):
             if args[:2] == ("ls-tree", "-r"):
                 listed.append(args[-1])
-            return real(cwd, *args, **kwargs)
+            return real_git(cwd, *args, **kwargs)
 
-        with patch.object(gitio, "git", side_effect=counting):
+        def counting_findings(*args, **kwargs):
+            computed.append(args)
+            return real_findings(*args, **kwargs)
+
+        with patch.object(gitio, "git", side_effect=counting_git), \
+                patch.object(proof, "findings", side_effect=counting_findings):
             commands.status(self.repo, "widget", remote=False, typed=True)
-        self.assertTrue(listed)
-        self.assertEqual(len(listed), len(set(listed)))
-        self.assertLessEqual(set(listed), commits | {self.git(self.repo, "rev-parse", "HEAD")})
+        self.assertEqual(len(computed), 1)
+        # findings and coverage each list a commit at most once
+        self.assertLessEqual(max(listed.count(ref) for ref in listed), 2)
+        self.assertLessEqual(len(listed), 2 * len(set(listed)))
+
+    def test_tree_listings_are_never_kept_between_computations(self):
+        self.opened()
+        self.commit({"a.py": "a"})
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        trees = {}
+        self.assertEqual(gitio.blobs(self.repo, head, ["a.py"], trees=trees)["a.py"].split()[0], "100644")
+        other = self.tmp / "other"
+        other.mkdir()
+        self.git(other, "init", "-q")
+        self.refused("git_failed", gitio.blobs, other, head, ["a.py"])
