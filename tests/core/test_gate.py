@@ -1,6 +1,8 @@
 import json
 
-from pod import commands, gate
+from unittest.mock import patch
+
+from pod import commands, gate, gitio
 from tests.core.support import CoreCase, ROUTES
 
 REQUIRED = "schema: pod-project/v1\nreview: required\n"
@@ -341,3 +343,27 @@ class ProjectRulesTests(GateCase):
         self.gh_file.write_text(json.dumps(state))
         gate.deliver(self.repo, None)
         self.assertEqual(self.effects()[0]["method"], "squash")
+
+
+class TreeReadTests(CoreCase):
+    def test_status_lists_each_commit_tree_once_however_many_findings(self):
+        self.opened()
+        for round_ in range(4):
+            self.commit({"a.py": f"a{round_}", "b.py": f"b{round_}"})
+            self.review("pass", [{"path": name, "required": False, "text": f"Note {round_} on {name}."}
+                                 for name in ("a.py", "b.py")])
+        commits = {row["commit"] for row in self.entries("widget") if row.get("fact") == "review"}
+        gitio._TREES.clear()
+        listed = []
+        real = gitio.git
+
+        def counting(cwd, *args, **kwargs):
+            if args[:2] == ("ls-tree", "-r"):
+                listed.append(args[-1])
+            return real(cwd, *args, **kwargs)
+
+        with patch.object(gitio, "git", side_effect=counting):
+            commands.status(self.repo, "widget", remote=False, typed=True)
+        self.assertTrue(listed)
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertLessEqual(set(listed), commits | {self.git(self.repo, "rev-parse", "HEAD")})
