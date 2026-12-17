@@ -3,6 +3,7 @@ import json
 from unittest.mock import patch
 
 from pod import commands, gate, gitio, proof
+from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
 
 REQUIRED = "schema: pod-project/v1\nreview: required\n"
@@ -371,6 +372,28 @@ class TreeReadTests(CoreCase):
         # findings and coverage each list a commit at most once
         self.assertLessEqual(max(listed.count(ref) for ref in listed), 2)
         self.assertLessEqual(len(listed), 2 * len(set(listed)))
+
+    def test_findings_and_coverage_list_a_commit_once_when_reviews_share_it(self):
+        self.opened()
+        self.commit({"a.py": "a", "b.py": "b"})
+        for _ in range(5):
+            self.review("pass", [{"path": "a.py", "required": False, "text": "Note."}])
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        base = self.git(self.repo, "merge-base", "HEAD", "origin/main")
+        state = fold(self.entries("widget"))
+        for compute in (lambda: proof.findings(self.repo, state, head),
+                        lambda: proof.coverage(self.repo, state, head, base)):
+            listed = []
+            real = gitio.git
+
+            def counting(cwd, *args, **kwargs):
+                if args[:2] == ("ls-tree", "-r"):
+                    listed.append(args[-1])
+                return real(cwd, *args, **kwargs)
+
+            with patch.object(gitio, "git", side_effect=counting):
+                compute()
+            self.assertEqual(listed, [head])
 
     def test_tree_listings_are_never_kept_between_computations(self):
         self.opened()

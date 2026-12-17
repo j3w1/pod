@@ -19,8 +19,10 @@ def checks(state: State, tree: str) -> list[dict]:
     return [fact for fact in state.of("check") if fact.get("tree") == tree]
 
 
-def finding_paths(cwd: Path, review: dict) -> dict:
-    """Resolve locations in their original reviewed tree without changing recorded evidence."""
+def finding_paths(cwd: Path, review: dict, *, trees: dict | None = None) -> dict:
+    """Resolve locations in their original reviewed tree without changing recorded evidence.
+
+    `trees` is the caller's cache of tree listings for one computation."""
     options = {}
     for finding in review.get("findings", []):
         name = finding.get("path")
@@ -32,7 +34,7 @@ def finding_paths(cwd: Path, review: dict) -> dict:
             if len(parts) == count + 1 and all(re.fullmatch(r"[1-9][0-9]*", p) for p in parts[1:]):
                 options[name].add(parts[0])
     try:
-        blobs = gitio.blobs(cwd, review["commit"], list({p for names in options.values() for p in names}))
+        blobs = gitio.blobs(cwd, review["commit"], list({p for names in options.values() for p in names}), trees=trees)
     except PodError:
         return dict.fromkeys(options)  # an unavailable original tree proves no path identity
     result = {}
@@ -71,9 +73,10 @@ def findings(cwd: Path, state: State, candidate: str) -> list[dict]:
     waiver closes it.
     """
     reviews = state.of("review")
-    locations = {review["n"]: finding_paths(cwd, review) for review in reviews}
+    trees: dict = {}                     # each commit's tree is listed once for this computation
+    locations = {review["n"]: finding_paths(cwd, review, trees=trees) for review in reviews}
     waived = {fact["finding"]: fact for fact in state.of("waiver")}
-    rows, trees = [], {}                 # each commit's tree is listed once for this computation
+    rows = []
     for review in reviews:
         later = [other for other in reviews if other["n"] > review["n"] and not other.get("carried")]
         for finding in review.get("findings", []):
@@ -108,7 +111,7 @@ def coverage(cwd: Path, state: State, candidate: str, base: str, *, final_tree: 
     trees: dict = {}                     # each commit's tree is listed once for this computation
     current = gitio.blobs(cwd, candidate, changed, trees=trees)
     covered: dict = {}
-    locations = {review["n"]: finding_paths(cwd, review) for review in state.of("review")}
+    locations = {review["n"]: finding_paths(cwd, review, trees=trees) for review in state.of("review")}
     for review in state.of("review"):
         if final_tree and review.get("tree") != tree:
             continue
