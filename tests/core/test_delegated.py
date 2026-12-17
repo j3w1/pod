@@ -211,3 +211,31 @@ class DelegatedTests(CoreCase):
         commands.drop(self.repo, None, why="Done.")
         self.assertEqual(commands.status(self.repo, "widget", remote=False, typed=True)["pending_decisions"], [])
         self.refused("objective_closed", commands.record, self.repo, "widget", delegated="one-more-round")
+
+    def test_routine_person_decisions_stay_out_of_status_and_rows_are_bounded(self):
+        self.opened()
+        quiet = len(json.dumps(self.status()))
+        for number in range(9):
+            commands.record(self.repo, None, decision=f"{number} " + "x" * 200_000, words="w" * 5000)
+        self.assertEqual(self.status()["decisions"], [])
+        self.assertEqual(len(json.dumps(self.status())), quiet)
+        self.assertEqual(len(self.entries("widget")[-1]["text"]), 2000)
+
+        self.fail_review("first")
+        commands.record(self.repo, None, scope="Cut the optional work.")
+        self.fail_review("second")
+        self.verify(window={**WINDOW, "start_words": "s" * 5000})
+        commands.record(self.repo, None, delegated="one-more-round")
+        commands.record(self.repo, None, decision="y" * 200_000, words="w" * 5000)
+        commands.record(self.repo, None, decision="Later routine decision.", words="Fine.")
+        delegated, person = self.status()["decisions"]
+        self.assertEqual((delegated["superseded"], len(delegated["window"]["start_words"])), (True, 1000))
+        self.assertEqual((person["by"], len(person["text"]), len(person["words"])), ("person", 600, 1000))
+        self.assertLess(len(json.dumps(self.status()["decisions"])), 3000)
+
+    def test_an_oversized_window_id_is_not_verified(self):
+        self.capped()
+        self.verify(window={**WINDOW, "id": "n" * 201})
+        before = self.entries("widget")
+        self.refused("delegation_unverified", commands.record, self.repo, None, delegated="one-more-round")
+        self.assertEqual(self.entries("widget"), before)

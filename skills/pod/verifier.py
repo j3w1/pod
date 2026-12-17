@@ -62,8 +62,9 @@ def delegated(command: list[str], *, objective: str, repository: str, kind: str)
     try:
         for key in fields:
             window[key].encode("utf-8")
-        if window["id"] != window["id"].strip() or datetime.fromisoformat(window["started_at"]).tzinfo is None:
+        if (window["id"] != window["id"].strip() or len(window["id"]) > 200 or len(window["started_at"]) > 64
+                or datetime.fromisoformat(window["started_at"]).tzinfo is None):
             return None
     except ValueError:
         return None
-    return {key: window[key] for key in fields}
+    return {"id": window["id"], "started_at": window["started_at"], "start_words": window["start_words"][:1000]}
