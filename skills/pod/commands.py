@@ -2788,7 +2788,7 @@ def _decision_status(state: State, failures: list[str], *, typed: bool) -> dict:
         if row["fact"] == "delegated":
             window = row["window"]
             decisions.append({"by": "delegated", "kind": row["answer"], "superseded": False,
-                              "window": {"id": window["id"], "started_at": window["started_at"],
+                              "window": {"id": window["id"][:200], "started_at": window["started_at"][:64],
                                          "start_words": window["start_words"][:1000]}})
             awaiting = True
         elif awaiting and _person_decision(row):
