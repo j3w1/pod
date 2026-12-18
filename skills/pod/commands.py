@@ -3113,8 +3113,48 @@ def _gone_workspace(state: State, here: dict | None, *, command: str = "drop") -
     return {"workspace_id": bound, "instance_id": instance, "orca": proof}
 
 
-def _drop_proof(state: State, here: dict | None) -> dict:
-    """Require ownership unless Orca proves the workspace or Run gone, or a seat Run unowned, now."""
+def _missing_checkout(path: object) -> bool:
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        return False
+    try:
+        Path(path).lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _orphan_drop(state: State, shown: dict, words: str | None) -> dict | None:
+    """Check the issue, checkout and authority for an unowned Git objective."""
+    info = state.objective
+    repository, worktree = info.get("repository"), info.get("worktree")
+    source = info.get("source") or {}
+    number, source_repo = source.get("number"), source.get("repository")
+    if (folder(state) or shown.get("legacy") is True or not repository
+            or source.get("kind") != "issue" or not source_repo or type(number) is not int or number <= 0
+            or not _missing_checkout(worktree)):
+        return None
+    issue_row = github.issue(source_repo, number)
+    if not isinstance(issue_row, dict) or issue_row.get("number") != number or issue_row.get("state") != "CLOSED":
+        return None
+    owner_words = _seat_words(words)
+    run = shown["id"]
+    if not owner_words:
+        command = routefile.load().authorization_verifier
+        if not command or not verifier.orphan_drop(command, objective=state.id, repository=repository, run=run):
+            raise PodError("not_current_owner", f"Only the verified {repository} lead or the owner may drop this orphan.",
+                           fix="run from the verified repository lead's conversation or pass the owner's own --words")
+    # The external reads can take time. Recheck the Run binding and the path before recording the drop.
+    latest = orca.run_show(run)
+    if (latest["coordinator_handle"] is not None or latest["consumer_generation"] != shown["consumer_generation"]
+            or latest.get("legacy") is True or not _missing_checkout(worktree)):
+        return None
+    return {"run_unowned": {"run": run, "orca": "no_coordinator"}, **owner_words}
+
+
+def _drop_proof(state: State, here: dict | None, *, explicit: bool, words: str | None) -> dict:
+    """Check ownership and the narrowly scoped exceptions to it."""
     gone = _gone_workspace(state, here, command="drop")
     if gone:
         return {"workspace_gone": gone}
@@ -3130,9 +3170,12 @@ def _drop_proof(state: State, here: dict | None) -> dict:
             if exc.code == "run_not_found":
                 return {"run_gone": {"run": run, "orca": exc.code}}
         else:
-            if (state.seat and isinstance(shown, dict) and shown.get("id") == run
+            if (isinstance(shown, dict) and shown.get("id") == run
                     and "coordinator_handle" in shown and shown["coordinator_handle"] is None):
-                return {"run_unowned": {"run": run, "orca": "no_coordinator"}}
+                if state.seat:
+                    return {"run_unowned": {"run": run, "orca": "no_coordinator"}}
+                if explicit and (orphan := _orphan_drop(state, shown, words)) is not None:
+                    return orphan
         raise
     return {}
 
@@ -3144,7 +3187,7 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
     that proof is recorded with the drop."""
     target, root, here = _drop_target(cwd, objective)
     with _write_objective(target) as (writer, state):
-        proof = _drop_proof(state, here)
+        proof = _drop_proof(state, here, explicit=objective is not None, words=words)
         seat_words = _seat_words(words) if state.seat else {}
         if state.seat and (not state.dropped or "run_unowned" in proof) and not seat_words:
             raise PodError(

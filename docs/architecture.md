@@ -184,19 +184,24 @@ lets the objective be stopped and safely tidied when its workspace can no longer
 coordinator.
 
 For a Run-bound objective, if ownership fails with `not_current_owner`, only `pod drop`
-checks `orca orchestration run-show --id RUN`. Two positive Orca answers permit the drop:
+checks `orca orchestration run-show --id RUN`. These are the recovery paths:
 
 - `run_not_found` permits dropping any objective; the drop records
   `run_gone: {"run": RUN, "orca": "run_not_found"}` and cleanup reports that the Run is gone,
   leaving all resources untouched.
-- For a seat objective only, a complete Run record for the exact Run whose `coordinator_handle`
+- For a seat objective, a complete Run record for the exact Run whose `coordinator_handle`
   is explicitly null (`None`) permits dropping with `--words`; the drop records
   `run_unowned: {"run": RUN, "orca": "no_coordinator"}` and cleanup reports that the Run has no
   coordinator, leaving the workspace and all resources untouched.
+- For an issue-backed Git objective, an explicit `pod drop --objective ID --why REASON` from a
+  checkout of its repository can use the same `run_unowned` proof for a non-legacy Run.
+  The recorded checkout path must be absent and GitHub must report the source issue closed.
+  Supply the owner's words with `--words`, or run from a repository lead's conversation that
+  the configured host verifier can verify. Pod rechecks the Run's generation, null handle and
+  absent checkout before appending the drop. The Run and its resources are left in place.
 
-A non-seat objective with an unowned Run, any coordinator handle present, an unreadable or
-missing `coordinator_handle`, Orca unavailable or any other error keeps the original
-`not_current_owner` refusal. Seat objectives always require `--words` before dropping.
+For these unowned-Run paths, a present coordinator handle or incomplete Orca binding keeps the
+ownership refusal. Seat objectives always require `--words` before dropping.
 
 A non-owner (such as a repository lead) running from an open objective's own worktree or folder
 workspace may record that a provider refused the Run's coordinator with
@@ -524,6 +529,12 @@ in which a closed or dropped objective holds nothing.
   "pr", "candidate", "tree"}`, and accepts only a verdict that repeats `schema`, `action`,
   `repository`, `target`, `pr` and `candidate` with `"verified": true`. Anything else is not an
   authorization.
+
+For an orphaned Git objective, Pod uses the same command to verify the calling repository lead.
+The host must verify the current caller against its own repository lead authority. Pod sends
+`{"schema":"pod-authorization/v1","action":"drop-orphan","repository":"acme/widgets","objective":"issue-42","run":"run_123"}`.
+The command must exit successfully and return a JSON object echoing every request field with
+boolean `"verified": true`. Without a matching verdict, this path requires the owner's words.
 
 ### Delegated decisions
 
