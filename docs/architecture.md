@@ -574,8 +574,8 @@ granted, used or settled.
   recorded independently of a pending review cap. It records the scope answer and clears
   the current counted failures just like `--decision TEXT --words WORDS`. The separate
   one-time re-scope allowance follows its existing rules.
-- New records accept only those three kinds. Historical `park` records still answer their
-  original cap question while leaving the review count in place. A delegated answer
+- New records accept only those three kinds. Previously recorded `park` answers still
+  resolve their original cap question while leaving the review count in place. A delegated answer
   grants no merge or standing authorization, waiver or seat closure.
 
 Each answer records a `delegated` fact with its card, answer and verified window. Scope
