@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import select
@@ -17,6 +18,124 @@ from tests.core.support import CoreCase, ROUTES
 class OwnerTests(CoreCase):
     def scout(self, **options):
         return commands.dispatch(self.repo, "widget", role="investigate", title="look", spec="Look.", **options)
+
+    def _orphan_fixture(self, *, issue_state="CLOSED", remove=True, live=False):
+        worktree = self.tmp / "objective-checkout"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "objective", str(worktree))
+        self.issue(42, "Track the widget", "")
+        run = orca.run_create("Track the widget")
+        commands.open_(worktree, source="42", run=run)
+        issue = self.gh()["issues"]
+        issue["42"]["state"] = issue_state
+        self.set_gh(issues=issue)
+        if remove:
+            self.git(self.repo, "worktree", "remove", str(worktree))
+        if not live:
+            runs = self.orca()["runs"]
+            runs[run]["coordinator_handle"] = None
+            self.set_orca(runs=runs)
+        os.environ["ORCA_TERMINAL_HANDLE"] = "term_two"
+        lead_run = orca.run_create("Lead")
+        return run, lead_run
+
+    def _drop_verifier(self, verdict, exit_code=0):
+        seen = self.tmp / "verifier-request.json"
+        response = json.dumps(verdict)
+        command = self.script("lead-verifier", f"#!/bin/sh\ncat > '{seen}'\nprintf '%s\\n' '{response}'\nexit {exit_code}\n")
+        self.write_routes(ROUTES + f"authorization_verifier:\n  - {command}\n")
+        return seen
+
+    def test_drop_orphan_with_verified_lead_keeps_both_runs_and_resources(self):
+        run, lead_run = self._orphan_fixture()
+        request = {"schema": "pod-authorization/v1", "action": "drop-orphan", "repository": "acme/widgets",
+                   "objective": "issue-42", "run": run}
+        seen = self._drop_verifier({**request, "verified": True})
+        before = self.orca()
+        result = commands.drop(self.repo, "issue-42", why="issue already closed")
+        self.assertEqual(json.loads(seen.read_text()), request)
+        self.assertEqual(result["state"], "dropped")
+        self.assertEqual(result["cleanup"]["kept"], [f"everything: Run {run} has no coordinator"])
+        self.assertEqual(self.orca(), before)
+        self.assertEqual(orca.run_current()["id"], lead_run)
+        self.assertEqual(self.entries("issue-42")[-1]["run_unowned"], {"run": run, "orca": "no_coordinator"})
+        entries = self.entries("issue-42")
+        self.assertEqual(commands.drop(self.repo, "issue-42", why="retry"), result)
+        self.assertEqual(self.entries("issue-42"), entries)
+
+    def test_drop_orphan_with_owner_words(self):
+        run, _ = self._orphan_fixture()
+        commands.drop(self.repo, "issue-42", why="already closed", words="Drop this orphan")
+        self.assertEqual(self.entries("issue-42")[-1]["words"], "Drop this orphan")
+        self.assertEqual(self.entries("issue-42")[0]["run"], run)
+
+    def _assert_orphan_drop_refused(self, **kwargs):
+        entries, state = self.entries("issue-42"), self.orca()
+        self.refused("not_current_owner", commands.drop, self.repo, "issue-42", why="stop", **kwargs)
+        self.assertEqual(self.entries("issue-42"), entries)
+        self.assertEqual(self.orca(), state)
+
+    def test_drop_orphan_refuses_open_issue(self):
+        self._orphan_fixture(issue_state="OPEN")
+        self._assert_orphan_drop_refused(words="Drop this orphan")
+
+    def test_drop_orphan_refuses_existing_checkout(self):
+        self._orphan_fixture(remove=False)
+        self._assert_orphan_drop_refused(words="Drop this orphan")
+
+    def test_drop_orphan_refuses_live_holder(self):
+        self._orphan_fixture(live=True)
+        self._assert_orphan_drop_refused(words="Drop this orphan")
+
+    def test_drop_orphan_refuses_if_run_changes_during_evidence_reads(self):
+        run, _ = self._orphan_fixture()
+        shown = orca.run_show(run)
+        rebound = {**shown, "consumer_generation": shown["consumer_generation"] + 1}
+        with patch.object(orca, "run_show", side_effect=[shown, rebound]):
+            self._assert_orphan_drop_refused(words="Drop this orphan")
+
+    def test_drop_orphan_refuses_holder_discovered_on_recheck(self):
+        run, _ = self._orphan_fixture()
+        shown = orca.run_show(run)
+        held = {**shown, "coordinator_handle": "term_one"}
+        with patch.object(orca, "run_show", side_effect=[shown, held]):
+            self._assert_orphan_drop_refused(words="Drop this orphan")
+
+    def test_drop_orphan_refuses_checkout_recreated_during_evidence_reads(self):
+        run, _ = self._orphan_fixture()
+        shown = orca.run_show(run)
+        worktree = self.tmp / "objective-checkout"
+
+        def show_run(_run):
+            if read.call_count == 2:
+                self.git(self.repo, "worktree", "add", "-q", str(worktree), "objective")
+            return shown
+
+        with patch.object(orca, "run_show", side_effect=show_run) as read:
+            self._assert_orphan_drop_refused(words="Drop this orphan")
+
+    def test_drop_orphan_refuses_unreadable_or_mismatched_issue(self):
+        self._orphan_fixture()
+        before = self.entries("issue-42")
+        self.set_gh(down=True)
+        self.refused("issue_unreadable", commands.drop, self.repo, "issue-42", why="stop", words="Drop this orphan")
+        self.assertEqual(self.entries("issue-42"), before)
+        issues = self.gh()["issues"]
+        issues["42"]["number"] = 43
+        self.set_gh(down=False, issues=issues)
+        self._assert_orphan_drop_refused(words="Drop this orphan")
+
+    def test_drop_orphan_refuses_unverified_lead(self):
+        run, _ = self._orphan_fixture()
+        request = {"schema": "pod-authorization/v1", "action": "drop-orphan", "repository": "acme/widgets",
+                   "objective": "issue-42", "run": run}
+        self._assert_orphan_drop_refused(words="  ")
+        for verdict, exit_code in (({**request, "verified": False}, 0),
+                                   ({**request, "verified": True, "run": "another-run"}, 0),
+                                   ({**request, "verified": True}, 1)):
+            with self.subTest(verdict=verdict, exit_code=exit_code):
+                seen = self._drop_verifier(verdict, exit_code)
+                self._assert_orphan_drop_refused()
+                self.assertEqual(json.loads(seen.read_text()), request)
 
     def test_drop_records_missing_run_and_keeps_worker_resources(self):
         self.opened()

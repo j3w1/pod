@@ -221,6 +221,10 @@ review by a worker that changed nothing.
   GitHub first and never merges twice.
 - An objective closes by itself when its delivery is merged and no criterion is open. Nothing
   closes it by hand. `pod drop --why "…"` stops one that will not be delivered.
+- From another checkout of the same repository, use `pod drop --objective ID --why "…"` for an
+  orphaned Git objective when its source issue is closed, its worktree is gone and Orca reports
+  no coordinator handle for its Run. This needs a repository lead verified by the host, or the
+  owner's own `--words`. The drop leaves both Run bindings and resources in place.
 - Cleanup needs nothing from you. The command that ends an objective (`pod deliver`, the
   `pod record` that meets its last criterion, or `pod drop`) releases its finished workers
   and removes the worktrees it had Orca create, when they are clean and fully delivered. A
