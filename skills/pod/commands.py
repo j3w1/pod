@@ -3131,7 +3131,7 @@ def _orphan_drop(state: State, shown: dict, words: str | None) -> dict | None:
     repository, worktree = info.get("repository"), info.get("worktree")
     source = info.get("source") or {}
     number, source_repo = source.get("number"), source.get("repository")
-    if (folder(state) or shown.get("legacy") is True or not repository
+    if (folder(state) or not repository
             or source.get("kind") != "issue" or not source_repo or type(number) is not int or number <= 0
             or not _missing_checkout(worktree)):
         return None
@@ -3148,7 +3148,7 @@ def _orphan_drop(state: State, shown: dict, words: str | None) -> dict | None:
     # The external reads can take time. Recheck the Run binding and the path before recording the drop.
     latest = orca.run_show(run)
     if (latest["coordinator_handle"] is not None or latest["consumer_generation"] != shown["consumer_generation"]
-            or latest.get("legacy") is True or not _missing_checkout(worktree)):
+            or not _missing_checkout(worktree)):
         return None
     return {"run_unowned": {"run": run, "orca": "no_coordinator"}, **owner_words}
 

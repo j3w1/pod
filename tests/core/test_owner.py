@@ -93,6 +93,37 @@ class OwnerTests(CoreCase):
         with patch.object(orca, "run_show", side_effect=[shown, rebound]):
             self._assert_orphan_drop_refused(words="Drop this orphan")
 
+    def test_drop_orphan_refuses_holder_discovered_on_recheck(self):
+        run, _ = self._orphan_fixture()
+        shown = orca.run_show(run)
+        held = {**shown, "coordinator_handle": "term_one"}
+        with patch.object(orca, "run_show", side_effect=[shown, held]):
+            self._assert_orphan_drop_refused(words="Drop this orphan")
+
+    def test_drop_orphan_refuses_checkout_recreated_during_evidence_reads(self):
+        run, _ = self._orphan_fixture()
+        shown = orca.run_show(run)
+        worktree = self.tmp / "objective-checkout"
+
+        def show_run(_run):
+            if read.call_count == 2:
+                self.git(self.repo, "worktree", "add", "-q", str(worktree), "objective")
+            return shown
+
+        with patch.object(orca, "run_show", side_effect=show_run) as read:
+            self._assert_orphan_drop_refused(words="Drop this orphan")
+
+    def test_drop_orphan_refuses_unreadable_or_mismatched_issue(self):
+        self._orphan_fixture()
+        before = self.entries("issue-42")
+        self.set_gh(down=True)
+        self.refused("issue_unreadable", commands.drop, self.repo, "issue-42", why="stop", words="Drop this orphan")
+        self.assertEqual(self.entries("issue-42"), before)
+        issues = self.gh()["issues"]
+        issues["42"]["number"] = 43
+        self.set_gh(down=False, issues=issues)
+        self._assert_orphan_drop_refused(words="Drop this orphan")
+
     def test_drop_orphan_refuses_unverified_lead(self):
         run, _ = self._orphan_fixture()
         request = {"schema": "pod-authorization/v1", "action": "drop-orphan", "repository": "acme/widgets",

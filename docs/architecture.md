@@ -194,14 +194,17 @@ checks `orca orchestration run-show --id RUN`. These are the recovery paths:
   `run_unowned: {"run": RUN, "orca": "no_coordinator"}` and cleanup reports that the Run has no
   coordinator, leaving the workspace and all resources untouched.
 - For an issue-backed Git objective, an explicit `pod drop --objective ID --why REASON` from a
-  checkout of its repository can use the same `run_unowned` proof for a non-legacy Run.
-  The recorded checkout path must be absent and GitHub must report the source issue closed.
+  checkout of its repository can use the same `run_unowned` proof.
+  The recorded checkout path must be absent and GitHub must report the recorded source issue
+  closed, including when that issue belongs to another repository. Lead authority covers
+  the objective's repository.
   Supply the owner's words with `--words`, or run from a repository lead's conversation that
   the configured host verifier can verify. Pod rechecks the Run's generation, null handle and
   absent checkout before appending the drop. The Run and its resources are left in place.
 
 For these unowned-Run paths, a present coordinator handle or incomplete Orca binding keeps the
-ownership refusal. Seat objectives always require `--words` before dropping.
+ownership refusal. An unreadable source issue also refuses the Git orphan drop. Seat objectives
+always require `--words` before dropping.
 
 A non-owner (such as a repository lead) running from an open objective's own worktree or folder
 workspace may record that a provider refused the Run's coordinator with
