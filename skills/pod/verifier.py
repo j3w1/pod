@@ -1,4 +1,4 @@
-"""The host's verifier hook for a merge or a delegated review-cap answer.
+"""The host's verifier hook for Pod authorization requests.
 
 Pod sends one JSON request on standard input and reads one JSON verdict. Anything other than a
 clear, matching "verified" is not an authorization.
@@ -25,7 +25,7 @@ def _invalid_number(value):
 def _request(command: list[str], request: dict) -> dict | None:
     try:
         done = subprocess.run(command, input=json.dumps(request).encode(), capture_output=True, timeout=60, cwd="/")
-        if request["action"] == "delegated":
+        if request["action"] != "merge":
             if done.returncode:
                 return None
             verdict = json.loads(done.stdout, object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
@@ -68,3 +68,11 @@ def delegated(command: list[str], *, objective: str, repository: str, kind: str)
     except ValueError:
         return None
     return {"id": window["id"], "started_at": window["started_at"], "start_words": window["start_words"][:1000]}
+
+
+def orphan_drop(command: list[str], *, objective: str, repository: str, run: str) -> bool:
+    """Ask the host to verify the calling repository lead for this exact objective and Run."""
+    request = {"schema": SCHEMA, "action": "drop-orphan", "objective": objective,
+               "repository": repository, "run": run}
+    verdict = _request(command, request)
+    return verdict is not None and all(verdict.get(key) == value for key, value in request.items())

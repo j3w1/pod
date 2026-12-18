@@ -130,7 +130,8 @@ def parser() -> argparse.ArgumentParser:
     command("resume", "Continue an objective from this conversation.")
     one = command("drop", "Stop an objective. A dropped objective holds nothing.")
     one.add_argument("--why", required=True)
-    one.add_argument("--words", help="j3w1's or the Director's words (required to drop a --seat objective)")
+    one.add_argument("--words", help="the owner's words for an orphaned Git objective, or j3w1's or the Director's "
+                                    "words for a --seat objective (required for seats)")
 
     one = command("config", "Show the personal preference file, or open it in your editor.", objective=False)
     one.add_argument("action", nargs="?", choices=("edit",))
