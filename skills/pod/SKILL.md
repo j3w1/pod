@@ -153,13 +153,16 @@ review by a worker that changed nothing.
 - At the cap after the re-scope, with no automatic round available or running,
   `pod status --json` lists `review_cap` in `pending_decisions`. To propose an answer, use
   `pod record --recommend "…"` alone (1–600 characters). Only a recorded proposal appears
-  as `recommendation`. While the person is away, use `pod record --delegated KIND` alone
-  only if the host verifies the window. Choose `one-more-round` to clear the counted failures,
-  or `split` or `park` to record the answer and leave the count in place. Carry out a split
-  or park separately. One answer per objective per window is allowed. If verification fails
-  or the window was already used, wait for the person. Never supply their words for a
-  delegated answer. A later `--decision` with their `--words` supersedes it. Status shows
-  both in `decisions`. Delegation cannot authorize a merge, expand scope, waive a finding
+  as `recommendation`. During a host-verified away window, record the approved card with
+  `pod record --delegated KIND --card REF`. For a pending review cap, `one-more-round`
+  clears the counted failures and `split` records the answer while leaving the count in
+  place. Carry out the split separately. For a scope card, pass
+  `--delegated scope --card REF --scope "approved scope text"`. This records the scope
+  and clears counted failures as an owner decision would, even when no cap question is
+  pending. Each card gets its own receipt and an identical retry returns the original entry.
+  The supported kinds are `one-more-round`, `split` and `scope`. If verification fails,
+  wait for the person. A later `--decision` with their `--words` supersedes the delegation.
+  Status shows both under `decisions`. Delegation cannot authorize a merge, expand scope, waive a finding
   or close a seat.
 - For a correction review, commit the fixes, use `pod dispatch --role review --paths …` on
   the corrected paths, then `pod accept` the new assignment when Orca reports completion.

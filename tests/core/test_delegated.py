@@ -1,7 +1,8 @@
-"""Host-verified answers to a pending review-cap decision."""
+"""Host-verified answers to review-cap and scope decisions."""
 
 import json
 import os
+import sys
 from unittest.mock import patch
 
 from pod import cli, commands, gate, log
@@ -14,16 +15,41 @@ REQUEST = {"schema": "pod-authorization/v1", "action": "delegated", "repository"
 
 
 class DelegatedTests(CoreCase):
+    card = "card-1"
+
     def setUp(self):
         super().setUp()
         self.seen = self.tmp / "request.json"
         self.answer = self.tmp / "answer.json"
-        verifier = self.script("verifier", f"#!/bin/sh\ncat > {self.seen}\ncat {self.answer}\n")
+        verifier = self.script("verifier", f"""#!{sys.executable}
+import json
+from pathlib import Path
+import sys
+
+request = sys.stdin.read()
+Path({str(self.seen)!r}).write_text(request)
+answer = Path({str(self.answer)!r}).read_text()
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+try:
+    overrides = json.loads(answer, object_pairs_hook=unique_fields)
+except ValueError:
+    print(answer)
+else:
+    print(json.dumps({{**json.loads(request), **overrides}}))
+""")
         self.routes = ROUTES + f"review_cap: 1\nauthorization_verifier:\n- {verifier}\n"
         self.write_routes(self.routes)
 
     def verify(self, kind="one-more-round", **changes):
         self.answer.write_text(json.dumps({**REQUEST, "kind": kind, "verified": True, "window": WINDOW, **changes}))
+
+    def delegate(self, kind="one-more-round", *, card=None, objective=None, **options):
+        return commands.record(self.repo, objective, delegated=kind, card=card or self.card, **options)
 
     def fail_review(self, text):
         self.commit({"a.py": text})
@@ -45,11 +71,13 @@ class DelegatedTests(CoreCase):
         self.capped()
         self.assertIn("--delegated", self.refused("review_cap", self.review).fix)
         self.verify(words="Never copy verdict extras.", window={**WINDOW, "words": "Unexpected."})
-        self.run_cli("record", "--delegated", "one-more-round")
-        self.assertEqual(json.loads(self.seen.read_text()), REQUEST)
+        self.run_cli("record", "--delegated", "one-more-round", "--card", self.card)
         entries = self.entries("widget")
         failure = next(row for row in reversed(entries) if row.get("fact") == "review")
+        request = {**REQUEST, "card": self.card, "failed_reviews": [f"acme--widgets/widget#{failure['n']}"]}
+        self.assertEqual(json.loads(self.seen.read_text()), request)
         fact = entries[-1]
+        self.assertEqual(fact["card"], self.card)
         self.assertEqual(fact["fact"], "delegated")
         self.assertNotIn("words", fact)
         self.assertEqual(fact["window"], WINDOW)
@@ -75,7 +103,7 @@ class DelegatedTests(CoreCase):
         before = self.entries("widget")
 
         def refused():
-            self.refused("delegation_unverified", commands.record, self.repo, None, delegated="one-more-round")
+            self.refused("delegation_unverified", self.delegate)
             self.assertEqual(self.entries("widget"), before)
 
         self.write_routes(ROUTES + "review_cap: 1\nmerge_authorization: coordinator\n")
@@ -84,12 +112,13 @@ class DelegatedTests(CoreCase):
         self.answer.write_text("not JSON")
         refused()
         self.verify()
-        valid = self.answer.read_text()
+        request = json.loads(self.seen.read_text())
+        valid = json.dumps({**request, **json.loads(self.answer.read_text())})
         for prefix in ('"verified": false,', '"invalid": NaN,'):
             self.answer.write_text("{" + prefix + valid[1:])
             refused()
         for bad in ({"verified": False}, {"verified": 1}, {"objective": "other"}, {"repository": "other/widgets"},
-                    {"kind": "park"}, {"action": "merge"}, {"schema": "v2"}, {"window": None}, {"window": {}},
+                    {"kind": "park"}, {"card": "other"}, {"failed_reviews": []}, {"action": "merge"}, {"schema": "v2"}, {"window": None}, {"window": {}},
                     {"window": {**WINDOW, "started_at": "yesterday"}}, {"window": {**WINDOW, "id": 1}}):
             with self.subTest(bad=bad):
                 self.verify(**bad)
@@ -106,19 +135,21 @@ class DelegatedTests(CoreCase):
     def test_exclusive_kinds_owner_and_no_authority_for_other_actions(self):
         self.capped(delivery=False, seat=True)
         before = self.entries("widget")
-        self.verify("park")
-        for kind in ("merge", "authorize", "standing", "scope", "scope-growth", "waive", "seat", "close", ""):
-            self.refused("delegated_kind", commands.record, self.repo, None, delegated=kind)
+        self.verify("split")
+        for kind in ("park", "drop", "hold", "stop", "merge", "authorize", "standing", "scope-growth", "waive",
+                     "seat", "close", ""):
+            self.refused("delegated_kind", self.delegate, kind)
+            self.assertFalse(self.seen.exists())
         for extra in ({"authorize": True}, {"standing": True}, {"scope": "more"}, {"waive": "a2.1"},
                       {"met": ["c1"]}, {"words": "mine"}, {"words": ""}, {"decision": "go"},
                       {"recommend": "park"}, {"wait": ["parked:here"]}, {"drop_criterion": ["c1"]}):
-            self.refused("decision_exclusive", commands.record, self.repo, None, delegated="park", **extra)
+            self.refused("decision_exclusive", self.delegate, "split", **extra)
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_other"):
-            self.refused("not_current_owner", commands.record, self.repo, None, delegated="park")
+            self.refused("not_current_owner", self.delegate, "split")
         self.assertFalse(self.seen.exists())
         self.assertEqual(self.entries("widget"), before)
-        commands.record(self.repo, None, delegated="park")
-        self.assertEqual(self.status()["decisions"][0]["kind"], "park")
+        self.delegate("split")
+        self.assertEqual(self.status()["decisions"][0]["kind"], "split")
         self.assertEqual(self.status()["pending_decisions"], [])
         self.refused("review_cap", self.review)
         self.refused("person_decides", commands.record, self.repo, None, authorize=True, standing=True)
@@ -142,40 +173,98 @@ class DelegatedTests(CoreCase):
         self.assertEqual(self.status()["decisions"], [])
         self.refused("review_cap", self.review)
         self.verify("split")
-        self.run_cli("record", "--delegated", "split")
+        receipt = self.run_cli("record", "--delegated", "split", "--card", self.card)
         self.assertEqual(self.status()["pending_decisions"], [])
         self.assertEqual(self.status()["decisions"][0]["kind"], "split")
         self.refused("review_cap", self.review)
-        self.refused("decision_not_pending", commands.record, self.repo, None, delegated="split")
+        before = self.entries("widget")
+        self.answer.unlink()
+        self.assertEqual(self.delegate("split")["entries"], receipt["entries"])
+        self.assertEqual(self.entries("widget"), before)
+        self.refused("decision_not_pending", self.delegate, "split", card="another-card")
         commands.record(self.repo, None, decision="Resume.", words="Continue.")
         self.fail_review("third")
         self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap"}])
         commands.record(self.repo, None, decision="Done.", words="Enough.")
         self.assertEqual(self.status()["pending_decisions"], [])
 
-    def test_one_per_window_even_after_person_supersedes_and_another_cap_hit(self):
+    def test_distinct_cards_in_one_window_and_replay_cannot_clear_a_later_cap(self):
         self.capped()
         self.verify()
-        commands.record(self.repo, None, delegated="one-more-round")
+        first = self.delegate()
         commands.record(self.repo, None, decision="Continue.", words="Go on.")
         self.fail_review("third")
         before = self.entries("widget")
-        self.verify("park")
-        self.refused("delegation_used", commands.record, self.repo, None, delegated="park")
+        self.assertEqual(self.delegate()["entries"], first["entries"])
         self.assertEqual(self.entries("widget"), before)
         self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap"}])
-        self.verify("park", window={**WINDOW, "id": "night-2"})
-        commands.record(self.repo, None, delegated="park")
+        second = self.delegate(card="card-2")
+        self.assertNotEqual(first["entries"], second["entries"])
         self.assertFalse(self.status()["decisions"][-1]["superseded"])
+        self.assertEqual(self.status()["pending_decisions"], [])
 
-    def test_window_limit_is_local_but_resets_follow_the_line_of_work(self):
+    def test_scope_card_records_the_exact_change_and_clears_the_owner_decision_gate(self):
         self.capped()
         self.verify()
-        commands.record(self.repo, None, delegated="one-more-round")
+        self.delegate()
+        self.fail_review("third")
+        scope = "Keep the existing interface and fix the parser."
+        self.verify("scope", scope="Different scope")
+        before = self.entries("widget")
+        self.refused("delegation_unverified", self.delegate, "scope", card="scope-card", scope=scope)
+        self.assertEqual(self.entries("widget"), before)
+        self.verify("scope", words="Never copy these words.")
+        receipt = self.run_cli("record", "--delegated", "scope", "--card", "scope-card", "--scope", scope)
+        self.assertEqual(json.loads(self.seen.read_text()),
+                         {**REQUEST, "kind": "scope", "card": "scope-card", "scope": scope})
+        fact = self.entries("widget")[-1]
+        self.assertEqual((fact["fact"], fact["answer"], fact["card"], fact["text"]),
+                         ("delegated", "scope", "scope-card", scope))
+        self.assertNotIn("words", fact)
+        self.assertEqual(self.status()["review_rounds"]["failed"], 0)
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.assertEqual(self.status()["decisions"][-1],
+                         {"by": "delegated", "kind": "scope", "window": WINDOW, "superseded": False})
+        self.review()
+        self.answer.unlink()
+        self.assertEqual(self.delegate("scope", card="scope-card", scope=scope)["entries"], receipt["entries"])
+        self.refused("delegation_used", self.delegate, "scope", card="scope-card", scope="Changed.")
+        self.refused("delegation_used", self.delegate, "split", card="scope-card")
+
+    def test_scope_can_be_verified_without_a_review_cap_and_requires_a_card_and_text(self):
+        self.opened()
+        self.verify("scope")
+        self.refused("delegation_card", commands.record, self.repo, None, delegated="scope", scope="Cut.")
+        self.refused("delegation_card", self.delegate, "scope", card="a" * 201, scope="Cut.")
+        for invalid in (None, " ", "a" * 2001):
+            self.refused("delegation_scope", self.delegate, "scope", scope=invalid)
+        self.assertFalse(self.seen.exists())
+        self.delegate("scope", scope="Cut.")
+        self.assertEqual(self.status()["review_rounds"]["rescope_left"], 1)
+
+    def test_historical_park_still_answers_only_its_original_cap(self):
+        self.capped()
+        self.verify("split")
+        self.delegate("split")
+        entries = self.entries("widget")
+        fact = entries[-1]
+        fact["answer"] = "park"
+        del fact["card"]
+        log.path("acme--widgets", "widget").write_text(
+            "".join(json.dumps(entry) + "\n" for entry in entries))
+        self.assertEqual(self.status()["decisions"][-1]["kind"], "park")
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.assertEqual(self.status()["review_rounds"]["failed"], 1)
+        self.refused("review_cap", self.review)
+
+    def test_card_identity_is_local_but_resets_follow_the_line_of_work(self):
+        self.capped()
+        self.verify()
+        self.delegate()
         self.fail_review("third")
         commands.open_(self.repo, objective="next", text="Continue", continues="widget")
         self.verify(objective="next")
-        commands.record(self.repo, "next", delegated="one-more-round")
+        self.delegate(objective="next")
         self.assertEqual(commands.status(self.repo, "widget", remote=False)["review_rounds"]["failed"], 0)
         commands.record(self.repo, "next", decision="Finish.", words="Done.")
         original = commands.status(self.repo, "widget", remote=False, typed=True)
@@ -188,7 +277,7 @@ class DelegatedTests(CoreCase):
 
         def unavailable():
             self.assertEqual(self.status()["pending_decisions"], [])
-            self.refused("decision_not_pending", commands.record, self.repo, None, delegated="one-more-round")
+            self.refused("decision_not_pending", self.delegate)
             self.assertFalse(self.seen.exists())
 
         unavailable()
@@ -205,12 +294,12 @@ class DelegatedTests(CoreCase):
         self.finish(review["task"], {"outcome": "succeeded", "verdict": "fail", "findings": []})
         commands.accept(self.repo, None, review["assignment"])
         self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap"}])
-        commands.record(self.repo, None, delegated="one-more-round")
+        self.delegate()
         self.assertEqual(self.status()["review_rounds"]["failed"], 0)
         self.fail_review("c")
         commands.drop(self.repo, None, why="Done.")
         self.assertEqual(commands.status(self.repo, "widget", remote=False, typed=True)["pending_decisions"], [])
-        self.refused("objective_closed", commands.record, self.repo, "widget", delegated="one-more-round")
+        self.refused("objective_closed", self.delegate, objective="widget")
 
     def test_routine_person_decisions_stay_out_of_status_and_rows_are_bounded(self):
         self.opened()
@@ -225,7 +314,7 @@ class DelegatedTests(CoreCase):
         commands.record(self.repo, None, scope="Cut the optional work.")
         self.fail_review("second")
         self.verify(window={**WINDOW, "start_words": "s" * 5000})
-        commands.record(self.repo, None, delegated="one-more-round")
+        self.delegate()
         commands.record(self.repo, None, decision="y" * 200_000, words="w" * 5000)
         commands.record(self.repo, None, decision="Later routine decision.", words="Fine.")
         delegated, person = self.status()["decisions"]
@@ -237,13 +326,13 @@ class DelegatedTests(CoreCase):
         self.capped()
         self.verify(window={**WINDOW, "id": "n" * 201})
         before = self.entries("widget")
-        self.refused("delegation_unverified", commands.record, self.repo, None, delegated="one-more-round")
+        self.refused("delegation_unverified", self.delegate)
         self.assertEqual(self.entries("widget"), before)
 
     def test_recorded_oversized_windows_are_bounded_and_one_person_decision_supersedes_several(self):
         self.capped()
         self.verify()
-        commands.record(self.repo, None, delegated="one-more-round")
+        self.delegate()
         self.fail_review("third")
         entries = self.entries("widget")
         for entry in entries:
@@ -254,7 +343,7 @@ class DelegatedTests(CoreCase):
             json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
             for entry in entries))
         self.verify("split", window={**WINDOW, "id": "night-2"})
-        commands.record(self.repo, None, delegated="split")
+        self.delegate("split", card="card-2")
         commands.record(self.repo, None, decision="Stop.", words="Please stop.")
         older, second, person = self.status()["decisions"]
         self.assertEqual([len(older["window"][key]) for key in ("id", "started_at", "start_words")], [200, 64, 1000])
