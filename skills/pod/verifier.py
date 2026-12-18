@@ -49,9 +49,11 @@ def ask(command: list[str], *, objective: str, repository: str, target: str, pr:
     return {"reference": str(verdict.get("reference") or "")[:200]}
 
 
-def delegated(command: list[str], *, objective: str, repository: str, kind: str) -> dict | None:
+def delegated(command: list[str], *, objective: str, repository: str, kind: str, card: str,
+              subject: dict) -> dict | None:
     """Only the host can identify and attest the active window for this answer."""
-    request = {"schema": SCHEMA, "action": "delegated", "objective": objective, "repository": repository, "kind": kind}
+    request = {"schema": SCHEMA, "action": "delegated", "objective": objective,
+               "repository": repository, "kind": kind, "card": card, **subject}
     verdict = _request(command, request)
     if not verdict or any(verdict.get(key) != value for key, value in request.items()):
         return None

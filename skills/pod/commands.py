@@ -1348,7 +1348,7 @@ def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> 
             elif entry.get("fact") == "scope" and entry.get("review_reset"):
                 rescoped = True
                 cleared.update(entry.get("cleared") or ())
-            elif entry.get("fact") == "delegated" and entry.get("answer") == "one-more-round":
+            elif entry.get("fact") == "delegated" and entry.get("answer") in ("one-more-round", "scope"):
                 cleared.update(entry["cleared"])
             elif _person_decision(entry):
                 if "cleared" in entry:
@@ -1412,7 +1412,7 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     if not rescoped or rounds["auto_round_left"] or (allowance and allowance["status"] != "spent"):
         return rounds, [], allowance
     failures = sorted(uncounted)
-    # Split and park answer this question without resetting the count.
+    # Split and historically recorded park answer without resetting the count.
     if any(row.get("failed_reviews") == failures for row in state.of("delegated")):
         return rounds, [], allowance
     return rounds, failures, allowance
@@ -1443,7 +1443,8 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
         fix = (f"the re-scope was used, so only j3w1 decides ({decide}), or for a narrow, risk-free fix use the one "
                'automatic extra round: `pod record --auto-round --why "<why the fix is narrow and risk-free>"`')
     elif pending and preferences.authorization_verifier:
-        fix = f"{decide}, or during a verified away window use `pod record --delegated one-more-round`, split or park"
+        fix = (f"{decide}, or during a verified away window record the approved card with "
+               "`pod record --delegated one-more-round --card REF` (or `split`)")
     elif allowance:
         fix = f"the re-scope and automatic extra round were used, so only j3w1 decides: {decide}"
     else:
@@ -2211,42 +2212,79 @@ def _record_wait(writer, state: State, root: Path, *, given: dict) -> dict:
 
 
 def _record_review_answer(writer, state: State, target: Path, *, given: dict) -> dict:
-    """Bind a proposal or verified answer to the same question shown by status."""
-    action = "delegated" if given.get("delegated") is not None else "recommend"
-    if any(key != action and value is not None and value is not False and value != [] for key, value in given.items()):
-        raise PodError("decision_exclusive", f"--{action} cannot be combined with other record actions.",
-                       fix=f"run `pod record --{action}` on its own")
+    """Bind a proposal to the review-cap question shown by status."""
+    if any(key != "recommend" and value is not None and value is not False and value != []
+           for key, value in given.items()):
+        raise PodError("decision_exclusive", "--recommend cannot be combined with other record actions.",
+                       fix="run `pod record --recommend TEXT` on its own")
     if state.closed:
         raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
-    preferences = routefile.load()
-    _, failures, _ = _review_point(state, target, preferences)
+    _, failures, _ = _review_point(state, target, routefile.load())
     if not failures:
         raise PodError("decision_not_pending", "No review-cap decision is pending.",
                        fix="check `pod status` for the review count and available options")
-    if action == "recommend":
-        text = given["recommend"].strip()
-        if not text or len(text) > 600:
-            raise PodError("recommendation_invalid", "A recommendation needs 1 to 600 characters.",
-                           fix="pass --recommend with a short proposal")
-        fact = {"fact": "recommendation", "text": text, "failed_reviews": failures}
+    text = given["recommend"].strip()
+    if not text or len(text) > 600:
+        raise PodError("recommendation_invalid", "A recommendation needs 1 to 600 characters.",
+                       fix="pass --recommend with a short proposal")
+    written = writer.append({"kind": "fact", "fact": "recommendation", "text": text, "failed_reviews": failures})[0]
+    return {"recorded": ["recommendation recorded"], "entries": [written["n"]]}
+
+
+def _record_delegated(writer, state: State, target: Path, *, given: dict, owner: tuple | None) -> dict:
+    """Record the host's answer once per card, under the objective and Run locks."""
+    answer = given["delegated"]
+    if answer not in ("one-more-round", "split", "scope"):
+        raise PodError("delegated_kind", "Only one-more-round, split and scope can be delegated.",
+                       fix="use the host-approved progress option or ask the person")
+    allowed = {"delegated", "card", "scope"} if answer == "scope" else {"delegated", "card"}
+    if any(key not in allowed and value is not None and value is not False and value != []
+           for key, value in given.items()):
+        raise PodError("decision_exclusive", "--delegated only takes a card reference and, for scope, the scope text.",
+                       fix="record the delegated card separately from other actions")
+    card = given.get("card")
+    if not card or len(card) > 200 or not card.isprintable() or any(char.isspace() for char in card):
+        raise PodError("delegation_card", "A delegated decision needs a host card reference.",
+                       fix="pass --card with the host's card reference (1–200 visible characters without spaces)")
+    scope = (given.get("scope") or "").strip() if answer == "scope" else None
+    if answer == "scope" and (not scope or len(scope) > 2000):
+        raise PodError("delegation_scope", "A delegated scope decision needs 1 to 2000 characters of scope text.",
+                       fix="pass --scope with the approved scope text")
+
+    if state.closed:
+        raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
+    for row in state.of("delegated"):
+        if row.get("card") == card:
+            if row["answer"] != answer or row.get("text") != scope:
+                raise PodError("delegation_used", "This card already has a different recorded answer.",
+                               fix="check the host's card reference and approved option")
+            return {"recorded": ["delegated decision already recorded"], "entries": [row["n"]]}
+    preferences = routefile.load()
+    if answer == "scope":
+        uncounted, _ = _uncounted(state, target)
+        failures = sorted(uncounted)
+        subject = {"scope": scope}
     else:
-        answer = given["delegated"]
-        if answer not in ("one-more-round", "split", "park"):
-            raise PodError("delegated_kind", "Only one-more-round, split and park can be delegated.",
-                           fix="ask the person for any other decision")
-        command = preferences.authorization_verifier
-        window = command and verifier.delegated(command, objective=state.id, kind=answer,
-                                               repository=state.objective.get("repository") or target.parent.name)
-        if not window:
-            raise PodError("delegation_unverified", "The host did not verify an away window for this decision.",
-                           fix="ask the person and record their decision with --decision and --words")
-        if any(row["window"]["id"] == window["id"] for row in state.of("delegated")):
-            raise PodError("delegation_used", "This objective already has a delegated answer in that window.",
-                           fix="wait for the person and record their decision with --decision and --words")
-        fact = {"fact": "delegated", "answer": answer, "window": window,
-                "cleared" if answer == "one-more-round" else "failed_reviews": failures}
-    written = writer.append({"kind": "fact", **fact})[0]
-    return {"recorded": [f"{fact['fact']} recorded"], "entries": [written["n"]]}
+        _, failures, _ = _review_point(state, target, preferences)
+        if not failures:
+            raise PodError("decision_not_pending", "No review-cap decision is pending.",
+                           fix="check `pod status` for the review count and available options")
+        subject = {"failed_reviews": failures}
+    command = preferences.authorization_verifier
+    window = command and verifier.delegated(command, objective=state.id, kind=answer, card=card, subject=subject,
+                                           repository=state.objective.get("repository") or target.parent.name)
+    if not window:
+        raise PodError("delegation_unverified", "The host did not verify this card in an away window.",
+                       fix="check the host card or record the person's decision with --decision and --words")
+    if _run_binding_snapshot(_require_owner(state)) != owner:
+        raise PodError("run_binding_changed", "The Orca Run binding changed during verification.",
+                       fix="check the current Run coordinator and retry from the owning pane")
+    fact = {"kind": "fact", "fact": "delegated", "answer": answer, "card": card, "window": window}
+    fact["failed_reviews" if answer == "split" else "cleared"] = failures
+    if scope is not None:
+        fact["text"] = scope
+    written = writer.append(fact)[0]
+    return {"recorded": ["delegated recorded"], "entries": [written["n"]]}
 
 
 def _record_auto_round(writer, state: State, target: Path, *, given: dict) -> dict:
@@ -2406,10 +2444,16 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         run = state.objective.get("run")
         locks.enter_context(_run_locks(run))
         guard(state, here)
+        if given.get("card") is not None and given.get("delegated") is None:
+            raise PodError("delegation_card", "--card is only valid for a delegated decision.",
+                           fix="pass --delegated KIND or omit --card")
         if given.get("auto_round"):
             _require_owner(state)
             return _record_auto_round(writer, state, target, given=given)
-        if given.get("delegated") is not None or given.get("recommend") is not None:
+        if given.get("delegated") is not None:
+            owner = _run_binding_snapshot(_require_owner(state))
+            return _record_delegated(writer, state, target, given=given, owner=owner)
+        if given.get("recommend") is not None:
             _require_owner(state)
             return _record_review_answer(writer, state, target, given=given)
         if given.get("wait") or given.get("clear_wait"):

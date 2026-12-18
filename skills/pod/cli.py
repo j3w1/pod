@@ -104,7 +104,8 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--decision", metavar="TEXT")
     one.add_argument("--recommend", metavar="TEXT", help="propose an answer to the pending review-cap decision")
     one.add_argument("--delegated", metavar="KIND",
-                     help="record a host-verified review-cap answer (one-more-round, split or park)")
+                     help="record a host-verified answer (one-more-round, split or scope) with --card")
+    one.add_argument("--card", metavar="REF", help="the host card reference for --delegated")
     one.add_argument("--auto-round", action="store_true",
                      help="use the one automatic extra review round when review_auto_round is enabled")
     one.add_argument("--note", metavar="TEXT", help="the continuation note: what a fresh conversation needs to go on")

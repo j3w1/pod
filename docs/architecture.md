@@ -541,50 +541,65 @@ boolean `"verified": true`. Without a matching verdict, this path requires the o
 
 ### Delegated decisions
 
-For `pod record --delegated KIND`, Pod runs the same configured `authorization_verifier`
-under the objective and Run locks. The host owns whether an away window is active and which
-answers it allows. Pod sends this JSON on stdin, using the objective's repository slug or
-its log namespace when there is no slug.
+For `pod record --delegated KIND --card REF`, Pod runs the configured
+`authorization_verifier` under the objective and Run locks. The host owns card eligibility,
+the recommended option and the active away window. Pod uses the objective's repository slug
+or its log namespace when there is no slug. A review-cap request looks like this:
 
 ```json
-{"schema":"pod-authorization/v1","action":"delegated","repository":"acme/widgets","objective":"widget","kind":"one-more-round"}
+{"schema":"pod-authorization/v1","action":"delegated","repository":"acme/widgets","objective":"widget","kind":"one-more-round","card":"card-42","failed_reviews":["acme--widgets/widget#12"]}
 ```
 
-The command must exit successfully within 60 seconds and return one JSON object on stdout
-that repeats **every** request field, with boolean `verified: true` and a `window` object.
+For `--delegated scope --card REF --scope TEXT`, the request contains the trimmed scope
+text in `scope` in place of `failed_reviews`:
+
+```json
+{"schema":"pod-authorization/v1","action":"delegated","repository":"acme/widgets","objective":"widget","kind":"scope","card":"card-43","scope":"Keep the current interface."}
+```
+
+Within 60 seconds, the verifier must exit successfully and return one JSON object that
+echoes every request field and adds boolean `verified: true` and a window object.
 
 ```json
 {
   "schema":"pod-authorization/v1", "action":"delegated", "repository":"acme/widgets",
-  "objective":"widget", "kind":"one-more-round", "verified":true,
-  "window":{"id":"night-1","started_at":"2026-12-14T20:00:00+08:00","start_words":"Away until morning."}
+  "objective":"widget", "kind":"scope", "card":"card-43", "scope":"Keep the current interface.",
+  "verified":true, "window":{"id":"night-1","started_at":"2026-12-14T20:00:00+08:00","start_words":"Away until morning."}
 }
 ```
 
-All three window values must be nonblank strings. The id has no surrounding whitespace
-and the start is an ISO 8601 timestamp with a time zone. Pod retains only these three fields
-from the host. If the verifier is missing, fails, or returns a malformed or mismatched
-verdict, Pod refuses with `delegation_unverified` and appends nothing. A merge verdict cannot verify delegation or
-vice versa. Status never calls the hook.
+The card reference is a host identifier of 1–200 visible characters without whitespace.
+The three window values are nonblank strings. The id has no surrounding whitespace and the
+start is an ISO 8601 timestamp with a time zone. Pod retains only the three window fields.
+A missing verifier, unsuccessful exit, malformed verdict or mismatched request field
+refuses with `delegation_unverified` and appends nothing. Status never calls the hook.
 
 An open objective has a pending `review_cap` decision when the failed count has reached
 the cap, the line of work has used its re-scope, and no automatic round remains to be
-granted, used or settled. Two exclusive actions are available to the current coordinator
-at that point. Each runs by itself.
+granted, used or settled.
 
-- `pod record --recommend TEXT` records a `recommendation` fact with the trimmed proposal
-  (1–600 characters) and the current failed review ids. Only the latest proposal for that
-  exact set appears. A proposal leaves the decision pending.
-- `pod record --delegated KIND` records a `delegated` fact with `answer` and the verified
-  `window`, never a `words` field. `one-more-round` names the current failures in `cleared`
-  and resets the count across the line of work just like a person's decision. `split` and
-  `park` name them in `failed_reviews`, answering that question without clearing any failure,
-  changing scope, creating objectives or setting waits. All three remove the pending question.
-  Another cap hit on this objective with the same window id refuses with `delegation_used`,
-  even after supersession. The limit is local to the objective. A delegated answer grants
-  no merge or standing authorization, waiver, scope growth or seat closure.
+- `pod record --recommend TEXT` records a trimmed proposal (1–600 characters) for the exact
+  set of pending failed review ids. Status shows the latest proposal for that set. A
+  proposal leaves the question pending.
+- `one-more-round` and `split` require the pending review-cap decision. Both answer that
+  question. `one-more-round` clears the current failures across the line of work. `split`
+  leaves the count in place and the coordinator carries out the split separately.
+- `scope` requires the exact approved scope text (1–2000 trimmed characters) and can be
+  recorded independently of a pending review cap. It records the scope answer and clears
+  the current counted failures just like `--decision TEXT --words WORDS`. The separate
+  one-time re-scope allowance follows its existing rules.
+- New records accept only those three kinds. Previously recorded `park` answers still
+  resolve their original cap question while leaving the review count in place. A delegated answer
+  grants no merge or standing authorization, waiver or seat closure.
 
-Single-objective `pod status --json` always includes two new top-level arrays, each
+Each answer records a `delegated` fact with its card, answer and verified window. Scope
+records keep the exact verified text. The fact carries no `words` field. Distinct cards
+may be recorded in the same window. For an open objective, replaying a recorded card
+with the same answer and text returns its original entry number without calling the
+verifier or changing the gate. Reusing that card with another answer or scope text
+refuses with `delegation_used`. Card identity is local to the objective.
+
+Single-objective `pod status --json` always includes two top-level arrays, each
 empty when there are no corresponding decisions.
 `pending_decisions` contains `{"kind":"review_cap"}` with optional `"recommendation": "<text>"`.
 `decisions` lists, in log order, only the answers tied to a delegation: each delegated answer and
@@ -654,7 +669,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   is unused, counting facts recorded earlier in the same `pod record` call, carries
   `review_reset: true` and clears them, once per line of work; a `scope` recorded below the
   cap keeps that meaning even if the cap changes later. After that a `decision` carrying the
-  person's nonblank `--words` or a [verified delegated round](#delegated-decisions) clears
+  person's nonblank `--words` or a [verified delegated round or scope answer](#delegated-decisions) clears
   what is counted when it is recorded. A decision recorded
   before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
   strictly before it. When `review_auto_round: true` is set by the person, once per objective
