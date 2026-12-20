@@ -16,35 +16,9 @@ after Orca confirms the release. In any other worktree a kept terminal is never 
 
 from pathlib import Path
 
-from . import capacity, gitio, log, orca, routefile, verifier
+from . import capacity, gitio, log, orca
 from .errors import PodError
 from .state import State, fold
-
-
-def notify_closed(state: State) -> None:
-    """Send a best-effort handoff at the durable closure transition, under the objective lock."""
-    run = state.objective.get("run")
-    if not run:
-        return
-    repository = state.objective["repository"]
-    try:
-        command = routefile.load().authorization_verifier
-        if not command:
-            return
-        lead = verifier.dispatching_lead(command, objective=state.id, repository=repository, run=run)
-        if not lead:
-            return
-        outcome = "dropped" if state.dropped else "closed"
-        subject = f"{repository} {state.id} {outcome}"
-        body = f"Pod objective {repository} {state.id} {outcome}."
-        if not state.dropped:
-            merge = next((effect["outcome"] for effect in reversed(state.merges()) if state.merged(effect)), {})
-            if merge.get("merge_commit"):
-                body += f" Merge commit {merge['merge_commit']}."
-        request = orca.request_id(repository, state.id, "closure", 1)
-        orca.notify_run(lead, f"run:{lead}", request, subject=subject, body=body, recover=True)
-    except PodError:
-        pass  # A failed or uncertain wake cannot undo closure.
 
 
 def tidy(writer, root: Path, state: State, *, target_head: str | None, again: str) -> dict:

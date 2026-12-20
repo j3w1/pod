@@ -243,7 +243,8 @@ def _report(writer, root: Path, candidate: str, request: dict | None, target_hea
     worktrees released. Neither can undo the merge; what could not be done is said and tried again next time."""
     state = fold(writer.entries)
     if state.closed and not was_closed:
-        cleanup.notify_closed(state)
+        from .commands import _notify_closed
+        _notify_closed(state)
     result = {"objective": state.id, "merged": candidate, **_update_issue(writer, state, request)}
     state = fold(writer.entries)
     result["state"] = "closed" if state.closed else "open"

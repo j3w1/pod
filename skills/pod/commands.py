@@ -2618,7 +2618,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         closed = after.closed
         if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
             if not state.closed:
-                cleanup.notify_closed(after)
+                _notify_closed(after)
             result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
                                        again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
     if closed:
@@ -3089,6 +3089,32 @@ def resume(cwd: Path, objective: str | None) -> dict:
     return view(root, state, target)
 
 
+def _notify_closed(state: State) -> None:
+    """Send a best-effort handoff at the durable closure transition, under the objective lock."""
+    run = state.objective.get("run")
+    if not run:
+        return
+    repository = state.objective["repository"]
+    try:
+        command = routefile.load().authorization_verifier
+        if not command:
+            return
+        lead = verifier.dispatching_lead(command, objective=state.id, repository=repository, run=run)
+        if not lead:
+            return
+        outcome = "dropped" if state.dropped else "closed"
+        subject = f"{repository} {state.id} {outcome}"
+        body = f"Pod objective {repository} {state.id} {outcome}."
+        if not state.dropped:
+            merge = next((effect["outcome"] for effect in reversed(state.merges()) if state.merged(effect)), {})
+            if merge.get("merge_commit"):
+                body += f" Merge commit {merge['merge_commit']}."
+        request = orca.request_id(repository, state.id, "closure", 1)
+        orca.notify_run(lead, f"run:{lead}", request, subject=subject, body=body, recover=True)
+    except PodError:
+        pass  # A failed or uncertain wake cannot undo closure.
+
+
 def _target_head(root: Path, state: State) -> str | None:
     if folder(state):
         return None
@@ -3247,7 +3273,7 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
                            **proof, **seat_words})
             state = fold(writer.entries)
             if not was_closed:
-                cleanup.notify_closed(state)
+                _notify_closed(state)
         result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_gone']['run']} is gone"]}
