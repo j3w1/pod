@@ -385,6 +385,23 @@ print(json.dumps({{**request, "verified": True, "lead_run": {lead!r}, **{verdict
         intent, = self.effects("closure_mail")
         self.assertEqual(intent["phase"], "intent")
 
+    def test_unrecognized_closure_mail_intent_is_left_untouched(self):
+        lead, _ = self.lead()
+        self.ready()
+        with patch.object(commands, "_notify_closed"):
+            self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        target, _, _, _ = commands.locate(self.repo, None)
+        with log.writer(target) as writer:
+            writer.append({"kind": "effect", "effect": "closure_mail", "phase": "intent", "id": "closure-mail",
+                           "lead": lead, "recipient": f"run:{lead}", "closure": "closed"})
+        original = self.effects("closure_mail")
+
+        with patch.object(orca, "notify_run", wraps=orca.notify_run) as notify:
+            self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        notify.assert_not_called()
+        self.assertEqual(self.effects("closure_mail"), original)
+        self.assertNotIn("run_mail", self.orca())
+
     def test_the_last_criterion_wakes_the_lead_when_it_closes_the_objective(self):
         lead, seen = self.lead()
         self.implement({"src/a.py": "a\n"})

@@ -3094,7 +3094,10 @@ def _notify_closed(writer, state: State) -> None:
     if not run:
         return
     repository = state.objective["repository"]
-    prior = next((row for row in reversed(state.effects.values()) if row["intent"]["effect"] == "closure_mail"), None)
+    prior = next((row for row in reversed(state.effects.values())
+                  if (row["intent"] or {}).get("effect") == "closure_mail"), None)
+    if prior and not re.fullmatch(r"w[1-9][0-9]*", str(prior["intent"].get("id", ""))):
+        return  # An unrecognized intent cannot establish which native request may have sent.
     outcome = prior["outcome"] if prior else None
     if outcome and outcome.get("refused") != "dispatch_run_mismatch":
         return

@@ -42,6 +42,7 @@ original dispatching lead. With a matching verified answer it records the handof
 Orca to wake the lead's Run, using an objective-scoped request ID. A repeated closure command reads
 Orca's receipt and can resume a pending send with the original inputs. A missing receipt after an
 intent leaves delivery unknown because Orca may have pruned it or scoped it to an earlier caller.
+Pod leaves an unrecognized intent untouched.
 An explicit cross-Run refusal confirms that a Run-addressed handoff sent nothing. A later closure
 retry can start a new request once Orca supplies a coordinator address for the same lead Run.
 Verification or mail failure leaves closure in effect.
