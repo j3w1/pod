@@ -610,7 +610,7 @@ refuses with `delegation_used`. Card identity is local to the objective.
 
 Single-objective `pod status --json` always includes two top-level arrays, each
 empty when there are no corresponding decisions.
-`pending_decisions` contains `{"kind":"review_cap"}` with optional `"recommendation": "<text>"`.
+`pending_decisions` contains `{"kind":"review_cap","failed_reviews":[...]}` (matching the exact `failed_reviews` list passed to the verifier) with optional `"recommendation": "<text>"`.
 `decisions` lists, in log order, only the answers tied to a delegation: each delegated answer and
 the first person decision after it, which supersedes it. Routine person decisions with no
 delegated answer before them are left out, so status does not grow with them. A delegated row

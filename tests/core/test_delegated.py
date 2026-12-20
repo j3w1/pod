@@ -54,12 +54,14 @@ else:
     def fail_review(self, text):
         self.commit({"a.py": text})
         self.review("fail", [{"path": "a.py", "required": True, "text": "Correct this."}])
+        failure = next(row for row in reversed(self.entries("widget")) if row.get("fact") == "review")
+        return f"acme--widgets/widget#{failure['n']}"
 
     def capped(self, **options):
         self.opened(**options)
         self.fail_review("first")
         commands.record(self.repo, None, scope="Cut the optional work.")
-        self.fail_review("second")
+        return self.fail_review("second")
 
     def run_cli(self, *args):
         return cli.execute(cli.parser().parse_args(args), self.repo)
@@ -160,14 +162,15 @@ else:
         self.assertFalse(gate.deliver(self.repo, None, check=True)["authorized"])
 
     def test_recommendation_is_explicit_and_specific_to_the_pending_question(self):
-        self.capped()
+        second = self.capped()
         commands.record(self.repo, None, decision="No words.")
-        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap"}])
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [second]}])
         self.assertIn("pending_decisions: review_cap\n", cli.render(self.run_cli("status", "--local")))
         self.refused("recommendation_invalid", commands.record, self.repo, None, recommend=" ")
         self.run_cli("record", "--recommend", "Park.")
         self.run_cli("record", "--recommend", "Split\nthe work.")
-        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "recommendation": "Split\nthe work."}])
+        self.assertEqual(self.status()["pending_decisions"],
+                         [{"kind": "review_cap", "failed_reviews": [second], "recommendation": "Split\nthe work."}])
         self.assertIn("pending_decisions: review_cap (recommendation: Split the work.)",
                       cli.render(self.run_cli("status", "--local")))
         self.assertEqual(self.status()["decisions"], [])
@@ -183,8 +186,8 @@ else:
         self.assertEqual(self.entries("widget"), before)
         self.refused("decision_not_pending", self.delegate, "split", card="another-card")
         commands.record(self.repo, None, decision="Resume.", words="Continue.")
-        self.fail_review("third")
-        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap"}])
+        third = self.fail_review("third")
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [third]}])
         commands.record(self.repo, None, decision="Done.", words="Enough.")
         self.assertEqual(self.status()["pending_decisions"], [])
 
@@ -193,11 +196,11 @@ else:
         self.verify()
         first = self.delegate()
         commands.record(self.repo, None, decision="Continue.", words="Go on.")
-        self.fail_review("third")
+        third = self.fail_review("third")
         before = self.entries("widget")
         self.assertEqual(self.delegate()["entries"], first["entries"])
         self.assertEqual(self.entries("widget"), before)
-        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap"}])
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [third]}])
         second = self.delegate(card="card-2")
         self.assertNotEqual(first["entries"], second["entries"])
         self.assertFalse(self.status()["decisions"][-1]["superseded"])
@@ -284,7 +287,7 @@ else:
         self.fail_review("a")
         unavailable()
         commands.record(self.repo, None, scope="Cut.")
-        self.fail_review("b")
+        b_failure = self.fail_review("b")
         unavailable()
         commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
         unavailable()
@@ -293,7 +296,10 @@ else:
         unavailable()
         self.finish(review["task"], {"outcome": "succeeded", "verdict": "fail", "findings": []})
         commands.accept(self.repo, None, review["assignment"])
-        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap"}])
+        auto_failure = next(row for row in reversed(self.entries("widget")) if row.get("fact") == "review")
+        expected_failures = sorted([b_failure, f"acme--widgets/widget#{auto_failure['n']}"])
+        self.assertEqual(self.status()["pending_decisions"],
+                         [{"kind": "review_cap", "failed_reviews": expected_failures}])
         self.delegate()
         self.assertEqual(self.status()["review_rounds"]["failed"], 0)
         self.fail_review("c")
@@ -348,3 +354,29 @@ else:
         older, second, person = self.status()["decisions"]
         self.assertEqual([len(older["window"][key]) for key in ("id", "started_at", "start_words")], [200, 64, 1000])
         self.assertEqual((older["superseded"], second["superseded"], person["by"]), (True, True, "person"))
+
+    def test_status_pending_decision_failed_reviews_matches_verifier_request(self):
+        self.write_routes(self.routes.replace("review_cap: 1\n", "review_cap: 2\n"))
+        self.opened()
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.fail_review("first")
+        self.fail_review("second")
+        commands.record(self.repo, None, scope="Cut the optional work.")
+        third = self.fail_review("third")
+        fourth = self.fail_review("fourth")
+        expected = sorted([third, fourth])
+        first_read = self.status()["pending_decisions"]
+        second_read = self.status()["pending_decisions"]
+        self.assertEqual(first_read, [{"kind": "review_cap", "failed_reviews": expected}])
+        self.assertEqual(first_read, second_read)
+        self.assertEqual(first_read[0]["failed_reviews"], sorted(first_read[0]["failed_reviews"]))
+        self.run_cli("record", "--recommend", "One more round.")
+        self.assertEqual(
+            self.status()["pending_decisions"],
+            [{"kind": "review_cap", "failed_reviews": expected, "recommendation": "One more round."}],
+        )
+        self.assertNotIn("pending_decisions", self.run_cli("status", "--all", "--json"))
+        self.verify()
+        self.delegate()
+        self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], first_read[0]["failed_reviews"])
+        self.assertEqual(self.status()["pending_decisions"], [])
