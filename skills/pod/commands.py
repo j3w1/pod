@@ -2617,6 +2617,8 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         after = fold(writer.entries)
         closed = after.closed
         if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
+            if not state.closed:
+                cleanup.notify_closed(after)
             result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
                                        again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
     if closed:
@@ -3240,15 +3242,18 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
                 fix=f'ask j3w1 or the Director, then run `pod drop --objective {state.id} --why "…" --words "<j3w1\'s or the Director\'s words>"`',
             )
         if not state.dropped:
+            was_closed = state.closed
             writer.append({"kind": "objective", "dropped": True, "why": why,
                            **proof, **seat_words})
+            state = fold(writer.entries)
+            if not was_closed:
+                cleanup.notify_closed(state)
         result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_gone']['run']} is gone"]}
         elif "run_unowned" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_unowned']['run']} has no coordinator"]}
         else:
-            state = fold(writer.entries)
             result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
                                        again=f"pod drop --objective {state.id} --why …"))
     overlays.evaluate()
