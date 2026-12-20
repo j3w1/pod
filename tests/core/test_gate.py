@@ -280,6 +280,13 @@ print(json.dumps({{**request, "verified": True, "lead_run": {lead!r}, **{verdict
         self.write_routes(ROUTES + f"authorization_verifier:\n- {self.bin / 'verify-lead'}\n")
         return lead, seen
 
+    def dispatched_sender(self):
+        started = commands.dispatch(self.repo, None, role="investigate", title="Scout",
+                                    spec="Inspect the objective.")
+        workers = self.orca()["workers"]
+        workers[started["dispatch"]]["agentTerminalHandle"] = os.environ["ORCA_TERMINAL_HANDLE"]
+        self.set_orca(workers=workers)
+
     def test_self_merge_wakes_the_verified_lead_once_even_if_orca_loses_the_reply(self):
         lead, seen = self.lead()
         commit = self.ready()
@@ -313,15 +320,38 @@ print(json.dumps({{**request, "verified": True, "lead_run": {lead!r}, **{verdict
     def test_dispatched_coordinator_wakes_the_lead_across_runs(self):
         lead, _ = self.lead()
         self.ready()
-        started = commands.dispatch(self.repo, None, role="investigate", title="Scout",
-                                    spec="Inspect the objective.")
-        workers = self.orca()["workers"]
-        workers[started["dispatch"]]["agentTerminalHandle"] = os.environ["ORCA_TERMINAL_HANDLE"]
-        self.set_orca(workers=workers)
+        self.dispatched_sender()
 
         self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
         message, = self.orca()["run_mail"]
         self.assertEqual(message["to"], f"run:{lead}")
+
+    def test_refused_handoff_can_send_once_when_the_lead_becomes_reachable(self):
+        lead, _ = self.lead()
+        self.ready()
+        self.dispatched_sender()
+        runs = self.orca()["runs"]
+        lead_handle = runs[lead]["coordinator_handle"]
+        runs[lead]["coordinator_handle"] = None
+        self.set_orca(runs=runs)
+
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        self.assertNotIn("run_mail", self.orca())
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        self.assertEqual(self.orca()["wake_attempts"], 1)
+
+        runs[lead]["coordinator_handle"] = lead_handle
+        self.set_orca(runs=runs)
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        gate.deliver(self.repo, None)
+
+        message, = self.orca()["run_mail"]
+        self.assertEqual(message["to"], f"run:{lead}")
+        refused, accepted = self.orca()["wake_requests"]
+        self.assertNotEqual(refused, accepted)
+        _, refusal, _, outcome = self.effects("closure_mail")
+        self.assertEqual(refusal["refused"], "dispatch_run_mismatch")
+        self.assertTrue(outcome["sent"])
 
     def test_retry_recovers_pending_mail_without_waking_twice(self):
         lead, _ = self.lead()

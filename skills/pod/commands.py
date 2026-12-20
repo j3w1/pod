@@ -3094,12 +3094,13 @@ def _notify_closed(writer, state: State) -> None:
     if not run:
         return
     repository = state.objective["repository"]
-    ident = "closure-mail"
-    prior = state.effects.get(ident)
+    prior = next((row for row in reversed(state.effects.values()) if row["intent"]["effect"] == "closure_mail"), None)
+    outcome = prior["outcome"] if prior else None
+    if outcome and outcome.get("refused") != "dispatch_run_mismatch":
+        return
+    recovering = prior is not None and outcome is None
     try:
-        if prior:
-            if prior["outcome"]:
-                return
+        if recovering:
             intent = prior["intent"]
         else:
             command = routefile.load().authorization_verifier
@@ -3108,8 +3109,11 @@ def _notify_closed(writer, state: State) -> None:
             lead = verifier.dispatching_lead(command, objective=state.id, repository=repository, run=run)
             if not lead:
                 return
-            intent = {"kind": "effect", "effect": "closure_mail", "phase": "intent", "id": ident,
-                      "lead": lead, "recipient": orca.capacity_recipient(lead),
+            recipient = orca.capacity_recipient(lead)
+            if prior and (lead != prior["intent"]["lead"] or recipient == prior["intent"]["recipient"]):
+                return  # A refused Run address can be replaced by a newly reachable coordinator of that Run.
+            intent = {"kind": "effect", "effect": "closure_mail", "phase": "intent",
+                      "id": state.next_id("w", state.effects), "lead": lead, "recipient": recipient,
                       "closure": "dropped" if state.dropped else "closed"}
             if not state.dropped:
                 merge = next((effect["outcome"] for effect in reversed(state.merges()) if state.merged(effect)), {})
@@ -3120,11 +3124,19 @@ def _notify_closed(writer, state: State) -> None:
         body = f"Pod objective {subject}."
         if intent.get("merge_commit"):
             body += f" Merge commit {intent['merge_commit']}."
-        request = orca.request_id(repository, state.id, "closure", 1)
+        request = orca.request_id(repository, state.id, intent["id"], 1)
+        outcome = {}
         # On recovery, a missing receipt can be pruned or scoped to an earlier caller.
-        if orca.notify_run(intent["lead"], intent["recipient"], request, subject=subject, body=body,
-                           recover=prior is not None, retry_absent=False):
-            writer.append({"kind": "effect", "effect": "closure_mail", "phase": "outcome", "id": ident, "sent": True})
+        try:
+            if orca.notify_run(intent["lead"], intent["recipient"], request, subject=subject, body=body,
+                               recover=recovering, retry_absent=False):
+                outcome = {"sent": True}
+        except PodError as exc:
+            if exc.code != "dispatch_run_mismatch" or intent["recipient"] != f"run:{intent['lead']}":
+                raise
+            outcome = {"refused": exc.code}
+        if outcome:
+            writer.append({"kind": "effect", "effect": "closure_mail", "phase": "outcome", "id": intent["id"], **outcome})
     except PodError:
         pass  # A failed or uncertain wake cannot undo closure.
 
