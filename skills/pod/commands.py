@@ -2817,7 +2817,7 @@ def _assignment_records(state: State) -> tuple[list[dict], list[dict]]:
 def _decision_status(state: State, failures: list[str], *, typed: bool) -> dict:
     pending = []
     if failures:
-        point = {"kind": "review_cap"}
+        point = {"kind": "review_cap", "failed_reviews": list(failures)}
         for row in reversed(state.of("recommendation")):
             if row["failed_reviews"] == failures:
                 point["recommendation"] = row["text"]
