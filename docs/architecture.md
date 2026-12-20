@@ -37,10 +37,12 @@ directory, are never read by the core and are never modified.
 
 **Closure is derived.** An objective is closed when no criterion is open and every delivery it
 opened is merged (or it was opened with `--no-delivery`, or dropped). No command closes one.
-At the closure transition Pod asks the configured host authorization verifier for the original
-dispatching lead of a Run-bound objective. With a matching verified answer it sends a waking Orca
-handoff to that lead's Run, using an objective-scoped request ID. The host proves the launch
-relationship and Orca owns the mail receipt. Verification or mail failure leaves closure in effect.
+When a Run-bound objective closes, Pod asks the configured host authorization verifier for the
+original dispatching lead. With a matching verified answer it records the handoff intent and asks
+Orca to wake the lead's Run, using an objective-scoped request ID. A repeated closure command reads
+Orca's receipt and can resume a pending send with the original inputs. A missing receipt after an
+intent leaves delivery unknown because Orca may have pruned it or scoped it to an earlier caller.
+Verification or mail failure leaves closure in effect.
 
 **Folder workspaces.** Outside every Git worktree, Pod runs in the registered Orca folder
 workspace of the calling terminal (`ORCA_TERMINAL_HANDLE`): `orca terminal show` names the

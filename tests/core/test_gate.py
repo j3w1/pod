@@ -310,6 +310,51 @@ print(json.dumps({{**request, "verified": True, "lead_run": {lead!r}, **{verdict
         self.assertIn("dropped", message["subject"])
         self.assertEqual(self.orca()["wake_attempts"], 1)
 
+    def test_dispatched_coordinator_wakes_the_lead_across_runs(self):
+        lead, _ = self.lead()
+        self.ready()
+        started = commands.dispatch(self.repo, None, role="investigate", title="Scout",
+                                    spec="Inspect the objective.")
+        workers = self.orca()["workers"]
+        workers[started["dispatch"]]["agentTerminalHandle"] = os.environ["ORCA_TERMINAL_HANDLE"]
+        self.set_orca(workers=workers)
+
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        message, = self.orca()["run_mail"]
+        self.assertEqual(message["to"], f"run:{lead}")
+
+    def test_retry_recovers_pending_mail_without_waking_twice(self):
+        lead, _ = self.lead()
+        self.ready()
+        self.set_orca(lose_pending_wake_reply=True)
+
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        self.assertNotIn("run_mail", self.orca())
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        gate.deliver(self.repo, None)
+
+        message, = self.orca()["run_mail"]
+        self.assertEqual(message["to"], f"run:{lead}")
+        first, second = self.orca()["wake_requests"]
+        self.assertEqual(first, second)
+
+    def test_retry_with_a_missing_receipt_does_not_repeat_an_uncertain_send(self):
+        self.lead()
+        self.ready()
+        self.set_orca(lose_wake_reply=True)
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+        native = self.orca()
+        request, = native["wake_requests"]
+        del native["requests"][request]
+        self.set_orca(requests=native["requests"])
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+        self.assertEqual(len(self.orca()["run_mail"]), 1)
+        self.assertEqual(self.orca()["wake_attempts"], 1)
+        intent, = self.effects("closure_mail")
+        self.assertEqual(intent["phase"], "intent")
+
     def test_the_last_criterion_wakes_the_lead_when_it_closes_the_objective(self):
         lead, seen = self.lead()
         self.implement({"src/a.py": "a\n"})
