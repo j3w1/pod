@@ -2617,6 +2617,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         after = fold(writer.entries)
         closed = after.closed
         if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
+            _notify_closed(writer, after)
             result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
                                        again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
     if closed:
@@ -3087,6 +3088,62 @@ def resume(cwd: Path, objective: str | None) -> dict:
     return view(root, state, target)
 
 
+def _notify_closed(writer, state: State) -> None:
+    """Send or settle the closed objective's best-effort handoff under its lock."""
+    run = state.objective.get("run")
+    if not run:
+        return
+    repository = state.objective["repository"]
+    prior = next((row for row in reversed(state.effects.values())
+                  if (row["intent"] or {}).get("effect") == "closure_mail"), None)
+    if prior and not re.fullmatch(r"w[1-9][0-9]*", str(prior["intent"].get("id", ""))):
+        return  # An unrecognized intent cannot establish which native request may have sent.
+    outcome = prior["outcome"] if prior else None
+    if outcome and outcome.get("refused") != "dispatch_run_mismatch":
+        return
+    recovering = prior is not None and outcome is None
+    try:
+        if recovering:
+            intent = prior["intent"]
+        else:
+            command = routefile.load().authorization_verifier
+            if not command:
+                return
+            lead = verifier.dispatching_lead(command, objective=state.id, repository=repository, run=run)
+            if not lead:
+                return
+            recipient = orca.capacity_recipient(lead)
+            if prior and (lead != prior["intent"]["lead"] or recipient == prior["intent"]["recipient"]):
+                return  # A refused Run address can be replaced by a newly reachable coordinator of that Run.
+            intent = {"kind": "effect", "effect": "closure_mail", "phase": "intent",
+                      "id": state.next_id("w", state.effects), "lead": lead, "recipient": recipient,
+                      "closure": "dropped" if state.dropped else "closed"}
+            if not state.dropped:
+                merge = next((effect["outcome"] for effect in reversed(state.merges()) if state.merged(effect)), {})
+                if merge.get("merge_commit"):
+                    intent["merge_commit"] = merge["merge_commit"]
+            writer.append(intent)
+        subject = f"{repository} {state.id} {intent['closure']}"
+        body = f"Pod objective {subject}."
+        if intent.get("merge_commit"):
+            body += f" Merge commit {intent['merge_commit']}."
+        request = orca.request_id(repository, state.id, intent["id"], 1)
+        outcome = {}
+        # On recovery, a missing receipt can be pruned or scoped to an earlier caller.
+        try:
+            if orca.notify_run(intent["lead"], intent["recipient"], request, subject=subject, body=body,
+                               recover=recovering, retry_absent=False):
+                outcome = {"sent": True}
+        except PodError as exc:
+            if exc.code != "dispatch_run_mismatch" or intent["recipient"] != f"run:{intent['lead']}":
+                raise
+            outcome = {"refused": exc.code}
+        if outcome:
+            writer.append({"kind": "effect", "effect": "closure_mail", "phase": "outcome", "id": intent["id"], **outcome})
+    except PodError:
+        pass  # A failed or uncertain wake cannot undo closure.
+
+
 def _target_head(root: Path, state: State) -> str | None:
     if folder(state):
         return None
@@ -3242,13 +3299,14 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
         if not state.dropped:
             writer.append({"kind": "objective", "dropped": True, "why": why,
                            **proof, **seat_words})
+            state = fold(writer.entries)
+        _notify_closed(writer, state)
         result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_gone']['run']} is gone"]}
         elif "run_unowned" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_unowned']['run']} has no coordinator"]}
         else:
-            state = fold(writer.entries)
             result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
                                        again=f"pod drop --objective {state.id} --why …"))
     overlays.evaluate()

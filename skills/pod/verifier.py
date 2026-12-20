@@ -6,6 +6,7 @@ clear, matching "verified" is not an authorization.
 
 from datetime import datetime
 import json
+import re
 import subprocess
 
 SCHEMA = "pod-authorization/v1"
@@ -78,3 +79,16 @@ def orphan_drop(command: list[str], *, objective: str, repository: str, run: str
                "repository": repository, "run": run}
     verdict = _request(command, request)
     return verdict is not None and all(verdict.get(key) == value for key, value in request.items())
+
+
+def dispatching_lead(command: list[str], *, objective: str, repository: str, run: str) -> str | None:
+    """Read the original dispatching lead Run from the host's verified launch record."""
+    request = {"schema": SCHEMA, "action": "dispatching-lead", "objective": objective,
+               "repository": repository, "run": run}
+    verdict = _request(command, request)
+    if not verdict or any(verdict.get(key) != value for key, value in request.items()):
+        return None
+    lead = verdict.get("lead_run")
+    if isinstance(lead, str) and lead != run and re.fullmatch(r"run_[A-Za-z0-9_-]{1,96}", lead):
+        return lead
+    return None

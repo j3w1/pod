@@ -1,10 +1,12 @@
 import json
+import os
+import sys
 
 from unittest.mock import patch
 
-from pod import commands, gate, gitio, log, proof
+from pod import commands, gate, gitio, log, orca, proof
 from pod.state import fold
-from tests.core.support import CoreCase, ROUTES
+from tests.core.support import CoreCase, ROUTES, SLUG
 
 REQUIRED = "schema: pod-project/v1\nreview: required\n"
 BODY = "## Proof of Done\n- [ ] it works\n- [ ] it is documented\n"
@@ -258,6 +260,177 @@ class GateTests(GateCase):
         self.pull_request()
         self.assertTrue(self.needs())
         self.assertEqual(self.effects(), [])
+
+
+class ClosureMailTests(GateCase):
+    def lead(self, **verdict):
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_lead"):
+            lead = orca.run_create("Lead")
+        seen = self.tmp / "verifier-request.json"
+        seen.unlink(missing_ok=True)
+        self.script("verify-lead", f"""#!{sys.executable}
+import json
+from pathlib import Path
+import sys
+
+request = json.load(sys.stdin)
+Path({str(seen)!r}).write_text(json.dumps(request))
+print(json.dumps({{**request, "verified": True, "lead_run": {lead!r}, **{verdict!r}}}))
+""")
+        self.write_routes(ROUTES + f"authorization_verifier:\n- {self.bin / 'verify-lead'}\n")
+        return lead, seen
+
+    def dispatched_sender(self):
+        started = commands.dispatch(self.repo, None, role="investigate", title="Scout",
+                                    spec="Inspect the objective.")
+        workers = self.orca()["workers"]
+        workers[started["dispatch"]]["agentTerminalHandle"] = os.environ["ORCA_TERMINAL_HANDLE"]
+        self.set_orca(workers=workers)
+
+    def test_self_merge_wakes_the_verified_lead_once_even_if_orca_loses_the_reply(self):
+        lead, seen = self.lead()
+        commit = self.ready()
+        run = orca.run_current()["id"]
+        self.set_orca(lose_wake_reply=True)
+
+        result = gate.deliver(self.repo, None)
+        self.assertEqual((result["merged"], result["state"]), (commit, "closed"))
+        self.assertEqual(json.loads(seen.read_text()), {
+            "schema": "pod-authorization/v1", "action": "dispatching-lead",
+            "repository": SLUG, "objective": "issue-5", "run": run,
+        })
+        self.assertEqual(self.gh()["merges"], 1)
+        gate.deliver(self.repo, None)
+        self.assertEqual(self.orca()["wake_attempts"], 1)
+        message, = self.orca()["run_mail"]
+        self.assertEqual(message["to"], f"run:{lead}")
+        self.assertIn("closed", message["subject"])
+        self.assertIn(result["merge_commit"], message["body"])
+
+    def test_drop_wakes_the_verified_lead_once(self):
+        lead, _ = self.lead()
+        self.ready()
+        for _ in range(2):
+            self.assertEqual(commands.drop(self.repo, None, why="superseded")["state"], "dropped")
+        message, = self.orca()["run_mail"]
+        self.assertEqual(message["to"], f"run:{lead}")
+        self.assertIn("dropped", message["subject"])
+        self.assertEqual(self.orca()["wake_attempts"], 1)
+
+    def test_dispatched_coordinator_wakes_the_lead_across_runs(self):
+        lead, _ = self.lead()
+        self.ready()
+        self.dispatched_sender()
+
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        message, = self.orca()["run_mail"]
+        self.assertEqual(message["to"], f"run:{lead}")
+
+    def test_refused_handoff_can_send_once_when_the_lead_becomes_reachable(self):
+        lead, _ = self.lead()
+        self.ready()
+        self.dispatched_sender()
+        runs = self.orca()["runs"]
+        lead_handle = runs[lead]["coordinator_handle"]
+        runs[lead]["coordinator_handle"] = None
+        self.set_orca(runs=runs)
+
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        self.assertNotIn("run_mail", self.orca())
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        self.assertEqual(self.orca()["wake_attempts"], 1)
+
+        runs[lead]["coordinator_handle"] = lead_handle
+        self.set_orca(runs=runs)
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        gate.deliver(self.repo, None)
+
+        message, = self.orca()["run_mail"]
+        self.assertEqual(message["to"], f"run:{lead}")
+        refused, accepted = self.orca()["wake_requests"]
+        self.assertNotEqual(refused, accepted)
+        _, refusal, _, outcome = self.effects("closure_mail")
+        self.assertEqual(refusal["refused"], "dispatch_run_mismatch")
+        self.assertTrue(outcome["sent"])
+
+    def test_retry_recovers_pending_mail_without_waking_twice(self):
+        lead, _ = self.lead()
+        self.ready()
+        self.set_orca(lose_pending_wake_reply=True)
+
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        self.assertNotIn("run_mail", self.orca())
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        gate.deliver(self.repo, None)
+
+        message, = self.orca()["run_mail"]
+        self.assertEqual(message["to"], f"run:{lead}")
+        first, second = self.orca()["wake_requests"]
+        self.assertEqual(first, second)
+
+    def test_retry_with_a_missing_receipt_does_not_repeat_an_uncertain_send(self):
+        self.lead()
+        self.ready()
+        self.set_orca(lose_wake_reply=True)
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+        native = self.orca()
+        request, = native["wake_requests"]
+        del native["requests"][request]
+        self.set_orca(requests=native["requests"])
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+        self.assertEqual(len(self.orca()["run_mail"]), 1)
+        self.assertEqual(self.orca()["wake_attempts"], 1)
+        intent, = self.effects("closure_mail")
+        self.assertEqual(intent["phase"], "intent")
+
+    def test_unrecognized_closure_mail_intent_is_left_untouched(self):
+        lead, _ = self.lead()
+        self.ready()
+        with patch.object(commands, "_notify_closed"):
+            self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        target, _, _, _ = commands.locate(self.repo, None)
+        with log.writer(target) as writer:
+            writer.append({"kind": "effect", "effect": "closure_mail", "phase": "intent", "id": "closure-mail",
+                           "lead": lead, "recipient": f"run:{lead}", "closure": "closed"})
+        original = self.effects("closure_mail")
+
+        with patch.object(orca, "notify_run", wraps=orca.notify_run) as notify:
+            self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        notify.assert_not_called()
+        self.assertEqual(self.effects("closure_mail"), original)
+        self.assertNotIn("run_mail", self.orca())
+
+    def test_the_last_criterion_wakes_the_lead_when_it_closes_the_objective(self):
+        lead, seen = self.lead()
+        self.implement({"src/a.py": "a\n"})
+        self.review("pass")
+        self.pull_request()
+        commands.record(self.repo, None, authorize=True, words="merge it", met=["c1"], why="seen")
+        commands.record(self.repo, None, after_merge=["c2"])
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "open")
+        self.assertFalse(seen.exists())
+        commands.record(self.repo, None, met=["c2"], why="seen after merge")
+        commands.record(self.repo, None, met=["c2"], why="seen after merge")
+        message, = self.orca()["run_mail"]
+        self.assertEqual(message["to"], f"run:{lead}")
+        self.assertEqual(self.orca()["wake_attempts"], 1)
+
+    def test_drop_without_a_verified_lead_does_not_send(self):
+        self.ready()
+        own_run = orca.run_current()["id"]
+        for verdict in ({}, {"verified": False}, {"objective": "issue-999"}, {"lead_run": own_run},
+                        {"lead_run": "run:a"}, {"lead_run": []}):
+            with self.subTest(verdict=verdict):
+                text = f"Drop without a verified lead {verdict!r}"
+                if verdict:
+                    _, seen = self.lead(**verdict)
+                opened = commands.open_(self.repo, text=text, run=own_run)
+                self.assertEqual(commands.drop(self.repo, opened["objective"], why="superseded")["state"], "dropped")
+                if verdict:
+                    self.assertTrue(seen.exists())
+                self.assertNotIn("wake_attempts", self.orca())
 
 
 class IssueUpdateTests(GateCase):

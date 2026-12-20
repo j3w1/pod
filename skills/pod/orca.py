@@ -199,7 +199,7 @@ def capacity_recipient(run: str) -> str:
 
 
 def notify_run(run: str | None, recipient: str, request: str, *, subject: str, body: str,
-               recover: bool = False) -> bool:
+               recover: bool = False, retry_absent: bool = True) -> bool:
     """Confirm one mail delivery to a Run (via terminal handle or run:ID), optionally checking an earlier receipt."""
     result = None
     if recover:
@@ -208,7 +208,7 @@ def notify_run(run: str | None, recipient: str, request: str, *, subject: str, b
             return False
         if answer.get("state") == "completed":
             result = answer.get("receipt") or {}
-        elif answer.get("state") not in ("absent", "pending"):
+        elif answer.get("state") != "pending" and not (retry_absent and answer.get("state") == "absent"):
             return False
     if result is None:
         result = call("orchestration", "send", "--environment", "local", "--to", recipient,

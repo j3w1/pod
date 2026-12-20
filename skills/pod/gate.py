@@ -180,7 +180,8 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
         if state.dropped:
             raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
         if state.closed and state.objective.get("delivery") == "none":      # nothing to merge: only finish cleaning up
-            from .commands import _target_head
+            from .commands import _notify_closed, _target_head
+            _notify_closed(writer, state)
             result = {"objective": state.id, "state": "closed",
                       **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver")}
             closed = True
@@ -240,7 +241,11 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
 def _report(writer, root: Path, candidate: str, request: dict | None, target_head: str | None) -> dict:
     """What a delivery left behind it: the issue updated, and, once the objective is closed, its workers and
     worktrees released. Neither can undo the merge; what could not be done is said and tried again next time."""
-    result = {"objective": fold(writer.entries).id, "merged": candidate, **_update_issue(writer, fold(writer.entries), request)}
+    state = fold(writer.entries)
+    if state.closed:
+        from .commands import _notify_closed
+        _notify_closed(writer, state)
+    result = {"objective": state.id, "merged": candidate, **_update_issue(writer, state, request)}
     state = fold(writer.entries)
     result["state"] = "closed" if state.closed else "open"
     if state.closed:

@@ -6,6 +6,7 @@ from pathlib import Path
 import select
 import shlex
 import subprocess
+import sys
 import threading
 from unittest.mock import call, patch
 
@@ -40,8 +41,18 @@ class OwnerTests(CoreCase):
 
     def _drop_verifier(self, verdict, exit_code=0):
         seen = self.tmp / "verifier-request.json"
-        response = json.dumps(verdict)
-        command = self.script("lead-verifier", f"#!/bin/sh\ncat > '{seen}'\nprintf '%s\\n' '{response}'\nexit {exit_code}\n")
+        command = self.script("lead-verifier", f"""#!{sys.executable}
+import json
+from pathlib import Path
+import sys
+
+request = json.load(sys.stdin)
+if request["action"] != "drop-orphan":
+    sys.exit(1)
+Path({str(seen)!r}).write_text(json.dumps(request))
+print(json.dumps({verdict!r}))
+sys.exit({exit_code})
+""")
         self.write_routes(ROUTES + f"authorization_verifier:\n  - {command}\n")
         return seen
 
