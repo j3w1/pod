@@ -26,14 +26,14 @@ class EditTests(ModelCase):
         target = self.write_routes(ROUTES)
         edit.apply(routes={"claude/claude-fable-5-2/high": "enabled"})
         self.assertEqual(target.read_text(), ROUTES.replace(
-            "  claude/claude-opus-5-5/high: enabled\n",
-            "  claude/claude-opus-5-5/high: enabled\n  claude/claude-fable-5-2/high: enabled\n"))
+            "  claude/claude-opus-5-6/high: enabled\n",
+            "  claude/claude-opus-5-6/high: enabled\n  claude/claude-fable-5-2/high: enabled\n"))
 
     def test_preferred_and_pin_change_only_their_own_lines(self):
         target = self.write_routes(ROUTES)
-        edit.apply(preferred="codex/gpt-6.1-sol/high", pinned="claude/claude-opus-5-5/high")
+        edit.apply(preferred="codex/gpt-6.1-sol/high", pinned="claude/claude-opus-5-6/high")
         self.assertEqual(target.read_text(), ROUTES.replace("preferred: null", "preferred: codex/gpt-6.1-sol/high")
-                         .replace("pinned: null", "pinned: claude/claude-opus-5-5/high"))
+                         .replace("pinned: null", "pinned: claude/claude-opus-5-6/high"))
         edit.apply(pinned=None)
         self.assertEqual(routefile.load().pinned, None)
         self.assertEqual(routefile.load().preferred, "codex/gpt-6.1-sol/high")
@@ -174,7 +174,7 @@ class EditTests(ModelCase):
         res = edit.apply(
             profiles={
                 "build-fast": "implement codex/gpt-6.1-sol/high",
-                "build-deep": "implement claude/claude-opus-5-5/high",
+                "build-deep": "implement claude/claude-opus-5-6/high",
             },
             default_profiles={"implement": "build-fast"},
         )
@@ -512,20 +512,20 @@ class EditTests(ModelCase):
     def test_profile_with_on_refusal_routes_round_trips_and_rejects_malformed_specs(self):
         target = self.write_routes(ROUTES)
         spec = ("review codex/gpt-6.1-sol/high antigravity/gemini-4-neon/high "
-                "on-refusal claude/claude-opus-5-5/high antigravity/gemini-4-neon/high")
+                "on-refusal claude/claude-opus-5-6/high antigravity/gemini-4-neon/high")
         result = edit.apply(profiles={"review-deep": spec})
         prof = result.profiles["review-deep"]
         self.assertEqual(prof.routes, ("codex/gpt-6.1-sol/high", "antigravity/gemini-4-neon/high"))
-        self.assertEqual(prof.refusal_routes, ("claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(prof.refusal_routes, ("claude/claude-opus-5-6/high", "antigravity/gemini-4-neon/high"))
         self.assertEqual(routefile.format_profile(prof), spec)
         self.assertIn(f"  review-deep: {spec}\n", target.read_text())
         before = target.read_bytes()
         for bad in (
-            "review on-refusal claude/claude-opus-5-5/high",
+            "review on-refusal claude/claude-opus-5-6/high",
             "review codex/gpt-6.1-sol/high on-refusal",
             "review codex/gpt-6.1-sol/high on-refusal bad-route",
-            "review codex/gpt-6.1-sol/high on-refusal claude/claude-opus-5-5/high on-refusal antigravity/gemini-4-neon/high",
-            "review codex/gpt-6.1-sol/high on-refusal claude/claude-opus-5-5/high claude/claude-opus-5-5/high",
+            "review codex/gpt-6.1-sol/high on-refusal claude/claude-opus-5-6/high on-refusal antigravity/gemini-4-neon/high",
+            "review codex/gpt-6.1-sol/high on-refusal claude/claude-opus-5-6/high claude/claude-opus-5-6/high",
         ):
             with self.subTest(bad=bad), self.assertRaises(PodError) as caught:
                 edit.apply(profiles={"review-deep": bad})

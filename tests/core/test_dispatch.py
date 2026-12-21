@@ -14,6 +14,23 @@ class DispatchTests(CoreCase):
     def start(self, **options):
         return commands.dispatch(self.repo, None, **{"role": "implement", "title": "write", "spec": "Do it.", **options})
 
+    def test_an_objective_that_names_removed_routes_still_loads_and_finishes(self):
+        removed = ("antigravity/gemini-4-hydrogen/high", "claude/claude-opus-5-5/high")
+        self.write_routes("schema: pod/v2\nroutes:\n" + "".join(f"  {route}: enabled\n" for route in removed)
+                          + "preferred: null\npinned: null\n")
+        for route in removed:
+            commands.dispatch(self.repo, None, role="investigate", route=route, reason="older record",
+                              title="older work", spec="Look.")
+        self.write_routes("schema: pod/v2\nroutes:\n  claude/claude-opus-5-6/high: enabled\n"
+                          "preferred: null\npinned: null\n")
+        started = [item for item in self.entries("issue-5") if item["fact"] == "assignment"]
+        for item in started:
+            self.finish(item["task"], {"outcome": "succeeded"})
+            commands.accept(self.repo, None, item["id"])
+        document = commands.status(self.repo, None, remote=False, typed=True)
+        self.assertEqual(["/".join(item["requested_route"][key] for key in ("agent", "model", "effort"))
+                          for item in document["assignment_records"]], list(removed))
+
     def test_it_starts_one_worker_on_the_requested_route_with_a_frozen_packet(self):
         started = self.start(paths_=["src/"], route="codex/sol/high", reason="test route")
         task = self.orca()["tasks"][started["task"]]
@@ -144,12 +161,15 @@ class DispatchTests(CoreCase):
         long_model = commands._tab_title("review-deep", "review", "codex/" + "m" * 96 + "/high", "audit tab title length")
         self.assertEqual(long_model, f"Reviewer (deep) │ {'m' * 16}/high │ audit tab title length")
         model_cases = (
+            ("claude/claude-opus-5-6/high", "opus/high"),
+            ("claude/claude-sonnet-5-6/medium", "sonnet/med"),
             ("claude/claude-opus-5-5/high", "opus/high"),
             ("claude/claude-sonnet-5-5/medium", "sonnet/med"),
             ("claude/claude-haiku-5-5/low", "haiku/low"),
             ("claude/claude-fable-5-2/high", "fable/high"),
             ("antigravity/gemini-4-neon/xhigh", "neon/xhigh"),
             ("antigravity/gemini-4-neon", "neon"),
+            ("antigravity/gemini-helium/medium", "helium/med"),
             ("antigravity/gemini-4-hydrogen/medium", "hydrogen/med"),
             ("antigravity/gemini-4-hydrogen/xhigh", "hydrogen/xhigh"),
             ("antigravity/gemini-4-hydrogen", "hydrogen"),

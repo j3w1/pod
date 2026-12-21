@@ -18,7 +18,7 @@ ROUTES = """schema: pod/v2
 routes:
   codex/gpt-6.1-sol/high: enabled
   codex/gpt-6.1-sol/medium: disabled   # kept comment
-  claude/claude-opus-5-5/high: enabled
+  claude/claude-opus-5-6/high: enabled
 preferred: null
 pinned: null
 workers:

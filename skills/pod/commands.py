@@ -423,12 +423,15 @@ PROFILE_ROLES = {
     "challenger": "Challenger",
 }
 SHORT_MODELS = {
+    "claude-opus-5-6": "opus",
+    "claude-sonnet-5-6": "sonnet",
     "claude-opus-5-5": "opus",
     "claude-sonnet-5-5": "sonnet",
     "claude-haiku-5-5": "haiku",
     "claude-fable-5-1": "fable",
     "claude-fable-5-2": "fable",
     "gemini-4-neon": "neon",
+    "gemini-helium": "helium",
     "gemini-4-hydrogen": "hydrogen",
     "gpt-6.2-sol": "sol",
     "gpt-6.1-sol": "sol",

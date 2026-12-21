@@ -139,9 +139,10 @@ def read_name(name: str) -> RowName:
 
 
 def find(models: list[Model], base: str, *, agent: str | None = None) -> Model | None:
+    """The model with this public name; a display tag such as `(AGY)` is not part of the name."""
     wanted = " ".join(base.split()).casefold()
     return next((model for model in models
-                 if model.name.casefold() == wanted and (agent is None or model.agent == agent)), None)
+                 if read_name(model.name).base.casefold() == wanted and (agent is None or model.agent == agent)), None)
 
 
 def find_by_id(models: list[Model], agent: str, model_id: str) -> Model | None:
