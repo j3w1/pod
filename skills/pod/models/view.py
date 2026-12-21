@@ -179,14 +179,9 @@ def build(*, models=None, shot="load", preferences=None, catalogs=None, attempt=
 
     def _matched_models(entry: dict, name: registry.RowName) -> list[registry.Model]:
         creator = (entry.get("creator") or "").casefold()
-        direct = [m for agent in agents_in_registry
-                  if (m := registry.find(models, name.base, agent=agent)) is not None
-                  and m.provider.casefold() == creator]
-        keys = {(m.id, m.provider.casefold()) for m in direct}
-        extra = [m for m in models
-                 if m.agent == "antigravity" and m not in direct
-                 and (m.id, m.provider.casefold()) in keys]
-        return direct + extra
+        return [m for agent in agents_in_registry
+                if (m := registry.find(models, name.base, agent=agent)) is not None
+                and m.provider.casefold() == creator]
 
     matched = [_matched_models(entry, name) for entry, name in zip(public, names)]
     used: set = set()

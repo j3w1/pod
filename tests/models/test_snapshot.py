@@ -110,7 +110,7 @@ class RefreshTests(ModelCase):
                 self.assertEqual((snapshot.home() / "snapshot.json").read_bytes(), kept)
         self.assertEqual(target.read_bytes(), before)
         self.assertEqual(target.stat().st_mtime_ns, stamp)
-        self.assertEqual(routefile.load().enabled(), ["codex/gpt-6.1-sol/high", "claude/claude-opus-5-5/high"])
+        self.assertEqual(routefile.load().enabled(), ["codex/gpt-6.1-sol/high", "claude/claude-opus-5-6/high"])
 
     def test_refresh_succeeds_against_the_current_public_table(self):
         attempt = self.refresh_from(live_page())

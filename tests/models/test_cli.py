@@ -283,19 +283,43 @@ class CliTests(CliCase):
         code, out, _err = self.run_cli("status")
         self.assertIn("Columns not known to Pod, not shown: Median Tokens/s", out)
 
-    def test_enable_antigravity_gemini_4_hydrogen_medium(self):
+    def test_enable_antigravity_gemini_helium_medium(self):
         self.write_routes(ROUTES)
-        code, out, err = self.run_cli("--enable", "antigravity/gemini-4-hydrogen/medium")
+        code, out, err = self.run_cli("--enable", "antigravity/gemini-helium/medium")
         self.assertEqual((code, err), (0, ""), out)
         loaded = routefile.load()
-        self.assertEqual(loaded.routes["antigravity/gemini-4-hydrogen/medium"], "enabled")
-        self.assertEqual(routefile.route_family("antigravity/gemini-4-hydrogen/medium"), "Google")
-        self.assertEqual(routefile.route_pool("antigravity/gemini-4-hydrogen/medium"), "agy-gemini")
+        self.assertEqual(loaded.routes["antigravity/gemini-helium/medium"], "enabled")
+        self.assertEqual(routefile.route_family("antigravity/gemini-helium/medium"), "Google")
+        self.assertEqual(routefile.route_pool("antigravity/gemini-helium/medium"), "agy-gemini")
         resolved = routefile.resolve_dispatch(
-            loaded, role="investigate", route="antigravity/gemini-4-hydrogen/medium",
-            reason="verify hydrogen route",
+            loaded, role="investigate", route="antigravity/gemini-helium/medium",
+            reason="verify helium route",
         )
-        self.assertEqual(resolved.route, "antigravity/gemini-4-hydrogen/medium")
+        self.assertEqual(resolved.route, "antigravity/gemini-helium/medium")
+
+    def test_removed_rows_are_not_listed_or_enabled_but_a_file_that_names_them_still_loads(self):
+        removed = ("antigravity/gemini-4-hydrogen/high", "claude/claude-opus-5-5/high", "claude/claude-sonnet-5-5/high")
+        self.write_routes("schema: pod/v2\nroutes:\n" + "".join(f"  {route}: enabled\n" for route in removed)
+                          + "preferred: null\npinned: null\nprofiles:\n"
+                          "  scout-deep: investigate antigravity/gemini-4-hydrogen/high claude/claude-opus-5-5/high\n")
+        loaded = routefile.load()
+        self.assertEqual((loaded.status, loaded.enabled()), ("ok", list(removed)))
+        self.assertEqual(loaded.profiles["scout-deep"].routes, removed[:2])
+        code, out, err = self.run_cli("--json")
+        self.assertEqual((code, err), (0, ""), out)
+        rows = {row["route"]: row for row in json.loads(out)["rows"] if row.get("route")}
+        for route in ("claude/claude-opus-5-6/max", "claude/claude-sonnet-5-6/low", "antigravity/gemini-helium/xhigh",
+                      "antigravity/claude-opus-5-5/high", "antigravity/claude-sonnet-5-5/high"):
+            self.assertTrue(rows[route]["routable"], route)
+        for route in removed:
+            self.assertFalse(rows[route]["routable"], route)      # shown only because this file names it
+        for route in removed:
+            code, _out, err = self.run_cli("--disable", route)
+            self.assertEqual(code, 0, err)
+        self.assertEqual(routefile.load().enabled(), [])
+        code, _out, err = self.run_cli("--enable", removed[0])
+        self.assertNotEqual(code, 0)
+        self.assertIn("not in the shipped registry", err)
 
     def test_explicit_flags_are_the_only_way_the_command_writes(self):
         target = self.write_routes(ROUTES)

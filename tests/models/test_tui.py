@@ -49,13 +49,13 @@ class KeyTests(WorkspaceCase):
         self.assertEqual(self.space.search, "sol")
 
     def test_space_enables_and_disables_the_selected_route(self):
-        self.go("Claude Opus 5.5 (low)")
+        self.go("Claude Opus 5.6 (low)")
         self.keys(" ")
-        self.assertEqual(routefile.load().routes["claude/claude-opus-5-5/low"], "enabled")
-        self.assertEqual(self.space.current.name, "Claude Opus 5.5 (low)")
+        self.assertEqual(routefile.load().routes["claude/claude-opus-5-6/low"], "enabled")
+        self.assertEqual(self.space.current.name, "Claude Opus 5.6 (low)")
         self.assertEqual(self.space.current.state, "enabled")
         self.keys(" ")
-        self.assertEqual(routefile.load().routes["claude/claude-opus-5-5/low"], "disabled")
+        self.assertEqual(routefile.load().routes["claude/claude-opus-5-6/low"], "disabled")
         self.assertIn("now disabled", self.space.message)
 
     def test_a_row_without_a_route_cannot_be_changed_and_says_why(self):
@@ -83,8 +83,8 @@ class KeyTests(WorkspaceCase):
         self.keys("E")
         routes = routefile.load().routes
         self.assertEqual({routes[f"antigravity/claude-opus-5-5/{e}"] for e in ("low", "medium", "high")}, {"enabled"})
-        self.assertNotIn("claude/claude-opus-5-5/low", routes)
-        self.assertNotIn("claude/claude-opus-5-5/medium", routes)
+        self.assertNotIn("claude/claude-opus-5-6/low", routes)
+        self.assertNotIn("claude/claude-opus-5-6/medium", routes)
 
     def test_preferred_and_pin_toggle_on_an_enabled_route_only(self):
         self.go("GPT-6.1 Sol (high)")
@@ -102,12 +102,12 @@ class KeyTests(WorkspaceCase):
 
     def test_a_file_changed_elsewhere_is_not_overwritten(self):
         self.target.write_text(ROUTES.replace("preferred: null", "preferred: codex/gpt-6.1-sol/high"))
-        self.go("Claude Opus 5.5 (low)")
+        self.go("Claude Opus 5.6 (low)")
         self.keys(" ")
         self.assertIn("changed since it was shown", self.space.message)
-        self.assertNotIn("claude/claude-opus-5-5/low", routefile.load().routes)
+        self.assertNotIn("claude/claude-opus-5-6/low", routefile.load().routes)
         self.keys(" ")
-        self.assertEqual(routefile.load().routes["claude/claude-opus-5-5/low"], "enabled")
+        self.assertEqual(routefile.load().routes["claude/claude-opus-5-6/low"], "enabled")
 
     def test_an_invalid_preference_file_is_shown_and_never_edited(self):
         self.target.write_text("schema: pod/v2\nroutes: [a]\n")
@@ -272,7 +272,7 @@ class DrawTests(WorkspaceCase):
 
     def test_what_if_renders_owned_pool_hold_and_toggles_cannot_clear_it(self):
         self.write_routes(ROUTES + "paused_agents:\n  codex: owner=alice quota\n"
-                          "profiles:\n  build: implement codex/gpt-6.1-sol/high claude/claude-opus-5-5/high\n")
+                          "profiles:\n  build: implement codex/gpt-6.1-sol/high claude/claude-opus-5-6/high\n")
         self.space.reload()
         self.keys("\t")
         screen = " ".join("\n".join(text(self.space.lines(120, 30))).split())

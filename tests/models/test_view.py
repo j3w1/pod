@@ -50,7 +50,7 @@ class StateTests(ViewCase):
             self.assertTrue(all(value is None for value in row.metrics.values()))
         self.assertFalse(any(row.route and row.route.startswith("codex/gpt-6.2-astra/") for row in model.rows))
         self.assertEqual(sorted(row.route for row in model.rows if row.state == "enabled"),
-                         ["claude/claude-opus-5-5/high", "codex/gpt-6.1-sol/high"])
+                         ["claude/claude-opus-5-6/high", "codex/gpt-6.1-sol/high"])
 
     def test_each_state_comes_from_its_one_source(self):
         self.codex_catalog(CODEX)
@@ -64,7 +64,7 @@ class StateTests(ViewCase):
         self.assertEqual((disabled.state, disabled.observed), ("disabled", False))
         unset = self.by_name(model, "GPT-6.1 Sol (ultra)")
         self.assertEqual((unset.state, unset.preference, unset.adapter), ("routable", None, "listed"))
-        claude = self.by_name(model, "Claude Opus 5.5 (high)")
+        claude = self.by_name(model, "Claude Opus 5.6 (high)")
         self.assertEqual((claude.state, claude.adapter), ("enabled", "no catalog"))
         other = self.by_name(model, "Gemini 4 Carbon (high)")
         self.assertEqual((other.state, other.route, other.reason), ("no route", None, "not in the shipped registry"))
@@ -109,7 +109,7 @@ class StateTests(ViewCase):
             row = next(row for row in model.rows if row.route == key)
             self.assertEqual((row.routable, row.state, row.preference), (True, "routable", None))
         self.assertEqual(sorted(row.route for row in model.rows if row.state == "enabled"),
-                         ["claude/claude-opus-5-5/high", "codex/gpt-6.1-sol/high"])
+                         ["claude/claude-opus-5-6/high", "codex/gpt-6.1-sol/high"])
 
     def test_a_non_reasoning_row_has_its_reason_its_measurements_and_no_route(self):
         self.codex_catalog(CODEX)
@@ -209,10 +209,10 @@ class StateTests(ViewCase):
                          (245.58, 221.82))
 
     def test_grouped_sole_fallback_links_to_claude_route(self):
-        entry = public("Claude Opus 5.5 (high with fallback)", 51.8, 12.4, "Anthropic",
-                       model_name="Claude Opus 5.5", release="claude-opus-5-5", profile="High, Default Fallback")
+        entry = public("Claude Opus 5.6 (high with fallback)", 51.8, 12.4, "Anthropic",
+                       model_name="Claude Opus 5.6", release="claude-opus-5-6", profile="High, Default Fallback")
         model = self.build([entry])
-        route = next(row for row in model.rows if row.route == "claude/claude-opus-5-5/high")
+        route = next(row for row in model.rows if row.route == "claude/claude-opus-5-6/high")
         payload = view.as_json(route)
         self.assertTrue(route.observed)
         self.assertEqual(route.metrics["intelligence_index"], 51.8)
@@ -220,7 +220,7 @@ class StateTests(ViewCase):
         self.assertFalse(any(row.state == "no route" and row.name == entry["name"] for row in model.rows))
 
         dup = self.build([entry, {**entry, "intelligence_index": 52.0}])
-        dup_route = next(row for row in dup.rows if row.route == "claude/claude-opus-5-5/high")
+        dup_route = next(row for row in dup.rows if row.route == "claude/claude-opus-5-6/high")
         self.assertFalse(dup_route.observed)
         self.assertIsNone(dup_route.metrics["intelligence_index"])
         self.assertTrue(any("more than once" in note for note in dup_route.notes))
@@ -231,29 +231,34 @@ class StateTests(ViewCase):
                     **identity, profile="High, Default Fallback")
         exact = public("Claude Opus 5.5 (high)", 53.2, 13.0, "Anthropic", **identity, profile="High")
         model = self.build([fb, exact])
-        for key in ("claude/claude-opus-5-5/high", "antigravity/claude-opus-5-5/high"):
-            row = next(row for row in model.rows if row.route == key)
-            self.assertEqual((row.observed, row.metrics["intelligence_index"], row.fallback), (True, 53.2, False))
-            self.assertFalse(view.as_json(row)["fallback_profile"])
+        row = next(row for row in model.rows if row.route == "antigravity/claude-opus-5-5/high")
+        self.assertEqual((row.observed, row.metrics["intelligence_index"], row.fallback), (True, 53.2, False))
+        self.assertFalse(view.as_json(row)["fallback_profile"])
         extra = self.by_name(model, fb["name"])
         self.assertEqual((extra.state, extra.fallback, extra.metrics["intelligence_index"]), ("no route", True, 51.8))
 
-    def test_antigravity_claude_route_links_to_other_agent_model_name_fallback(self):
+    def test_a_tagged_antigravity_row_links_by_public_name_with_or_without_a_direct_row(self):
         identity = {"model_name": "Claude Opus 5.5", "release": "claude-opus-5-5"}
         high = public("Claude Opus 5.5 (high with fallback)", 51.8, 12.4, "Anthropic",
                       **identity, profile="High, Default Fallback")
         maximum = public("Claude Opus 5.5 (max with fallback)", 55.0, 18.0, "Anthropic",
                          **identity, profile="Max, Default Fallback")
-        model = self.build([high, maximum])
-        agy = next(row for row in model.rows if row.route == "antigravity/claude-opus-5-5/high")
-        claude = next(row for row in model.rows if row.route == "claude/claude-opus-5-5/high")
-        for row in (agy, claude):
-            self.assertEqual((row.observed, row.metrics["intelligence_index"], row.fallback), (True, 51.8, True))
-            self.assertTrue(view.as_json(row)["fallback_profile"])
-            self.assertEqual(row.notes, [])
-        self.assertFalse(any(row.route == "antigravity/claude-opus-5-5/max" for row in model.rows))
-        self.assertFalse(any(row.state == "no route" and row.name in {high["name"], maximum["name"]}
-                             for row in model.rows))
+        shipped = registry.load()
+        direct = registry.Model("claude-opus-5-5", "Claude Opus 5.5", "claude", "Anthropic", "claude-max",
+                                ("low", "medium", "high", "xhigh", "max"))
+        for models, linked in ((shipped, ["antigravity"]), ([direct, *shipped], ["claude", "antigravity"])):
+            with self.subTest(linked=linked):
+                model = view.build(models=models, shot={"rows": [high, maximum]}, attempt=None,
+                                   preferences=routefile.load(), catalogs={})
+                rows = [row for row in model.rows if (row.route or "").endswith("/claude-opus-5-5/high")]
+                self.assertEqual([row.agent for row in rows], linked)
+                for row in rows:
+                    self.assertEqual((row.observed, row.metrics["intelligence_index"], row.fallback),
+                                     (True, 51.8, True))
+                    self.assertTrue(view.as_json(row)["fallback_profile"])
+                    self.assertEqual(row.notes, [])
+                self.assertFalse(any(row.route == "antigravity/claude-opus-5-5/max" for row in model.rows))
+                self.assertFalse(any(row.state == "no route" and row.name == high["name"] for row in model.rows))
         wrong_creator = self.build([public("Claude Opus 5.5 (high with fallback)", 51.8, 12.4, "Google",
                                            **identity, profile="High, Default Fallback")])
         agy_wrong = next(row for row in wrong_creator.rows if row.route == "antigravity/claude-opus-5-5/high")
@@ -304,10 +309,9 @@ class ValueTests(ViewCase):
                 public("Claude Opus 5.5 (high with fallback)", 70, 0.1, "Anthropic",
                        model_name="Claude Opus 5.5", release="claude-opus-5-5", profile="High, Default Fallback")]
         model = self.build(rows)
-        for key in ("claude/claude-opus-5-5/high", "antigravity/claude-opus-5-5/high"):
-            row = next(row for row in model.rows if row.route == key)
-            self.assertEqual((row.observed, row.fallback, row.value), (True, True, False))
-            self.assertFalse(view.as_json(row)["high_value"])
+        row = next(row for row in model.rows if row.route == "antigravity/claude-opus-5-5/high")
+        self.assertEqual((row.observed, row.fallback, row.value), (True, True, False))
+        self.assertFalse(view.as_json(row)["high_value"])
         self.assertEqual([row.name for row in model.rows if row.value], ["GPT-6.1 Sol (max)"])
 
     def test_marking_changes_no_state(self):

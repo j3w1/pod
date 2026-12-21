@@ -49,31 +49,31 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual((neon.id, neon.agent, neon.provider, neon.pool, neon.wire),
                          ("gemini-4-neon", "antigravity", "Google", "agy-gemini", "model-suffix"))
         self.assertEqual(neon.efforts, ("low", "medium", "high", "xhigh"))
-        hydrogen = registry.find(models, "Gemini 4 Hydrogen", agent="antigravity")
-        self.assertIsNotNone(hydrogen)
-        self.assertEqual((hydrogen.id, hydrogen.agent, hydrogen.provider, hydrogen.pool, hydrogen.wire),
-                         ("gemini-4-hydrogen", "antigravity", "Google", "agy-gemini", "model-suffix"))
-        self.assertEqual(hydrogen.efforts, ("low", "medium", "high", "xhigh"))
+        helium = registry.find(models, "Gemini Helium", agent="antigravity")
+        self.assertIsNotNone(helium)
+        self.assertEqual((helium.id, helium.agent, helium.provider, helium.pool, helium.wire),
+                         ("gemini-helium", "antigravity", "Google", "agy-gemini", "model-suffix"))
+        self.assertEqual(helium.efforts, ("low", "medium", "high", "xhigh"))
         routes = registry.routes(models)
         for effort in ("low", "medium", "high", "xhigh"):
-            self.assertIn(f"antigravity/gemini-4-hydrogen/{effort}", routes)
+            self.assertIn(f"antigravity/gemini-helium/{effort}", routes)
         from pod import routefile
-        self.assertEqual(routefile.route_family("antigravity/gemini-4-hydrogen/medium"), "Google")
-        self.assertEqual(routefile.route_pool("antigravity/gemini-4-hydrogen/medium"), "agy-gemini")
-        self.assertEqual(routefile.wire_route("antigravity/gemini-4-hydrogen/medium"),
-                         ("antigravity", "gemini-4-hydrogen-medium", None))
-        self.assertEqual(routefile.canonical_effective({"agent": "antigravity", "model": "gemini-4-hydrogen-medium"}),
-                         "antigravity/gemini-4-hydrogen/medium")
+        self.assertEqual(routefile.route_family("antigravity/gemini-helium/medium"), "Google")
+        self.assertEqual(routefile.route_pool("antigravity/gemini-helium/medium"), "agy-gemini")
+        self.assertEqual(routefile.wire_route("antigravity/gemini-helium/medium"),
+                         ("antigravity", "gemini-helium-medium", None))
+        self.assertEqual(routefile.canonical_effective({"agent": "antigravity", "model": "gemini-helium-medium"}),
+                         "antigravity/gemini-helium/medium")
         self.assertEqual(
             [(m.agent, m.id) for m in models],
             [
-                ("claude", "claude-opus-5-5"),
+                ("claude", "claude-opus-5-6"),
                 ("claude", "claude-fable-5-1"),
                 ("claude", "claude-fable-5-2"),
-                ("claude", "claude-sonnet-5-5"),
+                ("claude", "claude-sonnet-5-6"),
                 ("claude", "claude-haiku-5-5"),
                 ("antigravity", "gemini-4-neon"),
-                ("antigravity", "gemini-4-hydrogen"),
+                ("antigravity", "gemini-helium"),
                 ("antigravity", "claude-opus-5-5"),
                 ("antigravity", "claude-sonnet-5-5"),
                 ("codex", "gpt-6-astra"),
@@ -86,7 +86,7 @@ class RegistryTests(unittest.TestCase):
         )
         agy_opus = registry.find_by_id(models, "antigravity", "claude-opus-5-5")
         agy_sonnet = registry.find_by_id(models, "antigravity", "claude-sonnet-5-5")
-        claude_opus = registry.find_by_id(models, "claude", "claude-opus-5-5")
+        claude_opus = registry.find_by_id(models, "claude", "claude-opus-5-6")
         self.assertIsNotNone(agy_opus)
         self.assertIsNotNone(agy_sonnet)
         self.assertIsNotNone(claude_opus)
@@ -118,9 +118,9 @@ class RegistryTests(unittest.TestCase):
             sd.routes,
             (
                 "antigravity/claude-opus-5-5/medium",
-                "antigravity/gemini-4-hydrogen/high",
+                "antigravity/gemini-helium/high",
                 "codex/gpt-6.2-sol/medium",
-                "claude/claude-opus-5-5/medium",
+                "claude/claude-opus-5-6/medium",
             ),
         )
         bd = routefile.parse_profile("build-deep", defaults["profiles"]["build-deep"])
@@ -131,15 +131,15 @@ class RegistryTests(unittest.TestCase):
                 "codex/gpt-6.2-sol/high",
                 "antigravity/claude-opus-5-5/high",
                 "codex/gpt-6.3-astra/high",
-                "claude/claude-opus-5-5/high",
+                "claude/claude-opus-5-6/high",
             ),
         )
         rf = routefile.parse_profile("review-fast", defaults["profiles"]["review-fast"])
         rd = routefile.parse_profile("review-deep", defaults["profiles"]["review-deep"])
         self.assertEqual(rf.routes, ("codex/gpt-6.1-terra/high", "codex/gpt-6.2-sol/high", "antigravity/gemini-4-neon/high"))
-        self.assertEqual(rf.refusal_routes, ("claude/claude-sonnet-5-5/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(rf.refusal_routes, ("claude/claude-sonnet-5-6/high", "antigravity/gemini-4-neon/high"))
         self.assertEqual(rd.routes, ("codex/gpt-6.2-sol/high", "codex/gpt-6.3-astra/high", "antigravity/gemini-4-neon/high"))
-        self.assertEqual(rd.refusal_routes, ("claude/claude-opus-5-5/high", "antigravity/gemini-4-neon/high"))
+        self.assertEqual(rd.refusal_routes, ("claude/claude-opus-5-6/high", "antigravity/gemini-4-neon/high"))
         for spec in defaults["profiles"].values():
             self.assertNotIn("gpt-6.2-astra", spec)
         for pname in ("scout-fast", "scout", "scout-deep", "build-fast", "build-deep", "ui-light", "ui-design"):
@@ -238,9 +238,9 @@ class FreshConfigScoutDeepTests(PodCase):
         self.assertEqual(prefs.status, "ok", prefs.problem)
         expected_chain = (
             "antigravity/claude-opus-5-5/medium",
-            "antigravity/gemini-4-hydrogen/high",
+            "antigravity/gemini-helium/high",
             "codex/gpt-6.2-sol/medium",
-            "claude/claude-opus-5-5/medium",
+            "claude/claude-opus-5-6/medium",
         )
         for route in expected_chain:
             self.assertIn(route, prefs.enabled())
