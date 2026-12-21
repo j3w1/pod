@@ -90,13 +90,18 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     return rows
 
 
-def _corrected(cwd: Path, raised: str, passed: dict, names: list[str], candidate: str, trees: dict) -> bool:
+def _corrected(cwd: Path, raised: str, passed: dict | str, names: list[str], candidate: str, trees: dict) -> bool:
     """The passing review saw different content than the finding did, and the candidate holds that content.
 
     When every finding path was already absent at the original review and stays absent, a later
     passing review with no required findings closes it if other paths in that review changed since
     the original review and the candidate still holds those reviewed contents.
+
+    `passed` is the passing review, or only its commit (the shape CE Dev's merge-ready gate passes);
+    a bare commit carries no verdict, so only the content-change rule applies to it.
     """
+    if isinstance(passed, str):
+        passed = {"commit": passed}
     try:
         then = gitio.blobs(cwd, passed["commit"], names, trees=trees)
         if then != gitio.blobs(cwd, candidate, names, trees=trees):
@@ -104,7 +109,7 @@ def _corrected(cwd: Path, raised: str, passed: dict, names: list[str], candidate
         if then != gitio.blobs(cwd, raised, names, trees=trees):
             return True
         if not (then and all(value is None for value in then.values())
-                and passed["verdict"] == "pass"
+                and passed.get("verdict") == "pass"
                 and not any(item.get("required") for item in passed.get("findings", []))):
             return False
         before = gitio.blobs(cwd, raised, passed["paths"], trees=trees)

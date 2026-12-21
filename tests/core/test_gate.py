@@ -136,6 +136,21 @@ class GateTests(GateCase):
         self.pull_request()
         self.assertTrue(any("finding a2.1" in need for need in self.needs()))  # offending content returns
 
+    def test_corrected_accepts_the_passing_commit_alone_as_the_host_gate_passes_it(self):
+        # CE Dev's merge-ready gate calls proof._corrected(cwd, raised_sha, passed_sha, ...).
+        path = "app.py"
+        raised = self.commit({path: "bad\n"})
+        fixed = self.commit({path: "good\n"})
+        self.assertTrue(proof._corrected(self.repo, raised, fixed, [path], fixed, {}))
+        self.assertTrue(proof._corrected(self.repo, raised, {"commit": fixed}, [path], fixed, {}))
+        self.assertFalse(proof._corrected(self.repo, raised, raised, [path], fixed, {}))  # reviewed bad content
+        reverted = self.commit({path: "bad\n"})
+        self.assertFalse(proof._corrected(self.repo, raised, fixed, [path], reverted, {}))  # candidate lost the fix
+        gone = self.commit({path: None})
+        companion = self.commit({"other.py": "changed\n"})
+        # A bare commit carries no verdict, so the absent-path rule never applies to it, and nothing raises.
+        self.assertFalse(proof._corrected(self.repo, gone, companion, [path], companion, {}))
+
     def test_a_passing_review_closes_a_finding_on_an_already_deleted_path_after_companion_fix(self):
         deleted_path = ".github/workflows/nightly.yml"
         companion = "tests/test_tools.py"
