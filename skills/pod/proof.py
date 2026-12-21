@@ -83,19 +83,31 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
             wanted = [locations[review["n"]][finding["path"]]] if finding.get("path") else review["paths"]
             closing = next((other for other in later if set(wanted) <= set(other["paths"])
                             and all(_clean(other, name, locations) for name in wanted)
-                            and _corrected(cwd, review["commit"], other["commit"], wanted, candidate, trees)), None)
+                            and _corrected(cwd, review["commit"], other, wanted, candidate, trees)), None)
             closed = (f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived
                       else f"passed in entry {closing['n']}" if closing else None)
             rows.append({**finding, "review": review["n"], "open": closed is None, "closed": closed})
     return rows
 
 
-def _corrected(cwd: Path, raised: str, passed: str, names: list[str], candidate: str, trees: dict) -> bool:
-    """The passing review saw different content than the finding did, and the candidate holds that content."""
+def _corrected(cwd: Path, raised: str, passed: dict, names: list[str], candidate: str, trees: dict) -> bool:
+    """The passing review saw different content than the finding did, and the candidate holds that content.
+
+    When every finding path was already absent at the original review and stays absent, a later
+    passing review with no required findings closes it if something else in that review's paths
+    changed since the original review.
+    """
     try:
-        then = gitio.blobs(cwd, passed, names, trees=trees)
-        return (then != gitio.blobs(cwd, raised, names, trees=trees)
-                and then == gitio.blobs(cwd, candidate, names, trees=trees))
+        then = gitio.blobs(cwd, passed["commit"], names, trees=trees)
+        if then != gitio.blobs(cwd, candidate, names, trees=trees):
+            return False
+        if then != gitio.blobs(cwd, raised, names, trees=trees):
+            return True
+        return (bool(then) and all(value is None for value in then.values())
+                and passed["verdict"] == "pass"
+                and not any(item.get("required") for item in passed.get("findings", []))
+                and gitio.blobs(cwd, passed["commit"], passed["paths"], trees=trees)
+                != gitio.blobs(cwd, raised, passed["paths"], trees=trees))
     except PodError:
         return False
 
