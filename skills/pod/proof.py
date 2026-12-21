@@ -94,8 +94,8 @@ def _corrected(cwd: Path, raised: str, passed: dict, names: list[str], candidate
     """The passing review saw different content than the finding did, and the candidate holds that content.
 
     When every finding path was already absent at the original review and stays absent, a later
-    passing review with no required findings closes it if something else in that review's paths
-    changed since the original review.
+    passing review with no required findings closes it if other paths in that review changed since
+    the original review and the candidate still holds those reviewed contents.
     """
     try:
         then = gitio.blobs(cwd, passed["commit"], names, trees=trees)
@@ -103,11 +103,17 @@ def _corrected(cwd: Path, raised: str, passed: dict, names: list[str], candidate
             return False
         if then != gitio.blobs(cwd, raised, names, trees=trees):
             return True
-        return (bool(then) and all(value is None for value in then.values())
+        if not (then and all(value is None for value in then.values())
                 and passed["verdict"] == "pass"
-                and not any(item.get("required") for item in passed.get("findings", []))
-                and gitio.blobs(cwd, passed["commit"], passed["paths"], trees=trees)
-                != gitio.blobs(cwd, raised, passed["paths"], trees=trees))
+                and not any(item.get("required") for item in passed.get("findings", []))):
+            return False
+        before = gitio.blobs(cwd, raised, passed["paths"], trees=trees)
+        reviewed = gitio.blobs(cwd, passed["commit"], passed["paths"], trees=trees)
+        changed = [path for path in passed["paths"] if reviewed[path] != before[path]]
+        if not changed:
+            return False
+        now = gitio.blobs(cwd, candidate, changed, trees=trees)
+        return all(now[path] == reviewed[path] for path in changed)
     except PodError:
         return False
 

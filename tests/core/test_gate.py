@@ -170,15 +170,20 @@ class GateTests(GateCase):
         self.assertNotIn("open_required_findings", commands.status(self.repo, None, remote=False))
         self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
 
-        # A later follow-up edit to the companion path reviewed on its own keeps the deleted-path finding closed.
-        self.commit({companion: "assert_manifest(first_parent=True, strict=True)\n"})
+        # An unrelated edit keeps the deleted-path finding closed while the reviewed companion content stays intact.
+        self.commit({"unrelated.txt": "note\n"})
         self.pull_request()
-        self.review("pass", paths_=[companion])
+        self.review("pass", paths_=["unrelated.txt"])
         self.assertNotIn("open_required_findings", commands.status(self.repo, None, remote=False))
         self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
 
-        # Restoring the deleted file changes its blob away from the reviewed deletion, reopening the finding until reviewed.
-        self.commit({deleted_path: "on: workflow_dispatch\n"})
+        # Reverting the companion fix to its original target-branch blob reopens the finding and blocks the gate.
+        self.commit({companion: "assert_manifest()\n"})
+        self.pull_request()
+        self.assertTrue(any("finding a2.1" in need for need in self.needs()))
+
+        # Restoring the deleted file changes its blob away from the reviewed deletion, keeping the finding open until reviewed.
+        self.commit({companion: "assert_manifest(first_parent=True)\n", deleted_path: "on: workflow_dispatch\n"})
         self.pull_request()
         self.assertTrue(any("finding a2.1" in need for need in self.needs()))
 

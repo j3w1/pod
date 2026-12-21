@@ -103,9 +103,10 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
 - A required finding is open until a later review of corrected content at its path, content
   the candidate still holds, passes or fails only over other paths, or a waiver names it. When
   every path of a finding was already absent at the original review and stays absent, a later
-  passing review covering that path with no required findings closes it once another path in
-  that review changed since the original review. A second opinion on the same content and a
-  carried review close nothing, and bringing the content back reopens it.
+  passing review covering that path with no required findings closes it once other paths in
+  that review changed since the original review and the candidate still holds those reviewed
+  contents. A second opinion on the same content and a carried review close nothing, and
+  bringing the content back reopens it.
 - Finding locations `P:LINE` and `P:LINE:COL` match the unique file `P` in the original reviewed
   tree; a literal tracked filename takes precedence. Unknown or ambiguous locations stay open
   and prevent that review from covering paths. Recorded locations remain unchanged.
