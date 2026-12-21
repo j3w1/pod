@@ -136,6 +136,57 @@ class GateTests(GateCase):
         self.pull_request()
         self.assertTrue(any("finding a2.1" in need for need in self.needs()))  # offending content returns
 
+    def test_a_passing_review_closes_a_finding_on_an_already_deleted_path_after_companion_fix(self):
+        deleted_path = ".github/workflows/nightly.yml"
+        companion = "tests/test_tools.py"
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({deleted_path: "on: schedule\n", companion: "assert_manifest()\n"}, "seed tracked files")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.git(self.repo, "reset", "-q", "--hard", "main")
+
+        self.implement({deleted_path: None})
+        self.review("fail", [{"path": deleted_path, "required": True, "text": "deletion breaks manifest test"}])
+        commands.record(self.repo, None, met=["c1", "c2"], why="fixture criteria observed")
+        self.pull_request()
+        self.assertTrue(any("finding a2.1" in need for need in self.needs()))
+
+        self.review("pass", paths_=[deleted_path])
+        self.assertTrue(any("finding a2.1" in need for need in self.needs()))  # second opinion on unchanged state
+
+        self.commit({companion: "assert_manifest(ignore_deleted=True)\n"})
+        self.pull_request()
+        self.review("pass", paths_=[deleted_path])
+        self.assertTrue(any("finding a2.1" in need for need in self.needs()))  # reviewed nothing that changed
+
+        self.review("fail", [{"path": companion, "required": True, "text": "companion fix still wrong"}],
+                    paths_=[deleted_path, companion])
+        self.assertTrue(any("finding a2.1" in need for need in self.needs()))  # failing review does not close it
+
+        self.commit({companion: "assert_manifest(first_parent=True)\n"})
+        self.pull_request()
+        commands.record(self.repo, None, decision="one more round", words="go ahead")
+        self.review("pass", paths_=[deleted_path, companion])
+        self.assertNotIn("open_required_findings", commands.status(self.repo, None, remote=False))
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+
+        # An unrelated edit keeps the deleted-path finding closed while the reviewed companion content stays intact.
+        self.commit({"unrelated.txt": "note\n"})
+        self.pull_request()
+        self.review("pass", paths_=["unrelated.txt"])
+        self.assertNotIn("open_required_findings", commands.status(self.repo, None, remote=False))
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+
+        # Reverting the companion fix to its original target-branch blob reopens the finding and blocks the gate.
+        self.commit({companion: "assert_manifest()\n"})
+        self.pull_request()
+        self.assertTrue(any("finding a2.1" in need for need in self.needs()))
+
+        # Restoring the deleted file changes its blob away from the reviewed deletion, keeping the finding open until reviewed.
+        self.commit({companion: "assert_manifest(first_parent=True)\n", deleted_path: "on: workflow_dispatch\n"})
+        self.pull_request()
+        self.assertTrue(any("finding a2.1" in need for need in self.needs()))
+
     def test_an_open_criterion_is_refused_unless_it_is_proved_after_the_merge(self):
         self.implement({"src/a.py": "a\n"})
         self.review("pass")
