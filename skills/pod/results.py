@@ -1,9 +1,9 @@
 """How jobs went in review, per model. Derived from every objective's log; only the coordinator's model is recorded.
 
 A job is an objective with at least one review that counts toward the review cap. It is judged as
-the review dispatched first found it: written by the workers whose work it read, or by its
-coordinator when there were none, and coordinated by whoever dispatched that review. A model that
-was not observed, and a worker whose work it may or may not have read, is `unknown`.
+the review dispatched first found it: written by the workers whose results were integrated by then,
+or by its coordinator when there were none, and coordinated by whoever dispatched that review. A
+model that was not observed, and a worker whose result was not accepted by then, is `unknown`.
 """
 
 from datetime import datetime
@@ -53,25 +53,20 @@ def observed_coordinator(*, proc: Path = Path("/proc"), pid: str = "self") -> st
     return None
 
 
-def _writers(state: State, started: dict[str, dict], asked: int, read: str | None) -> set[str | None]:
-    """The models of the workers whose work was in the commit `read` when entry `asked` sent it to review.
+def _writers(state: State, started: dict[str, dict], asked: int) -> set[str | None]:
+    """The models of the workers behind what entry `asked` sent to review.
 
-    Every implementer dispatched before that is settled from the log alone. One whose work may or may not
-    have been in that commit counts as an unknown writer; so an empty set means that no worker wrote any of it."""
+    Only an implementer dispatched before that can be one. Its result had been accepted by then, which
+    names it or rules it out, or it had not, and then it is an unknown writer whatever became of it later."""
     found = set()
     for ident, row in state.assignments.items():
-        if row.get("role") != "implement" or row.get("void") or started[ident]["n"] > asked:
+        done = state.result(ident)
+        if row.get("role") != "implement" or started[ident]["n"] > asked or (row.get("void") and not done):
             continue
-        done, base = state.result(ident) or {}, row.get("base")
-        if done and done.get("decision") != "integrated":
-            continue
-        if base and base in (read, done.get("commit")):      # it started from the reviewed commit, or changed nothing
-            continue
-        held = read and (done.get("commit") == read or (done.get("integrated_at") == read and done.get("contained")))
-        if done and (done["n"] < asked or held):
-            found.add(_model(row.get("effective") or (row.get("route") if row.get("effective_seen") else None)))
-        else:
+        if not done or done["n"] > asked:
             found.add(None)
+        elif done.get("decision") == "integrated" and not (done.get("commit") and done["commit"] == row.get("base")):
+            found.add(_model(row.get("effective") or (row.get("route") if row.get("effective_seen") else None)))
     return found
 
 
@@ -91,14 +86,14 @@ def _job(state: State) -> dict | None:
     for asked, review in reviews:
         rounds.setdefault(str(review.get("commit") or asked.get("plan") or review.get("reviewer")), []).append(review)
     passed = [all(review["verdict"] == "pass" for review in found) for found in rounds.values()]
-    asked, first = reviews[0]
+    asked = reviews[0][0]
     minutes = None
     if passed[-1]:                               # a job still failing has no finishing time yet
         opened = datetime.fromisoformat(state.entries[0]["at"])
         minutes = (max(datetime.fromisoformat(review["at"]) for review in [*rounds.values()][-1]) - opened).total_seconds() / 60
     coordinator = asked.get("coordinator")
     return {"first_pass": passed[0], "rounds": len(rounds), "minutes": minutes, "coordinated": {coordinator},
-            "wrote": _writers(state, started, asked["n"], first.get("commit")) or {coordinator}}
+            "wrote": _writers(state, started, asked["n"]) or {coordinator}}
 
 
 def _rows(jobs: list[dict], part: str) -> list[dict]:

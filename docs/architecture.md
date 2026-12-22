@@ -555,13 +555,14 @@ in which a closed or dropped objective holds nothing.
   and `unreadable`. It covers open and ended objectives on this host, from Pod's own files.
   A job is an objective with a review that counts toward `review_cap`; a round is a distinct
   reviewed commit or plan. A job belongs to the models that had written and coordinated it when
-  its first review was dispatched. Its writers are the workers dispatched before that review whose
-  integrated result was accepted by then, or whose result is the reviewed commit; when there are
-  none, the coordinator. A discarded or refused worker, one that changed nothing and one that started
-  from the reviewed commit wrote none of it. For any other worker dispatched before that review the
-  log does not say whether the review read its work, so `unknown` is counted as a writer, beside
-  those that are known. So a job two models wrote counts for both, and a coordinator's additions to a
-  worker's job are not shown. `minutes` is null when no job of that model ended on a pass.
+  its first review was dispatched. Its writers are the workers whose integrated result was
+  accepted by then; when there are none, the coordinator. A worker discarded or refused by then,
+  or whose result changed nothing, wrote none of it. A worker dispatched before that review and
+  not accepted by then counts as an `unknown` writer, beside any that are known, whatever is
+  decided about it later; Pod does not look at whether the review read its commit. A worker
+  dispatched after that review is no writer of the first pass. So a job two models wrote counts
+  for both, and a coordinator's additions to a worker's job are not shown. `minutes` is null when
+  no job of that model ended on a pass.
   The one recorded input is `coordinator` on an assignment: the `agent/model` that the nearest agent process
   above Pod states on its own command line, because Orca does not report a coordinator's model.
   It is the model at launch; a later switch inside the session is not seen. A coordinator started
