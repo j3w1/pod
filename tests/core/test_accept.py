@@ -150,7 +150,7 @@ class AcceptTests(CoreCase):
         self.assertIn('"marks": [', spec)
         self.assertEqual(next(row["corrects"] for row in self.entries("widget") if row.get("corrects")), ["a2.1", "a2.3"])
         self.assertEqual(self.facts("review")[-1]["marks"], [{"finding": "a2.1", "fixed": True, "files": ["src/a.py"]}])
-        self.assertEqual(output["earlier_findings"], ["a2.1 fixed by src/a.py: closed"])
+        self.assertEqual(output["earlier_findings"], [f"a2.1 fixed by src/a.py: closed (fixed in entry {self.facts('review')[-1]['n']})"])
 
         self.commit({"src/b.py": "b changed\n"})
         output = self.review("pass", marks=[{"finding": "a2.3", "fixed": True, "files": ["src/b.py"]}, {"finding": "a2.3", "fixed": False}])

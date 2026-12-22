@@ -316,7 +316,7 @@ def _mark_lines(root: Path, state: State, review: dict) -> list[str]:
             continue
         by = f"{mark['finding']} fixed by {', '.join(mark['files']) or 'no named file'}"
         closed = proof.finding_closed(root, state, mark["finding"], review["commit"])
-        lines.append(f"{by}: closed" if closed else
+        lines.append(f"{by}: closed ({closed})" if closed else
                      f"{by}: stays open, because a mark counts only in a completed independent review, when every named file "
                      "changed since the finding, was in the review's paths and has nothing required on it")
     return lines
@@ -395,7 +395,8 @@ def packet(state: State, assignment: dict, spec: str) -> str:
                       *("- " + _format_finding(row, kind=False) for review in state.of("review")
                         for row in review["findings"] if row["id"] in corrects), "",
                       "Check each one against this commit and add your answers to the result object:", "", MARKS_FORMAT, "",
-                      "- Fixed: name every file whose change fixed it, even when that is not the file the finding names.",
+                      "- Fixed: name every file whose change fixed it, even when that is not the file the finding names. Name only",
+                      "  paths you review here that changed since the finding was raised; any other name keeps the finding open.",
                       "- Still open: also report what remains as a required finding, on the file that must change.",
                       "- Leave out a finding you could not check, and say so in `notes`.", ""]
     lines += ["- Report what you observed. If something could not be run or read, say so; never report it as passed.",

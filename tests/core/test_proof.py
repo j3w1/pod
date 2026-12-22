@@ -122,10 +122,10 @@ class ProofTests(CoreCase):
         self.review("pass", paths_=["src/b.py"])
         self.assertEqual(self.opened_ids(), ["a2.1"])                       # without a mark, today's rule: a.py never changed
         output = self.review("pass", paths_=["src/b.py"], marks=self.fixed("src/b.py:3"))
-        self.assertEqual(output["earlier_findings"], ["a2.1 fixed by src/b.py:3: closed"])
+        entry = fold(self.entries("widget")).of("review")[-1]["n"]
+        self.assertEqual(output["earlier_findings"], [f"a2.1 fixed by src/b.py:3: closed (fixed in entry {entry})"])
         self.assertEqual(self.opened_ids(), [])
         state, head = fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD")
-        entry = state.of("review")[-1]["n"]
         self.assertEqual(proof.finding_closed(self.repo, state, "a2.1", head), f"fixed in entry {entry}")
         self.assertIsNone(proof.finding_closed(self.repo, state, "a2.1", f"{head}~1"))
         self.assertIsNone(proof.finding_closed(self.repo, state, "a9.9", head))
@@ -183,6 +183,52 @@ class ProofTests(CoreCase):
         self.review("pass")
         self.assertEqual(self.opened_ids(), [])
         self.assertEqual(self.uncovered(), [])
+
+    def still_open(self) -> list[dict]:
+        return [{"finding": "a2.1", "fixed": False}]
+
+    def test_putting_back_the_content_a_finding_was_raised_on_never_closes_it_after_a_still_open_mark(self):
+        self.raised()
+        self.commit({"src/a.py": "a, half fixed\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "half"}], marks=self.still_open())
+        self.commit({"src/a.py": "a\n"})                                    # exactly what a2.1 was raised on
+        self.review("pass")
+        self.assertIn("a2.1", self.opened_ids())
+        self.review("pass", marks=self.fixed("src/a.py"))
+        self.assertIn("a2.1", self.opened_ids())
+        self.commit({"src/a.py": "a, half fixed\n"})                        # nor what it was marked still open on
+        self.review("pass", marks=self.fixed("src/a.py"))
+        self.assertIn("a2.1", self.opened_ids())
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass", marks=self.fixed("src/a.py"))
+        self.assertNotIn("a2.1", self.opened_ids())
+
+    def test_a_still_open_mark_on_older_content_neither_closes_nor_reopens_anything(self):
+        self.raised()
+        raised_on = self.git(self.repo, "rev-parse", "HEAD")
+        self.review("pass", commit=raised_on, marks=self.still_open())
+        self.review("pass")
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # no correction happened at all
+        self.commit({"src/a.py": "a, half fixed\n"})
+        slow = commands.dispatch(self.repo, None, role="review", title="slow", spec="Review it.", route="codex/sol/high", reason="t")
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass")
+        self.assertEqual(self.opened_ids(), [])
+        self.finish(slow["task"], {"outcome": "succeeded", "verdict": "pass", "findings": [], "marks": self.still_open()})
+        commands.accept(self.repo, None, slow["assignment"])
+        self.assertEqual(self.opened_ids(), [])                             # it read content the fix has replaced since
+
+    def test_a_fix_in_two_files_closes_when_the_second_follows_a_still_open_mark(self):
+        self.raised()
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass", marks=self.still_open())
+        self.review("pass", marks=self.fixed("src/b.py"))
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # nothing changed since the mark
+        self.commit({"src/c.py": "c fixed\n"})
+        self.review("pass", marks=self.fixed("src/b.py"))
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # what it names did not change since the mark
+        self.review("pass", marks=self.fixed("src/b.py", "src/c.py"))
+        self.assertEqual(self.opened_ids(), [])
 
     def test_a_fix_that_puts_another_file_back_as_the_target_has_it_can_be_reviewed_and_named(self):
         self.write_routes(ROUTES + "review_cap: 20\n")

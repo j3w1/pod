@@ -80,8 +80,9 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     waiver closes it.
 
     A correction review may mark the finding instead, and then only its mark speaks for that review.
-    Still open raises the finding again on the content that review read. Fixed closes it through the
-    files the mark names, wherever they are (`_marked_fixed`).
+    Still open raises the finding on the content that review read as well, and whatever closes the
+    finding must differ from every content it was raised on. Fixed closes it through the files the
+    mark names, wherever they are (`_marked_fixed`).
     """
     reviews = state.of("review")
     trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
@@ -92,21 +93,20 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
         later = [other for other in reviews if other["n"] > review["n"] and not other.get("carried")]
         for finding in review.get("findings", []):
             wanted = [locations[review["n"]][finding["path"]]] if finding.get("path") else review["paths"]
-            raised, closed = review["commit"], None
-            for other in later:
-                mark = next((row for row in other.get("marks") or [] if row["finding"] == finding["id"]), None)
-                if mark and not mark["fixed"]:
-                    raised, closed = other["commit"], None
-                elif closed:
-                    continue
-                elif mark:
-                    if _marked_fixed(cwd, raised, other, mark["files"], candidate, locations, trees):
+            marks = {other["n"]: row for other in later for row in other.get("marks") or [] if row["finding"] == finding["id"]}
+            raised = [review["commit"], *(other["commit"] for other in later
+                                          if other["n"] in marks and not marks[other["n"]]["fixed"])]
+            closed = f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived else None
+            for other in later if closed is None else ():
+                mark = marks.get(other["n"])
+                if mark:
+                    if mark["fixed"] and _marked_fixed(cwd, raised, other, mark["files"], candidate, locations, trees):
                         closed = f"fixed in entry {other['n']}"
+                        break
                 elif (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
-                      and _corrected(cwd, raised, other, wanted, candidate, trees)):
+                      and all(_corrected(cwd, commit, other, wanted, candidate, trees) for commit in raised)):
                     closed = f"passed in entry {other['n']}"
-            if finding["id"] in waived:
-                closed = f"waived in entry {waived[finding['id']]['n']}"
+                    break
             rows.append({**finding, "review": review["n"], "open": closed is None, "closed": closed})
     return rows
 
@@ -118,20 +118,23 @@ def finding_closed(cwd: Path, state: State, finding: str, candidate: str, *, tre
     return next((row["closed"] for row in findings(cwd, state, candidate, trees=trees) if row["id"] == finding), None)
 
 
-def _marked_fixed(cwd: Path, raised: str, review: dict, files: list[str], candidate: str, locations: dict, trees: dict) -> bool:
+def _marked_fixed(cwd: Path, raised: list[str], review: dict, files: list[str], candidate: str, locations: dict, trees: dict) -> bool:
     """Whether the files a reviewer named as the fix bear it out.
 
-    At least one is named, and each changed since the finding was raised, was covered by this review
-    with nothing required on it, and is still in the candidate as reviewed.
+    `raised` is the commit the finding was raised on, then each one a reviewer marked still open. At
+    least one file is named, and each changed since the first, was covered by this review with
+    nothing required on it, and is still in the candidate as reviewed. Together they differ from
+    each later one, where part of the fix may already have been in place.
     """
     names = list(_resolve(cwd, review["commit"], files, trees).values())
     if not names or not set(names) <= set(review["paths"]) or not all(_clean(review, name, locations) for name in names):
         return False
     try:
-        before, then, now = (gitio.blobs(cwd, commit, names, trees=trees) for commit in (raised, review["commit"], candidate))
+        then, now, before, *again = (gitio.blobs(cwd, commit, names, trees=trees)
+                                     for commit in (review["commit"], candidate, *raised))
     except PodError:
         return False
-    return all(then[name] != before[name] and then[name] == now[name] for name in names)
+    return then == now and all(then[name] != before[name] for name in names) and then not in again
 
 
 def _corrected(cwd: Path, raised: str, passed: dict | str, names: list[str], candidate: str, trees: dict) -> bool:

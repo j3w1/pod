@@ -114,13 +114,14 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   `fixed: true` closes it when the review is completed and independent, names at least one file,
   and every named file changed since the finding was raised, is among the review's paths with
   nothing required on it, and is in the candidate as reviewed. `fixed: false` raises the finding
-  again on the content that review read, so only a later review of a further change closes it. A
-  finding with no mark, and every record made before marks existed, follows the rule above.
+  on the content that review read as well: whatever closes it must differ from every content it was
+  raised on, so neither a second opinion nor putting earlier content back does. A finding with no mark, and every record made before marks existed, follows the rule above.
 - A waiver always carries the person's words; `merge_authorization` does not cover it. Waivers
   recorded without words by earlier versions keep their effect.
 - `proof.finding_closed(cwd, state, finding, candidate)` answers for a host's own gate what closed
   a finding for a commit (`waived in entry N`, `passed in entry N` or `fixed in entry N`), or
-  `None` while it is open or unknown.
+  `None` while it is open or unknown. A host that applies the parts of this module itself does not
+  see the marks, so it can also close a finding that a reviewer marked still open.
 - Finding locations `P:LINE` and `P:LINE:COL` match the unique file `P` in the original reviewed
   tree; a literal tracked filename takes precedence. Unknown or ambiguous locations stay open
   and prevent that review from covering paths. Recorded locations remain unchanged.
