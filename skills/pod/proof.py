@@ -17,7 +17,8 @@ from .state import State
 
 _NUMBER = r"[1-9][0-9]*"
 _SPAN = rf"{_NUMBER}(?:-{_NUMBER})?"
-LINES = rf"{_SPAN}(?:, ?{_SPAN})*"            # 12, 12-18, 12,40 or 12-18, 40
+_BETWEEN = r"\s*,\s*|\s+"
+LINES = rf"\s*{_SPAN}(?:(?:{_BETWEEN}){_SPAN})*\s*"   # 12, 12-18, 12,40 or 12-18, 40, even over several lines
 LINE_COLUMN = rf"{_NUMBER}:{_NUMBER}"
 
 
@@ -26,14 +27,26 @@ def checks(state: State, tree: str) -> list[dict]:
 
 
 def finding_paths(cwd: Path, review: dict, *, trees: dict | None = None) -> dict:
-    """Resolve locations in their original reviewed tree without changing recorded evidence.
+    """The file each finding's location names in the tree its review read, or None when it names no single file.
 
+    A location that is a file the change deleted, one of the review's paths, names that file. Recorded
+    evidence stays as written.
     `trees` is the caller's cache of tree listings for one computation."""
-    return _resolve(cwd, review["commit"], [row["path"] for row in review.get("findings", []) if row.get("path")], trees)
+    given = [row["path"] for row in review.get("findings", []) if row.get("path")]
+    return _resolve(cwd, review["commit"], review["paths"], given, trees)
 
 
-def _resolve(cwd: Path, commit: str, given: list[str], trees: dict | None) -> dict:
-    """The file each written location names in one commit's tree, or None when it names no single file."""
+def tidied(cwd: Path, commit: str, given: str, trees: dict) -> str:
+    """The location with its list of lines on one line, `P:12, 40`, when P is a file at the commit; otherwise as given."""
+    match = re.fullmatch(rf"(.*):({LINES})", given, re.DOTALL)
+    if not match or _resolve(cwd, commit, [], [given], trees)[given] != match[1]:
+        return given
+    lines = re.sub(_BETWEEN, lambda found: found[0] if found[0] in (",", ", ") else ", ", match[2].strip())
+    return f"{match[1]}:{lines}"
+
+
+def _resolve(cwd: Path, commit: str, reviewed: list[str], given: list[str], trees: dict | None) -> dict:
+    """The file each written location names in one commit's tree or among the reviewed paths, or None."""
     options = {}
     for name in given:
         options[name] = {name}
@@ -47,7 +60,7 @@ def _resolve(cwd: Path, commit: str, given: list[str], trees: dict | None) -> di
     result = {}
     for name, names in options.items():
         matches = [p for p in names if blobs[p] is not None]
-        if blobs[name] is not None or len(names) == 1:
+        if blobs[name] is not None or (len(names) == 1 and name in reviewed):
             result[name] = name
         else:
             result[name] = matches[0] if len(matches) == 1 else None
@@ -58,7 +71,7 @@ def _clean(review: dict, name: str, locations: dict) -> bool:
     """Whether a review examined this path and left nothing on it that must be fixed.
 
     The review was completed by a worker that changed nothing, raised no required finding on the
-    path and none without a path, and either passed or explained its failure with required
+    path and none that names no file, and either passed or explained its failure with required
     findings elsewhere. So a full review that fails over two files still covers the others, and
     only the corrected files need another look.
     """
@@ -88,8 +101,8 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
 
     A finding is closed by a later completed review, from a worker that changed nothing, that
     raised nothing required on the finding's path, of content that differs from what the finding
-    was raised on and that the candidate still holds. A second opinion on the same content does not overrule a finding, a carried review
-    never closes one, and bringing the offending content back reopens it. Neither does a review whose
+    was raised on and that the candidate still holds. A finding that names no file is on every path of
+    its review. A second opinion on the same content does not overrule a finding, a carried review never closes one, and bringing the offending content back reopens it. Neither does a review whose
     own required finding on that path was changed to advisory. Otherwise only a waiver closes it.
 
     A correction review may mark the finding instead, and then only its mark speaks for that review.
@@ -106,7 +119,8 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     for review in reviews:
         later = [other for other in reviews if other["n"] > review["n"] and not other.get("carried")]
         for finding in review.get("findings", []):
-            wanted = [locations[review["n"]][finding["path"]]] if finding.get("path") else review["paths"]
+            at = locations[review["n"]][finding["path"]] if finding.get("path") else None
+            wanted = review["paths"] if at is None else [at]
             marks = {other["n"]: row for other in later for row in other.get("marks") or [] if row["finding"] == finding["id"]}
             raised = [review["commit"], *(other["commit"] for other in later
                                           if other["n"] in marks and not marks[other["n"]]["fixed"])]
@@ -152,7 +166,7 @@ def _unfixed(cwd: Path, raised: list[str], review: dict, files: list[str], candi
                "was in the review's paths and has nothing required on it")
     if review["verdict"] == "fail" and not any(finding.get("required") for finding in review.get("findings", [])):
         return "a failed review with no required finding left closes nothing"
-    names = list(_resolve(cwd, review["commit"], files, trees).values())
+    names = list(_resolve(cwd, review["commit"], review["paths"], files, trees).values())
     if not names or not set(names) <= set(review["paths"]) or not all(_clean(review, name, locations) for name in names):
         return general
     try:

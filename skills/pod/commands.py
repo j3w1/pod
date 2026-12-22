@@ -2136,14 +2136,17 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 verdict = stated.get("verdict") if stated.get("verdict") in ("pass", "fail") else None
                 reviewer_notes = _normalize_notes(stated.get("notes"))
                 corrects = row.get("corrects") or []
-                found = []
+                found, trees = [], {}
                 for index, item in enumerate(stated.get("findings") or [], 1):
                     if not isinstance(item, dict):
                         continue
                     basis = _normalize_basis(item.get("basis"), corrects)
                     required = bool(item.get("required"))
                     lowered = bool(required and corrects and basis in (None, "advisory"))
-                    found.append({"id": f"{ident}.{index}", "path": item.get("path") or None,
+                    at = item.get("path") or None
+                    if isinstance(at, str) and not in_folder:
+                        at = proof.tidied(root, row["base"], at, trees)
+                    found.append({"id": f"{ident}.{index}", "path": at,
                                   "required": required and not lowered, "text": str(item.get("text") or "")[:1000],
                                   **({"basis": basis} if basis is not None else {}),
                                   **({"lowered": True} if lowered else {})})
@@ -2211,6 +2214,11 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                                   **({"same_session": True} if same_session else {}),
                                   **({"marks": marks} if marks else {}),
                                   "findings": found})
+                    if not in_folder:
+                        named = proof.finding_paths(root, facts[-1], trees=trees)
+                        if lost := [item["id"] for item in found if item["path"] and named[item["path"]] is None]:
+                            output["no_file"] = (f"{', '.join(lost)}: the location names no single file in the reviewed commit; "
+                                                 "a required finding there counts against every path of this review")
                     output.update(verdict=verdict,
                                   **({"review_independence": tag} if tag is not None else {}),
                                   **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),

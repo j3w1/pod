@@ -353,6 +353,59 @@ class ProofTests(CoreCase):
         self.assertEqual(proof.finding_paths(self.repo, fold(self.entries("widget")).of("review")[0]), {":5": None})
         self.assertEqual(self.uncovered(), ["src/a.py", "src/b.py"])
 
+    def test_a_required_finding_whose_location_names_no_file_counts_against_every_path_of_its_review(self):
+        self.raised()
+        self.commit({"src/a.py": "a fixed\n", "src/b.py": "b2\n", "src/c.py": "c2\n"})
+        for path in ("src/a.py: pay()", "src/", "src", "a.py", "./src/a.py"):
+            with self.subTest(path=path):
+                self.review("fail", [{"path": path, "required": True, "basis": "a", "text": "still wrong"}])
+                review = fold(self.entries("widget")).of("review")[-1]
+                self.assertEqual(proof.finding_paths(self.repo, review), {path: None})
+                self.assertEqual(self.uncovered(), ["src/a.py", "src/b.py", "src/c.py"])
+                self.assertIn("a2.1", self.opened_ids())
+
+    def test_a_finding_whose_location_names_no_file_closes_as_one_without_a_location_does(self):
+        for index, path in enumerate(("src/a.py: pay()", None)):
+            with self.subTest(path=path):
+                if index:
+                    commands.drop(self.repo, None, why="next case")
+                    commands.open_(self.repo, text="Next", objective="next", criteria=["it works"])
+                self.implement({"src/a.py": f"a {index}\n", "src/b.py": f"b {index}\n"})
+                self.review("fail", [{"path": path, "required": True, "text": "wrong"}])
+                ident = self.opened_ids_in(index)[0]
+                self.review("pass")
+                self.assertEqual(self.opened_ids_in(index), [ident])        # a second opinion on the same content
+                self.commit({"src/a.py": f"a {index} fixed\n"})
+                self.review("pass", paths_=["src/a.py"])
+                self.assertEqual(self.opened_ids_in(index), [ident])        # it did not cover every path
+                self.review("pass", paths_=["src/a.py", "src/b.py"])
+                self.assertEqual(self.opened_ids_in(index), [])
+
+    def opened_ids_in(self, index: int) -> list[str]:
+        state = fold(self.entries("next" if index else "widget"))
+        return [row["id"] for row in proof.open_required(self.repo, state, self.git(self.repo, "rev-parse", "HEAD"))]
+
+    def test_a_fixed_mark_closes_a_finding_whose_location_names_no_file(self):
+        self.raised("src/a.py: pay()")
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass", paths_=["src/b.py"], marks=self.fixed("src/b.py"))
+        self.assertEqual(self.opened_ids(), [])
+
+    def test_a_recorded_location_over_two_lines_closes_after_a_passing_review_of_its_file(self):
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": "src/a.py:970", "required": True, "text": "wrong"}])
+        entries = self.entries("widget")                                    # as an earlier Pod recorded it
+        written = "src/a.py:970\n1221"
+        entries[-1]["findings"][0]["path"] = written
+        self.assertEqual(proof.finding_paths(self.repo, entries[-1]), {written: "src/a.py"})
+        opened = lambda: [row["path"] for row in proof.open_required(
+            self.repo, fold([*entries, *self.entries("widget")[len(entries):]]), self.git(self.repo, "rev-parse", "HEAD"))]
+        self.commit({"src/a.py": "a fixed\n", "src/b.py": "b changed\n"})
+        self.review("pass", paths_=["src/b.py"])
+        self.assertEqual(opened(), [written])
+        self.review("pass", paths_=["src/a.py"])
+        self.assertEqual(opened(), [])
+
     def test_a_tracked_colon_filename_keeps_its_identity(self):
         self.implement({"src/a.py": "bad\n", "src/a.py:111": "literal bad\n"})
         self.review("fail", [{"path": "src/a.py:111", "required": True, "text": "wrong literal"}])
