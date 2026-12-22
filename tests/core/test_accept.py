@@ -218,6 +218,27 @@ class AcceptTests(CoreCase):
         self.assertEqual([row["id"] for row in proof.open_required(self.repo, state, fixed)], ["a2.1"])
         self.assertEqual(commands.status(self.repo, None, remote=False)["review_rounds"]["failed"], 2)
 
+    def test_a_finding_changed_to_advisory_keeps_the_earlier_finding_on_its_file_open(self):
+        from pod import proof
+        from pod.state import fold
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
+        elsewhere = {"path": "src/b.py", "required": True, "basis": "a", "text": "real input breaks it"}
+        for path in ("src/a.py", "src/a.py:1", "src/gone.py:5", None):
+            with self.subTest(path=path):
+                fixed = self.commit({"src/a.py": f"a, fixed for {path}\n"})
+                commands.record(self.repo, None, decision="One more round.", words="Go on.")
+                self.review("fail", [elsewhere, {"path": path, "required": True, "text": "the earlier problem remains"}])
+                rows = {row["id"]: row for row in proof.findings(self.repo, fold(self.entries("widget")), fixed)}
+                self.assertTrue(rows["a2.1"]["open"])
+        cover = proof.coverage(self.repo, fold(self.entries("widget")), fixed, "origin/main")
+        self.assertNotIn("src/a.py", cover["uncovered"])                         # the changed finding blocks nothing itself
+        fixed = self.commit({"src/a.py": "a, fixed at last\n"})
+        commands.record(self.repo, None, decision="One more round.", words="Go on.")
+        self.review("fail", [elsewhere, {"path": "src/b.py", "required": True, "text": "a nit on the other file"}])
+        rows = {row["id"]: row for row in proof.findings(self.repo, fold(self.entries("widget")), fixed)}
+        self.assertFalse(rows["a2.1"]["open"])                                   # nothing was changed on its own file
+
     def test_pod_decides_and_says_what_a_correction_review_is(self):
         self.implement({"src/a.py": "a\n"})
 

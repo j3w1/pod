@@ -410,7 +410,8 @@ is open is a **correction review**. Pod decides this at dispatch, records the op
 state why it blocks: `"basis"` is the id of one of those findings when its problem remains, `"a"`
 when the fault can really happen here, or `"b"` when it risks a send, money, data or security.
 `pod accept` records any other required finding as advisory, with its text and `lowered: true`,
-and lists it under `changed_to_advisory`. The review's verdict never changes: one that failed with
+and lists it under `changed_to_advisory`. Such a finding does not block by itself, but the review
+does not close an earlier finding on that file (on any file, when it names none). The review's verdict never changes: one that failed with
 no required finding left covers nothing, closes nothing and still counts as a failed round. A
 folder objective has no candidate, so its reviews are always first reviews.
 

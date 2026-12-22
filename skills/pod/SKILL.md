@@ -140,7 +140,7 @@ review by a worker that changed nothing.
   that and tells the reviewer. In it a finding blocks only when it states a reason: the earlier
   problem remains, the fault can really happen here, or it risks a send, money, data or security.
   `pod accept` records any other required finding as advisory and lists it under
-  `changed_to_advisory`. A failed review stays failed, even with no required finding left.
+  `changed_to_advisory`; the review then closes no earlier finding on that file. A failed review stays failed, even with no required finding left.
 - After `review_cap` failed review rounds (default 2, shown in `pod status` as `review_rounds`),
   Pod refuses another review (`review_cap`). Stop patching: split the job, or cut it to the parts
   that passed, which the `fix:` line lists. The count belongs to the line of work: objectives

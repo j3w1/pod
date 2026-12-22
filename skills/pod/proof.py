@@ -68,14 +68,23 @@ def _clean(review: dict, name: str, locations: dict) -> bool:
     return review["verdict"] == "pass" or bool(required)
 
 
+def _lowered_on(review: dict, names: list[str], locations: dict) -> bool:
+    """Whether Pod changed one of this review's required findings on these paths to advisory.
+
+    The reviewer still saw a problem there, so the review does not speak for an earlier finding on the path."""
+    return any(finding.get("lowered") and (not finding.get("path")
+                                           or locations[review["n"]][finding["path"]] in (None, *names))
+               for finding in review.get("findings", []))
+
+
 def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = None) -> list[dict]:
     """Every finding with whether it is open for this candidate.
 
     A finding is closed by a later completed review, from a worker that changed nothing, that
     raised nothing required on the finding's path, of content that differs from what the finding
     was raised on and that the candidate still holds. A second opinion on the same content does not overrule a finding, a carried review
-    never closes one, and bringing the offending content back reopens it. Otherwise only a
-    waiver closes it.
+    never closes one, and bringing the offending content back reopens it. Neither does a review whose
+    own required finding on that path was changed to advisory. Otherwise only a waiver closes it.
     """
     reviews = state.of("review")
     trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
@@ -88,6 +97,7 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
             wanted = [locations[review["n"]][finding["path"]]] if finding.get("path") else review["paths"]
             closing = next((other for other in later if set(wanted) <= set(other["paths"])
                             and all(_clean(other, name, locations) for name in wanted)
+                            and not _lowered_on(other, wanted, locations)
                             and _corrected(cwd, review["commit"], other, wanted, candidate, trees)), None)
             closed = (f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived
                       else f"passed in entry {closing['n']}" if closing else None)
