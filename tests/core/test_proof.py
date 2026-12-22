@@ -121,6 +121,19 @@ class ProofTests(CoreCase):
         self.assertEqual(proof.open_required(self.repo, fold(before), self.git(self.repo, "rev-parse", "HEAD")), [])
         self.assertEqual(self.entries("widget"), before)
 
+    def test_a_finding_on_a_range_or_list_of_lines_closes_once_the_corrected_file_passes(self):
+        self.implement({"src/a.py": "bad\n", "src/b.py": "b\n"})
+        locations = ["src/a.py:165-169", "src/a.py:120,223", "src/a.py:12-18, 40"]
+        self.review("fail", [{"path": p, "required": True, "text": "wrong"} for p in locations])
+        opened = lambda: [row["path"] for row in proof.open_required(
+            self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))]
+        self.assertEqual(self.uncovered(), ["src/a.py"])      # the other file was examined and is clean
+        self.implement({"src/a.py": "fixed\n"})
+        self.review("pass", paths_=["src/b.py"])
+        self.assertEqual(opened(), locations)
+        self.review("pass", paths_=["src/a.py"])
+        self.assertEqual(opened(), [])
+
     def test_recorded_locations_resolve_only_after_reviewing_current_corrected_content(self):
         self.write_routes(ROUTES + "review_cap: 20\n")      # many failed rounds, never capped
         self.implement({"src/a.py": "bad\n", "src/b.py": "b\n"})
@@ -150,7 +163,8 @@ class ProofTests(CoreCase):
     def test_unknown_malformed_and_ambiguous_locations_do_not_resolve(self):
         self.implement({"src/a.py": "bad\n", "src/a.py:111": "literal\n"})
         locations = ["missing:1", "src/a.py:0", "src/a.py:-1", "src/a.py:1:x",
-                     "src/a.py:1:2:3", "src/a.py:111:2"]  # last could name either tracked file
+                     "src/a.py:1:2:3", "src/a.py:0-4", "src/a.py:4-", "src/a.py:4,", "src/a.py:4-5-6",
+                     "the PR body", "src/a.py:111:2"]  # last could name either tracked file
         self.review("fail", [{"path": p, "required": True, "text": "wrong"} for p in locations])
         self.implement({"src/a.py": "fixed\n", "src/a.py:111": "literal fixed\n"})
         self.review("pass")

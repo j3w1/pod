@@ -15,6 +15,12 @@ from .errors import PodError
 from .state import State
 
 
+_NUMBER = r"[1-9][0-9]*"
+_SPAN = rf"{_NUMBER}(?:-{_NUMBER})?"
+LINES = rf"{_SPAN}(?:, ?{_SPAN})*"            # 12, 12-18, 12,40 or 12-18, 40
+LINE_COLUMN = rf"{_NUMBER}:{_NUMBER}"
+
+
 def checks(state: State, tree: str) -> list[dict]:
     return [fact for fact in state.of("check") if fact.get("tree") == tree]
 
@@ -29,10 +35,9 @@ def finding_paths(cwd: Path, review: dict, *, trees: dict | None = None) -> dict
         if not name:
             continue
         options[name] = {name}
-        for count in (1, 2):
-            parts = name.rsplit(":", count)
-            if len(parts) == count + 1 and all(re.fullmatch(r"[1-9][0-9]*", p) for p in parts[1:]):
-                options[name].add(parts[0])
+        for suffix in (LINES, LINE_COLUMN):
+            if match := re.fullmatch(rf"(.+):{suffix}", name, re.DOTALL):
+                options[name].add(match[1])
     try:
         blobs = gitio.blobs(cwd, review["commit"], list({p for names in options.values() for p in names}), trees=trees)
     except PodError:
