@@ -281,10 +281,7 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
 # --- dispatch --------------------------------------------------------------------------------------
 
 def _normalize_basis(value: object, corrects: list[str] | tuple = ()) -> str | None:
-    """A stated basis. In a correction review it decides, so the id of an earlier finding counts too, and the
-    value is read by its first word: "a2.1: still wrong" and "(b)" state a reason."""
-    if corrects and isinstance(value, str) and (word := re.match(r"[\s(]*([a-z]\w*(?:\.\d+)?)", value.lower())):
-        value = word[1]
+    """A stated basis; in a correction review also the id of the earlier finding whose problem remains."""
     return value if isinstance(value, str) and (value in FINDING_BASES or value in corrects) else None
 
 
@@ -1515,12 +1512,13 @@ def _passed_paths(root: Path, state: State, candidate: str | None) -> list[str]:
     if not against:
         return []
     reviews = {review["n"]: review for review in state.of("review")}
-    blocked: set[str] = set()
+    covered, blocked = set(proof.coverage(root, state, candidate, against)["covered"]), set()
     for row in proof.open_required(root, state, candidate):
         review = reviews[row["review"]]
         at = proof.finding_paths(root, review)[row["path"]] if row.get("path") else None
-        blocked.update([at] if at in review["paths"] else review["paths"])     # "src/" or "a.py: pay()" may mean any of them
-    return sorted(set(proof.coverage(root, state, candidate, against)["covered"]) - blocked)
+        # A location that is no file of the change, such as "src/" or "a.py: pay()", may mean any of them.
+        blocked.update([at] if at in review["paths"] or at in covered else covered)
+    return sorted(covered - blocked)
 
 
 def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preferences, root: Path,

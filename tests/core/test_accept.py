@@ -287,17 +287,6 @@ class AcceptTests(CoreCase):
         self.review("pass")
         self.assertEqual(opened(), [])
 
-    def test_a_correction_review_reads_the_reason_by_its_first_word(self):
-        self.implement({"src/a.py": "a\n"})
-        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
-        self.commit({"src/a.py": "a2\n"})
-        given = ("A", "a ", "a2.1 ", "a2.1: still wrong", "a (real input)", "(b)", "advisory", "a2.10", "nit", "", 3, ["a"])
-        self.review("fail", [{"path": "src/a.py", "required": True, "basis": basis, "text": "x"} for basis in given])
-        stored = self.facts("review")[-1]["findings"]
-        self.assertEqual([row.get("basis") for row in stored],
-                         ["a", "a", "a2.1", "a2.1", "a", "b", "advisory", None, None, None, None, None])
-        self.assertEqual([row["required"] for row in stored], [True] * 6 + [False] * 6)
-
     def test_accept_says_when_a_fixed_mark_came_with_a_failure_that_closes_nothing(self):
         self.implement({"src/a.py": "a\n"})
         self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])

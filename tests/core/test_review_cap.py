@@ -1091,6 +1091,22 @@ class AfterTwoFailuresTests(CoreCase):
                 self.review("fail", [{"path": path, "required": True, "text": "no"}])
                 self.assertIn("no path has passed in this objective yet", self.refused("review_cap", self.review).fix)
 
+    def test_a_finding_on_a_file_outside_its_reviews_paths_never_leaves_that_file_listed_as_passed(self):
+        self.write_routes(ROUTES + "review_cap: 2\n")
+        for index, (path, passed) in enumerate((("src/c.py", "ok.py"), ("src/c.py:1", "ok.py"),
+                                                ("src/", None), ("src/c.py: pay()", None))):
+            with self.subTest(path=path):
+                commands.drop(self.repo, None, why="next case")
+                commands.open_(self.repo, text="Next", objective=f"case{index}", criteria=["it works"])
+                self.commit({"src/a.py": f"{index}\n", "src/c.py": "c\n", "ok.py": "ok\n"})
+                self.review("fail", [{"path": "src/a.py", "required": True, "text": "no"}])
+                self.commit({"src/a.py": f"{index} fixed\n"})
+                self.review("fail", [{"path": path, "required": True, "basis": "a", "text": "the caller breaks"}],
+                            paths_=["src/a.py"])
+                fix = self.refused("review_cap", self.review).fix
+                self.assertNotIn("src/c.py", fix)
+                self.assertIn(passed or "no path has passed in this objective yet", fix)
+
     def test_a_pathless_finding_leaves_no_path_that_passed(self):
         for text in ("a\n", "b\n"):
             self.commit({"a.py": text})

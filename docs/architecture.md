@@ -104,7 +104,7 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   the candidate still holds, passes or fails only over other paths, or marks it fixed, or a
   waiver names it. When
   every path of a finding was already absent at the original review and stays absent, a later
-  passing review covering that path with no required findings (none changed to advisory included) closes it once other paths in
+  passing review covering that path with no required finding and none changed to advisory closes it once other paths in
   that review changed since the original review and the candidate still holds those reviewed
   contents. A second opinion on the same content and a carried review close nothing, and
   bringing the content back reopens it.
@@ -430,7 +430,6 @@ is open is a **correction review**. Pod decides this at dispatch, records the op
 `corrects` on the assignment and names them in the reviewer's task. There a required finding must
 state why it blocks: `"basis"` is the id of one of those findings when its problem remains, `"a"`
 when the fault can really happen here, or `"b"` when it risks a send, money, data or security.
-Pod reads the first word, so `"a2.1: still wrong"` counts.
 `pod accept` records any other required finding as advisory, with its text and `lowered: true`,
 and lists it under `changed_to_advisory`. Such a finding does not block by itself, but the review
 does not close an earlier finding on that file (on any file, when its location is none of the
@@ -757,7 +756,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   the `pod status --all` listing does not. At the cap a review dispatch is
   refused with `review_cap`. Its fix names two ways on, to split the job or to cut it to the parts
   that passed, and lists those paths: the changed paths a review covers and no open required
-  finding touches; a finding whose location is none of the reviewed files blocks them all. It also says whether a re-scope or `--auto-round` is available (or only that the
+  finding touches. While an open finding has a location that is no file of the change, none is
+  listed. It also says whether a re-scope or `--auto-round` is available (or only that the
   automatic round's review is still running). A review
   dispatched under a recorded reviewer exception gets `⚑ ` before the role in its tab title.
 
