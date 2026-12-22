@@ -65,34 +65,110 @@ class ResultsTests(CoreCase):
         self.review("pass")
         self.assertEqual((set(self.table("wrote")), set(self.table("coordinated"))), ({OPUS}, {OPUS}))
 
-    def reviewed_before_accept(self, integrate):
-        """A review dispatched on the branch while the implementer's report still waits to be accepted."""
+    def worker(self, name: str, route: str = "codex/sol/high", **options) -> dict:
+        return commands.dispatch(self.repo, None, role="implement", title=name, spec="Do it.", route=route, reason="test",
+                                 paths_=[f"src/{name}.py"], worktree="new-child", **options)
+
+    def integrate(self, started: dict, commit: str, at: str | None = None) -> None:
+        self.finish(started["task"], {"outcome": "succeeded", "commit": commit})
+        commands.accept(self.repo, None, started["assignment"], integrated=at or commit)
+
+    def wrote(self, before, after=lambda *_: None) -> set[str]:
+        """Who wrote a job: `before` runs up to the first review's dispatch, `after` while that review is out."""
         self.coordinator.return_value = OPUS
         self.opened()
-        writer = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.", route="codex/sol/high",
-                                   reason="test")
-        commit = self.commit({"src/a.py": "a\n"})
-        self.finish(writer["task"], {"outcome": "succeeded", "commit": commit})
+        self.commit({"src/start.py": "start\n"})
+        kept = before()
         review = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.", route="codex/sol/high", reason="r")
-        integrate(writer, commit)
+        after(*kept)
         self.finish(review["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         commands.accept(self.repo, None, review["assignment"])
         return set(self.table("wrote"))
 
-    def test_a_worker_accepted_after_the_review_of_its_commit_was_dispatched_still_wrote_it(self):
-        self.assertEqual(self.reviewed_before_accept(
-            lambda writer, commit: commands.accept(self.repo, None, writer["assignment"], integrated=commit)), {SOL})
+    def one(self) -> tuple:
+        return self.worker("a"), self.commit({"src/a.py": "a\n"})
 
-    def test_a_worker_whose_work_the_review_may_not_have_read_leaves_the_writer_unknown(self):
-        def elsewhere(writer, _):
-            later = self.commit({"src/b.py": "b\n"})
-            self.finish(writer["task"], {"outcome": "succeeded", "commit": later})
-            commands.accept(self.repo, None, writer["assignment"], integrated=later)
-        self.assertEqual(self.reviewed_before_accept(elsewhere), {"unknown"})
+    def two(self) -> tuple:
+        """Two workers, the second's commit on top of the first's."""
+        first, second = self.worker("a"), self.worker("b", "claude/opus/high")
+        return first, self.commit({"src/a.py": "a\n"}), second, self.commit({"src/b.py": "b\n"})
+
+    def test_a_worker_accepted_after_the_review_of_its_commit_was_dispatched_wrote_it(self):
+        self.assertEqual(self.wrote(self.one, self.integrate), {SOL})
+
+    def test_it_also_wrote_it_when_a_later_commit_integrated_it(self):
+        self.assertEqual(self.wrote(self.one, lambda started, commit: self.integrate(
+            started, commit, at=self.commit({"src/b.py": "b\n"}))), {SOL})
+
+    def test_a_scout_still_out_and_a_worker_dispatched_after_the_review_wrote_none_of_it(self):
+        def scouted():
+            commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.", route="codex/sol/high", reason="r")
+            self.commit({"src/a.py": "a\n"})
+            return ()
+
+        def later():
+            self.commit({"src/b.py": "b\n"})
+            self.integrate(self.worker("c"), self.commit({"src/c.py": "c\n"}))
+        self.assertEqual(self.wrote(scouted, later), {OPUS})
+
+    def test_a_worker_never_accepted_leaves_the_writer_unknown_also_once_the_job_ended(self):
+        self.assertEqual(self.wrote(self.one), {"unknown"})
+        commands.drop(self.repo, None, why="done")
+        self.assertEqual(set(self.table("wrote")), {"unknown"})
+
+    def test_a_second_worker_accepted_late_is_unknown_beside_the_one_that_is_known(self):
+        self.assertEqual(self.wrote(self.two, lambda first, a, second, b: (self.integrate(first, a), self.integrate(second, b))),
+                         {"claude/opus", "unknown"})
+
+    def test_workers_accepted_before_the_review_both_wrote_it(self):
+        def both():
+            first, a, second, b = self.two()
+            self.integrate(first, a)
+            self.integrate(second, b)
+            return ()
+        self.assertEqual(self.wrote(both), {SOL, "claude/opus"})
 
     def test_a_discarded_worker_wrote_nothing(self):
-        self.assertEqual(self.reviewed_before_accept(
-            lambda writer, _: commands.accept(self.repo, None, writer["assignment"], discarded=True)), {OPUS})
+        self.assertEqual(self.wrote(self.one, lambda started, commit: (
+            self.finish(started["task"], {"outcome": "succeeded", "commit": commit}),
+            commands.accept(self.repo, None, started["assignment"], discarded=True))), {OPUS})
+
+    def test_a_worker_that_started_from_the_reviewed_commit_or_changed_nothing_wrote_none_of_it(self):
+        head = lambda: self.git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.wrote(lambda: (self.worker("a"),),
+                                    lambda started: self.integrate(started, self.commit({"src/a.py": "a\n"}))), {OPUS})
+        commands.drop(self.repo, None, why="done")
+
+        def idle():
+            self.integrate(self.worker("a"), head())
+            self.commit({"src/c.py": "c\n"})
+            return ()
+        commands.open_(self.repo, text="Another", objective="another", criteria=["x"])
+        idle()
+        self.review("pass")
+        self.assertEqual(self.table("wrote"), {OPUS: {"jobs": 2, "first_pass": 2, "first_pass_rate": 1.0, "rounds": 1, "minutes": 0}})
+
+    def test_a_result_the_reviewed_commit_does_not_hold_is_unknown_and_one_it_holds_is_known(self):
+        def copied(started, commit, reviewed):
+            self.integrate(started, commit, at=reviewed)
+        def beside(text):
+            def before():
+                started = self.worker("a")
+                self.git(self.repo, "switch", "-q", "-c", f"child{len(text)}")
+                commit = self.commit({"src/a.py": "a\n"})
+                self.git(self.repo, "switch", "-q", "work")
+                return started, commit, self.commit({"src/a.py": text, "src/more.py": "more\n"})
+            return before
+        self.assertEqual(self.wrote(beside("a\n"), copied), {SOL})
+        commands.drop(self.repo, None, why="done")
+        self.commit({"src/a.py": None, "src/more.py": None})
+        commands.open_(self.repo, text="Another", objective="another", criteria=["x"])
+        started, commit, reviewed = beside("other\n")()
+        task = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.", route="codex/sol/high", reason="r")
+        copied(started, commit, reviewed)
+        self.finish(task["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, task["assignment"])
+        self.assertEqual({model: row["jobs"] for model, row in self.table("wrote").items()}, {SOL: 1, "unknown": 1})
 
     def test_the_review_dispatched_first_is_the_first_whichever_is_accepted_first(self):
         self.opened()

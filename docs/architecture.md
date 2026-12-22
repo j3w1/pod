@@ -555,9 +555,12 @@ in which a closed or dropped objective holds nothing.
   and `unreadable`. It covers open and ended objectives on this host, from Pod's own files.
   A job is an objective with a review that counts toward `review_cap`; a round is a distinct
   reviewed commit or plan. A job belongs to the models that had written and coordinated it when
-  its first review was dispatched: each worker whose integrated result was accepted by then or is
-  the reviewed commit, else the coordinator. When another worker was still out at that dispatch and
-  was integrated later, the log does not say whether the review read its work, so the writer is `unknown`. So a job two models wrote counts for both, and a coordinator's additions to a
+  its first review was dispatched. Its writers are the workers dispatched before that review whose
+  integrated result was accepted by then, or whose result is the reviewed commit; when there are
+  none, the coordinator. A discarded or refused worker, one that changed nothing and one that started
+  from the reviewed commit wrote none of it. For any other worker dispatched before that review the
+  log does not say whether the review read its work, so `unknown` is counted as a writer, beside
+  those that are known. So a job two models wrote counts for both, and a coordinator's additions to a
   worker's job are not shown. `minutes` is null when no job of that model ended on a pass.
   The one recorded input is `coordinator` on an assignment: the `agent/model` that the nearest agent process
   above Pod states on its own command line, because Orca does not report a coordinator's model.
