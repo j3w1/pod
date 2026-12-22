@@ -2,7 +2,7 @@ import errno
 import os
 from unittest import mock
 
-from pod import cli, commands, gate, log, orca
+from pod import cli, commands, gate, log, orca, results
 from pod.errors import PodError
 from tests.core.support import CoreCase, ROUTES
 
@@ -332,6 +332,14 @@ class FolderWorkspaceTests(CoreCase):
                              title="r", spec="Review plan B.", route="claude/opus/high", reason="r", after="a1",
                              why="a1 failed", **call)
 
+    def test_a_plan_review_needs_no_ready_check(self):
+        (self.folder / ".pod").mkdir()
+        (self.folder / ".pod/config.yaml").write_text("schema: pod-project/v1\nready_check: 'false'\n")
+        self.opened()
+        ask = dict(role="review", title="plan", spec="Review the plan.", route="codex/sol/high", reason="r")
+        self.assertTrue(commands.dispatch(self.folder, "layout", dry_run=True, **ask)["ok"])
+        self.assertEqual(commands.dispatch(self.folder, "layout", **ask)["assignment"], "a1")
+
     def test_a_plan_is_one_review_round_however_often_it_fails(self):
         self.write_routes(ROUTES + PROFILES + "review_agents: [codex]\n")
         self.opened()
@@ -344,6 +352,7 @@ class FolderWorkspaceTests(CoreCase):
         review("Review plan A.")
         review("Review plan A.\n")                                  # the reviewer receives the same text
         self.assertEqual(commands.status(self.folder, "layout", remote=False)["review_rounds"]["failed"], 1)
+        self.assertEqual(results.per_model(typed=True)["wrote"][0]["rounds"], 1)
         review("Review plan B.")
         self.refused("review_cap", commands.dispatch, self.folder, "layout", role="review", title="plan",
                      spec="Review plan C.", route="codex/sol/high", reason="r")

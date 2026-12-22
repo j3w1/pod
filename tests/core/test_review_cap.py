@@ -1107,6 +1107,13 @@ class AfterTwoFailuresTests(CoreCase):
                 self.assertNotIn("src/c.py", fix)
                 self.assertIn(passed or "no path has passed in this objective yet", fix)
 
+    def test_a_finding_on_a_changed_file_no_review_covered_leaves_the_other_paths_passed(self):
+        self.write_routes(ROUTES + "review_cap: 1\n")
+        self.commit({"src/a.py": "a\n", "src/c.py": "c\n", "ok.py": "ok\n"})
+        self.review("pass", paths_=["ok.py"])
+        self.review("fail", [{"path": "src/c.py", "required": True, "text": "the caller breaks"}], paths_=["src/a.py"])
+        self.assertIn("the parts that passed (ok.py, src/a.py)", self.refused("review_cap", self.review).fix)
+
     def test_a_pathless_finding_leaves_no_path_that_passed(self):
         for text in ("a\n", "b\n"):
             self.commit({"a.py": text})
