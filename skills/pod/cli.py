@@ -23,14 +23,16 @@ def parser() -> argparse.ArgumentParser:
     top.add_argument("--version", action="version", version=__version__)
     sub = top.add_subparsers(dest="command", required=True)
 
-    def command(name: str, text: str, *, objective: bool = True) -> argparse.ArgumentParser:
-        one = sub.add_parser(name, help=text, description=text)
+    def command(name: str, text: str, *, objective: bool = True, rare: str | None = None) -> argparse.ArgumentParser:
+        one = sub.add_parser(name, help=text, description=text, epilog=rare)
         one.add_argument("--json", action="store_true", help="print the result as JSON")
         if objective:
             one.add_argument("--objective", "-o", metavar="ID", help="default: the open objective of this worktree")
         return one
 
-    one = command("open", "Open an objective from an issue or a sentence and return its criteria.")
+    one = command("open", "Open an objective from an issue or a sentence and return its criteria.",
+                  rare="Failed review rounds count for a line of work: --continues carries them over, and so does reopening an "
+                       "issue whose last objective ended on a failed review, or unreviewed with rounds it had taken over.")
     one.add_argument("--issue", metavar="N", help="issue number, owner/name#number or URL")
     one.add_argument("--text", help="the objective in a sentence, when there is no issue")
     one.add_argument("--criterion", action="append", metavar="TEXT", help="state a criterion yourself (repeatable)")
@@ -43,7 +45,12 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--seat", action="store_true",
                      help="with --no-delivery: mark a standing seat objective that closes or drops only with --words")
 
-    one = command("dispatch", "Start one supervised worker through Orca.")
+    one = command("dispatch", "Start one supervised worker through Orca.",
+                  rare="Without --profile or --route Pod uses the Pin, else the role's default profile. A review takes the first "
+                       "usable route of its profile; Anthropic routes come last and need --words to go earlier. A follow-up keeps "
+                       "its worker's route, so while that agent is on hold wait, or dispatch fresh; also dispatch fresh when "
+                       "the job changed or the worker's context is spent. A message sent to a worker through Orca itself is "
+                       "work Pod never reads.")
     one.add_argument("--role", choices=("implement", "review", "investigate"))
     one.add_argument("--profile", metavar="NAME", help="profile from config.yaml (sets role, route order and +mcp)")
     one.add_argument("--title", help="short task title")
@@ -69,7 +76,11 @@ def parser() -> argparse.ArgumentParser:
                      help="send the next step of the same investigation to that investigate worker")
     one.add_argument("--words", help="review exception: the person's own words allowing this agent")
 
-    one = command("accept", "Read a finished worker's result and record it with your decision.")
+    one = command("accept", "Read a finished worker's result and record it with your decision.",
+                  rare="A worker that stopped without reporting: read its pane to see why, then settle it with --refused when its "
+                       "provider refused the work, or --discarded, and dispatch again. Pod settles it only once Orca proves "
+                       "that it stopped; for a live worker with no report Pod asks Orca to stop it first. A refused attempt does "
+                       "not count as a review round. Repeating accept returns the recorded decision.")
     one.add_argument("assignment")
     one.add_argument("--integrated", metavar="COMMIT", help="the commit that now holds its work")
     one.add_argument("--discarded", action="store_true",
@@ -78,7 +89,14 @@ def parser() -> argparse.ArgumentParser:
                      help="provider refused without a report (void for automatic refusal routing); settles a worker Orca already shows stopped without sending a stop, or stops and settles a live unreported worker")
     one.add_argument("--why", help="reason, when discarding or settling a refusal")
 
-    one = command("record", "Record what only you know: a criterion met, a decision, a person's words, the note.")
+    one = command("record", "Record what only you know: a criterion met, a decision, a person's words, the note.",
+                  rare="At the review cap: --recommend TEXT, on its own, proposes an answer that status shows. In a host-verified away "
+                       "window --delegated KIND --card REF records the approved card: one-more-round clears the counted "
+                       "failures, split keeps them, and scope (with --scope TEXT, the approved text) clears them. It never "
+                       "authorizes a merge, waives a finding or closes a seat; a later --decision with --words replaces it. "
+                       "When a provider refuses the coordinator, someone else, such as the repository lead, records that from the "
+                       "objective's own worktree or folder workspace with --coordinator-refused --run RUN --terminal HANDLE "
+                       "--why TEXT, on its own.")
     one.add_argument("--met", action="append", metavar="CRITERION")
     one.add_argument("--facts", action="extend", type=_list, metavar="N,N",
                      help="fact numbers that prove the criteria named with --met (repeatable)")
@@ -93,7 +111,7 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--withdraw", action="store_true", help="withdraw the authorization")
     one.add_argument("--words",
                      help="the person's own words for a waiver, authorization, scope change, decision or seat closure")
-    one.add_argument("--carried", metavar="REFERENCE", help="a review carried from an earlier record")
+    one.add_argument("--carried", metavar="REFERENCE", help="a review carried from an earlier record; it closes no required finding")
     one.add_argument("--commit", help="with --carried: the reviewed commit")
     one.add_argument("--paths", action="extend", type=_list, metavar="A,B",
                      help="with --carried: the reviewed paths (repeatable)")
@@ -105,7 +123,8 @@ def parser() -> argparse.ArgumentParser:
                      help="record a host-verified answer (one-more-round, split or scope) with --card")
     one.add_argument("--card", metavar="REF", help="the host card reference for --delegated")
     one.add_argument("--auto-round", action="store_true",
-                     help="use the one automatic extra review round when review_auto_round is enabled")
+                     help="on its own, with --why: use the one automatic extra review round, for a narrow, risk-free fix, "
+                          "when the person enabled review_auto_round")
     one.add_argument("--note", metavar="TEXT", help="the continuation note: what a fresh conversation needs to go on")
     one.add_argument("--wait", action="append", metavar="TYPE:VALUE",
                      help="record a structured wait (repeatable; types: release, owner, designer, issue, parked); --note may join it")
@@ -130,7 +149,11 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--commit", help="with --check: the exact candidate to judge (default: HEAD)")
 
     command("resume", "Continue an objective from this conversation.")
-    one = command("drop", "Stop an objective. A dropped objective holds nothing.")
+    one = command("drop", "Stop an objective. A dropped objective holds nothing.",
+                  rare="Two kinds can be dropped from elsewhere with --objective ID. A Git objective whose issue is closed, whose "
+                       "worktree is gone and whose Run has no coordinator: from another checkout of its repository, by the "
+                       "lead the host verifies or with the owner's --words; its Run and workers stay as they are. A folder "
+                       "objective whose workspace Orca no longer lists: from any terminal.")
     one.add_argument("--why", required=True)
     one.add_argument("--words", help="the owner's words for an orphaned Git objective, or j3w1's or the Director's "
                                     "words for a --seat objective (required for seats)")
