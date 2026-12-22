@@ -29,17 +29,19 @@ def finding_paths(cwd: Path, review: dict, *, trees: dict | None = None) -> dict
     """Resolve locations in their original reviewed tree without changing recorded evidence.
 
     `trees` is the caller's cache of tree listings for one computation."""
+    return _resolve(cwd, review["commit"], [row["path"] for row in review.get("findings", []) if row.get("path")], trees)
+
+
+def _resolve(cwd: Path, commit: str, given: list[str], trees: dict | None) -> dict:
+    """The file each written location names in one commit's tree, or None when it names no single file."""
     options = {}
-    for finding in review.get("findings", []):
-        name = finding.get("path")
-        if not name:
-            continue
+    for name in given:
         options[name] = {name}
         for suffix in (LINES, LINE_COLUMN):
-            if match := re.fullmatch(rf"(.+):{suffix}", name, re.DOTALL):
+            if match := re.fullmatch(rf"(.*):{suffix}", name, re.DOTALL):
                 options[name].add(match[1])
     try:
-        blobs = gitio.blobs(cwd, review["commit"], list({p for names in options.values() for p in names}), trees=trees)
+        blobs = gitio.blobs(cwd, commit, list({p for names in options.values() for p in names}), trees=trees)
     except PodError:
         return dict.fromkeys(options)  # an unavailable original tree proves no path identity
     result = {}
@@ -68,14 +70,33 @@ def _clean(review: dict, name: str, locations: dict) -> bool:
     return review["verdict"] == "pass" or bool(required)
 
 
+def _lowered_on(review: dict, names: list[str], locations: dict) -> bool:
+    """Whether Pod changed one of this review's required findings on these paths to advisory.
+
+    The reviewer still saw a problem there, so the review does not speak for an earlier finding on the path.
+    A location that is none of the reviewed files, such as a directory, may mean any of them."""
+    for finding in review.get("findings", []):
+        if finding.get("lowered"):
+            at = locations[review["n"]][finding["path"]] if finding.get("path") else None
+            if at in names or at not in review["paths"]:
+                return True
+    return False
+
+
 def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = None) -> list[dict]:
     """Every finding with whether it is open for this candidate.
 
     A finding is closed by a later completed review, from a worker that changed nothing, that
     raised nothing required on the finding's path, of content that differs from what the finding
     was raised on and that the candidate still holds. A second opinion on the same content does not overrule a finding, a carried review
-    never closes one, and bringing the offending content back reopens it. Otherwise only a
-    waiver closes it.
+    never closes one, and bringing the offending content back reopens it. Neither does a review whose
+    own required finding on that path was changed to advisory. Otherwise only a waiver closes it.
+
+    A correction review may mark the finding instead, and then only its mark speaks for that review.
+    Still open raises the finding on the content that review read as well, and whatever closes the
+    finding must differ from every content it was raised on: once a review said still open, a change
+    to some other file is no correction, even when the finding's own file is gone. Fixed closes it
+    through the files the mark names, wherever they are (`_unfixed`).
     """
     reviews = state.of("review")
     trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
@@ -86,20 +107,69 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
         later = [other for other in reviews if other["n"] > review["n"] and not other.get("carried")]
         for finding in review.get("findings", []):
             wanted = [locations[review["n"]][finding["path"]]] if finding.get("path") else review["paths"]
-            closing = next((other for other in later if set(wanted) <= set(other["paths"])
-                            and all(_clean(other, name, locations) for name in wanted)
-                            and _corrected(cwd, review["commit"], other, wanted, candidate, trees)), None)
-            closed = (f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived
-                      else f"passed in entry {closing['n']}" if closing else None)
-            rows.append({**finding, "review": review["n"], "open": closed is None, "closed": closed})
+            marks = {other["n"]: row for other in later for row in other.get("marks") or [] if row["finding"] == finding["id"]}
+            raised = [review["commit"], *(other["commit"] for other in later
+                                          if other["n"] in marks and not marks[other["n"]]["fixed"])]
+            closed = f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived else None
+            unfixed = None
+            for other in later if closed is None else ():
+                mark = marks.get(other["n"])
+                if mark:
+                    if not mark["fixed"]:
+                        continue
+                    unfixed = _unfixed(cwd, raised, other, mark["files"], candidate, locations, trees)
+                    if unfixed is None:
+                        closed = f"fixed in entry {other['n']}"
+                        break
+                elif (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
+                      and not _lowered_on(other, wanted, locations)
+                      and _corrected(cwd, raised[0], other, wanted, candidate, trees)
+                      and all(_corrected(cwd, commit, other["commit"], wanted, candidate, trees) for commit in raised[1:])):
+                    closed = f"passed in entry {other['n']}"
+                    break
+            rows.append({**finding, "review": review["n"], "open": closed is None, "closed": closed,
+                         **({"unfixed": unfixed} if unfixed and closed is None else {})})
     return rows
+
+
+def finding_closed(cwd: Path, state: State, finding: str, candidate: str, *, trees: dict | None = None) -> str | None:
+    """What closed this finding for this commit, or None while it is open. An unknown finding is not closed.
+
+    For a host that runs its own merge gate: the one answer that also counts waivers and reviewers' marks."""
+    return next((row["closed"] for row in findings(cwd, state, candidate, trees=trees) if row["id"] == finding), None)
+
+
+def _unfixed(cwd: Path, raised: list[str], review: dict, files: list[str], candidate: str, locations: dict,
+             trees: dict) -> str | None:
+    """Why the files a reviewer named as the fix do not bear it out, or None when they do.
+
+    `raised` is the commit the finding was raised on, then each one a reviewer marked still open. At
+    least one file is named, and each changed since the first, was covered by this review with
+    nothing required on it, and is still in the candidate as reviewed. Together they differ from
+    each later one, where part of the fix may already have been in place.
+    """
+    general = ("a mark counts only in a completed independent review, when every named file changed since the finding, "
+               "was in the review's paths and has nothing required on it")
+    if review["verdict"] == "fail" and not any(finding.get("required") for finding in review.get("findings", [])):
+        return "a failed review with no required finding left closes nothing"
+    names = list(_resolve(cwd, review["commit"], files, trees).values())
+    if not names or not set(names) <= set(review["paths"]) or not all(_clean(review, name, locations) for name in names):
+        return general
+    try:
+        then, now, before, *again = (gitio.blobs(cwd, commit, names, trees=trees)
+                                     for commit in (review["commit"], candidate, *raised))
+    except PodError:
+        return general
+    if then != now or any(then[name] == before[name] for name in names):
+        return general
+    return "the named files are the same as when a review marked the finding still open" if then in again else None
 
 
 def _corrected(cwd: Path, raised: str, passed: dict | str, names: list[str], candidate: str, trees: dict) -> bool:
     """The passing review saw different content than the finding did, and the candidate holds that content.
 
     When every finding path was already absent at the original review and stays absent, a later
-    passing review with no required findings closes it if other paths in that review changed since
+    passing review with no required findings, none changed to advisory included, closes it if other paths in that review changed since
     the original review and the candidate still holds those reviewed contents.
 
     `passed` is the passing review, or only its commit (the shape CE Dev's merge-ready gate passes);
@@ -115,7 +185,7 @@ def _corrected(cwd: Path, raised: str, passed: dict | str, names: list[str], can
             return True
         if not (then and all(value is None for value in then.values())
                 and passed.get("verdict") == "pass"
-                and not any(item.get("required") for item in passed.get("findings", []))):
+                and not any(item.get("required") or item.get("lowered") for item in passed.get("findings", []))):
             return False
         before = gitio.blobs(cwd, raised, passed["paths"], trees=trees)
         reviewed = gitio.blobs(cwd, passed["commit"], passed["paths"], trees=trees)

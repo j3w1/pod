@@ -89,7 +89,7 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--add-criterion", action="append", metavar="TEXT")
     one.add_argument("--after-merge", action="append", metavar="CRITERION", help="it can only be proved after the merge")
     one.add_argument("--check", metavar="COMMAND", help="run a check now and record its observed exit")
-    one.add_argument("--waive", metavar="FINDING")
+    one.add_argument("--waive", metavar="FINDING", help="the person dismisses a required finding; needs --why and --words")
     one.add_argument("--authorize", action="store_true", help="authorize merging the current commit")
     one.add_argument("--standing", action="store_true", help="with --authorize: cover every delivery of this objective")
     one.add_argument("--withdraw", action="store_true", help="withdraw the authorization")

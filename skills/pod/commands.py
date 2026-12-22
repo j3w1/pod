@@ -27,6 +27,14 @@ REVIEW_FORMAT = (
     '"required": true, "text": "<what is wrong and why>"}], "summary": "<one or two sentences>"}\n'
     'A finding may carry an optional "basis" ("a", "b" or "advisory") when the project\'s review rules ask for one.'
 )
+CORRECTION_FORMAT = (
+    REVIEW_FORMAT.partition("\n")[0].replace('"required": true, ', '"required": true, "basis": "<finding id, a or b>", ')
+    + '\nEvery required finding must carry a "basis": the id of the earlier finding above whose problem remains, '
+    '"a" when the fault can really happen here, or "b" when it risks a send, money, data or security. '
+    "Pod records a required finding without one of these as advisory."
+)
+MARKS_FORMAT = ('"marks": [{"finding": "a2.1", "fixed": true, "files": ["<file whose change fixed it>"]}, '
+                '{"finding": "a2.2", "fixed": false}]')
 FINDING_BASES = ("a", "b", "advisory")
 PROVIDER_REFUSAL = "provider_refusal"
 CHECK_SOURCE = "run by pod"          # a check Pod ran and observed; a worker's own is "reported by aN"
@@ -274,12 +282,13 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
 
 # --- dispatch --------------------------------------------------------------------------------------
 
-def _normalize_basis(value: object) -> str | None:
-    return value if isinstance(value, str) and value in FINDING_BASES else None
+def _normalize_basis(value: object, corrects: list[str] | tuple = ()) -> str | None:
+    """A stated basis; in a correction review also the id of the earlier finding whose problem remains."""
+    return value if isinstance(value, str) and (value in FINDING_BASES or value in corrects) else None
 
 
 def _basis_tag(finding: dict) -> str:
-    basis = _normalize_basis(finding.get("basis"))
+    basis = finding.get("basis")                     # normalised when it was recorded
     if basis:
         return f" (basis: {basis})"
     if finding.get("required"):
@@ -290,6 +299,34 @@ def _basis_tag(finding: dict) -> str:
 def _format_finding(row: dict, *, kind: bool = True) -> str:
     label = f" {'required' if row.get('required') else 'advisory'}" if kind else ""
     return f"{row['id']}{label}{_basis_tag(row)} {row['path'] or ''}: {_line(row['text'])}"
+
+
+def _marks(stated: object, known: list[str]) -> list[dict]:
+    """The reviewer's word on each earlier finding its brief listed. Anything else is no mark.
+
+    A finding marked twice in one result keeps the still-open mark."""
+    found: dict[str, dict] = {}
+    for item in stated if isinstance(stated, list) else []:
+        if not isinstance(item, dict) or item.get("finding") not in known or not isinstance(item.get("fixed"), bool):
+            continue
+        files = item.get("files") if isinstance(item.get("files"), list) else []
+        if item["finding"] not in found or not item["fixed"]:
+            found[item["finding"]] = {"finding": item["finding"], "fixed": item["fixed"],
+                                      "files": [name.strip() for name in files if isinstance(name, str) and name.strip()]}
+    return list(found.values())
+
+
+def _mark_lines(root: Path, state: State, review: dict) -> list[str]:
+    """Each mark with what it did for the reviewed commit."""
+    lines, rows = [], {row["id"]: row for row in proof.findings(root, state, review["commit"])}
+    for mark in review["marks"]:
+        if not mark["fixed"]:
+            lines.append(f"{mark['finding']} still open")
+            continue
+        by = f"{mark['finding']} fixed by {', '.join(mark['files']) or 'no named file'}"
+        row = rows[mark["finding"]]
+        lines.append(f"{by}: closed ({row['closed']})" if row["closed"] else f"{by}: stays open, because {row['unfixed']}")
+    return lines
 
 
 def _reviewer_note_lines(state: State, *, commit: str | None = None) -> list[str]:
@@ -348,6 +385,10 @@ def packet(state: State, assignment: dict, spec: str) -> str:
                   "- Mark a finding required only when the change must not merge without it.",
                   "- `outcome` says whether you completed the review; `verdict` says whether the change passes.",
                   "- Include brief `notes` (checked invariants or partial progress) in your result JSON so findings persist across handoffs."]
+        if assignment.get("corrects"):
+            lines.append("- This is a correction review. A finding blocks here only if an earlier problem listed below remains, the "
+                         "fault can really happen here, or it risks a send, money, data or security. State which as its `basis`; "
+                         "report everything else as advisory.")
         if assignment.get("context"):
             lines.append("- Read as context: " + ", ".join(assignment["context"]))
     else:
@@ -360,13 +401,23 @@ def packet(state: State, assignment: dict, spec: str) -> str:
         prior_notes = _reviewer_note_lines(state, commit=assignment["base"])
         if prior_notes:
             lines += ["", "## Prior reviewer notes", "", *prior_notes]
+        if corrects := assignment.get("corrects"):
+            lines += ["", "## Earlier findings still open", "",
+                      *("- " + _format_finding(row, kind=False) for review in state.of("review")
+                        for row in review["findings"] if row["id"] in corrects), "",
+                      "Check each one against this commit and add your answers to the result object:", "", MARKS_FORMAT, "",
+                      "- Fixed: name every file whose change fixed it, even when that is not the file the finding names. Name only",
+                      "  paths you review here that changed since the finding was raised; any other name keeps the finding open.",
+                      "- Still open: also report what remains as a required finding, on the file that must change, with the",
+                      "  earlier finding's id as its `basis`.",
+                      "- Leave out a finding you could not check, and say so in `notes`.", ""]
     lines += ["- Report what you observed. If something could not be run or read, say so; never report it as passed.",
               "- Leave this terminal's name as it is.", "",
               "## Result", "",
               "Finish through Orca as its instructions say. The body of your final worker_done message must end with",
               "this JSON object, filled in, on its own line. It is the only part of your report that is read by software;",
               "without it your " + ("verdict is not recorded" if role == "review" else "result commit and checks are not recorded") + ".",
-              "", REVIEW_FORMAT if role == "review" else RESULT_FORMAT]
+              "", (CORRECTION_FORMAT if assignment.get("corrects") else REVIEW_FORMAT) if role == "review" else RESULT_FORMAT]
     return "\n".join(lines) + "\n"
 
 
@@ -613,7 +664,8 @@ def _validate_dry_run_review_exception(folded: State | None, root: Path | None, 
     return False, None
 
 
-def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, strict: bool = True) -> list[str]:
+def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, strict: bool = True,
+                  trees: dict | None = None) -> list[str]:
     against = gitio.merge_base(root, base, f"origin/{state.objective['target']}") or gitio.merge_base(
         root, base, state.objective["target"])
     if not against:
@@ -622,7 +674,13 @@ def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, str
         raise PodError("target_unknown", f"The target branch {state.objective['target']} is not in this repository.",
                        fix="fetch it, then dispatch the review again")
     changed = set(gitio.changed(root, against, base))
+    unsettled = {row["review"] for row in proof.open_required(root, state, base, trees=trees)}
     for review in state.of("review"):
+        if review["n"] in unsettled and gitio.known(root, review["commit"]):
+            # The fix may be another file put back as the target has it, so it has no target diff either.
+            if before := gitio.merge_base(root, review["commit"], against):
+                changed.update(set(gitio.changed(root, before, review["commit"]))
+                               & set(gitio.changed(root, review["commit"], base)))
         locations = proof.finding_paths(root, review)
         wanted = {locations[item["path"]] for item in review.get("findings", [])
                   if item.get("required") and item.get("path")}
@@ -1095,13 +1153,14 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         context = gitio.declared(context, keep_root=True)
         match_paths = paths_
         plan_digest = _plan_digest(spec) if in_folder else None
+        trees: dict = {}
         if not in_folder:
             eff_role = role
             if eff_role is None and profile:
                 prof_obj = routefile.effective_profiles(preferences, objective=state.id).get(profile)
                 eff_role = prof_obj.role if prof_obj else None
             if eff_role == "review":
-                match_paths = _review_paths(root, state, base, paths_, strict=False)
+                match_paths = _review_paths(root, state, base, paths_, strict=False, trees=trees)
         res, exception, refused_override, _preview_note, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
             author_families=authors, author_routes=author_routes, reviewer_notes=notes,
@@ -1116,13 +1175,14 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         role = res.role
         route = res.route
         counts = _check_worker_cap(preferences, role, target, state, writer=writer, new_run_lock=new_run_lock)
-        auto_round_claim = ready_note = None
+        auto_round_claim, corrects, ready_note = None, [], None
         if role == "review":
-            auto_round_claim = _refuse_at_cap(state, target, preferences)
+            auto_round_claim = _refuse_at_cap(state, target, preferences, root, base)
         if role == "review" and in_folder:
             pass                    # a plan review reads the task text; there is no commit or change to bind it to
         elif role == "review":
-            paths_ = _review_paths(root, state, base, paths_, strict=True)
+            paths_ = _review_paths(root, state, base, paths_, strict=True, trees=trees)
+            corrects = [row["id"] for row in proof.open_required(root, state, base, trees=trees)]
             ready_note = _require_ready(root, state, base)
         elif role == "implement":
             live = _live(state)
@@ -1154,6 +1214,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                       "route_skips": route_skips,
                       **({"reason": res.reason} if res.reason else {}),
                       **({"context": context} if context else {}),
+                      **({"corrects": corrects} if corrects else {}),
                       **({"plan": plan_digest} if role == "review" and in_folder and plan_digest else {}),
                       **({"author_families": sorted(authors)} if role == "review" else {}),
                       **({"auto_round": auto_round_claim} if auto_round_claim else {}),
@@ -1426,7 +1487,24 @@ def _auto_round_allowance(state: State, target: Path) -> dict | None:
     return {"status": "free", "fact": fact_key}
 
 
-def _review_point(state: State, target: Path, preferences: routefile.Preferences) -> tuple[dict, list[str], dict | None]:
+def _problems_left(root: Path, state: State, target: Path, candidate: str | None = None) -> int:
+    """How many problems reviewers left open on the candidate; a finding that repeats an open one is the same problem.
+
+    An objective with no review of its own yet answers for the line of work it continues. A folder objective has no
+    candidate, so nothing is open on one."""
+    if folder(state):
+        return 0
+    states = [state] if state.of("review") else [one for _, one in _lineage(state, target)]
+    left = 0
+    for one in states:
+        rows = proof.open_required(root, one, candidate or gitio.commit(root))
+        ids = {row["id"] for row in rows}
+        left += sum(row.get("basis") not in ids for row in rows)
+    return left
+
+
+def _review_point(state: State, target: Path, preferences: routefile.Preferences, root: Path,
+                  candidate: str | None = None) -> tuple[dict, list[str], dict | None]:
     """Review counts, failed review ids awaiting a person decision, and any automatic allowance.
 
     A round is a distinct reviewed target (a commit, or a folder review's plan) that a review failed; two
@@ -1436,19 +1514,25 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per line of
     work (`_lineage`); after that an `auto_round` fact (when enabled by the person, once per objective) allows
     one review assignment at the cap (re-usable only if void, discarded or a provider refusal; spent by any
-    other recorded result). A person's decision or a verified one-more-round clears the failures.
+    other recorded result), and only while one or two problems are open (`_problems_left`). A person's decision
+    or a verified one-more-round clears the failures.
     """
     uncounted, rescoped = _uncounted(state, target)
+    allowance = _auto_round_allowance(state, target)
+    ungranted = preferences.review_auto_round and allowance is None
+    narrow = ((ungranted or (allowance or {}).get("status") == "free")
+              and 1 <= _problems_left(root, state, target, candidate) <= 2)
     rounds = {
         "failed": len(set(uncounted.values())),
         "cap": preferences.review_cap,
         "rescope_left": 0 if rescoped else 1,
-        "auto_round_left": 1 if (preferences.review_auto_round and not state.of("auto_round")) else 0,
+        "auto_round_left": 1 if ungranted and narrow else 0,
     }
     if state.closed or rounds["failed"] < rounds["cap"]:
         return rounds, [], None
-    allowance = _auto_round_allowance(state, target)
-    if not rescoped or rounds["auto_round_left"] or (allowance and allowance["status"] != "spent"):
+    if allowance and allowance["status"] == "free" and not narrow:
+        allowance = {**allowance, "status": "withheld"}
+    if not rescoped or rounds["auto_round_left"] or (allowance and allowance["status"] in ("free", "pending")):
         return rounds, [], allowance
     failures = sorted(uncounted)
     # Split and historically recorded park answer without resetting the count.
@@ -1457,8 +1541,26 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     return rounds, failures, allowance
 
 
-def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preferences) -> str | None:
-    rounds, pending, allowance = _review_point(state, target, preferences)
+def _passed_paths(root: Path, state: State, candidate: str | None) -> list[str]:
+    """The candidate's changed paths a review covers and no open required finding touches."""
+    against = candidate and (gitio.merge_base(root, candidate, f"origin/{state.objective['target']}")
+                             or gitio.merge_base(root, candidate, state.objective["target"]))
+    if not against:
+        return []
+    reviews = {review["n"]: review for review in state.of("review")}
+    cover = proof.coverage(root, state, candidate, against)
+    covered, blocked = set(cover["covered"]), set()
+    for row in proof.open_required(root, state, candidate):
+        review = reviews[row["review"]]
+        at = proof.finding_paths(root, review)[row["path"]] if row.get("path") else None
+        # A location that is no file of the change, such as "src/" or "a.py: pay()", may mean any of them.
+        blocked.update([at] if at in review["paths"] or at in cover["changed"] else covered)
+    return sorted(covered - blocked)
+
+
+def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preferences, root: Path,
+                   candidate: str | None) -> str | None:
+    rounds, pending, allowance = _review_point(state, target, preferences, root, candidate)
     failed, cap = rounds["failed"], rounds["cap"]
     if failed < cap:
         return None
@@ -1474,20 +1576,26 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
                 fix=f"the automatic round's review ({ident}) is still running; wait for it to finish and "
                     f"accept it (`pod accept {ident}`), or settle it as void before retrying",
             )
+    passed = _passed_paths(root, state, candidate)
+    ways = ("split the job into smaller ones, or cut it to the parts that passed ("
+            + (", ".join(passed) if passed else "no path has passed in this objective yet") + ")")
     decide = "send it to j3w1 as a decision with options and record `pod record --decision \"…\" --words \"<j3w1's words>\"`"
     if rounds["rescope_left"]:
-        fix = (f"cut it to the smallest change that meets j3w1's words and record `pod record --scope \"<what was cut>\"` "
-               f"(the one re-scope left), or {decide}")
+        fix = (f"{ways}, still meeting j3w1's words, and record `pod record --scope \"<what was cut>\"` "
+               f"(the one re-scope left); or {decide}")
     elif rounds["auto_round_left"]:
-        fix = (f"the re-scope was used, so only j3w1 decides ({decide}), or for a narrow, risk-free fix use the one "
+        fix = (f"{ways}: the re-scope was used, so only j3w1 decides ({decide}); or for a narrow, risk-free fix use the one "
                'automatic extra round: `pod record --auto-round --why "<why the fix is narrow and risk-free>"`')
     elif pending and preferences.authorization_verifier:
-        fix = (f"{decide}, or during a verified away window record the approved card with "
+        fix = (f"{ways}: {decide}, or during a verified away window record the approved card with "
                "`pod record --delegated one-more-round --card REF` (or `split`)")
+    elif allowance and allowance["status"] == "spent":
+        fix = f"{ways}: the re-scope and automatic extra round were used, so only j3w1 decides: {decide}"
     elif allowance:
-        fix = f"the re-scope and automatic extra round were used, so only j3w1 decides: {decide}"
+        fix = (f"{ways}: the automatic extra round runs only while one or two required findings are open, "
+               f"so only j3w1 decides: {decide}")
     else:
-        fix = f"the re-scope was used, so only j3w1 decides: {decide}"
+        fix = f"{ways}: the re-scope was used, so only j3w1 decides: {decide}"
     raise PodError("review_cap", f"Reviews failed {failed} rounds on this work (cap {cap}).", fix=fix)
 
 
@@ -2064,14 +2172,27 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             elif row["role"] == "review":
                 verdict = stated.get("verdict") if stated.get("verdict") in ("pass", "fail") else None
                 reviewer_notes = _normalize_notes(stated.get("notes"))
+                corrects = row.get("corrects") or []
                 found = []
                 for index, item in enumerate(stated.get("findings") or [], 1):
                     if not isinstance(item, dict):
                         continue
-                    basis = _normalize_basis(item.get("basis"))
+                    basis = _normalize_basis(item.get("basis"), corrects)
+                    required = bool(item.get("required"))
+                    lowered = bool(required and corrects and basis in (None, "advisory"))
                     found.append({"id": f"{ident}.{index}", "path": item.get("path") or None,
-                                  "required": bool(item.get("required")), "text": str(item.get("text") or "")[:1000],
-                                  **({"basis": basis} if basis is not None else {})})
+                                  "required": required and not lowered, "text": str(item.get("text") or "")[:1000],
+                                  **({"basis": basis} if basis is not None else {}),
+                                  **({"lowered": True} if lowered else {})})
+                lowered_ids = [item["id"] for item in found if item.get("lowered")]
+                if lowered_ids and not discarded:
+                    output["changed_to_advisory"] = (
+                        f"{', '.join(lowered_ids)}: the reviewer marked them required, but in a correction review a "
+                        "required finding must say that an earlier problem remains (its id), that the fault can really happen "
+                        "here (a), or that it risks a send, money, data or security (b)"
+                        + ("; the review still failed, so with no required finding left it covers nothing"
+                           if stated.get("verdict") == "fail" and not any(item["required"] for item in found) else ""))
+                marks = _marks(stated.get("marks"), corrects)
                 if discarded:
                     output["note"] = "discarded: no review is recorded"
                 elif verdict:
@@ -2125,6 +2246,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                                   **({"author_families": authors} if authors else {}),
                                   **({"notes": reviewer_notes} if reviewer_notes else {}),
                                   **({"same_session": True} if same_session else {}),
+                                  **({"marks": marks} if marks else {}),
                                   "findings": found})
                     output.update(verdict=verdict,
                                   **({"review_independence": tag} if tag is not None else {}),
@@ -2153,6 +2275,8 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 output["summary"] = fact["summary"]
         written = writer.append(*facts)
         output["facts"] = [entry["n"] for entry in written if entry["kind"] == "fact"]
+        if marked := next((entry for entry in written if entry.get("marks")), None):
+            output["earlier_findings"] = _mark_lines(root, fold(writer.entries), marked)
         settled_dispatch = bool(report or worker_stopped or runtime_ended)
         if not settled_dispatch and refused and row.get("dispatch"):
             try:
@@ -2250,7 +2374,7 @@ def _record_wait(writer, state: State, root: Path, *, given: dict) -> dict:
     return {"recorded": done, "entries": [row["n"] for row in written]}
 
 
-def _record_review_answer(writer, state: State, target: Path, *, given: dict) -> dict:
+def _record_review_answer(writer, state: State, target: Path, root: Path, *, given: dict) -> dict:
     """Bind a proposal to the review-cap question shown by status."""
     if any(key != "recommend" and value is not None and value is not False and value != []
            for key, value in given.items()):
@@ -2258,7 +2382,7 @@ def _record_review_answer(writer, state: State, target: Path, *, given: dict) ->
                        fix="run `pod record --recommend TEXT` on its own")
     if state.closed:
         raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
-    _, failures, _ = _review_point(state, target, routefile.load())
+    _, failures, _ = _review_point(state, target, routefile.load(), root)
     if not failures:
         raise PodError("decision_not_pending", "No review-cap decision is pending.",
                        fix="check `pod status` for the review count and available options")
@@ -2270,7 +2394,7 @@ def _record_review_answer(writer, state: State, target: Path, *, given: dict) ->
     return {"recorded": ["recommendation recorded"], "entries": [written["n"]]}
 
 
-def _record_delegated(writer, state: State, target: Path, *, given: dict, owner: tuple | None) -> dict:
+def _record_delegated(writer, state: State, target: Path, root: Path, *, given: dict, owner: tuple | None) -> dict:
     """Record the host's answer once per card, under the objective and Run locks."""
     answer = given["delegated"]
     if answer not in ("one-more-round", "split", "scope"):
@@ -2304,7 +2428,7 @@ def _record_delegated(writer, state: State, target: Path, *, given: dict, owner:
         failures = sorted(uncounted)
         subject = {"scope": scope}
     else:
-        _, failures, _ = _review_point(state, target, preferences)
+        _, failures, _ = _review_point(state, target, preferences, root)
         if not failures:
             raise PodError("decision_not_pending", "No review-cap decision is pending.",
                            fix="check `pod status` for the review count and available options")
@@ -2326,7 +2450,7 @@ def _record_delegated(writer, state: State, target: Path, *, given: dict, owner:
     return {"recorded": ["delegated recorded"], "entries": [written["n"]]}
 
 
-def _record_auto_round(writer, state: State, target: Path, *, given: dict) -> dict:
+def _record_auto_round(writer, state: State, target: Path, root: Path, *, given: dict) -> dict:
     """Record the one automatic extra review round at the person-decides cap hit."""
     extra = [key for key, value in given.items()
              if key not in _AUTO_ROUND_KEYS and value is not None and value is not False and value != []]
@@ -2368,6 +2492,14 @@ def _record_auto_round(writer, state: State, target: Path, *, given: dict) -> di
             f"The objective is not at the person-decides review cap point ({reason}).",
             fix=('cut the work and record `pod record --scope "<what was cut>"` once the cap is reached'
                  if not rescoped else "dispatch the next review normally"),
+        )
+    if not 1 <= (left := _problems_left(root, state, target)) <= 2:
+        raise PodError(
+            "auto_round_unavailable",
+            f"An automatic extra round needs one or two open required findings; {left or 'none'} "
+            f"{'is' if left == 0 else 'are'} open.",
+            fix="split the job or cut it to the parts that passed, or send it to j3w1 as a decision with options and record "
+                "`pod record --decision \"…\" --words \"<j3w1's words>\"`",
         )
     written = writer.append({
         "kind": "fact",
@@ -2488,13 +2620,13 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                            fix="pass --delegated KIND or omit --card")
         if given.get("auto_round"):
             _require_owner(state)
-            return _record_auto_round(writer, state, target, given=given)
+            return _record_auto_round(writer, state, target, root, given=given)
         if given.get("delegated") is not None:
             owner = _run_binding_snapshot(_require_owner(state))
-            return _record_delegated(writer, state, target, given=given, owner=owner)
+            return _record_delegated(writer, state, target, root, given=given, owner=owner)
         if given.get("recommend") is not None:
             _require_owner(state)
-            return _record_review_answer(writer, state, target, given=given)
+            return _record_review_answer(writer, state, target, root, given=given)
         if given.get("wait") or given.get("clear_wait"):
             return _record_wait(writer, state, root, given=given)
         before_owner = _run_binding_snapshot(_require_owner(state))
@@ -2591,9 +2723,11 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             if given["waive"] not in known or not given.get("why"):
                 raise PodError("waiver_invalid", "A waiver names one finding and says who waived it and why.",
                                fix="pass --waive FINDING --why 'who and why'; findings: " + (", ".join(sorted(known)) or "none"))
-            _may_decide(given, "waive a required finding")
+            if not str(given.get("words") or "").strip():      # whoever may authorize a merge, this is never the coordinator's
+                raise PodError("person_decides", "Only the person may waive a review finding.",
+                               fix="get a passing review of the corrected file, or ask the person and pass --words with what they said")
             entries.append({"kind": "fact", "fact": "waiver", "finding": given["waive"], "why": given["why"],
-                            "by": "person" if given.get("words") else "coordinator", **_words(given)})
+                            "by": "person", **_words(given)})
             done.append(f"{given['waive']} waived")
         if given.get("authorize") or given.get("withdraw"):
             if not given.get("withdraw"):
@@ -2917,7 +3051,7 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     result["criteria"] = [f"{row['id']} {row['state']}{' (after merge)' if row.get('after_merge') else ''}: {row['text'][:160]}"
                           for row in state.criteria.values()]
     preferences = routefile.load()
-    result["review_rounds"], failures, _ = _review_point(state, target, preferences)
+    result["review_rounds"], failures, _ = _review_point(state, target, preferences, root)
     if status_format:
         result.update(_decision_status(state, failures, typed=status_format == "json"))
     if preferences.role_holds:
