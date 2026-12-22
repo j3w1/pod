@@ -203,6 +203,147 @@ class AcceptTests(CoreCase):
         self.assertIn('optional "basis" ("a", "b" or "advisory")', packet)
         self.assertIn("project's review rules", packet)
 
+    def test_a_correction_review_blocks_only_on_a_finding_that_states_a_valid_reason(self):
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
+        self.commit({"src/a.py": "a2\n", "src/b.py": "b2\n"})
+        output = self.review("fail", [
+            {"path": "src/a.py", "required": True, "basis": "a2.1", "text": "still off by one"},
+            {"path": "src/a.py", "required": True, "basis": "a", "text": "real input breaks it"},
+            {"path": "src/a.py", "required": True, "basis": "b", "text": "loses data"},
+            {"path": "src/b.py", "required": True, "text": "could break one day"},
+            {"path": "src/b.py", "required": True, "basis": "advisory", "text": "a nit"},
+            {"path": "src/b.py", "required": True, "basis": "a9.9", "text": "names no open finding"},
+            {"path": "src/b.py", "required": False, "text": "plain note"},
+        ])
+        stored = self.facts("review")[-1]["findings"]
+        self.assertEqual([row["required"] for row in stored], [True, True, True, False, False, False, False])
+        self.assertEqual([bool(row.get("lowered")) for row in stored], [False, False, False, True, True, True, False])
+        self.assertEqual((stored[0]["basis"], stored[3]["text"]), ("a2.1", "could break one day"))
+        self.assertNotIn("basis", stored[5])
+        self.assertTrue(output["changed_to_advisory"].startswith("a3.4, a3.5, a3.6: the reviewer marked them required"))
+        self.assertNotIn("covers nothing", output["changed_to_advisory"])
+        self.assertEqual(output["findings"][0], "a3.1 required (basis: a2.1) src/a.py: still off by one")
+        self.assertEqual(output["findings"][3], "a3.4 advisory src/b.py: could break one day")
+        self.assertEqual(commands.status(self.repo, None, remote=False)["open_required_findings"], [
+            "a2.1 (basis: none) src/a.py: off by one",
+            "a3.1 (basis: a2.1) src/a.py: still off by one",
+            "a3.2 (basis: a) src/a.py: real input breaks it",
+            "a3.3 (basis: b) src/a.py: loses data",
+        ])
+
+    def test_a_failed_correction_review_with_no_valid_required_finding_never_becomes_a_pass(self):
+        from pod import proof
+        from pod.state import fold
+        self.implement({"src/a.py": "a\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
+        fixed = self.commit({"src/a.py": "a2\n"})
+        output = self.review("fail", [{"path": "src/a.py", "required": True, "text": "could break one day"}])
+        self.assertEqual(output["verdict"], "fail")
+        self.assertIn("it covers nothing", output["changed_to_advisory"])
+        state = fold(self.entries("widget"))
+        self.assertEqual(proof.coverage(self.repo, state, fixed, "origin/main")["uncovered"], ["src/a.py"])
+        self.assertEqual([row["id"] for row in proof.open_required(self.repo, state, fixed)], ["a2.1"])
+        self.assertEqual(commands.status(self.repo, None, remote=False)["review_rounds"]["failed"], 2)
+
+    def test_a_finding_changed_to_advisory_keeps_the_earlier_finding_on_its_file_open(self):
+        from pod import proof
+        from pod.state import fold
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
+        elsewhere = {"path": "src/b.py", "required": True, "basis": "a", "text": "real input breaks it"}
+        for path in ("src/a.py", "src/a.py:1", "src/gone.py:5", None, "src/", "src/a.py: pay()", "./src/a.py"):
+            with self.subTest(path=path):
+                fixed = self.commit({"src/a.py": f"a, fixed for {path}\n"})
+                commands.record(self.repo, None, decision="One more round.", words="Go on.")
+                self.review("fail", [elsewhere, {"path": path, "required": True, "text": "the earlier problem remains"}])
+                rows = {row["id"]: row for row in proof.findings(self.repo, fold(self.entries("widget")), fixed)}
+                self.assertTrue(rows["a2.1"]["open"])
+        cover = proof.coverage(self.repo, fold(self.entries("widget")), fixed, "origin/main")
+        self.assertNotIn("src/a.py", cover["uncovered"])                         # the changed finding blocks nothing itself
+        fixed = self.commit({"src/a.py": "a, fixed at last\n"})
+        commands.record(self.repo, None, decision="One more round.", words="Go on.")
+        self.review("fail", [elsewhere, {"path": "src/b.py", "required": True, "text": "a nit on the other file"}])
+        rows = {row["id"]: row for row in proof.findings(self.repo, fold(self.entries("widget")), fixed)}
+        self.assertFalse(rows["a2.1"]["open"])                                   # nothing was changed on its own file
+
+    def test_a_finding_on_a_deleted_file_stays_open_beside_one_changed_to_advisory(self):
+        from pod import proof
+        from pod.state import fold
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({"old.py": "old\n", "g.py": "import old\n"})
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.git(self.repo, "reset", "-q", "--hard", "main")
+        self.commit({"old.py": None})
+        self.review("fail", [{"path": "old.py", "required": True, "text": "g.py still imports it"}])
+        self.commit({"g.py": "import old  # still\n"})
+        output = self.review("pass", [{"path": "g.py", "required": True, "text": "it still imports old"}])
+        self.assertIn("changed_to_advisory", output)
+        opened = lambda: [row["id"] for row in proof.open_required(self.repo, fold(self.entries("widget")),
+                                                                   self.git(self.repo, "rev-parse", "HEAD"))]
+        self.assertEqual(opened(), ["a1.1"])
+        self.commit({"g.py": "pass\n"})
+        self.review("pass")
+        self.assertEqual(opened(), [])
+
+    def test_accept_says_when_a_fixed_mark_came_with_a_failure_that_closes_nothing(self):
+        self.implement({"src/a.py": "a\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
+        self.commit({"src/a.py": "a fixed\n"})
+        output = self.review("fail", [{"path": "src/a.py", "required": True, "text": "a nit"}],
+                             marks=[{"finding": "a2.1", "fixed": True, "files": ["src/a.py"]}])
+        self.assertEqual(output["earlier_findings"], [
+            "a2.1 fixed by src/a.py: stays open, because a failed review with no required finding left closes nothing"])
+
+    def test_a_fixed_mark_closes_the_earlier_finding_beside_one_changed_to_advisory(self):
+        from pod import proof
+        from pod.state import fold
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
+        fixed = self.commit({"src/a.py": "a fixed\n"})
+        findings = [{"path": "src/b.py", "required": True, "basis": "a", "text": "real input breaks it"},
+                    {"path": "src/a.py", "required": True, "text": "could break one day"}]
+        for marks, closed in (([], False), ([{"finding": "a2.1", "fixed": False}], False),
+                              ([{"finding": "a2.1", "fixed": True, "files": ["src/a.py"]}], True)):
+            with self.subTest(marks=marks):
+                commands.record(self.repo, None, decision="One more round.", words="Go on.")
+                output = self.review("fail", findings, marks=marks)
+                self.assertIn("changed_to_advisory", output)
+                state = fold(self.entries("widget")[:self.facts("review")[-1]["n"] + 1])
+                only = [row for row in state.of("review") if row["reviewer"] in ("a2", self.facts("review")[-1]["reviewer"])]
+                state.facts = [row for row in state.facts if row["fact"] != "review" or row in only]
+                self.assertEqual(bool(proof.finding_closed(self.repo, state, "a2.1", fixed)), closed)
+
+    def test_pod_decides_and_says_what_a_correction_review_is(self):
+        self.implement({"src/a.py": "a\n"})
+
+        def dispatched():
+            started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",
+                                        route="codex/sol/high", reason="r")
+            return started, self.orca()["tasks"][started["task"]]["spec"]
+
+        first, packet = dispatched()
+        self.assertNotIn("correction review", packet)
+        self.assertIn('optional "basis" ("a", "b" or "advisory")', packet)
+        self.finish(first["task"], {"outcome": "succeeded", "verdict": "fail", "findings": [
+            {"path": "src/a.py", "required": True, "basis": "a9.9", "text": "off by one"}]})
+        output = commands.accept(self.repo, None, first["assignment"])
+        self.assertNotIn("changed_to_advisory", output)                          # a first review keeps its rule
+        self.assertEqual(output["findings"], ["a2.1 required (basis: none) src/a.py: off by one"])
+
+        self.commit({"src/a.py": "a2\n"})
+        second, packet = dispatched()
+        self.assertIn("This is a correction review", packet)
+        self.assertEqual(packet.count("- a2.1 (basis: none) src/a.py: off by one"), 1)
+        self.assertIn('Every required finding must carry a "basis"', packet)
+        self.assertNotIn('optional "basis"', packet)
+        self.finish(second["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, second["assignment"])
+
+        _, packet = dispatched()                                                 # nothing is open any more
+        self.assertNotIn("correction review", packet)
+
     def test_a_review_without_a_verdict_or_by_a_reviewer_who_changed_files_proves_nothing(self):
         self.implement({"src/a.py": "a\n"})
         started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",

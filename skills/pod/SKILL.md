@@ -136,6 +136,12 @@ review by a worker that changed nothing.
 - A required finding stays open until a later review of the corrected file passes, or fails
   only over other files, or the reviewer marks it fixed, or the person waives it. A second
   reviewer's pass on the same content does not close it.
+- A review dispatched while an earlier required finding is open is a correction review; Pod decides
+  that and tells the reviewer. In it a finding blocks only when it states a reason: the earlier
+  problem remains, the fault can really happen here, or it risks a send, money, data or security.
+  `pod accept` records any other required finding as advisory and lists it under
+  `changed_to_advisory`; unless the reviewer marks the earlier finding fixed, the review then closes
+  none on that file. A failed review stays failed, even with no required finding left.
 - Pod lists the open findings in a correction review's brief, and the reviewer marks each one
   fixed or still open. When the right fix is in another file, include that file in `--paths`:
   the mark closes the finding if every file it names changed since the finding, was reviewed
@@ -143,7 +149,8 @@ review by a worker that changed nothing.
 - Only the person waives a finding, whatever `merge_authorization` says. Get a passing review,
   or ask them and record `pod record --waive a2.1 --why "…" --words "what they said"`.
 - After `review_cap` failed review rounds (default 2, shown in `pod status` as `review_rounds`),
-  Pod refuses another review (`review_cap`). The count belongs to the line of work: objectives
+  Pod refuses another review (`review_cap`). Stop patching: split the job, or cut it to the parts
+  that passed, which the `fix:` line lists. The count belongs to the line of work: objectives
   joined by continuing (`pod open --continues ID`, or a reopen of an issue whose last ended
   objective ended on a failed review, or ended unreviewed while carrying a line). Once per line of work you may cut the work yourself to the
   smallest change that still meets the person's existing words and record
@@ -151,8 +158,8 @@ review by a worker that changed nothing.
   send them the options and record `pod record --decision "…" --words "…"`.
   A decision without their words clears nothing.
   When the person has enabled `review_auto_round: true`, once per objective at that
-  person-decides cap hit you may grant one automatic extra review assignment for a narrow,
-  risk-free fix with `pod record --auto-round --why "<why the fix is narrow and risk-free>"` (on
+  person-decides cap hit, and only while one or two required findings are open, you may grant one
+  automatic extra review assignment for a narrow, risk-free fix with `pod record --auto-round --why "<why the fix is narrow and risk-free>"` (on
   its own): the next review dispatch at the cap uses it (another review waits while it runs; only
   a void, discarded or provider-refused attempt frees it for a retry, while any other recorded
   result spends the allowance, even without a review fact).

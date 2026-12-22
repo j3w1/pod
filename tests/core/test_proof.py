@@ -137,13 +137,13 @@ class ProofTests(CoreCase):
     def test_a_failed_review_still_closes_what_it_marks_fixed_unless_the_failure_touches_the_fix(self):
         self.raised(None)                                                   # a finding with no file closes the same way
         self.commit({"src/b.py": "b fixed\n", "src/c.py": "c changed\n"})
-        for finding in ({"path": "src/b.py", "required": True, "text": "the fix is wrong"},
-                        {"path": None, "required": True, "text": "the approach is wrong"},
+        for finding in ({"path": "src/b.py", "required": True, "basis": "a", "text": "the fix is wrong"},
+                        {"path": None, "required": True, "basis": "a", "text": "the approach is wrong"},
                         {"path": "src/c.py", "required": False, "text": "style"}):     # a failure it does not explain
             with self.subTest(finding=finding):
                 self.review("fail", [finding], marks=self.fixed("src/b.py"))
                 self.assertIn("a2.1", self.opened_ids())
-        self.review("fail", [{"path": "src/c.py", "required": True, "text": "unrelated"}], marks=self.fixed("src/b.py"))
+        self.review("fail", [{"path": "src/c.py", "required": True, "basis": "a", "text": "unrelated"}], marks=self.fixed("src/b.py"))
         self.assertNotIn("a2.1", self.opened_ids())
 
     def test_a_fixed_mark_closes_nothing_without_a_changed_file_the_review_covered(self):
@@ -229,6 +229,25 @@ class ProofTests(CoreCase):
         self.assertEqual(self.opened_ids(), ["a2.1"])                       # what it names did not change since the mark
         self.review("pass", marks=self.fixed("src/b.py", "src/c.py"))
         self.assertEqual(self.opened_ids(), [])
+
+    def test_a_still_open_mark_on_a_deleted_file_holds_until_a_review_marks_the_finding_fixed(self):
+        self.raised()
+        self.commit({"src/a.py": None})
+        self.review("pass", marks=self.still_open())
+        self.commit({"src/c.py": "unrelated\n"})
+        self.review("pass")
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # another file changed; nothing was corrected
+        self.review("pass", marks=self.fixed("src/c.py"))
+        self.assertEqual(self.opened_ids(), [])
+
+    def test_accept_says_when_a_fixed_mark_names_files_unchanged_since_a_still_open_mark(self):
+        self.raised()
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass", marks=self.still_open())
+        same = "a2.1 fixed by src/b.py: stays open, because the named files are the same as when a review marked the finding still open"
+        self.assertEqual(self.review("pass", marks=self.fixed("src/b.py"))["earlier_findings"], [same])
+        never = self.review("pass", marks=self.fixed("src/c.py"))["earlier_findings"][0]
+        self.assertIn("every named file changed since the finding", never)   # the general reason, where that is the reason
 
     def test_a_fix_that_puts_another_file_back_as_the_target_has_it_can_be_reviewed_and_named(self):
         self.write_routes(ROUTES + "review_cap: 20\n")
