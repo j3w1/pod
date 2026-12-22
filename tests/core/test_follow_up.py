@@ -452,7 +452,7 @@ class FollowUpTests(CoreCase):
         self.finish(first["task"], {"outcome": "succeeded"})
         self.set_orca(delivery="reopened", follow_new_terminal=True, follow_title="Widget a2 investigate opus high look",
                       follow_effects=[{"kind": "terminal", "role": "agent", "action": "created", "id": "term_ctx_2"}])
-        second = commands.dispatch(self.repo, None, follow_up="a1", spec="Go on.")
+        second = self.follow("a1")
         handle = self.orca()["workers"][second["dispatch"]]["agentTerminalHandle"]
         self.assertEqual(self.orca()["titles"][handle], "Scout │ opus/high │ look")
 
