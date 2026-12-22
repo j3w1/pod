@@ -133,6 +133,10 @@ class CoreCase(PodCase):
         wait = patch.object(gate, "SETTLE_SECONDS", 0)           # tests never wait for time to pass
         wait.start()
         self.addCleanup(wait.stop)
+        from pod import results
+        above = patch.object(results, "observed_coordinator", return_value=None)     # never the agent running the tests
+        self.coordinator = above.start()
+        self.addCleanup(above.stop)
         self.write_routes(ROUTES)
         self.bare, self.repo = self.tmp / "origin.git", self.tmp / "work"
         self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.bare))

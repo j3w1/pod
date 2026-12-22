@@ -121,7 +121,10 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--terminal", metavar="HANDLE", help="with --coordinator-refused: the refused coordinator's terminal")
 
     one = command("status", "Show the objective: criteria, workers, findings and what delivery still needs.")
-    one.add_argument("--all", action="store_true", help="list every open objective on this host (reads no provider)")
+    which = one.add_mutually_exclusive_group()
+    which.add_argument("--all", action="store_true", help="list every open objective on this host (reads no provider)")
+    which.add_argument("--results", action="store_true",
+                       help="first-pass rate, rounds and minutes per model, over every open and ended objective on this host")
     one.add_argument("--local", action="store_true", help="skip live worker status and GitHub reads")
 
     one = command("deliver", "Run the gate and merge the exact candidate, once.")
@@ -180,6 +183,9 @@ def execute(args: argparse.Namespace, cwd: Path) -> dict:
         from . import maintenance
         return maintenance.doctor()
     from . import commands, gate
+    if name == "status" and args.results:
+        from . import results
+        return results.per_model(typed=bool(args.json))
     if name == "status" and args.all:
         return commands.listing(typed=bool(args.json))
     if name == "open":
