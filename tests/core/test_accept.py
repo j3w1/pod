@@ -252,7 +252,7 @@ class AcceptTests(CoreCase):
         self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
         self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
         elsewhere = {"path": "src/b.py", "required": True, "basis": "a", "text": "real input breaks it"}
-        for path in ("src/a.py", "src/a.py:1", "src/gone.py:5", None):
+        for path in ("src/a.py", "src/a.py:1", "src/gone.py:5", None, "src/", "src/a.py: pay()", "./src/a.py"):
             with self.subTest(path=path):
                 fixed = self.commit({"src/a.py": f"a, fixed for {path}\n"})
                 commands.record(self.repo, None, decision="One more round.", words="Go on.")
@@ -266,6 +266,46 @@ class AcceptTests(CoreCase):
         self.review("fail", [elsewhere, {"path": "src/b.py", "required": True, "text": "a nit on the other file"}])
         rows = {row["id"]: row for row in proof.findings(self.repo, fold(self.entries("widget")), fixed)}
         self.assertFalse(rows["a2.1"]["open"])                                   # nothing was changed on its own file
+
+    def test_a_finding_on_a_deleted_file_stays_open_beside_one_changed_to_advisory(self):
+        from pod import proof
+        from pod.state import fold
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({"old.py": "old\n", "g.py": "import old\n"})
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.git(self.repo, "reset", "-q", "--hard", "main")
+        self.commit({"old.py": None})
+        self.review("fail", [{"path": "old.py", "required": True, "text": "g.py still imports it"}])
+        self.commit({"g.py": "import old  # still\n"})
+        output = self.review("pass", [{"path": "g.py", "required": True, "text": "it still imports old"}])
+        self.assertIn("changed_to_advisory", output)
+        opened = lambda: [row["id"] for row in proof.open_required(self.repo, fold(self.entries("widget")),
+                                                                   self.git(self.repo, "rev-parse", "HEAD"))]
+        self.assertEqual(opened(), ["a1.1"])
+        self.commit({"g.py": "pass\n"})
+        self.review("pass")
+        self.assertEqual(opened(), [])
+
+    def test_a_correction_review_reads_the_reason_by_its_first_word(self):
+        self.implement({"src/a.py": "a\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
+        self.commit({"src/a.py": "a2\n"})
+        given = ("A", "a ", "a2.1 ", "a2.1: still wrong", "a (real input)", "(b)", "advisory", "a2.10", "nit", "", 3, ["a"])
+        self.review("fail", [{"path": "src/a.py", "required": True, "basis": basis, "text": "x"} for basis in given])
+        stored = self.facts("review")[-1]["findings"]
+        self.assertEqual([row.get("basis") for row in stored],
+                         ["a", "a", "a2.1", "a2.1", "a", "b", "advisory", None, None, None, None, None])
+        self.assertEqual([row["required"] for row in stored], [True] * 6 + [False] * 6)
+
+    def test_accept_says_when_a_fixed_mark_came_with_a_failure_that_closes_nothing(self):
+        self.implement({"src/a.py": "a\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
+        self.commit({"src/a.py": "a fixed\n"})
+        output = self.review("fail", [{"path": "src/a.py", "required": True, "text": "a nit"}],
+                             marks=[{"finding": "a2.1", "fixed": True, "files": ["src/a.py"]}])
+        self.assertEqual(output["earlier_findings"], [
+            "a2.1 fixed by src/a.py: stays open, because a failed review with no required finding left closes nothing"])
 
     def test_a_fixed_mark_closes_the_earlier_finding_beside_one_changed_to_advisory(self):
         from pod import proof

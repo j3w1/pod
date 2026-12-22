@@ -27,7 +27,7 @@ REVIEW_FORMAT = (
     'A finding may carry an optional "basis" ("a", "b" or "advisory") when the project\'s review rules ask for one.'
 )
 CORRECTION_FORMAT = (
-    REVIEW_FORMAT.partition("\n")[0].replace('"required": true, ', '"required": true, "basis": "<reason>", ')
+    REVIEW_FORMAT.partition("\n")[0].replace('"required": true, ', '"required": true, "basis": "<finding id, a or b>", ')
     + '\nEvery required finding must carry a "basis": the id of the earlier finding above whose problem remains, '
     '"a" when the fault can really happen here, or "b" when it risks a send, money, data or security. '
     "Pod records a required finding without one of these as advisory."
@@ -281,7 +281,10 @@ def open_(cwd: Path, *, source: str | None = None, text: str | None = None, obje
 # --- dispatch --------------------------------------------------------------------------------------
 
 def _normalize_basis(value: object, corrects: list[str] | tuple = ()) -> str | None:
-    """A stated basis; in a correction review also the id of the earlier finding whose problem remains."""
+    """A stated basis. In a correction review it decides, so the id of an earlier finding counts too, and the
+    value is read by its first word: "a2.1: still wrong" and "(b)" state a reason."""
+    if corrects and isinstance(value, str) and (word := re.match(r"[\s(]*([a-z]\w*(?:\.\d+)?)", value.lower())):
+        value = word[1]
     return value if isinstance(value, str) and (value in FINDING_BASES or value in corrects) else None
 
 
@@ -1516,7 +1519,7 @@ def _passed_paths(root: Path, state: State, candidate: str | None) -> list[str]:
     for row in proof.open_required(root, state, candidate):
         review = reviews[row["review"]]
         at = proof.finding_paths(root, review)[row["path"]] if row.get("path") else None
-        blocked.update([at] if at else review["paths"])
+        blocked.update([at] if at in review["paths"] else review["paths"])     # "src/" or "a.py: pay()" may mean any of them
     return sorted(set(proof.coverage(root, state, candidate, against)["covered"]) - blocked)
 
 
@@ -1540,7 +1543,7 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
             )
     passed = _passed_paths(root, state, candidate)
     ways = ("split the job into smaller ones, or cut it to the parts that passed ("
-            + (", ".join(passed) if passed else "no path has passed yet") + ")")
+            + (", ".join(passed) if passed else "no path has passed in this objective yet") + ")")
     decide = "send it to j3w1 as a decision with options and record `pod record --decision \"…\" --words \"<j3w1's words>\"`"
     if rounds["rescope_left"]:
         fix = (f"{ways}, still meeting j3w1's words, and record `pod record --scope \"<what was cut>\"` "

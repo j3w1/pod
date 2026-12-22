@@ -73,10 +73,14 @@ def _clean(review: dict, name: str, locations: dict) -> bool:
 def _lowered_on(review: dict, names: list[str], locations: dict) -> bool:
     """Whether Pod changed one of this review's required findings on these paths to advisory.
 
-    The reviewer still saw a problem there, so the review does not speak for an earlier finding on the path."""
-    return any(finding.get("lowered") and (not finding.get("path")
-                                           or locations[review["n"]][finding["path"]] in (None, *names))
-               for finding in review.get("findings", []))
+    The reviewer still saw a problem there, so the review does not speak for an earlier finding on the path.
+    A location that is none of the reviewed files, such as a directory, may mean any of them."""
+    for finding in review.get("findings", []):
+        if finding.get("lowered"):
+            at = locations[review["n"]][finding["path"]] if finding.get("path") else None
+            if at in names or at not in review["paths"]:
+                return True
+    return False
 
 
 def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = None) -> list[dict]:
@@ -146,6 +150,8 @@ def _unfixed(cwd: Path, raised: list[str], review: dict, files: list[str], candi
     """
     general = ("a mark counts only in a completed independent review, when every named file changed since the finding, "
                "was in the review's paths and has nothing required on it")
+    if review["verdict"] == "fail" and not any(finding.get("required") for finding in review.get("findings", [])):
+        return "a failed review with no required finding left closes nothing"
     names = list(_resolve(cwd, review["commit"], files, trees).values())
     if not names or not set(names) <= set(review["paths"]) or not all(_clean(review, name, locations) for name in names):
         return general
@@ -163,7 +169,7 @@ def _corrected(cwd: Path, raised: str, passed: dict | str, names: list[str], can
     """The passing review saw different content than the finding did, and the candidate holds that content.
 
     When every finding path was already absent at the original review and stays absent, a later
-    passing review with no required findings closes it if other paths in that review changed since
+    passing review with no required findings, none changed to advisory included, closes it if other paths in that review changed since
     the original review and the candidate still holds those reviewed contents.
 
     `passed` is the passing review, or only its commit (the shape CE Dev's merge-ready gate passes);
@@ -179,7 +185,7 @@ def _corrected(cwd: Path, raised: str, passed: dict | str, names: list[str], can
             return True
         if not (then and all(value is None for value in then.values())
                 and passed.get("verdict") == "pass"
-                and not any(item.get("required") for item in passed.get("findings", []))):
+                and not any(item.get("required") or item.get("lowered") for item in passed.get("findings", []))):
             return False
         before = gitio.blobs(cwd, raised, passed["paths"], trees=trees)
         reviewed = gitio.blobs(cwd, passed["commit"], passed["paths"], trees=trees)

@@ -1081,11 +1081,21 @@ class AfterTwoFailuresTests(CoreCase):
         fix = self.refused("review_cap", self.review).fix
         self.assertIn("the parts that passed (a.py)", fix)
 
+    def test_a_finding_whose_location_is_not_a_reviewed_file_leaves_no_path_that_passed(self):
+        self.write_routes(ROUTES + "review_cap: 1\n")
+        for index, path in enumerate(("src", "src/", "./src/a.py", "src/a.py: pay()", "src/a.py#L3", "src/a.py, src/b.py")):
+            with self.subTest(path=path):
+                commands.drop(self.repo, None, why="next case")
+                commands.open_(self.repo, text="Next", objective=f"case{index}", criteria=["it works"])
+                self.commit({"src/a.py": f"{index}\n", "src/b.py": "b\n", "ok.py": "ok\n"})
+                self.review("fail", [{"path": path, "required": True, "text": "no"}])
+                self.assertIn("no path has passed in this objective yet", self.refused("review_cap", self.review).fix)
+
     def test_a_pathless_finding_leaves_no_path_that_passed(self):
         for text in ("a\n", "b\n"):
             self.commit({"a.py": text})
             self.review("fail", [{"path": None, "required": True, "basis": "b", "text": "no"}])
-        self.assertIn("no path has passed yet", self.refused("review_cap", self.review).fix)
+        self.assertIn("no path has passed in this objective yet", self.refused("review_cap", self.review).fix)
 
     def test_one_or_two_open_problems_offer_the_automatic_round_however_often_they_were_repeated(self):
         for count in (1, 2):
