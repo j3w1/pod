@@ -282,6 +282,12 @@ class ProofTests(CoreCase):
         opened = proof.open_required(self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))
         self.assertEqual([row["path"] for row in opened], locations)
 
+    def test_a_location_with_no_file_keeps_its_review_from_covering_anything(self):
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": ":5", "required": True, "text": "wrong somewhere"}])
+        self.assertEqual(proof.finding_paths(self.repo, fold(self.entries("widget")).of("review")[0]), {":5": None})
+        self.assertEqual(self.uncovered(), ["src/a.py", "src/b.py"])
+
     def test_a_tracked_colon_filename_keeps_its_identity(self):
         self.implement({"src/a.py": "bad\n", "src/a.py:111": "literal bad\n"})
         self.review("fail", [{"path": "src/a.py:111", "required": True, "text": "wrong literal"}])
