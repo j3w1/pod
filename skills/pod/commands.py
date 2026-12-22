@@ -2183,8 +2183,8 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                     basis = _normalize_basis(item.get("basis"), corrects)
                     required = bool(item.get("required"))
                     lowered = bool(required and corrects and basis in (None, "advisory"))
-                    at = item.get("path") or None
-                    if isinstance(at, str) and not in_folder:
+                    at = str(item.get("path") or "") or None
+                    if at and not in_folder:
                         at = proof.tidied(root, row["base"], at, trees)
                     found.append({"id": f"{ident}.{index}", "path": at,
                                   "required": required and not lowered, "text": str(item.get("text") or "")[:1000],

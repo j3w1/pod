@@ -129,9 +129,10 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
 - Finding locations `P:LINE`, `P:LINE:COL` and `P:` with a list of lines and ranges, also one written
   over several lines, match the unique file `P` in the original reviewed tree; a literal tracked
   filename takes precedence. A plain path that is no file there stands for itself, because the
-  change may have deleted the file or the finding may ask for it: no spaces, no text or line
-  numbers after the name, no trailing slash, and no directory in that tree. Any other location,
-  such as `src/`, `src/a.py: pay()` or one that could name two files, names no file: like a
+  change may have deleted the file or the finding may ask for it: relative to the root with no `./`,
+  no spaces, wildcards or quotes, no text or line numbers after the name, no trailing slash, and no
+  directory in that tree. Folder names may hold brackets, as in `app/(auth)/page.tsx`. Any other
+  location, such as `src/`, `src/a.py: pay()` or one that could name two files, names no file: like a
   finding without a location it counts against every path of its review, and it closes by a later
   review that covers all of them or by a fixed mark.
 - Limit: a mistyped plain path, such as `a.py` for `src/a.py`, looks like a missing file. That

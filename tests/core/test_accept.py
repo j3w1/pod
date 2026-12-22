@@ -216,6 +216,8 @@ class AcceptTests(CoreCase):
         self.assertTrue(output["no_file"].startswith("a2.7, a2.8, a2.9: "), output["no_file"])
         self.assertIn(". a2.10 (a.py): no such file in the reviewed commit", output["no_file"])
         self.commit({"src/a.py": "a fixed\n"})
+        output = self.review("pass", [{"path": ["src/a.py", "src/b.py"], "required": False, "text": "nit"}])
+        self.assertTrue(output["no_file"].startswith("a3.1: "), output["no_file"])      # not text, and still recorded
         self.assertNotIn("no_file", self.review("pass", [{"path": None, "required": False, "text": "nit"},
                                                          {"path": "src/a.py:1", "required": False, "text": "nit"}]))
 

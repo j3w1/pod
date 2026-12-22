@@ -299,7 +299,7 @@ class ProofTests(CoreCase):
 
     def test_a_finding_on_a_range_or_list_of_lines_closes_once_the_corrected_file_passes(self):
         self.implement({"src/a.py": "bad\n", "src/b.py": "b\n"})
-        locations = ["src/a.py:165-169", "src/a.py:120,223", "src/a.py:12-18, 40"]
+        locations = ["src/a.py:165-169", "src/a.py:120,223", "src/a.py:12-18, 40", "src/a.py:182–203"]
         self.review("fail", [{"path": p, "required": True, "text": "wrong"} for p in locations])
         opened = lambda: [row["path"] for row in proof.open_required(
             self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))]
@@ -361,7 +361,8 @@ class ProofTests(CoreCase):
     def test_a_required_finding_whose_location_names_no_file_counts_against_every_path_of_its_review(self):
         self.raised()
         self.commit({"src/a.py": "a fixed\n", "src/b.py": "b2\n", "src/c.py": "c2\n"})
-        for path in ("src/a.py: pay()", "src/", "src", "src/a.py#L3", "./src/a.py"):
+        for path in ("src/a.py: pay()", "src/", "src", "src/a.py#L3", "./src/a.py", "src/a.py@12", "src/a.py[12]",
+                     "src/a.py(pay)", "src/gone.py(pay)", "src/a.py|src/b.py", "src/a.py,src/b.py", "`src/a.py`", "src/*.py"):
             with self.subTest(path=path):
                 self.review("fail", [{"path": path, "required": True, "basis": "a", "text": "still wrong"}])
                 review = fold(self.entries("widget")).of("review")[-1]
@@ -389,6 +390,31 @@ class ProofTests(CoreCase):
     def opened_ids_in(self, index: int) -> list[str]:
         state = fold(self.entries("next" if index else "widget"))
         return [row["id"] for row in proof.open_required(self.repo, state, self.git(self.repo, "rev-parse", "HEAD"))]
+
+    def test_a_finding_that_asks_for_a_missing_file_stays_open_until_that_file_is_added_and_reviewed(self):
+        self.write_routes(ROUTES + "review_cap: 20\n")
+        missing = ["app/(auth)/page.test.tsx", "app/[id]/[slug].tsx", "docs/C#/intro.md", "src/a.pyi", "src/a.py-notes.md", "Makefile"]
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": path, "required": True, "text": "missing; add it"} for path in missing])
+        self.assertEqual(self.uncovered(), [])                              # the files that are there were examined
+        opened = lambda: [row["path"] for row in proof.open_required(
+            self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))]
+        self.commit({"src/a.py": "a, unrelated\n"})
+        self.review("pass")
+        self.assertEqual(opened(), missing)
+        self.commit(dict.fromkeys(missing, "added\n"))
+        self.review("pass")
+        self.assertEqual(opened(), [])
+
+    def test_a_deleted_file_whose_name_is_not_plain_still_names_itself(self):
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({"old notes (1), draft": "old\n"})
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.git(self.repo, "reset", "-q", "--hard", "main")
+        self.commit({"old notes (1), draft": None, "src/a.py": "a\n"})
+        self.review("fail", [{"path": "old notes (1), draft", "required": True, "text": "still needed"}])
+        self.assertEqual(self.uncovered(), ["old notes (1), draft"])
 
     def test_a_mistyped_plain_path_stays_open_and_blocks_until_a_mark_names_the_fix(self):
         self.raised("a.py")                                                 # meant src/a.py; it reads as a file to add

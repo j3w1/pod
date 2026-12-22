@@ -17,7 +17,7 @@ from .state import State
 
 
 _NUMBER = r"[1-9][0-9]*"
-_SPAN = rf"{_NUMBER}(?:-{_NUMBER})?"
+_SPAN = rf"{_NUMBER}(?:[-–]{_NUMBER})?"
 _BETWEEN = r"\s*,\s*|\s+"
 LINES = rf"\s*{_SPAN}(?:(?:{_BETWEEN}){_SPAN})*\s*"   # 12, 12-18, 12,40 or 12-18, 40, even over several lines
 LINE_COLUMN = rf"{_NUMBER}:{_NUMBER}"
@@ -49,8 +49,8 @@ def tidied(cwd: Path, commit: str, given: str, trees: dict) -> str:
 def _resolve(cwd: Path, commit: str, reviewed: list[str], given: list[str], trees: dict | None) -> dict:
     """The file each written location names in one commit's tree, or None when it names no single file.
 
-    A name that is no file there still stands for itself when it is one of the reviewed paths, or reads as
-    a plain file path: nothing around or after it, and no directory in that tree."""
+    A name that is no file there still stands for itself when it is one of the reviewed paths or reads as
+    a plain file path (`_plain`)."""
     trees = {} if trees is None else trees
     options = {}
     for name in given:
@@ -65,14 +65,22 @@ def _resolve(cwd: Path, commit: str, reviewed: list[str], given: list[str], tree
     result = {}
     for name, names in options.items():
         matches = [p for p in names if blobs[p] is not None]
-        plain = (re.fullmatch(r"[^\s:#,;()]+", name) and posixpath.normpath(name) == name
-                 and name.split("/")[0] not in ("", ".", "..")
-                 and not any(path.startswith(f"{name}/") for path in trees[commit]))
-        if blobs[name] is not None or (len(names) == 1 and (name in reviewed or plain)):
+        if blobs[name] is not None or (len(names) == 1 and (name in reviewed or _plain(name, trees[commit]))):
             result[name] = name
         else:
             result[name] = matches[0] if len(matches) == 1 else None
     return result
+
+
+def _plain(name: str, files: dict) -> bool:
+    """Whether a name that is no file in this tree reads as the path of a file to add, and not as a file with
+    something around or after it, a pattern or a directory. Folders may hold brackets, as in `app/(auth)/page.tsx`."""
+    if re.search(r"""[\s*?|`"<>]|^'""", name) or re.search(r"[:#,;]|[)\]]$", name.rsplit("/", 1)[-1]):
+        return False
+    if posixpath.normpath(name) != name or name.split("/")[0] in ("", ".", ".."):
+        return False
+    return not any(path.startswith(f"{name}/") or (name.startswith(path) and not re.match(r"[\w.~+/-]", name[len(path):]))
+                   for path in files)
 
 
 def _clean(review: dict, name: str, locations: dict) -> bool:
