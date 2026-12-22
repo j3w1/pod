@@ -91,7 +91,7 @@ def evaluate(root: Path, state: State, *, commit: str | None = None, remote: boo
     known = open_required[1] if open_required and open_required[0] == candidate else None
     for finding in proof.open_required(root, state, candidate, trees=trees) if known is None else known:
         needs.append(f"finding {finding['id']} resolved by a review that raises nothing required on the corrected "
-                     f"{finding['path'] or 'paths it covers'}, or waived")
+                     f"{finding['path'] or 'paths it covers'} or marks it fixed by other changed files, or waived by the person")
     # 4. Every criterion that can be proved before the merge.
     for row in state.open_criteria(before_merge_only=True):
         needs.append(f"criterion {row['id']} met or dropped: {row['text'][:100]}")

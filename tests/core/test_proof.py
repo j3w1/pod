@@ -103,6 +103,117 @@ class ProofTests(CoreCase):
         commands.record(self.repo, None, waive="a2.2", why="accepted for this release", words="waive it")
         self.assertEqual(opened(), [])
 
+    # --- a correction reviewer's marks on earlier findings
+    def opened_ids(self) -> list[str]:
+        return [row["id"] for row in proof.open_required(self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))]
+
+    def raised(self, path: str | None = "src/a.py") -> None:
+        """A finding on one file, a2.1, whose right fix is in another."""
+        self.write_routes(ROUTES + "review_cap: 20\n")
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n", "src/c.py": "c\n"})
+        self.review("fail", [{"path": path, "required": True, "text": "a breaks b"}])
+
+    def fixed(self, *files: str) -> list[dict]:
+        return [{"finding": "a2.1", "fixed": True, "files": list(files)}]
+
+    def test_a_finding_fixed_in_another_file_closes_when_the_reviewer_names_that_file(self):
+        self.raised()
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass", paths_=["src/b.py"])
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # without a mark, today's rule: a.py never changed
+        output = self.review("pass", paths_=["src/b.py"], marks=self.fixed("src/b.py:3"))
+        self.assertEqual(output["earlier_findings"], ["a2.1 fixed by src/b.py:3: closed"])
+        self.assertEqual(self.opened_ids(), [])
+        state, head = fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD")
+        entry = state.of("review")[-1]["n"]
+        self.assertEqual(proof.finding_closed(self.repo, state, "a2.1", head), f"fixed in entry {entry}")
+        self.assertIsNone(proof.finding_closed(self.repo, state, "a2.1", f"{head}~1"))
+        self.assertIsNone(proof.finding_closed(self.repo, state, "a9.9", head))
+        self.commit({"src/c.py": "later work\n"})
+        self.assertEqual(self.opened_ids(), [])                             # another file does not disturb it
+        self.commit({"src/b.py": "b again\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # the candidate no longer holds the reviewed fix
+
+    def test_a_failed_review_still_closes_what_it_marks_fixed_unless_the_failure_touches_the_fix(self):
+        self.raised(None)                                                   # a finding with no file closes the same way
+        self.commit({"src/b.py": "b fixed\n", "src/c.py": "c changed\n"})
+        for finding in ({"path": "src/b.py", "required": True, "text": "the fix is wrong"},
+                        {"path": None, "required": True, "text": "the approach is wrong"},
+                        {"path": "src/c.py", "required": False, "text": "style"}):     # a failure it does not explain
+            with self.subTest(finding=finding):
+                self.review("fail", [finding], marks=self.fixed("src/b.py"))
+                self.assertIn("a2.1", self.opened_ids())
+        self.review("fail", [{"path": "src/c.py", "required": True, "text": "unrelated"}], marks=self.fixed("src/b.py"))
+        self.assertNotIn("a2.1", self.opened_ids())
+
+    def test_a_fixed_mark_closes_nothing_without_a_changed_file_the_review_covered(self):
+        self.raised()
+        self.commit({"src/a.py": "a fixed\n", "src/b.py": "b fixed\n"})
+        for files, scope in (([], None), (["src/c.py"], None), (["src/b.py", "src/c.py"], None), (["missing.py"], None),
+                             (["src/b.py"], ["src/a.py"])):
+            with self.subTest(files=files, scope=scope):
+                output = self.review("pass", paths_=scope, marks=self.fixed(*files))
+                self.assertIn("stays open", output["earlier_findings"][0])
+                self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_a_fixed_mark_from_a_review_that_does_not_count_closes_nothing(self):
+        self.raised()
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass", marks=self.fixed("src/b.py"), outcome="failed")
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # not completed
+        self.review("pass", marks=self.fixed("src/b.py"))
+        self.assertEqual(self.opened_ids(), [])
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        for changes in ({"wrote": True}, {"same_session": True}, {"completed": False}, {"carried": "an earlier record"}):
+            with self.subTest(changes=changes):
+                state = fold(self.entries("widget"))
+                state.of("review")[-1].update(changes)
+                self.assertIsNone(proof.finding_closed(self.repo, state, "a2.1", head))
+
+    def test_a_finding_marked_still_open_stays_open_until_its_content_changes_again(self):
+        self.raised()
+        self.commit({"src/a.py": "a, half fixed\n"})
+        output = self.review("pass", marks=[{"finding": "a2.1", "fixed": False}])
+        self.assertEqual(output["earlier_findings"], ["a2.1 still open"])
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # its file changed and passed, and it stays open
+        self.review("pass")
+        self.review("pass", marks=self.fixed("src/a.py"))
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # a second opinion on the same content
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass")
+        self.assertEqual(self.opened_ids(), [])
+        self.assertEqual(self.uncovered(), [])
+
+    def test_a_fix_that_puts_another_file_back_as_the_target_has_it_can_be_reviewed_and_named(self):
+        self.write_routes(ROUTES + "review_cap: 20\n")
+        self.implement({"src/a.py": "a\n", "README.md": "changed\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "README contradicts it"}])
+        self.commit({"README.md": "one\n"})
+        self.assertEqual(self.uncovered(), ["src/a.py"])                    # README has no difference from the target left
+        self.review("pass", paths_=["README.md"], marks=self.fixed("README.md"))
+        self.assertEqual(self.opened_ids(), [])
+        self.review("pass")
+        self.assertEqual(self.entries("widget")[-1]["paths"], ["src/a.py"])  # once settled, it is no longer in scope
+        self.assertEqual(self.uncovered(), [])
+
+    def test_only_the_persons_words_waive_a_finding_and_a_waiver_recorded_before_that_still_counts(self):
+        self.raised()
+        for setting in ("", "merge_authorization: person\n", "merge_authorization: coordinator\n"):
+            self.write_routes(ROUTES + setting)
+            for words in (None, "", "  "):
+                with self.subTest(setting=setting, words=words):
+                    problem = self.refused("person_decides", commands.record, self.repo, None, waive="a2.1", why="accepted", words=words)
+                    self.assertIn("passing review", problem.fix)
+                    self.assertIn("--words", problem.fix)
+                    self.assertNotIn("merge_authorization", problem.fix)
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+        earlier = fold([*self.entries("widget"), {"kind": "fact", "fact": "waiver", "finding": "a2.1", "why": "accepted",
+                                                  "by": "coordinator", "n": 99, "at": "2026-12-01T00:00:00Z"}])
+        self.assertEqual(proof.open_required(self.repo, earlier, self.git(self.repo, "rev-parse", "HEAD")), [])
+        commands.record(self.repo, None, waive="a2.1", why="accepted", words="leave it")     # still under coordinator
+        self.assertEqual((self.entries("widget")[-1]["by"], self.entries("widget")[-1]["words"]), ("person", "leave it"))
+        self.assertEqual(self.opened_ids(), [])
+
     def test_a_check_applies_only_to_the_same_tree(self):
         commands.record(self.repo, None, check="true")
         tree = self.git(self.repo, "rev-parse", "HEAD^{tree}")
@@ -162,7 +273,7 @@ class ProofTests(CoreCase):
 
     def test_unknown_malformed_and_ambiguous_locations_do_not_resolve(self):
         self.implement({"src/a.py": "bad\n", "src/a.py:111": "literal\n"})
-        locations = ["missing:1", "src/a.py:0", "src/a.py:-1", "src/a.py:1:x",
+        locations = [":5", "missing:1", "src/a.py:0", "src/a.py:-1", "src/a.py:1:x",
                      "src/a.py:1:2:3", "src/a.py:0-4", "src/a.py:4-", "src/a.py:4,", "src/a.py:4-5-6",
                      "the PR body", "src/a.py:111:2"]  # last could name either tracked file
         self.review("fail", [{"path": p, "required": True, "text": "wrong"} for p in locations])

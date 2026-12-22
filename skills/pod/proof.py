@@ -29,17 +29,19 @@ def finding_paths(cwd: Path, review: dict, *, trees: dict | None = None) -> dict
     """Resolve locations in their original reviewed tree without changing recorded evidence.
 
     `trees` is the caller's cache of tree listings for one computation."""
+    return _resolve(cwd, review["commit"], [row["path"] for row in review.get("findings", []) if row.get("path")], trees)
+
+
+def _resolve(cwd: Path, commit: str, given: list[str], trees: dict | None) -> dict:
+    """The file each written location names in one commit's tree, or None when it names no single file."""
     options = {}
-    for finding in review.get("findings", []):
-        name = finding.get("path")
-        if not name:
-            continue
+    for name in given:
         options[name] = {name}
         for suffix in (LINES, LINE_COLUMN):
-            if match := re.fullmatch(rf"(.+):{suffix}", name, re.DOTALL):
+            if match := re.fullmatch(rf"(.*):{suffix}", name, re.DOTALL):
                 options[name].add(match[1])
     try:
-        blobs = gitio.blobs(cwd, review["commit"], list({p for names in options.values() for p in names}), trees=trees)
+        blobs = gitio.blobs(cwd, commit, list({p for names in options.values() for p in names}), trees=trees)
     except PodError:
         return dict.fromkeys(options)  # an unavailable original tree proves no path identity
     result = {}
@@ -76,6 +78,10 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     was raised on and that the candidate still holds. A second opinion on the same content does not overrule a finding, a carried review
     never closes one, and bringing the offending content back reopens it. Otherwise only a
     waiver closes it.
+
+    A correction review may mark the finding instead, and then only its mark speaks for that review.
+    Still open raises the finding again on the content that review read. Fixed closes it through the
+    files the mark names, wherever they are (`_marked_fixed`).
     """
     reviews = state.of("review")
     trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
@@ -86,13 +92,46 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
         later = [other for other in reviews if other["n"] > review["n"] and not other.get("carried")]
         for finding in review.get("findings", []):
             wanted = [locations[review["n"]][finding["path"]]] if finding.get("path") else review["paths"]
-            closing = next((other for other in later if set(wanted) <= set(other["paths"])
-                            and all(_clean(other, name, locations) for name in wanted)
-                            and _corrected(cwd, review["commit"], other, wanted, candidate, trees)), None)
-            closed = (f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived
-                      else f"passed in entry {closing['n']}" if closing else None)
+            raised, closed = review["commit"], None
+            for other in later:
+                mark = next((row for row in other.get("marks") or [] if row["finding"] == finding["id"]), None)
+                if mark and not mark["fixed"]:
+                    raised, closed = other["commit"], None
+                elif closed:
+                    continue
+                elif mark:
+                    if _marked_fixed(cwd, raised, other, mark["files"], candidate, locations, trees):
+                        closed = f"fixed in entry {other['n']}"
+                elif (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
+                      and _corrected(cwd, raised, other, wanted, candidate, trees)):
+                    closed = f"passed in entry {other['n']}"
+            if finding["id"] in waived:
+                closed = f"waived in entry {waived[finding['id']]['n']}"
             rows.append({**finding, "review": review["n"], "open": closed is None, "closed": closed})
     return rows
+
+
+def finding_closed(cwd: Path, state: State, finding: str, candidate: str, *, trees: dict | None = None) -> str | None:
+    """What closed this finding for this commit, or None while it is open. An unknown finding is not closed.
+
+    For a host that runs its own merge gate: the one answer that also counts waivers and reviewers' marks."""
+    return next((row["closed"] for row in findings(cwd, state, candidate, trees=trees) if row["id"] == finding), None)
+
+
+def _marked_fixed(cwd: Path, raised: str, review: dict, files: list[str], candidate: str, locations: dict, trees: dict) -> bool:
+    """Whether the files a reviewer named as the fix bear it out.
+
+    At least one is named, and each changed since the finding was raised, was covered by this review
+    with nothing required on it, and is still in the candidate as reviewed.
+    """
+    names = list(_resolve(cwd, review["commit"], files, trees).values())
+    if not names or not set(names) <= set(review["paths"]) or not all(_clean(review, name, locations) for name in names):
+        return False
+    try:
+        before, then, now = (gitio.blobs(cwd, commit, names, trees=trees) for commit in (raised, review["commit"], candidate))
+    except PodError:
+        return False
+    return all(then[name] != before[name] and then[name] == now[name] for name in names)
 
 
 def _corrected(cwd: Path, raised: str, passed: dict | str, names: list[str], candidate: str, trees: dict) -> bool:
