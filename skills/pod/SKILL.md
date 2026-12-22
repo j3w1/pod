@@ -105,6 +105,9 @@ review by a worker that changed nothing.
 
 - Dispatch a reviewer with `--role review` on a committed candidate. Ask for every finding in
   one pass; reviewers report, the writer corrects.
+- A project can name a `ready_check` command in that file. Pod then refuses a review (`ready_check`)
+  until `pod record --check` ran that exact command and it exited 0 on the candidate's tree; the
+  `fix:` line gives the call. A check a worker reported does not count.
 - `review_agents` filters which agents may review; profile order decides. For automatic review
   selection, Pod builds the candidate list in profile order — the `on-refusal` list followed by the
   untried normal chain during a pending refusal hop on a review profile with `on-refusal`, or the
@@ -271,7 +274,8 @@ When a host or role worker cap is configured, new dispatches and follow-ups can 
 `worker_cap`. End your turn and retry when Orca wakes your Run with “a worker slot is free”.
 Pod sends the wake when a later command observes available capacity. Scouts are exempt unless
 the person sets an investigate cap. `pod models status` shows the caps.
-Choose by the task: its difficulty, risk and size. `pod models` is the person's TUI (and CLI flag twins `--pause`, `--drain`, `--unpause`,
+Choose by the task: its difficulty, risk and size. `pod status --results` shows how each model's jobs
+did in review: first-pass rate, rounds and minutes. `pod models` is the person's TUI (and CLI flag twins `--pause`, `--drain`, `--unpause`,
 `--profile`, `--default-profile`, `--clear-default`, plus `pod models overlay set|end|list` for temporary host or `--scope objective:ID` profile overlays with the person's `--words`, automatic `closed:objective:ID` and `time:ISO` ends, the host `end --when reset:POOL --at ISO --source ID` hook, and a unified view of temporary settings) for comparing and configuring routes,
 profiles and pool holds; do not change their preferences without their direction.
 

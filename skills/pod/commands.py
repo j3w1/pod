@@ -11,11 +11,12 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import unicodedata
 
-from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, proof, routefile, verifier
+from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, project, proof, results, routefile, verifier
 from .errors import PodError
 from .state import ROLES, State, apply, fold
 
@@ -36,6 +37,7 @@ MARKS_FORMAT = ('"marks": [{"finding": "a2.1", "fixed": true, "files": ["<file w
                 '{"finding": "a2.2", "fixed": false}]')
 FINDING_BASES = ("a", "b", "advisory")
 PROVIDER_REFUSAL = "provider_refusal"
+CHECK_SOURCE = "run by pod"          # a check Pod ran and observed; a worker's own is "reported by aN"
 
 
 # --- finding the objective -------------------------------------------------------------------------
@@ -692,6 +694,37 @@ def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, str
     return resolved
 
 
+def _require_ready(root: Path, state: State, commit: str, *, fetch: bool = True) -> str | None:
+    """Refuse a review until the project's ready check, run by Pod, exited 0 on the candidate's tree.
+
+    The rule is the target branch's, like the gate's; without a remote, the last copy known here.
+    Returns a note when that file cannot be read: which command it names is then unknown, and a
+    refusal would also stop the review of the change that repairs it."""
+    target = state.objective["target"]
+    try:
+        head = gitio.fetch(root, "origin", target) if fetch else None
+    except PodError:                 # a remote that never answers is one that cannot be read
+        head = None
+    head = head or gitio.known(root, f"origin/{target}") or gitio.known(root, target)
+    rules = project.rules(root, head) if head else project.STRICT
+    if rules.get("problem"):
+        return f"{project.FILE} on {target} is not readable ({rules['problem']}), so no ready check was applied"
+    ready = rules["ready_check"]
+    if not ready:
+        return None
+    runs = [fact for fact in proof.checks(state, gitio.tree(root, commit))
+            if fact["command"] == ready and fact.get("source") == CHECK_SOURCE]
+    if runs and runs[-1]["exit"] == 0:
+        return None
+    run = f"`pod record --objective {state.id} --check {shlex.quote(ready)}`"
+    if runs:
+        ended = "did not finish" if runs[-1]["exit"] is None else f"exited {runs[-1]['exit']}"
+        raise PodError("ready_check", f"This project's ready check {ended} on commit {commit[:12]}.",
+                       fix=f"correct the work, commit it and run {run}, then dispatch the review")
+    raise PodError("ready_check", f"Pod has not run this project's ready check on commit {commit[:12]}.",
+                   fix=f"run {run} with that commit checked out and nothing uncommitted, then dispatch the review")
+
+
 def _plan_digest(spec: str | None) -> str | None:
     return None if spec is None else hashlib.sha256(spec.strip().encode()).hexdigest()
 
@@ -985,6 +1018,9 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
     if res.ok and refused_override is None:
         try:
             _check_worker_cap(preferences, res.role, target, folded)
+            if res.role == "review" and folded is not None and not folder(folded):
+                ready_note = _require_ready(root, folded, frozen, fetch=False)
+                preview_note = "; ".join(filter(None, (preview_note, ready_note))) or None
         except PodError as exc:
             refused_override = exc.as_dict()
     ok = res.ok and refused_override is None
@@ -1142,7 +1178,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         role = res.role
         route = res.route
         counts = _check_worker_cap(preferences, role, target, state, writer=writer, new_run_lock=new_run_lock)
-        auto_round_claim, corrects = None, []
+        auto_round_claim, corrects, ready_note = None, [], None
         if role == "review":
             auto_round_claim = _refuse_at_cap(state, target, preferences, root, base)
         if role == "review" and in_folder:
@@ -1150,6 +1186,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         elif role == "review":
             paths_ = _review_paths(root, state, base, paths_, strict=True, trees=trees)
             corrects = [row["id"] for row in proof.open_required(root, state, base, trees=trees)]
+            ready_note = _require_ready(root, state, base)
         elif role == "implement":
             live = _live(state)
             target_wt = None if worktree.startswith("new-") else (str(root) if worktree in ("current", f"path:{root}") else worktree)
@@ -1167,11 +1204,13 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         run = _dispatch_run(writer, state, new_run_lock)
         ident = state.next_id("a", state.assignments)
         route_skips = _route_skips(res.trace)
+        coordinator = results.observed_coordinator()
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                       **({"profile": res.profile, "mcp": res.mcp, "profile_routes": list(res.profile_routes)} if res.profile else {}),
                       **({"pinned": res.pinned} if res.pinned else {}),
                       **({"tab_role": tab_role} if tab_role else {}),
+                      **({"coordinator": coordinator} if coordinator else {}),
                       "browser_scope": routefile.browser_scope(
                           routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
                           if res.profile else None),
@@ -1232,8 +1271,8 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                   requested_route=route,
                                   effective_route=routefile.canonical_effective(started.get("effective")) or route,
                                   title=title, flagged=bool(exception), tab_role=tab_role)
-        if note:
-            result["note"] = note
+        if note or ready_note:
+            result["note"] = "; ".join(filter(None, (note, ready_note)))
         return result
 
 
@@ -1512,12 +1551,13 @@ def _passed_paths(root: Path, state: State, candidate: str | None) -> list[str]:
     if not against:
         return []
     reviews = {review["n"]: review for review in state.of("review")}
-    covered, blocked = set(proof.coverage(root, state, candidate, against)["covered"]), set()
+    cover = proof.coverage(root, state, candidate, against)
+    covered, blocked = set(cover["covered"]), set()
     for row in proof.open_required(root, state, candidate):
         review = reviews[row["review"]]
         at = proof.finding_paths(root, review)[row["path"]] if row.get("path") else None
         # A location that is no file of the change, such as "src/" or "a.py: pay()", may mean any of them.
-        blocked.update([at] if at in review["paths"] or at in covered else covered)
+        blocked.update([at] if at in review["paths"] or at in cover["changed"] else covered)
     return sorted(covered - blocked)
 
 
@@ -2800,7 +2840,7 @@ def _run_check(root: Path, command: str) -> dict:
         code, tail = None, "did not finish within one hour"
     bound = (before is not None and not gitio.dirty(root, untracked=False)
              and before == (gitio.commit(root), gitio.tree(root)))
-    return {"kind": "fact", "fact": "check", "command": command[:300], "exit": code, "tail": tail, "source": "run by pod",
+    return {"kind": "fact", "fact": "check", "command": command[:project.COMMAND_LIMIT], "exit": code, "tail": tail, "source": CHECK_SOURCE,
             **({"commit": before[0], "tree": before[1]} if bound else {})}
 
 

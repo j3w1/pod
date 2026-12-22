@@ -548,6 +548,26 @@ in which a closed or dropped objective holds nothing.
   results are not yet accepted. Each readable row also includes the same typed `assignment_records`
   and objective-level `events` lists as `pod status --json`. Rows with a `problem` omit both lists.
   The lists are JSON-only. The list read uses only Pod's own files, with or without `--local`.
+- **Results per model.** `pod status --results` shows, per model, the reviewed jobs, how many passed
+  their first review round, the mean number of rounds and the median minutes from opening to the
+  last passing verdict. With `--json` it returns `pod-results/v1`: `jobs`, `wrote` and
+  `coordinated` (rows of `model`, `jobs`, `first_pass`, `first_pass_rate`, `rounds`, `minutes`)
+  and `unreadable`. It covers open and ended objectives on this host, from Pod's own files.
+  A job is an objective with a review that counts toward `review_cap`; a round is a distinct
+  reviewed commit or plan. A job belongs to the models that had written and coordinated it when
+  its first review was dispatched. Its writers are the workers whose integrated result was
+  accepted by then; when there are none, the coordinator. A worker discarded or refused by then,
+  or whose result changed nothing, wrote none of it. A worker dispatched before that review and
+  not accepted by then counts as an `unknown` writer, beside any that are known, whatever is
+  decided about it later; Pod does not look at whether the review read its commit. A worker
+  dispatched after that review is no writer of the first pass. So a job two models wrote counts
+  for both, and a coordinator's additions to a worker's job are not shown. `minutes` is null when
+  no job of that model ended on a pass.
+  The one recorded input is `coordinator` on an assignment: the `agent/model` that the nearest agent process
+  above Pod states on its own command line, because Orca does not report a coordinator's model.
+  It is the model at launch; a later switch inside the session is not seen. A coordinator started
+  without a model argument, a worker whose launch Orca did not report and every coordinator before
+  this field existed are `unknown`.
 - **The check-only verdict**, above.
 - **The routing authority export.** `pod models --json` includes a stable `routing` block
   (`schema: "pod-routing/v1"`) that downstream tools such as CE Dev can render directly into
@@ -673,9 +693,18 @@ final_tree_review: false  # true: the passing review must be of the exact final 
 merge_method: merge       # or squash, rebase
 required_checks:          # optional; default is GitHub's required checks
 - linux
+ready_check: make quick   # optional; one command under 300 characters
 ```
 
 No file means no rule. A file this version cannot read requires review and says why.
+
+**Ready check.** When the project names one, `pod dispatch --role review` refuses with
+`ready_check` until that exact command, run by `pod record --check`, exited 0 on the candidate's
+tree. The latest run on that tree decides. A check a worker reported, one bound to another tree
+and one run on uncommitted work do not count. The dispatch fetches the target branch to read the
+rule; `--dry-run` uses the copy already here. Without a reachable remote the last known copy
+applies. Folder objectives have no such rule. When the file cannot be read, the review starts and
+its `note` says no ready check was applied, so the change that repairs the file can be reviewed.
 
 ## Preferences
 
