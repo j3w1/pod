@@ -310,7 +310,7 @@ class FinalReviewTests(GateCase):
         self.implement({"src/a.py": "a\n"})
         self.review("fail", [{"path": "src/a.py", "required": True, "text": "wrong"}])
         self.implement({"src/a.py": "a, still wrong\n"})
-        self.review("fail", [{"path": "src/a.py", "required": True, "text": "still wrong"}])
+        self.review("fail", [{"path": "src/a.py", "required": True, "basis": "a2.1", "text": "still wrong"}])
         self.assertEqual(self.opened(), ["a2.1", "a4.1"])
 
     def test_a_short_write_is_never_taken_for_a_whole_entry(self):

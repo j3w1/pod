@@ -401,8 +401,19 @@ A review states `"verdict": "pass" | "fail"` and `"findings": [{"path", "require
 where each finding may carry an optional `"basis": "a" | "b" | "advisory"` (any other value is
 normalised to absent, and `basis` is stored on the finding row only when given). `pod status`,
 `pod resume` and `pod accept` show the basis when present, mark required findings without one as
-`basis: none`, and add nothing to advisory findings without one; the gate, waivers, closure,
-coverage and review-round count never decide from `basis`.
+`basis: none`, and add nothing to advisory findings without one. In a first review the basis is
+only shown.
+
+A review dispatched on a commit while a required finding from an earlier review of the objective
+is open is a **correction review**. Pod decides this at dispatch, records the open finding ids as
+`corrects` on the assignment and names them in the reviewer's task. There a required finding must
+state why it blocks: `"basis"` is the id of one of those findings when its problem remains, `"a"`
+when the fault can really happen here, or `"b"` when it risks a send, money, data or security.
+`pod accept` records any other required finding as advisory, with its text and `lowered: true`,
+and lists it under `changed_to_advisory`. The review's verdict never changes: one that failed with
+no required finding left covers nothing, closes nothing and still counts as a failed round. A
+folder objective has no candidate, so its reviews are always first reviews.
+
 Without a verdict no review is recorded; without a commit nothing about content is recorded.
 
 **Settling an unfinished worker.** When Orca has yet to mark a Task completed or failed,
@@ -687,7 +698,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
   strictly before it. When `review_auto_round: true` is set by the person, once per objective
   at that person-decides cap hit (re-scope used and `failed >= review_cap`, using lineage counting)
-  the coordinator may run `pod record --auto-round --why "<why>"` on its own (`why` stripped,
+  while one or two required findings are open on the candidate, the coordinator may run
+  `pod record --auto-round --why "<why>"` on its own (`why` stripped,
   non-empty, ≤600 characters, appending an `auto_round` fact with
   `authority: "review_auto_round preference"`) to allow one review assignment at the cap.
   Eligibility, the `auto_round` append and the binding read only that objective's own log under
@@ -701,7 +713,12 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   any other recorded `result` fact for that assignment (even without a `review` fact) spends the
   allowance and normal counting applies with no automatic round left (a pass leaves the count
   unchanged, a fail leaves the work at the person-decides point). Only that bound
-  assignment's result uses the allowance. A late
+  assignment's result uses the allowance. With no required finding open, or more than two,
+  `auto_round_left` is 0, `--auto-round` is refused, a round already granted does not start, and
+  the question goes to the person, whose decision for one more round works whatever the number. A
+  finding whose `basis` names another open finding is the same problem and counts once. An
+  objective with no review of its own counts the open findings of its line of work; a folder
+  objective has no candidate, so it never has an automatic round. A late
   failure from a review dispatched before `auto_round` counts as an ordinary failure without
   spending or blocking it. Any second `--auto-round` on the objective (or calling it when the
   preference is false or outside that cap hit) is refused with `auto_round_unavailable`. Raising
@@ -713,8 +730,10 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   own round in the bootstrap count. `pod status` (open, closed or dropped) shows `review_rounds: {failed, cap,
   rescope_left, auto_round_left}` (plain-text status also prints the `auto_round` why when used);
   the `pod status --all` listing does not. At the cap a review dispatch is
-  refused with `review_cap`, and its fix says whether a re-scope or `--auto-round` is available (or
-  that the automatic round's review is still running). A review
+  refused with `review_cap`. Its fix names two ways on, to split the job or to cut it to the parts
+  that passed, and lists those paths: the changed paths a review covers and no open required
+  finding touches. It also says whether a re-scope or `--auto-round` is available (or only that the
+  automatic round's review is still running). A review
   dispatched under a recorded reviewer exception gets `⚑ ` before the role in its tab title.
 
 - **Profiles and role defaults.** An optional flat `profiles:` map defines one line per profile:
