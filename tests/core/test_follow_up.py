@@ -447,6 +447,15 @@ class FollowUpTests(CoreCase):
         self.assertEqual(self.orca()["titles"][handle3], "Scout │ sol/med │ third step")
         self.assertIn("conversation is gone", third["note"])
 
+    def test_an_untitled_follow_up_shows_its_parents_title_once(self):
+        first = self.started()
+        self.finish(first["task"], {"outcome": "succeeded"})
+        self.set_orca(delivery="reopened", follow_new_terminal=True, follow_title="Widget a2 investigate opus high look",
+                      follow_effects=[{"kind": "terminal", "role": "agent", "action": "created", "id": "term_ctx_2"}])
+        second = commands.dispatch(self.repo, None, follow_up="a1", spec="Go on.")
+        handle = self.orca()["workers"][second["dispatch"]]["agentTerminalHandle"]
+        self.assertEqual(self.orca()["titles"][handle], "Scout │ opus/high │ look")
+
     def test_a_follow_up_reusing_terminal_or_unknown_delivery_never_renames_even_default_tab(self):
         from pod import commands, orca
         created = [{"kind": "terminal", "role": "agent", "action": "created", "id": "term_1"}]
