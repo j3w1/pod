@@ -191,13 +191,6 @@ def _require_owner(state: State, *, run: str | None = None) -> dict | None:
     return current
 
 
-def _folder_after(state: State, after: str | None) -> None:
-    """A failed plan review vouches for no other plan: folder reviews carry no content to compare."""
-    if after and folder(state):
-        raise PodError("review_exception_invalid", "A folder plan review has no commit, so an earlier failed review cannot "
-                       "stand in for this one.", fix="pass the person's own --words, or choose an allowed reviewer")
-
-
 def _folder_worktree(state: State, worktree: str, commit: str | None) -> str:
     """A folder objective's workers start in its own folder workspace; Pod never makes a Git worktree for them."""
     if commit:
@@ -421,47 +414,6 @@ def packet(state: State, assignment: dict, spec: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _failed_review(state: State, ident: str, base: str, agents: list[str]) -> bool:
-    prior = state.assignments.get(ident)
-    if not prior or prior["role"] != "review" or prior["base"] != base:
-        return False
-    if agents and (prior["route"].partition("/")[0] not in agents
-                   or prior.get("effective", prior["route"]).partition("/")[0] not in agents):
-        return False
-    if any(review["reviewer"] == ident for review in state.of("review")):
-        return False
-    if prior.get("void"):
-        return prior.get("refused") != "start_discarded"
-    if not prior.get("dispatch") or not prior.get("task"):
-        return False
-    run = state.objective["run"]
-    task = orca.tasks(run).get(prior["task"])
-    if not task:
-        return False
-    if (state.result(ident) or {}).get("decision") == "discarded" and not task["report"]:
-        # Pod settled it as discarded and its worker never reported: nothing was reviewed, so it is a void attempt.
-        # Any report disqualifies it.
-        return True
-    if task["status"] != "failed":
-        return False
-    if parse_result((task["report"] or {}).get("body")).get("verdict") in ("pass", "fail"):
-        return False
-    # A Task can outlive its Dispatch and later fail under a different worker.
-    return any(worker["dispatch"] == prior["dispatch"] and worker["task"] == prior["task"]
-               and worker["state"] == "failed" for worker in orca.workers(run))
-
-
-def _validate_review_exception(state: State, agents: list[str], base: str,
-                               *, words: str | None, after: str | None, why: str | None) -> dict:
-    if words and words.strip() and after is why is None:
-        return {"kind": "words", "words": words}
-    if words is None and after and why and why.strip() and _failed_review(state, after, base, agents):
-        return {"kind": "after", "after": after, "why": why}
-    raise PodError("review_exception_invalid", "The review exception is incomplete or the prior review is ineligible.",
-                   fix="pass the person's own --words, or use --after with --why for a failed or void review "
-                       "by an allowed agent on the same commit without a review result")
-
-
 ROLE_WORDS = {"implement": "Builder", "review": "Reviewer", "investigate": "Scout"}
 PROFILE_ROLES = {
     "build-fast": "Builder",
@@ -606,62 +558,29 @@ def _tab_title(profile: str | None, role: str, route: str, title: str, requested
     return " │ ".join(part for part in (role_part, model_part, short) if part)
 
 
-def _task_title(profile: str | None, role: str, route: str, objective: str, ident: str, title: str, *,
-                v0232: bool = False) -> str:
+def _task_title(profile: str | None, role: str, route: str, objective: str, ident: str, title: str) -> str:
     _, model, effort = routefile.split(route)
-    label = profile or role
-    if v0232:
-        return f"{label} · {model}/{effort} · {objective}:{ident} {title}"
-    return f"[{objective}:{ident}] {label} · {model}/{effort} · {title}"
+    return f"[{objective}:{ident}] {profile or role} · {model}/{effort} · {title}"
 
 
 def _rename_worker_tab(run: str, state: State, ident: str, started: dict, *, profile: str | None, role: str,
                        requested_route: str, effective_route: str, title: str,
-                       flagged: bool = False, v0232: bool = False,
+                       flagged: bool = False,
                        exclude_dispatch: str | None = None, tab_role: str | None = None) -> str | None:
     """Apply the guarded tab rename for a started worker; returns a note string on failure, or None."""
     in_folder = folder(state)
-    title_args = (profile, role, requested_route, state.id, ident, title)
     try:
         failed = orca.rename(
             run, started,
             _tab_title(profile, role, effective_route, title, requested_route,
                        in_folder=in_folder, flagged=flagged, tab_role=tab_role),
-            task_title=_task_title(*title_args), marker=f"[{state.id}:{ident}]",
+            task_title=_task_title(profile, role, requested_route, state.id, ident, title), marker=f"[{state.id}:{ident}]",
             workspace=state.objective.get("workspace_id") if in_folder else None,
-            v0232_task_title=_task_title(*title_args, v0232=True) if v0232 else None,
             exclude_dispatch=exclude_dispatch,
         )
     except Exception as exc:                     # cosmetic: never fail a started worker
         failed = type(exc).__name__
     return f"the worker tab may keep Orca's title (rename: {failed})" if failed else None
-
-
-def _validate_dry_run_review_exception(folded: State | None, root: Path | None, agents: list[str],
-                                       *, commit: str | None, words: str | None, after: str | None,
-                                       why: str | None) -> tuple[bool, str | None]:
-    """Validate review exception flags offline for --dry-run without calling Orca."""
-    if words and words.strip() and after is why is None:
-        return True, None
-    if words is None and after and why and why.strip() and folded is not None:
-        prior = folded.assignments.get(after)
-        if not prior or prior["role"] != "review":
-            return False, None
-        if root is not None:
-            # `commit` is the one SHA the dry run resolved; an unresolvable candidate cannot establish eligibility
-            if not commit or prior["base"] != commit:
-                return False, None
-        if agents and (prior["route"].partition("/")[0] not in agents
-                       or prior.get("effective", prior["route"]).partition("/")[0] not in agents):
-            return False, None
-        if any(review["reviewer"] == after for review in folded.of("review")):
-            return False, None
-        if prior.get("void"):
-            return prior.get("refused") != "start_discarded", None
-        if not prior.get("dispatch") or not prior.get("task"):
-            return False, None
-        return True, f"The prior failure of {after} was not verified against Orca in the dry-run."
-    return False, None
 
 
 def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, strict: bool = True,
@@ -841,30 +760,23 @@ def _resolve_review_dispatch(
     author_routes: set[str] | frozenset[str] = frozenset(),
     reviewer_notes: list[str],
     words: str | None,
-    after: str | None,
-    why: str | None,
     state: State | None,
-    root: Path | None,
     commit: str | None,
-    dry_run: bool,
     paths_: list[str] = (),
     plan: str | None = None,
     objective: str | None = None,
-) -> tuple[routefile.Resolution, dict | None, dict | None, str | None, dict | None]:
+) -> tuple[routefile.Resolution, dict | None, dict | None, dict | None]:
     """Single review-exception and refusal-hop check point shared by `dispatch` and `--dry-run`.
 
-    Returns `(resolution, exception_dict, refused_override, preview_note, refusal_of)`.
-    Per-dispatch `--words` behaves as before; `--after`/`--why` keeps its non-Claude failed-review
-    use and never opens a Claude route. When a prior attempt for the same work was settled with
-    `--refused`, the next dispatch routes automatically through the profile's refusal route (or
-    skips the refused agent on profiles without one) with no exception arguments, taking precedence
-    over Pin so Pin never relaunches a refused route.
+    Returns `(resolution, exception_dict, refused_override, refusal_of)`. Only the person's `--words`
+    open an exception. When a prior attempt for the same work was settled with `--refused`, the next
+    dispatch routes automatically through the profile's refusal route (or skips the refused agent on
+    profiles without one), taking precedence over Pin so Pin never relaunches a refused route.
     """
     scope_objective = objective if objective is not None else (state.id if state is not None else None)
-    has_exception_flags = not (words is after is why is None)
     refusal_of: dict | None = None
     refused_routes: frozenset[str] = frozenset()
-    if route is None and not has_exception_flags:
+    if route is None and words is None:
         prior_refusal, refused_routes = _pending_refusal(
             state, preferences, role=role, profile=profile, base=commit, paths_=list(paths_),
             plan=plan, objective=scope_objective,
@@ -884,73 +796,34 @@ def _resolve_review_dispatch(
         refused_routes=refused_routes,
         objective=scope_objective,
     )
-    if not has_exception_flags:
-        return res, None, None, None, refusal_of
+    if words is None:
+        return res, None, None, refusal_of
 
-    claude_deferred = [step.route for step in res.trace if step.code == "claude_last_deferred"]
-    allow_claude = (after is None and why is None)
-    if res.ok and not res.review_fallback_reason and not claude_deferred:
-        return res, None, {
-            "code": "review_exception_invalid",
-            "message": "This dispatch needs no reviewer exception.",
-            "fix": "omit --words, --after and --why",
-        }, None, None
-    if res.ok and claude_deferred and not res.review_fallback_reason and not allow_claude:
-        return res, None, {
-            "code": "review_exception_invalid",
-            "message": f"--after/--why cannot open a Claude review route ({claude_deferred[0]}).",
-            "fix": ("pass the person's own --words, or settle a provider refusal with "
-                    "`pod accept <id> --refused` to use the profile's refusal route"),
-        }, None, None
-    disallowed_seen = (bool(res.review_fallback_reason)
-                       or bool(claude_deferred)
-                       or res.error_code == "reviewer_agent_not_allowed"
-                       or any(step.code == "reviewer_agent_not_allowed" for step in res.trace))
-    if not disallowed_seen:
-        return res, None, None, None, None
+    def invalid(message: str, fix: str) -> tuple:
+        return res, None, {"code": "review_exception_invalid", "message": message, "fix": fix}, None
+
+    exceptional = res.review_fallback_reason or any(step.code == "claude_last_deferred" for step in res.trace)
+    if res.ok and not exceptional:
+        return invalid("This dispatch needs no reviewer exception.", "omit --words")
+    if not (exceptional or any(step.code == "reviewer_agent_not_allowed" for step in res.trace)
+            or res.error_code == "reviewer_agent_not_allowed"):
+        return res, None, None, None
     res = routefile.resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
         author_families=author_families, author_routes=author_routes,
         reviewer_notes=reviewer_notes,
         allow_review_exception=True,
-        allow_claude_exception=allow_claude,
         objective=scope_objective,
     )
-    if not res.ok:
-        if not allow_claude and res.error_code in ("reviewer_agent_not_allowed", "no_eligible_route"):
-            blocked_claude = [
-                step.route for step in res.trace
-                if step.code == "reviewer_agent_not_allowed"
-                and routefile._is_claude_route(step.route)
-            ]
-            if blocked_claude:
-                return res, None, {
-                    "code": "review_exception_invalid",
-                    "message": f"--after/--why cannot open a Claude review route ({blocked_claude[0]}).",
-                    "fix": ("pass the person's own --words, or settle a provider refusal with "
-                            "`pod accept <id> --refused` to use the profile's refusal route"),
-                }, None, None
-        return res, None, None, None, None
-    if dry_run:
-        valid_exc, preview_note = _validate_dry_run_review_exception(
-            state, root, preferences.review_agents, commit=commit, words=words, after=after, why=why)
-        if not valid_exc:
-            return res, None, {
-                "code": "review_exception_invalid",
-                "message": "The review exception is incomplete or the prior review is ineligible.",
-                "fix": ("pass the person's own --words, or use --after with --why for a failed or void review "
-                        "by an allowed agent on the same commit without a review result"),
-            }, None, None
-        return res, None, None, preview_note, None
-    exception = _validate_review_exception(state, preferences.review_agents, commit,
-                                           words=words, after=after, why=why)
-    return res, exception, None, None, None
+    if res.ok and not words.strip():
+        return invalid("The review exception is empty.", "pass the person's own --words")
+    return res, {"kind": "words", "words": words} if res.ok else None, None, None
 
 
 def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profile: str | None = None,
                       route: str | None = None, reason: str | None = None, exclude_agents: list[str] | None = None,
                       paths_: list[str] | None = None, commit: str | None = None, words: str | None = None,
-                      after: str | None = None, why: str | None = None, worktree: str = "current",
+                      worktree: str = "current",
                       spec: str | None = None) -> dict:
     """Read-only route resolution and worker-cap admission."""
     authors: set[str] = set()
@@ -998,7 +871,6 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         plan_digest: str | None = None
         if folded is not None:
             if folder(folded):               # outside the swallow: a folder preview refuses like the start
-                _folder_after(folded, after)
                 _folder_worktree(folded, worktree, commit)
                 plan_digest = _plan_digest(spec)
             else:
@@ -1009,18 +881,17 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                     eff_role = prof_obj.role if prof_obj else None
                 if eff_role == "review":
                     match_paths = _review_paths(root, folded, frozen, declared_paths, strict=False)
-        res, _exception, refused_override, preview_note, refusal_of = _resolve_review_dispatch(
+        res, _exception, refused_override, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
             author_families=authors, author_routes=author_routes, reviewer_notes=notes,
-            words=words, after=after, why=why, state=folded, root=root, commit=frozen, dry_run=True,
+            words=words, state=folded, commit=frozen,
             paths_=match_paths, plan=plan_digest, objective=scope_objective,
         )
     if res.ok and refused_override is None:
         try:
             _check_worker_cap(preferences, res.role, target, folded)
             if res.role == "review" and folded is not None and not folder(folded):
-                ready_note = _require_ready(root, folded, frozen, fetch=False)
-                preview_note = "; ".join(filter(None, (preview_note, ready_note))) or None
+                preview_note = _require_ready(root, folded, frozen, fetch=False)
         except PodError as exc:
             refused_override = exc.as_dict()
     ok = res.ok and refused_override is None
@@ -1093,12 +964,12 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
              reason: str | None = None, exclude_agents: list[str] | None = None, dry_run: bool = False,
              paths_: list[str] | None = None, commit: str | None = None,
              context: list[str] | None = None, worktree: str | None = None, retry: str | None = None,
-             name: str | None = None, tab_role: str | None = None, words: str | None = None, after: str | None = None,
-             why: str | None = None, follow_up: str | None = None) -> dict:
+             name: str | None = None, tab_role: str | None = None, words: str | None = None,
+             follow_up: str | None = None) -> dict:
     if follow_up:
         others = {"--role": role, "--profile": profile, "--route": route, "--reason": reason, "--exclude-agent": exclude_agents,
                   "--paths": paths_, "--context": context, "--retry": retry, "--name": name, "--tab-role": tab_role,
-                  "--words": words, "--after": after, "--why": why, "--worktree": worktree}
+                  "--words": words, "--worktree": worktree}
         given = [flag for flag, value in others.items() if value is not None and value is not False]
         if given:
             raise PodError("follow_up_flags", f"A follow-up keeps {follow_up}'s role, profile, route, worktree and paths; "
@@ -1124,7 +995,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                 return {"dry_run": True, "pass": False, "ok": False, "follows": follow_up, "refused": exc.as_dict()}
         return _dry_run_dispatch(cwd, objective, role=role, profile=profile, route=route, reason=reason,
                                  exclude_agents=exclude_agents, paths_=paths_, commit=commit, words=words,
-                                 after=after, why=why, worktree=worktree, spec=spec)
+                                 worktree=worktree, spec=spec)
     target, root, _, here = locate(cwd, objective)
     with _write_objective(target) as (writer, state), ExitStack() as new_run_lock:
         guard(state, here)
@@ -1148,7 +1019,6 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         author_routes = state.author_routes()
         in_folder = folder(state)
         if in_folder:
-            _folder_after(state, after)
             worktree = _folder_worktree(state, worktree, commit)
         base = None if in_folder else gitio.commit(root, commit or "HEAD")
         notes = _reviewer_note_lines(state)
@@ -1164,10 +1034,10 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                 eff_role = prof_obj.role if prof_obj else None
             if eff_role == "review":
                 match_paths = _review_paths(root, state, base, paths_, strict=False, trees=trees)
-        res, exception, refused_override, _preview_note, refusal_of = _resolve_review_dispatch(
+        res, exception, refused_override, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
             author_families=authors, author_routes=author_routes, reviewer_notes=notes,
-            words=words, after=after, why=why, state=state, root=root, commit=base, dry_run=False,
+            words=words, state=state, commit=base,
             paths_=match_paths, plan=plan_digest,
         )
         if refused_override is not None:
@@ -2010,7 +1880,7 @@ def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
         rename_note = _rename_worker_tab(
             run, state, ident, started_info, profile=row.get("profile"), role=row["role"],
             requested_route=row["route"], effective_route=effective_canon, title=row["title"],
-            flagged=bool(row.get("review_exception")), v0232=True,
+            flagged=bool(row.get("review_exception")),
             tab_role=row.get("tab_role"),
         )
         if rename_note:
@@ -2330,7 +2200,7 @@ def _parse_wait(raw: object) -> tuple[str, str]:
 
 
 def _record_wait(writer, state: State, root: Path, *, given: dict) -> dict:
-    """Record or clear structured waits on an open objective (exclusive of other `pod record` actions)."""
+    """Record or clear structured waits on an open objective (only a note may join them)."""
     if not folder(state) and state.objective.get("worktree") != str(root):
         expected = state.objective.get("worktree")
         raise PodError(
@@ -2340,12 +2210,14 @@ def _record_wait(writer, state: State, root: Path, *, given: dict) -> dict:
         )
     _require_owner(state)
     extra = [key for key, value in given.items()
-             if key not in _WAIT_KEYS and value is not None and value is not False]
+             if key not in _WAIT_KEYS and value is not None and value is not False
+             and not (key == "note" and value.strip())]
     if extra:
         raise PodError(
             "wait_exclusive",
-            "--wait and --clear-wait cannot be combined with other `pod record` actions.",
-            fix="run `pod record --wait TYPE:VALUE` or `pod record --clear-wait TYPE:VALUE` on its own (or together)",
+            "--wait and --clear-wait can be combined with each other and with --note, and with no other `pod record` action.",
+            fix="run `pod record --wait TYPE:VALUE --clear-wait TYPE:VALUE --note TEXT` with only the ones you need, "
+                "and record anything else in its own call",
         )
     if state.closed:
         raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
@@ -2371,6 +2243,9 @@ def _record_wait(writer, state: State, root: Path, *, given: dict) -> dict:
         active_waits.add((wait_type, value))
         entries.append({"kind": "fact", "fact": "wait", "type": wait_type, "value": value})
         done.append(f"wait set ({wait_type}:{value})")
+    if given.get("note"):
+        entries.append({"kind": "objective", "note": given["note"]})
+        done.append("note updated")
     if not entries:
         return {"recorded": done, "entries": []}
     written = writer.append(*entries)

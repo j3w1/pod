@@ -419,12 +419,17 @@ class WaitTests(CoreCase):
         finally:
             dirty.unlink()
 
-        # Other combinations are also refused with wait_exclusive and leave the log unchanged.
+        # A note joins them in the same call; a refused wait leaves the note unwritten too.
+        self.refused("wait_not_set", commands.record, self.repo, "widget", clear_wait=["owner:oq-9"], note="lost")
         self.refused("wait_exclusive", commands.record, self.repo, "widget",
-                     wait=["owner:oq-2"], note="waiting on j3w1")
-        self.refused("wait_exclusive", commands.record, self.repo, "widget",
-                     clear_wait=["release:0.23.45"], note="done waiting")
+                     wait=["owner:oq-2"], note="waiting on j3w1", decision="go")
         self.assertEqual(self.entries("widget"), before)
+        joined = commands.record(self.repo, "widget", clear_wait=["release:0.23.45"], wait=["owner:oq-2"],
+                                 note="waiting on j3w1")
+        self.assertEqual(joined["recorded"], ["wait cleared (release:0.23.45)", "wait set (owner:oq-2)", "note updated"])
+        after = commands.fold(self.entries("widget"))
+        self.assertEqual(after.objective["note"], "waiting on j3w1")
+        self.assertEqual([(w["type"], w["value"]) for w in after.active_waits()], [("owner", "oq-2")])
 
         # Explicitly supplied empty non-wait options (e.g. --facts '') are still refused before any write.
         commands.record(self.repo, "widget", wait=["parked:x"])

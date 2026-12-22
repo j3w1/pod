@@ -61,8 +61,10 @@ def _writers(state: State, started: dict[str, dict], asked: int) -> set[str | No
     found = set()
     for ident, row in state.assignments.items():
         done = state.result(ident)
-        if row.get("role") != "implement" or started[ident]["n"] > asked or (row.get("void") and not done):
+        if row.get("role") != "implement" or started[ident]["n"] > asked:
             continue
+        if row.get("void") and not done and row.get("refused") != "start_discarded":
+            continue                             # Orca never started it; a discarded lost start may have run
         if not done or done["n"] > asked:
             found.add(None)
         elif done.get("decision") == "integrated" and not (done.get("commit") and done["commit"] == row.get("base")):

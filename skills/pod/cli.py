@@ -68,8 +68,6 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--follow-up", metavar="ASSIGNMENT",
                      help="send the next step of the same investigation to that investigate worker")
     one.add_argument("--words", help="review exception: the person's own words allowing this agent")
-    one.add_argument("--after", metavar="ASSIGNMENT", help="review exception: an earlier failed review of this commit")
-    one.add_argument("--why", help="reason for the exception with --after")
 
     one = command("accept", "Read a finished worker's result and record it with your decision.")
     one.add_argument("assignment")
@@ -110,7 +108,7 @@ def parser() -> argparse.ArgumentParser:
                      help="use the one automatic extra review round when review_auto_round is enabled")
     one.add_argument("--note", metavar="TEXT", help="the continuation note: what a fresh conversation needs to go on")
     one.add_argument("--wait", action="append", metavar="TYPE:VALUE",
-                     help="record a structured wait (repeatable; types: release, owner, designer, issue, parked)")
+                     help="record a structured wait (repeatable; types: release, owner, designer, issue, parked); --note may join it")
     one.add_argument("--clear-wait", action="append", metavar="TYPE:VALUE",
                      help="clear a recorded wait (repeatable)")
     one.add_argument("--pr", type=int, help="the pull request that delivers this objective")
@@ -200,7 +198,7 @@ def execute(args: argparse.Namespace, cwd: Path) -> dict:
                                  route=args.route, reason=args.reason, exclude_agents=args.exclude_agent, dry_run=args.dry_run,
                                  paths_=args.paths, commit=args.commit, context=args.context, worktree=args.worktree,
                                  retry=args.retry, name=args.name, tab_role=args.tab_role, words=args.words,
-                                 after=args.after, why=args.why, follow_up=args.follow_up)
+                                 follow_up=args.follow_up)
     if name == "accept":
         return commands.accept(cwd, args.objective, args.assignment, integrated=args.integrated,
                                discarded=args.discarded, refused=args.refused, why=args.why)

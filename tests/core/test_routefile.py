@@ -1304,12 +1304,11 @@ class RouteFileTests(PodCase):
         build_hop = routefile.resolve_dispatch(prefs, profile="build-deep", refusal_hop=True, refused_agents={"codex"})
         self.assertEqual((build_hop.ok, build_hop.route), (True, "antigravity/gemini-4-neon/high"))
         self.assertEqual([step.code for step in build_hop.trace], ["provider_refusal", "provider_refusal", "selected"])
-        # allow_claude_exception=False keeps Claude closed while opening non-Claude routes.
-        no_claude = routefile.resolve_dispatch(prefs, role="review", route="claude/claude-opus-5-5/high", reason="r",
-                                               allow_review_exception=True, allow_claude_exception=False)
+        # Without the person's exception a Claude review route stays closed.
+        no_claude = routefile.resolve_dispatch(prefs, role="review", route="claude/claude-opus-5-5/high", reason="r")
         self.assertEqual((no_claude.ok, no_claude.error_code), (False, "reviewer_agent_not_allowed"))
         with_claude = routefile.resolve_dispatch(prefs, role="review", route="claude/claude-opus-5-5/high", reason="r",
-                                                 allow_review_exception=True, allow_claude_exception=True)
+                                                 allow_review_exception=True)
         self.assertEqual((with_claude.ok, with_claude.route), (True, "claude/claude-opus-5-5/high"))
 
     def test_r4_anthropic_review_routes_require_words_and_refusal_hop_edge_rules(self):
@@ -1337,21 +1336,16 @@ class RouteFileTests(PodCase):
                 with self.subTest(ra=ra_line.strip(), route=claude_route):
                     blocked = routefile.resolve_dispatch(prefs, profile="review-deep", route=claude_route, reason="r")
                     self.assertEqual((blocked.ok, blocked.error_code), (False, "reviewer_agent_not_allowed"))
-                    after_blocked = routefile.resolve_dispatch(
-                        prefs, profile="review-deep", route=claude_route, reason="r",
-                        allow_review_exception=True, allow_claude_exception=False,
-                    )
-                    self.assertEqual((after_blocked.ok, after_blocked.error_code), (False, "reviewer_agent_not_allowed"))
                     words_ok = routefile.resolve_dispatch(
                         prefs, profile="review-deep", route=claude_route, reason="r",
-                        allow_review_exception=True, allow_claude_exception=True,
+                        allow_review_exception=True,
                     )
                     self.assertEqual((words_ok.ok, words_ok.route), (True, claude_route))
                     pin_prefs = routefile.load(self.write_routes(base_cfg.replace("pinned: null", f"pinned: {claude_route}")))
                     pin_blocked = routefile.resolve_dispatch(pin_prefs, profile="review-deep")
                     self.assertEqual((pin_blocked.ok, pin_blocked.error_code), (False, "reviewer_agent_not_allowed"))
                     pin_words = routefile.resolve_dispatch(pin_prefs, profile="review-deep",
-                                                           allow_review_exception=True, allow_claude_exception=True)
+                                                           allow_review_exception=True)
                     self.assertEqual((pin_words.ok, pin_words.route), (True, claude_route))
 
         # Inside a refusal hop, chain order applies regardless of author family.
@@ -1512,13 +1506,7 @@ class RouteFileTests(PodCase):
         last_res = routefile.resolve_dispatch(prefs, profile="review-claude")
         self.assertEqual((last_res.ok, last_res.route, last_res.review_independence),
                          (True, "claude/claude-opus-5-5/high", "claude_last_fallback"))
-        # Blocked Claude routes (via --after/--why or review_agents) still hint --words (not review_agents).
-        r4_after = routefile.resolve_dispatch(
-            prefs, profile="review-claude", allow_review_exception=True, allow_claude_exception=False,
-        )
-        self.assertEqual((r4_after.ok, r4_after.error_code), (False, "no_eligible_route"))
-        self.assertIn("--words", r4_after.error_fix)
-        self.assertNotIn("review_agents", r4_after.error_fix)
+        # Claude routes blocked by review_agents still hint --words (not review_agents).
         ra_claude_prefs = routefile.load(self.write_routes(cfg.replace("review_agents: [codex, antigravity, claude]", "review_agents: [codex]")))
         r4_ra = routefile.resolve_dispatch(ra_claude_prefs, profile="review-claude")
         self.assertEqual((r4_ra.ok, r4_ra.error_code), (False, "no_eligible_route"))
@@ -1707,7 +1695,7 @@ class RouteFileTests(PodCase):
             self.assertEqual((explicit_refused.ok, explicit_refused.error_code), (False, "reviewer_agent_not_allowed"))
             explicit_words = routefile.resolve_dispatch(
                 held_non_claude, profile="review-deep", route=claude_route,
-                allow_review_exception=True, allow_claude_exception=True,
+                allow_review_exception=True,
             )
             self.assertEqual((explicit_words.ok, explicit_words.route, explicit_words.claude_last_fallback),
                              (True, claude_route, None))
@@ -1715,7 +1703,7 @@ class RouteFileTests(PodCase):
             pin_refused = routefile.resolve_dispatch(pinned_prefs, profile="review-deep")
             self.assertEqual((pin_refused.ok, pin_refused.error_code), (False, "reviewer_agent_not_allowed"))
             pin_words = routefile.resolve_dispatch(
-                pinned_prefs, profile="review-deep", allow_review_exception=True, allow_claude_exception=True,
+                pinned_prefs, profile="review-deep", allow_review_exception=True,
             )
             self.assertEqual((pin_words.ok, pin_words.route, pin_words.claude_last_fallback),
                              (True, claude_route, None))
