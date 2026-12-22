@@ -1,9 +1,9 @@
 """How jobs went in review, per model. Derived from every objective's log; only the coordinator's model is recorded.
 
 A job is an objective with at least one review that counts toward the review cap. It is judged as
-its first review found it: written by the workers whose results were integrated before that review
-was dispatched, or by its coordinator when there were none, and coordinated by whoever dispatched
-that review. A model that was not observed is `unknown`.
+the review dispatched first found it: written by the workers whose integrated results it read, or
+by its coordinator when no worker was involved, and coordinated by whoever dispatched that review.
+A model that was not observed, or a writer the log does not settle, is `unknown`.
 """
 
 from datetime import datetime
@@ -56,28 +56,36 @@ def observed_coordinator(*, proc: Path = Path("/proc"), pid: str = "self") -> st
 def _job(state: State) -> dict | None:
     """One objective's first pass, rounds, minutes and models, or None when no review of it counted."""
     from .commands import _counts
-    reviews = [entry for entry in state.entries if _counts(entry)]
+    started: dict[str, dict] = {}                # each assignment as it was first recorded, at its dispatch
+    for entry in state.entries:
+        if entry.get("kind") == "assignment":
+            started.setdefault(entry["id"], entry)
+    # In the order they were dispatched; results can be accepted in another. A carried review has only its own entry.
+    reviews = sorted(((started.get(entry.get("reviewer"), entry), entry) for entry in state.entries if _counts(entry)),
+                     key=lambda pair: pair[0]["n"])
     if not reviews:
         return None
-    rounds: dict[str, bool] = {}                 # each reviewed commit (or folder plan): whether every review of it passed
-    for review in reviews:
-        plan = (state.assignments.get(review.get("reviewer")) or {}).get("plan")
-        key = str(review.get("commit") or plan or review.get("reviewer"))
-        rounds[key] = rounds.get(key, True) and review["verdict"] == "pass"
-    asked = next((entry for entry in state.entries if entry.get("kind") == "assignment"
-                  and entry["id"] == reviews[0].get("reviewer")), reviews[0])
-    writers = set()
+    rounds: dict[str, list[dict]] = {}           # the reviews of each commit (or folder plan)
+    for asked, review in reviews:
+        rounds.setdefault(str(review.get("commit") or asked.get("plan") or review.get("reviewer")), []).append(review)
+    passed = [all(review["verdict"] == "pass" for review in found) for found in rounds.values()]
+    asked, first = reviews[0]
+    writers, unsettled = set(), False
     for done in state.of("result"):
-        if done["n"] < asked["n"] and done.get("role") == "implement" and done.get("decision") == "integrated":
-            row = state.assignments.get(done["assignment"]) or {}
+        row = state.assignments.get(done["assignment"]) or {}
+        if done.get("decision") != "integrated" or started[done["assignment"]]["n"] > asked["n"]:
+            continue
+        if done["n"] < asked["n"] or (first.get("commit") and first["commit"] in (done.get("commit"), done.get("integrated_at"))):
             writers.add(_model(row.get("effective") or (row.get("route") if row.get("effective_seen") else None)))
+        else:                                    # it was still out: the log cannot say whether the review read its work
+            unsettled = True
     minutes = None
-    if rounds[key]:                              # `key` is the last round; a job still failing has no finishing time yet
-        opened, passed = (datetime.fromisoformat(entry["at"]) for entry in (state.entries[0], reviews[-1]))
-        minutes = (passed - opened).total_seconds() / 60
+    if passed[-1]:                               # a job still failing has no finishing time yet
+        opened = datetime.fromisoformat(state.entries[0]["at"])
+        minutes = (max(datetime.fromisoformat(review["at"]) for review in [*rounds.values()][-1]) - opened).total_seconds() / 60
     coordinator = asked.get("coordinator")
-    return {"first_pass": next(iter(rounds.values())), "rounds": len(rounds), "minutes": minutes,
-            "coordinated": {coordinator}, "wrote": writers or {coordinator}}
+    return {"first_pass": passed[0], "rounds": len(rounds), "minutes": minutes, "coordinated": {coordinator},
+            "wrote": writers or {None if unsettled else coordinator}}
 
 
 def _rows(jobs: list[dict], part: str) -> list[dict]:

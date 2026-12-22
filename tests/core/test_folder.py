@@ -2,7 +2,7 @@ import errno
 import os
 from unittest import mock
 
-from pod import cli, commands, gate, log, orca
+from pod import cli, commands, gate, log, orca, results
 from pod.errors import PodError
 from tests.core.support import CoreCase, ROUTES
 
@@ -352,6 +352,7 @@ class FolderWorkspaceTests(CoreCase):
         review("Review plan A.")
         review("Review plan A.\n")                                  # the reviewer receives the same text
         self.assertEqual(commands.status(self.folder, "layout", remote=False)["review_rounds"]["failed"], 1)
+        self.assertEqual(results.per_model(typed=True)["wrote"][0]["rounds"], 1)
         review("Review plan B.")
         self.refused("review_cap", commands.dispatch, self.folder, "layout", role="review", title="plan",
                      spec="Review plan C.", route="codex/sol/high", reason="r")

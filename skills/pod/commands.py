@@ -701,8 +701,11 @@ def _require_ready(root: Path, state: State, commit: str, *, fetch: bool = True)
     Returns a note when that file cannot be read: which command it names is then unknown, and a
     refusal would also stop the review of the change that repairs it."""
     target = state.objective["target"]
-    head = ((gitio.fetch(root, "origin", target) if fetch else None) or gitio.known(root, f"origin/{target}")
-            or gitio.known(root, target))
+    try:
+        head = gitio.fetch(root, "origin", target) if fetch else None
+    except PodError:                 # a remote that never answers is one that cannot be read
+        head = None
+    head = head or gitio.known(root, f"origin/{target}") or gitio.known(root, target)
     rules = project.rules(root, head) if head else project.STRICT
     if rules.get("problem"):
         return f"{project.FILE} on {target} is not readable ({rules['problem']}), so no ready check was applied"
@@ -713,7 +716,7 @@ def _require_ready(root: Path, state: State, commit: str, *, fetch: bool = True)
             if fact["command"] == ready and fact.get("source") == CHECK_SOURCE]
     if runs and runs[-1]["exit"] == 0:
         return None
-    run = f"`pod record --check {shlex.quote(ready)}`"
+    run = f"`pod record --objective {state.id} --check {shlex.quote(ready)}`"
     if runs:
         ended = "did not finish" if runs[-1]["exit"] is None else f"exited {runs[-1]['exit']}"
         raise PodError("ready_check", f"This project's ready check {ended} on commit {commit[:12]}.",

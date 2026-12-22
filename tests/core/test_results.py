@@ -65,6 +65,60 @@ class ResultsTests(CoreCase):
         self.review("pass")
         self.assertEqual((set(self.table("wrote")), set(self.table("coordinated"))), ({OPUS}, {OPUS}))
 
+    def reviewed_before_accept(self, integrate):
+        """A review dispatched on the branch while the implementer's report still waits to be accepted."""
+        self.coordinator.return_value = OPUS
+        self.opened()
+        writer = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.", route="codex/sol/high",
+                                   reason="test")
+        commit = self.commit({"src/a.py": "a\n"})
+        self.finish(writer["task"], {"outcome": "succeeded", "commit": commit})
+        review = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.", route="codex/sol/high", reason="r")
+        integrate(writer, commit)
+        self.finish(review["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, review["assignment"])
+        return set(self.table("wrote"))
+
+    def test_a_worker_accepted_after_the_review_of_its_commit_was_dispatched_still_wrote_it(self):
+        self.assertEqual(self.reviewed_before_accept(
+            lambda writer, commit: commands.accept(self.repo, None, writer["assignment"], integrated=commit)), {SOL})
+
+    def test_a_worker_whose_work_the_review_may_not_have_read_leaves_the_writer_unknown(self):
+        def elsewhere(writer, _):
+            later = self.commit({"src/b.py": "b\n"})
+            self.finish(writer["task"], {"outcome": "succeeded", "commit": later})
+            commands.accept(self.repo, None, writer["assignment"], integrated=later)
+        self.assertEqual(self.reviewed_before_accept(elsewhere), {"unknown"})
+
+    def test_a_discarded_worker_wrote_nothing(self):
+        self.assertEqual(self.reviewed_before_accept(
+            lambda writer, _: commands.accept(self.repo, None, writer["assignment"], discarded=True)), {OPUS})
+
+    def test_the_review_dispatched_first_is_the_first_whichever_is_accepted_first(self):
+        self.opened()
+        ask = dict(role="review", title="r", spec="Review.", route="codex/sol/high", reason="r")
+        started = []
+        for model in (OPUS, "codex/later"):
+            self.coordinator.return_value = model
+            self.commit({"src/a.py": f"{model}\n"})
+            started.append(commands.dispatch(self.repo, None, **ask)["task"])
+        self.minute = 10
+        for ident, task, verdict in (("a2", started[1], "pass"), ("a1", started[0], "fail")):
+            self.finish(task, {"outcome": "succeeded", "verdict": verdict, "findings": FAIL if verdict == "fail" else []})
+            commands.accept(self.repo, None, ident)
+            self.minute = 30
+        self.assertEqual(self.table("coordinated"),
+                         {OPUS: {"jobs": 1, "first_pass": 0, "first_pass_rate": 0.0, "rounds": 2, "minutes": 10}})
+
+    def test_minutes_are_the_median_so_one_long_wait_does_not_speak_for_a_model(self):
+        for name, wait in (("one", 0), ("two", 0), ("slow", 600)):
+            commands.open_(self.repo, text=name, objective=name, criteria=["x"])
+            self.commit({"src/a.py": f"{name}\n"})
+            self.minute += 10 + wait
+            self.review("pass")
+            commands.drop(self.repo, None, why="done")
+        self.assertEqual(self.table("wrote")["unknown"]["minutes"], 10)
+
     def test_two_reviews_of_one_commit_are_one_round_and_one_failure_fails_it(self):
         self.opened()
         self.commit({"src/a.py": "a\n", "src/b.py": "b\n"})
