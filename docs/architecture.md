@@ -128,13 +128,18 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   reviewer said remains.
 - Finding locations `P:LINE`, `P:LINE:COL` and `P:` with a list of lines and ranges, also one written
   over several lines, match the unique file `P` in the original reviewed tree; a literal tracked
-  filename takes precedence, and a file the change deleted is named by its plain path among the
-  review's paths. Any other location, such as `src/`, `src/a.py: pay()` or a file that does not
-  exist, names no file: like a finding without a location it counts against every path of its
-  review, and it closes by a later review that covers all of them or by a fixed mark.
+  filename takes precedence. A plain path that is no file there stands for itself, because the
+  change may have deleted the file or the finding may ask for it: no spaces, no text or line
+  numbers after the name, no trailing slash, and no directory in that tree. Any other location,
+  such as `src/`, `src/a.py: pay()` or one that could name two files, names no file: like a
+  finding without a location it counts against every path of its review, and it closes by a later
+  review that covers all of them or by a fixed mark.
+- Limit: a mistyped plain path, such as `a.py` for `src/a.py`, looks like a missing file. That
+  review can still count `src/a.py` as clean, but the finding itself stays open and blocks the
+  merge until a review marks it fixed or the person waives it.
 - `pod accept` records a list of lines on one line (`P:970, 1221`) when `P` is in the reviewed
   commit, records any other location as written, and lists under `no_file` the findings whose
-  location names no single file. Locations already recorded are never rewritten.
+  location names no single file or a path that is not there. Locations already recorded are never rewritten.
 - Review dispatch includes required finding paths changed since their original review, within
   the requested scope, even when their correction leaves no net diff against the target. While a
   required finding is open, the same holds for every path its review's commit had changed.

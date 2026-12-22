@@ -8,6 +8,7 @@ required finding on that path.
 """
 
 from pathlib import Path
+import posixpath
 import re
 
 from . import gitio
@@ -29,8 +30,8 @@ def checks(state: State, tree: str) -> list[dict]:
 def finding_paths(cwd: Path, review: dict, *, trees: dict | None = None) -> dict:
     """The file each finding's location names in the tree its review read, or None when it names no single file.
 
-    A location that is a file the change deleted, one of the review's paths, names that file. Recorded
-    evidence stays as written.
+    A plain path that is no file there, such as one the change deleted or one it should add, stands for
+    itself (`_resolve`). Recorded evidence stays as written.
     `trees` is the caller's cache of tree listings for one computation."""
     given = [row["path"] for row in review.get("findings", []) if row.get("path")]
     return _resolve(cwd, review["commit"], review["paths"], given, trees)
@@ -46,7 +47,11 @@ def tidied(cwd: Path, commit: str, given: str, trees: dict) -> str:
 
 
 def _resolve(cwd: Path, commit: str, reviewed: list[str], given: list[str], trees: dict | None) -> dict:
-    """The file each written location names in one commit's tree or among the reviewed paths, or None."""
+    """The file each written location names in one commit's tree, or None when it names no single file.
+
+    A name that is no file there still stands for itself when it is one of the reviewed paths, or reads as
+    a plain file path: nothing around or after it, and no directory in that tree."""
+    trees = {} if trees is None else trees
     options = {}
     for name in given:
         options[name] = {name}
@@ -60,7 +65,10 @@ def _resolve(cwd: Path, commit: str, reviewed: list[str], given: list[str], tree
     result = {}
     for name, names in options.items():
         matches = [p for p in names if blobs[p] is not None]
-        if blobs[name] is not None or (len(names) == 1 and name in reviewed):
+        plain = (re.fullmatch(r"[^\s:#,;()]+", name) and posixpath.normpath(name) == name
+                 and name.split("/")[0] not in ("", ".", "..")
+                 and not any(path.startswith(f"{name}/") for path in trees[commit]))
+        if blobs[name] is not None or (len(names) == 1 and (name in reviewed or plain)):
             result[name] = name
         else:
             result[name] = matches[0] if len(matches) == 1 else None

@@ -342,10 +342,15 @@ class ProofTests(CoreCase):
                      "src/a.py:1:2:3", "src/a.py:0-4", "src/a.py:4-", "src/a.py:4,", "src/a.py:4-5-6",
                      "the PR body", "src/a.py:111:2"]  # last could name either tracked file
         self.review("fail", [{"path": p, "required": True, "text": "wrong"} for p in locations])
+        review = fold(self.entries("widget")).of("review")[0]
+        self.assertEqual(proof.finding_paths(self.repo, review), dict.fromkeys(locations))
         self.implement({"src/a.py": "fixed\n", "src/a.py:111": "literal fixed\n"})
+        opened = lambda: [row["path"] for row in proof.open_required(
+            self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))]
+        self.review("pass", paths_=["src/a.py"])
+        self.assertEqual(opened(), locations)
         self.review("pass")
-        opened = proof.open_required(self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))
-        self.assertEqual([row["path"] for row in opened], locations)
+        self.assertEqual(opened(), [])
 
     def test_a_location_with_no_file_keeps_its_review_from_covering_anything(self):
         self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
@@ -356,7 +361,7 @@ class ProofTests(CoreCase):
     def test_a_required_finding_whose_location_names_no_file_counts_against_every_path_of_its_review(self):
         self.raised()
         self.commit({"src/a.py": "a fixed\n", "src/b.py": "b2\n", "src/c.py": "c2\n"})
-        for path in ("src/a.py: pay()", "src/", "src", "a.py", "./src/a.py"):
+        for path in ("src/a.py: pay()", "src/", "src", "src/a.py#L3", "./src/a.py"):
             with self.subTest(path=path):
                 self.review("fail", [{"path": path, "required": True, "basis": "a", "text": "still wrong"}])
                 review = fold(self.entries("widget")).of("review")[-1]
@@ -384,6 +389,16 @@ class ProofTests(CoreCase):
     def opened_ids_in(self, index: int) -> list[str]:
         state = fold(self.entries("next" if index else "widget"))
         return [row["id"] for row in proof.open_required(self.repo, state, self.git(self.repo, "rev-parse", "HEAD"))]
+
+    def test_a_mistyped_plain_path_stays_open_and_blocks_until_a_mark_names_the_fix(self):
+        self.raised("a.py")                                                 # meant src/a.py; it reads as a file to add
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass")
+        self.assertEqual((self.uncovered(), self.opened_ids()), ([], ["a2.1"]))
+        needs = gate.evaluate(self.repo, fold(self.entries("widget")), remote=False)["needs"]
+        self.assertTrue(any("finding a2.1" in need for need in needs), needs)
+        self.review("pass", marks=self.fixed("src/a.py"))
+        self.assertEqual(self.opened_ids(), [])
 
     def test_a_fixed_mark_closes_a_finding_whose_location_names_no_file(self):
         self.raised("src/a.py: pay()")

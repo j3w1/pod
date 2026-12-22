@@ -2216,9 +2216,15 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                                   "findings": found})
                     if not in_folder:
                         named = proof.finding_paths(root, facts[-1], trees=trees)
-                        if lost := [item["id"] for item in found if item["path"] and named[item["path"]] is None]:
-                            output["no_file"] = (f"{', '.join(lost)}: the location names no single file in the reviewed commit; "
-                                                 "a required finding there counts against every path of this review")
+                        there = gitio.blobs(root, row["base"], [at for at in named.values() if at], trees=trees)
+                        lost = [item["id"] for item in found if item["path"] and named[item["path"]] is None]
+                        absent = [f"{item['id']} ({at})" for item in found if (at := named.get(item["path"]))
+                                  and there[at] is None and at not in row["paths"]]
+                        if notes := [*([f"{', '.join(lost)}: the location names no single file in the reviewed commit; a required "
+                                        "finding there counts against every path of this review"] if lost else []),
+                                     *([f"{', '.join(absent)}: no such file in the reviewed commit; unless the fix adds it, the "
+                                        "path is mistyped, and a required finding there closes only by a fixed mark"] if absent else [])]:
+                            output["no_file"] = ". ".join(notes)
                     output.update(verdict=verdict,
                                   **({"review_independence": tag} if tag is not None else {}),
                                   **({"review_fallback_reason": fallback_reason} if fallback_reason else {}),

@@ -208,11 +208,13 @@ class AcceptTests(CoreCase):
         stated = {"src/a.py:970\n1221": "src/a.py:970, 1221", "src/a.py:1-4 ,\r\n 9  12 ": "src/a.py:1-4, 9, 12",
                   "src/a.py:120,223": "src/a.py:120,223", "src/a.py:7:2": "src/a.py:7:2", "src/a.py": "src/a.py",
                   "src/b.py:3\n4": "src/b.py:3\n4",                          # a tracked file of exactly that name
-                  "src/gone.py:3\n4": "src/gone.py:3\n4", "src/a.py: pay()": "src/a.py: pay()", "src/": "src/"}
+                  "src/gone.py:3\n4": "src/gone.py:3\n4", "src/a.py: pay()": "src/a.py: pay()", "src/": "src/",
+                  "a.py": "a.py"}
         output = self.review("fail", [{"path": path, "required": True, "text": "wrong"} for path in stated])
         self.assertEqual([row["path"] for row in self.facts("review")[-1]["findings"]], list(stated.values()))
         self.assertIn("a2.1 required (basis: none) src/a.py:970, 1221: wrong", output["findings"])
         self.assertTrue(output["no_file"].startswith("a2.7, a2.8, a2.9: "), output["no_file"])
+        self.assertIn(". a2.10 (a.py): no such file in the reviewed commit", output["no_file"])
         self.commit({"src/a.py": "a fixed\n"})
         self.assertNotIn("no_file", self.review("pass", [{"path": None, "required": False, "text": "nit"},
                                                          {"path": "src/a.py:1", "required": False, "text": "nit"}]))
