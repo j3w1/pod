@@ -32,6 +32,8 @@ CORRECTION_FORMAT = (
     '"a" when the fault can really happen here, or "b" when it risks a send, money, data or security. '
     "Pod records a required finding without one of these as advisory."
 )
+MARKS_FORMAT = ('"marks": [{"finding": "a2.1", "fixed": true, "files": ["<file whose change fixed it>"]}, '
+                '{"finding": "a2.2", "fixed": false}]')
 FINDING_BASES = ("a", "b", "advisory")
 PROVIDER_REFUSAL = "provider_refusal"
 
@@ -297,6 +299,34 @@ def _format_finding(row: dict, *, kind: bool = True) -> str:
     return f"{row['id']}{label}{_basis_tag(row)} {row['path'] or ''}: {_line(row['text'])}"
 
 
+def _marks(stated: object, known: list[str]) -> list[dict]:
+    """The reviewer's word on each earlier finding its brief listed. Anything else is no mark.
+
+    A finding marked twice in one result keeps the still-open mark."""
+    found: dict[str, dict] = {}
+    for item in stated if isinstance(stated, list) else []:
+        if not isinstance(item, dict) or item.get("finding") not in known or not isinstance(item.get("fixed"), bool):
+            continue
+        files = item.get("files") if isinstance(item.get("files"), list) else []
+        if item["finding"] not in found or not item["fixed"]:
+            found[item["finding"]] = {"finding": item["finding"], "fixed": item["fixed"],
+                                      "files": [name.strip() for name in files if isinstance(name, str) and name.strip()]}
+    return list(found.values())
+
+
+def _mark_lines(root: Path, state: State, review: dict) -> list[str]:
+    """Each mark with what it did for the reviewed commit."""
+    lines, rows = [], {row["id"]: row for row in proof.findings(root, state, review["commit"])}
+    for mark in review["marks"]:
+        if not mark["fixed"]:
+            lines.append(f"{mark['finding']} still open")
+            continue
+        by = f"{mark['finding']} fixed by {', '.join(mark['files']) or 'no named file'}"
+        row = rows[mark["finding"]]
+        lines.append(f"{by}: closed ({row['closed']})" if row["closed"] else f"{by}: stays open, because {row['unfixed']}")
+    return lines
+
+
 def _reviewer_note_lines(state: State, *, commit: str | None = None) -> list[str]:
     lines: list[str] = []
     for item in state.reviewer_notes():
@@ -354,11 +384,9 @@ def packet(state: State, assignment: dict, spec: str) -> str:
                   "- `outcome` says whether you completed the review; `verdict` says whether the change passes.",
                   "- Include brief `notes` (checked invariants or partial progress) in your result JSON so findings persist across handoffs."]
         if assignment.get("corrects"):
-            lines += ["- This is a correction review. These required findings from earlier reviews are open:",
-                      *(f"  - {_format_finding(row, kind=False)}" for review in state.of("review")
-                        for row in review.get("findings", []) if row["id"] in assignment["corrects"]),
-                      "- A finding blocks here only if one of those problems remains, the fault can really happen here, or it "
-                      "risks a send, money, data or security. State which as its `basis`; report everything else as advisory."]
+            lines.append("- This is a correction review. A finding blocks here only if an earlier problem listed below remains, the "
+                         "fault can really happen here, or it risks a send, money, data or security. State which as its `basis`; "
+                         "report everything else as advisory.")
         if assignment.get("context"):
             lines.append("- Read as context: " + ", ".join(assignment["context"]))
     else:
@@ -371,6 +399,16 @@ def packet(state: State, assignment: dict, spec: str) -> str:
         prior_notes = _reviewer_note_lines(state, commit=assignment["base"])
         if prior_notes:
             lines += ["", "## Prior reviewer notes", "", *prior_notes]
+        if corrects := assignment.get("corrects"):
+            lines += ["", "## Earlier findings still open", "",
+                      *("- " + _format_finding(row, kind=False) for review in state.of("review")
+                        for row in review["findings"] if row["id"] in corrects), "",
+                      "Check each one against this commit and add your answers to the result object:", "", MARKS_FORMAT, "",
+                      "- Fixed: name every file whose change fixed it, even when that is not the file the finding names. Name only",
+                      "  paths you review here that changed since the finding was raised; any other name keeps the finding open.",
+                      "- Still open: also report what remains as a required finding, on the file that must change, with the",
+                      "  earlier finding's id as its `basis`.",
+                      "- Leave out a finding you could not check, and say so in `notes`.", ""]
     lines += ["- Report what you observed. If something could not be run or read, say so; never report it as passed.",
               "- Leave this terminal's name as it is.", "",
               "## Result", "",
@@ -624,7 +662,8 @@ def _validate_dry_run_review_exception(folded: State | None, root: Path | None, 
     return False, None
 
 
-def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, strict: bool = True) -> list[str]:
+def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, strict: bool = True,
+                  trees: dict | None = None) -> list[str]:
     against = gitio.merge_base(root, base, f"origin/{state.objective['target']}") or gitio.merge_base(
         root, base, state.objective["target"])
     if not against:
@@ -633,7 +672,13 @@ def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, str
         raise PodError("target_unknown", f"The target branch {state.objective['target']} is not in this repository.",
                        fix="fetch it, then dispatch the review again")
     changed = set(gitio.changed(root, against, base))
+    unsettled = {row["review"] for row in proof.open_required(root, state, base, trees=trees)}
     for review in state.of("review"):
+        if review["n"] in unsettled and gitio.known(root, review["commit"]):
+            # The fix may be another file put back as the target has it, so it has no target diff either.
+            if before := gitio.merge_base(root, review["commit"], against):
+                changed.update(set(gitio.changed(root, before, review["commit"]))
+                               & set(gitio.changed(root, review["commit"], base)))
         locations = proof.finding_paths(root, review)
         wanted = {locations[item["path"]] for item in review.get("findings", [])
                   if item.get("required") and item.get("path")}
@@ -1075,13 +1120,14 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         context = gitio.declared(context, keep_root=True)
         match_paths = paths_
         plan_digest = _plan_digest(spec) if in_folder else None
+        trees: dict = {}
         if not in_folder:
             eff_role = role
             if eff_role is None and profile:
                 prof_obj = routefile.effective_profiles(preferences, objective=state.id).get(profile)
                 eff_role = prof_obj.role if prof_obj else None
             if eff_role == "review":
-                match_paths = _review_paths(root, state, base, paths_, strict=False)
+                match_paths = _review_paths(root, state, base, paths_, strict=False, trees=trees)
         res, exception, refused_override, _preview_note, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
             author_families=authors, author_routes=author_routes, reviewer_notes=notes,
@@ -1096,15 +1142,14 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         role = res.role
         route = res.route
         counts = _check_worker_cap(preferences, role, target, state, writer=writer, new_run_lock=new_run_lock)
-        auto_round_claim = None
-        corrects: list[str] = []
+        auto_round_claim, corrects = None, []
         if role == "review":
             auto_round_claim = _refuse_at_cap(state, target, preferences, root, base)
-            corrects = [] if in_folder else [row["id"] for row in proof.open_required(root, state, base)]
         if role == "review" and in_folder:
             pass                    # a plan review reads the task text; there is no commit or change to bind it to
         elif role == "review":
-            paths_ = _review_paths(root, state, base, paths_, strict=True)
+            paths_ = _review_paths(root, state, base, paths_, strict=True, trees=trees)
+            corrects = [row["id"] for row in proof.open_required(root, state, base, trees=trees)]
         elif role == "implement":
             live = _live(state)
             target_wt = None if worktree.startswith("new-") else (str(root) if worktree in ("current", f"path:{root}") else worktree)
@@ -1133,10 +1178,10 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                       "route_skips": route_skips,
                       **({"reason": res.reason} if res.reason else {}),
                       **({"context": context} if context else {}),
+                      **({"corrects": corrects} if corrects else {}),
                       **({"plan": plan_digest} if role == "review" and in_folder and plan_digest else {}),
                       **({"author_families": sorted(authors)} if role == "review" else {}),
                       **({"auto_round": auto_round_claim} if auto_round_claim else {}),
-                      **({"corrects": corrects} if corrects else {}),
                       **({"review_exception": exception} if exception else {}),
                       **({"refusal_of": refusal_of} if refusal_of else {}),
                       **({"requested_review_fallback_reason": res.review_fallback_reason}
@@ -2089,11 +2134,11 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             elif row["role"] == "review":
                 verdict = stated.get("verdict") if stated.get("verdict") in ("pass", "fail") else None
                 reviewer_notes = _normalize_notes(stated.get("notes"))
+                corrects = row.get("corrects") or []
                 found = []
                 for index, item in enumerate(stated.get("findings") or [], 1):
                     if not isinstance(item, dict):
                         continue
-                    corrects = row.get("corrects") or ()
                     basis = _normalize_basis(item.get("basis"), corrects)
                     required = bool(item.get("required"))
                     lowered = bool(required and corrects and basis in (None, "advisory"))
@@ -2109,6 +2154,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                         "here (a), or that it risks a send, money, data or security (b)"
                         + ("; the review still failed, so with no required finding left it covers nothing"
                            if stated.get("verdict") == "fail" and not any(item["required"] for item in found) else ""))
+                marks = _marks(stated.get("marks"), corrects)
                 if discarded:
                     output["note"] = "discarded: no review is recorded"
                 elif verdict:
@@ -2162,6 +2208,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                                   **({"author_families": authors} if authors else {}),
                                   **({"notes": reviewer_notes} if reviewer_notes else {}),
                                   **({"same_session": True} if same_session else {}),
+                                  **({"marks": marks} if marks else {}),
                                   "findings": found})
                     output.update(verdict=verdict,
                                   **({"review_independence": tag} if tag is not None else {}),
@@ -2190,6 +2237,8 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 output["summary"] = fact["summary"]
         written = writer.append(*facts)
         output["facts"] = [entry["n"] for entry in written if entry["kind"] == "fact"]
+        if marked := next((entry for entry in written if entry.get("marks")), None):
+            output["earlier_findings"] = _mark_lines(root, fold(writer.entries), marked)
         settled_dispatch = bool(report or worker_stopped or runtime_ended)
         if not settled_dispatch and refused and row.get("dispatch"):
             try:
@@ -2636,9 +2685,11 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             if given["waive"] not in known or not given.get("why"):
                 raise PodError("waiver_invalid", "A waiver names one finding and says who waived it and why.",
                                fix="pass --waive FINDING --why 'who and why'; findings: " + (", ".join(sorted(known)) or "none"))
-            _may_decide(given, "waive a required finding")
+            if not str(given.get("words") or "").strip():      # whoever may authorize a merge, this is never the coordinator's
+                raise PodError("person_decides", "Only the person may waive a review finding.",
+                               fix="get a passing review of the corrected file, or ask the person and pass --words with what they said")
             entries.append({"kind": "fact", "fact": "waiver", "finding": given["waive"], "why": given["why"],
-                            "by": "person" if given.get("words") else "coordinator", **_words(given)})
+                            "by": "person", **_words(given)})
             done.append(f"{given['waive']} waived")
         if given.get("authorize") or given.get("withdraw"):
             if not given.get("withdraw"):

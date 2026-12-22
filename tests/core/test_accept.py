@@ -130,6 +130,34 @@ class AcceptTests(CoreCase):
                      commands.resume(self.repo, None)):
             self.assertEqual(view["open_required_findings"], expected_open)
 
+    def test_a_correction_review_lists_the_open_findings_and_records_only_well_formed_marks_on_them(self):
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"},
+                             {"path": "src/a.py", "required": False, "text": "naming"},
+                             {"path": "src/b.py", "required": True, "text": "leaks"}])
+        first = self.entries("widget")
+        self.assertFalse([row for row in first if "corrects" in row or "marks" in row])      # a first review has neither
+        self.assertNotIn("Earlier findings", self.orca()["tasks"]["task_2"]["spec"])
+        self.commit({"src/a.py": "a fixed\n"})
+        marks = [{"finding": "a2.1", "fixed": True, "files": [" src/a.py ", 7, ""], "extra": "x"},
+                 {"finding": "a2.2", "fixed": True, "files": ["src/a.py"]},            # advisory: never listed
+                 {"finding": "a2.3", "fixed": "no", "files": []}, {"finding": "a9.1", "fixed": True}, {"finding": ["a2.1"]}, "a2.1"]
+        output = self.review("pass", marks=marks)
+        spec = self.orca()["tasks"]["task_3"]["spec"]
+        self.assertIn("- a2.1 (basis: none) src/a.py: off by one", spec)
+        self.assertIn("- a2.3 (basis: none) src/b.py: leaks", spec)
+        self.assertNotIn("a2.2 ", spec.split("## Earlier findings still open")[1].split("Check each one")[0])
+        self.assertIn('"marks": [', spec)
+        self.assertEqual(next(row["corrects"] for row in self.entries("widget") if row.get("corrects")), ["a2.1", "a2.3"])
+        self.assertEqual(self.facts("review")[-1]["marks"], [{"finding": "a2.1", "fixed": True, "files": ["src/a.py"]}])
+        self.assertEqual(output["earlier_findings"], [f"a2.1 fixed by src/a.py: closed (fixed in entry {self.facts('review')[-1]['n']})"])
+
+        self.commit({"src/b.py": "b changed\n"})
+        output = self.review("pass", marks=[{"finding": "a2.3", "fixed": True, "files": ["src/b.py"]}, {"finding": "a2.3", "fixed": False}])
+        self.assertEqual(output["earlier_findings"], ["a2.3 still open"])   # contradictory marks leave it open
+        for malformed in ("fixed", {"finding": "a2.3"}, 3):
+            self.assertNotIn("earlier_findings", self.review("pass", marks=malformed))
+
     def test_partial_findings_without_a_verdict_preserve_and_display_basis(self):
         self.implement({"src/a.py": "a\n"})
         started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",
@@ -239,6 +267,25 @@ class AcceptTests(CoreCase):
         rows = {row["id"]: row for row in proof.findings(self.repo, fold(self.entries("widget")), fixed)}
         self.assertFalse(rows["a2.1"]["open"])                                   # nothing was changed on its own file
 
+    def test_a_fixed_mark_closes_the_earlier_finding_beside_one_changed_to_advisory(self):
+        from pod import proof
+        from pod.state import fold
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
+        fixed = self.commit({"src/a.py": "a fixed\n"})
+        findings = [{"path": "src/b.py", "required": True, "basis": "a", "text": "real input breaks it"},
+                    {"path": "src/a.py", "required": True, "text": "could break one day"}]
+        for marks, closed in (([], False), ([{"finding": "a2.1", "fixed": False}], False),
+                              ([{"finding": "a2.1", "fixed": True, "files": ["src/a.py"]}], True)):
+            with self.subTest(marks=marks):
+                commands.record(self.repo, None, decision="One more round.", words="Go on.")
+                output = self.review("fail", findings, marks=marks)
+                self.assertIn("changed_to_advisory", output)
+                state = fold(self.entries("widget")[:self.facts("review")[-1]["n"] + 1])
+                only = [row for row in state.of("review") if row["reviewer"] in ("a2", self.facts("review")[-1]["reviewer"])]
+                state.facts = [row for row in state.facts if row["fact"] != "review" or row in only]
+                self.assertEqual(bool(proof.finding_closed(self.repo, state, "a2.1", fixed)), closed)
+
     def test_pod_decides_and_says_what_a_correction_review_is(self):
         self.implement({"src/a.py": "a\n"})
 
@@ -259,7 +306,7 @@ class AcceptTests(CoreCase):
         self.commit({"src/a.py": "a2\n"})
         second, packet = dispatched()
         self.assertIn("This is a correction review", packet)
-        self.assertIn("  - a2.1 (basis: none) src/a.py: off by one", packet)
+        self.assertEqual(packet.count("- a2.1 (basis: none) src/a.py: off by one"), 1)
         self.assertIn('Every required finding must carry a "basis"', packet)
         self.assertNotIn('optional "basis"', packet)
         self.finish(second["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})

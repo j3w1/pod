@@ -134,13 +134,20 @@ review by a worker that changed nothing.
   changed in the candidate. `pod status` lists what is still uncovered. Name `--context` paths
   (a file, a directory or `.`) when a review depends on something it does not cover.
 - A required finding stays open until a later review of the corrected file passes, or fails
-  only over other files, or the person waives it; a second reviewer's pass on the same content
-  does not close it: `pod record --waive a2.1 --why "…" --words "what they said"`.
+  only over other files, or the reviewer marks it fixed, or the person waives it. A second
+  reviewer's pass on the same content does not close it.
 - A review dispatched while an earlier required finding is open is a correction review; Pod decides
   that and tells the reviewer. In it a finding blocks only when it states a reason: the earlier
   problem remains, the fault can really happen here, or it risks a send, money, data or security.
   `pod accept` records any other required finding as advisory and lists it under
-  `changed_to_advisory`; the review then closes no earlier finding on that file. A failed review stays failed, even with no required finding left.
+  `changed_to_advisory`; unless the reviewer marks the earlier finding fixed, the review then closes
+  none on that file. A failed review stays failed, even with no required finding left.
+- Pod lists the open findings in a correction review's brief, and the reviewer marks each one
+  fixed or still open. When the right fix is in another file, include that file in `--paths`:
+  the mark closes the finding if every file it names changed since the finding, was reviewed
+  and has nothing required on it. `pod accept` shows each mark and what it did.
+- Only the person waives a finding, whatever `merge_authorization` says. Get a passing review,
+  or ask them and record `pod record --waive a2.1 --why "…" --words "what they said"`.
 - After `review_cap` failed review rounds (default 2, shown in `pod status` as `review_rounds`),
   Pod refuses another review (`review_cap`). Stop patching: split the job, or cut it to the parts
   that passed, which the `fix:` line lists. The count belongs to the line of work: objectives
