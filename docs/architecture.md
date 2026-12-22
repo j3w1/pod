@@ -101,17 +101,33 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   nothing. A project may also require the review at the exact final
   tree. A context path may be a directory, or `.` for the whole tree.
 - A required finding is open until a later review of corrected content at its path, content
-  the candidate still holds, passes or fails only over other paths, or a waiver names it. When
+  the candidate still holds, passes or fails only over other paths, or marks it fixed, or a
+  waiver names it. When
   every path of a finding was already absent at the original review and stays absent, a later
   passing review covering that path with no required findings closes it once other paths in
   that review changed since the original review and the candidate still holds those reviewed
   contents. A second opinion on the same content and a carried review close nothing, and
   bringing the content back reopens it.
+- A review dispatched while required findings are open is told which (`corrects` on its
+  assignment), and its result may mark each one: `"marks": [{"finding", "fixed", "files"}]`, kept
+  on the review fact. For a marked finding the mark replaces the rule above for that review.
+  `fixed: true` closes it when the review is completed and independent, names at least one file,
+  and every named file changed since the finding was raised, is among the review's paths with
+  nothing required on it, and is in the candidate as reviewed. `fixed: false` raises the finding
+  on the content that review read as well: whatever closes it must differ from every content it was
+  raised on, so neither a second opinion nor putting earlier content back does. A finding with no mark, and every record made before marks existed, follows the rule above.
+- A waiver always carries the person's words; `merge_authorization` does not cover it. Waivers
+  recorded without words by earlier versions keep their effect.
+- `proof.finding_closed(cwd, state, finding, candidate)` answers for a host's own gate what closed
+  a finding for a commit (`waived in entry N`, `passed in entry N` or `fixed in entry N`), or
+  `None` while it is open or unknown. A host that applies the parts of this module itself does not
+  see the marks, so it can also close a finding that a reviewer marked still open.
 - Finding locations `P:LINE` and `P:LINE:COL` match the unique file `P` in the original reviewed
   tree; a literal tracked filename takes precedence. Unknown or ambiguous locations stay open
   and prevent that review from covering paths. Recorded locations remain unchanged.
 - Review dispatch includes required finding paths changed since their original review, within
-  the requested scope, even when their correction leaves no net diff against the target.
+  the requested scope, even when their correction leaves no net diff against the target. While a
+  required finding is open, the same holds for every path its review's commit had changed.
 - A review Orca did not report as completed keeps its findings, covers nothing and closes
   nothing.
 
@@ -397,8 +413,9 @@ takes the last JSON object in the message body that states an `outcome`:
  "checks": [{"command": "…", "exit": 0}], "summary": "…"}
 ```
 
-A review states `"verdict": "pass" | "fail"` and `"findings": [{"path", "required", "text"}]`,
-where each finding may carry an optional `"basis": "a" | "b" | "advisory"` (any other value is
+A review states `"verdict": "pass" | "fail"`, `"findings": [{"path", "required", "text"}]` and, in
+a correction review, `"marks"` on the findings its brief lists (see Derived proof). In `findings`
+each finding may carry an optional `"basis": "a" | "b" | "advisory"` (any other value is
 normalised to absent, and `basis` is stored on the finding row only when given). `pod status`,
 `pod resume` and `pod accept` show the basis when present, mark required findings without one as
 `basis: none`, and add nothing to advisory findings without one; the gate, waivers, closure,

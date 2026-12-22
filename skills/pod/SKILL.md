@@ -134,8 +134,14 @@ review by a worker that changed nothing.
   changed in the candidate. `pod status` lists what is still uncovered. Name `--context` paths
   (a file, a directory or `.`) when a review depends on something it does not cover.
 - A required finding stays open until a later review of the corrected file passes, or fails
-  only over other files, or the person waives it; a second reviewer's pass on the same content
-  does not close it: `pod record --waive a2.1 --why "…" --words "what they said"`.
+  only over other files, or the reviewer marks it fixed, or the person waives it. A second
+  reviewer's pass on the same content does not close it.
+- Pod lists the open findings in a correction review's brief, and the reviewer marks each one
+  fixed or still open. When the right fix is in another file, include that file in `--paths`:
+  the mark closes the finding if every file it names changed since the finding, was reviewed
+  and has nothing required on it. `pod accept` shows each mark and what it did.
+- Only the person waives a finding, whatever `merge_authorization` says. Get a passing review,
+  or ask them and record `pod record --waive a2.1 --why "…" --words "what they said"`.
 - After `review_cap` failed review rounds (default 2, shown in `pod status` as `review_rounds`),
   Pod refuses another review (`review_cap`). The count belongs to the line of work: objectives
   joined by continuing (`pod open --continues ID`, or a reopen of an issue whose last ended

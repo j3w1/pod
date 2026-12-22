@@ -288,12 +288,14 @@ class CoreCase(PodCase):
         return commit, commands.accept(self.repo, None, started["assignment"], integrated=commit if integrate else None,
                                        discarded=not integrate)
 
-    def review(self, verdict: str = "pass", findings: list | None = None, **options) -> dict:
+    def review(self, verdict: str = "pass", findings: list | None = None, *, marks: object = None, outcome: str = "succeeded",
+               **options) -> dict:
         from pod import commands
         options.setdefault("reason", "test review")
         started = commands.dispatch(self.repo, None, role="review", title="review", spec="Review it.", route="codex/sol/high",
                                     **options)
-        self.finish(started["task"], {"outcome": "succeeded", "verdict": verdict, "findings": findings or [], "summary": "read"})
+        self.finish(started["task"], {"outcome": "succeeded", "verdict": verdict, "findings": findings or [], "summary": "read",
+                                      **({"marks": marks} if marks is not None else {})}, outcome=outcome)
         return commands.accept(self.repo, None, started["assignment"])
 
     def refused(self, code: str, call, *args, **kwargs):
