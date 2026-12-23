@@ -48,6 +48,70 @@ class PoolHoldTests(CliCase):
             self.assertEqual(config[key][pool], hold)
             self.assertEqual(routing[agents], [{**hold, "active": True}])
 
+    def test_until_stores_the_exact_end_and_writing_it_back_changes_nothing(self):
+        target = self.write_routes(ROUTES)
+        for flag, pool, key, agents in (("--pause", "codex", "paused_meta", "paused_agents"),
+                                        ("--drain", "claude-max", "soft_drained_meta", "soft_drained_agents")):
+            with self.subTest(flag=flag):
+                hold_flags = (flag, pool, "--owner", "alice", "--reason", "quota")
+                # An earlier relative hold must not leave its ttl behind.
+                self.assertEqual(self.run_cli(*hold_flags, "--ttl", "30m")[0], 0)
+                relative = json.loads(self.run_cli("status", "--json")[1])["status"]["preferences"][key][pool]
+                code, out, err = self.run_cli(*hold_flags, "--until", "2999-12-27T10:45:20+08:00")
+                self.assertEqual((code, err), (0, ""), out)
+                stored = target.read_bytes()
+                status = json.loads(self.run_cli("status", "--json")[1])["status"]["preferences"]
+                self.assertEqual(status[agents], [pool])
+                self.assertEqual(status[key][pool], {"agent": pool, "reason": "quota", "owner": "alice",
+                                                     "until": "2999-12-27T02:45:20Z", "ttl": None})
+                self.assertEqual(status[key][pool].keys(), relative.keys())
+                self.assertEqual(self.run_cli(*hold_flags, "--until", status[key][pool]["until"])[0], 0)
+                self.assertEqual(target.read_bytes(), stored)
+
+    def test_a_refused_until_leaves_the_file_unchanged(self):
+        future = "2999-12-27T02:45:20Z"
+        target = self.write_routes(ROUTES + "paused_agents:\n  codex: quota  # keep\n")
+        before = target.read_bytes()
+        with patch.object(cli, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            for flag in ("--pause", "--drain"):
+                for argv in (("--until", future, "--ttl", "30m"),
+                             ("--until", "2026-01-01T00:00:00Z"),
+                             ("--until", "2026-01-01T07:59:59+08:00"),
+                             ("--until", "2999-12-27T02:45:20"),
+                             ("--until", "2999-12-27T02:45:20.500Z"),
+                             ("--until", "2999-02-30T00:00:00Z"),
+                             ("--until", "tomorrow"),
+                             ("--until", "")):
+                    with self.subTest(flag=flag, argv=argv):
+                        code, out, _ = self.run_cli("--json", flag, "codex", *argv)
+                        self.assertEqual(code, 2, out)
+                        error = json.loads(out)["error"]
+                        self.assertEqual(error["code"], "agent_invalid")
+                        self.assertTrue(error["fix"])
+                        self.assertEqual(target.read_bytes(), before)
+        for argv, refusal in ((("--until", future), "agent_invalid"),
+                              (("--unpause", "codex", "--until", future), "agent_invalid"),
+                              (("--hold-role", "review", "--owner", "alice", "--until", future), "role_hold_invalid")):
+            with self.subTest(argv=argv):
+                code, out, _ = self.run_cli("--json", *argv)
+                self.assertEqual((code, json.loads(out)["error"]["code"]), (2, refusal))
+                self.assertEqual(target.read_bytes(), before)
+
+    def test_ttl_still_stores_its_seconds_and_the_end_they_give(self):
+        self.write_routes(ROUTES)
+        with patch.object(cli, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2999, 1, 1, tzinfo=timezone.utc)
+            for flag, pool, key in (("--pause", "codex", "paused_meta"), ("--drain", "claude", "soft_drained_meta")):
+                self.assertEqual(self.run_cli(flag, pool, "--ttl", "30m")[0], 0)
+                status = json.loads(self.run_cli("status", "--json")[1])["status"]["preferences"]
+                self.assertEqual(status[key][pool], {"agent": pool, "reason": None,
+                                                     "until": "2999-01-01T00:30:00Z", "ttl": 1800})
+
+    def test_help_and_docs_name_until(self):
+        self.assertIn("--until ISO", cli._parser().format_help())
+        self.assertIn("`--until ISO`", (ROOT / "docs/architecture.md").read_text().split("- **Pool holds.**")[1])
+
     def test_one_wrong_owner_refuses_the_whole_edit(self):
         target = self.write_routes(ROUTES + "paused_agents: [claude]\nsoft_drained_agents:\n  codex: owner=alice\n")
         before = target.read_bytes()

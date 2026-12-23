@@ -954,7 +954,10 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     drains with reason, owner, TTL and derived `since` when both `until` and `ttl` exist, role holds
     with owner, and worker caps), each with `what`, `scope`, `why`, `who`, `since` and `until`.
 - **Pool holds.** `pod models --pause POOL` and `pod models --drain POOL` can take
-  `--owner NAME`, `--reason TEXT` and `--ttl DURATION`. An owned entry starts with `owner=NAME`
+  `--owner NAME`, `--reason TEXT` and either `--ttl DURATION` or `--until ISO`. `--until` takes
+  a future `YYYY-MM-DDTHH:MM:SS` with `Z` or an offset and stores that instant in UTC with no
+  `ttl`, so passing back an `until` read from `pod models status --json` restores the same end.
+  An owned entry starts with `owner=NAME`
   in the existing pool metadata value, followed by its optional reason, `ttl=` and `until=`.
   As with role holds, the name starts with a lowercase letter followed by up to 63 lowercase
   letters, digits, dots, underscores or hyphens. A malformed owner makes the preference file invalid.
@@ -1149,7 +1152,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
 only that command imports. The view, adapters and TUI are scoped strictly to Anthropic, Google and
 OpenAI. Every route, profile, `default_profiles`, `paused_agents` and `soft_drained_agents` edit
 has a CLI flag twin (`--enable`, `--disable`, `--preferred`, `--pin`, `--pause`, `--drain`,
-`--unpause`, `--reason`, `--ttl`, `--profile`, `--delete-profile`, `--default-profile`,
+`--unpause`, `--reason`, `--ttl`, `--until`, `--profile`, `--delete-profile`, `--default-profile`,
 `--clear-default`, `--review-agents`). Use `--owner` with `--pause`, `--drain` or `--unpause`
 for an owned pool hold. `--hold-role` and `--release-role` require `--owner` and edit `role_holds`.
 `--max-workers` and `--max-workers-role` edit worker caps. `pod models overlay set|end|list`
