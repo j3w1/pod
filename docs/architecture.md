@@ -136,7 +136,9 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   other location, such as `src/`, `src/a.py: pay()`, `HEAD:src/a.py`, `src/a.py#L3`, `src/a.py-12`,
   `src/a.py/pay` or one that could name two files, names no file: like a finding without a location it
   counts against every path of its review, and it closes by a later review that covers all of them or
-  by a fixed mark.
+  by a fixed mark. Text after a tracked name that has no extension, as in `Makefile#install`, reads as
+  a longer name. A missing file named like text after a tracked name, such as `app.log-12` beside
+  `app.log`, names no file.
 - Limit: a mistyped plain path, such as `a.py` for `src/a.py`, looks like a missing file. That
   review can still count `src/a.py` as clean, but the finding itself stays open and blocks the
   merge until a review marks it fixed or the person waives it.

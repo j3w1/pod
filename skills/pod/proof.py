@@ -87,13 +87,13 @@ def _plain(name: str, files: dict) -> bool:
 
 
 def _trails(path: str, rest: str) -> bool:
-    """Whether the text after a tracked file's name says something about that file, as in `src/a.py@12`, `src/a.py-12`,
+    """Whether the text after a tracked file's name says something about that file, as in `src/a.py#A.pay`, `src/a.py-12`,
     `src/a.py/pay` or `src/a.py.`, and is not the rest of a longer name, as in `units/app@.service` or `src/a.pyi`."""
     if rest == "." or rest[0] in ",;:":
         return True
-    if re.match(r"[\w.~+]|-(?![\d–-]+$)", rest):
+    if re.match(r"[\w.~+]|-(?!\d{1,6}(?:[-–]\d{1,6})?$)", rest) or not re.search(_EXTENSION, path):
         return False
-    return bool(re.search(_EXTENSION, path)) and not re.search(_EXTENSION, rest)
+    return bool(re.match(r"[#@][^.]", rest)) or not re.search(_EXTENSION, rest)
 
 
 def _clean(review: dict, name: str, locations: dict) -> bool:
