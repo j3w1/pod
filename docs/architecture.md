@@ -709,7 +709,7 @@ merge_method: merge       # or squash, rebase
 required_checks:          # optional; default is GitHub's required checks
 - linux
 ready_check: make quick   # optional; one command under 300 characters
-review_risk: tools/risk "$POD_BASE" "$POD_COMMIT"   # optional; one command under 300 characters
+review_risk: my-risk-check "$POD_BASE" "$POD_COMMIT"   # optional; one command under 300 characters
 ```
 
 No file means no rule. A file this version cannot read requires review and says why.
@@ -728,7 +728,9 @@ the commit under review, and `POD_BASE`, where that commit left the target branc
 those two commits, not the files on disk. It prints `review-deep` or `review-fast` and exits 0. Any
 other answer, another exit, or more than 60 seconds means `review-deep`, and the reply's `note` says
 why. Rules that cannot be read also mean `review-deep`, with a note. The command is the target
-branch's, like the ready check. It must only read: `--dry-run` runs it as well. An explicit `--profile` or `--route` wins, and then it does
+branch's, like the ready check. It must only read: `--dry-run` runs it as well. A script inside the
+repository would run in the candidate's version, so write the rule in the command itself or name a
+program outside the repository. An explicit `--profile` or `--route` wins, and then it does
 not run. Both profiles are looked up in the person's preferences like any named profile.
 
 **Job size.** An objective's first review reports `changed_files`, all the files the objective changes

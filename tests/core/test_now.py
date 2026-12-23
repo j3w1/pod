@@ -101,6 +101,11 @@ class NowTests(CoreCase):
             self.assertEqual(self.now("record", "--note", "kept"), "open; next: run `pod status`; a read failed (orca_unknown)")
         self.assertEqual(self.entries("widget")[-1]["note"], "kept")
 
+    def test_a_target_that_is_not_here_is_named_and_not_taken_as_reviewed(self):
+        self.opened()
+        self.git(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
+        self.assertTrue(self.now("record", "--note", "n").startswith("open; next: fetch main, which is not in this checkout"))
+
     def test_a_lost_start_is_read_back_first(self):
         self.opened()
         with patch.object(orca, "start", side_effect=PodError("orca_unknown", "no answer", fix="retry")):

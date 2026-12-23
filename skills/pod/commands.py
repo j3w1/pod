@@ -3112,6 +3112,8 @@ def _next_steps(root: Path, state: State, target: Path) -> list[str]:
     found = proof.open_required(root, state, candidate, trees=trees)
     verdict = gates.evaluate(root, state, remote=False, open_required=(candidate, found), trees=trees)
     steps = [f"commit or remove {len(verdict['dirty'])} uncommitted paths"] if verdict["dirty"] else []
+    if not verdict["target_head"]:
+        steps.append(f"fetch {state.objective['target']}, which is not in this checkout; until then review is required")
     if found or verdict.get("uncovered"):
         review = (f"correct and commit {', '.join(row['id'] for row in found)}, then " if found else "") + (
             f"dispatch a review of the changed paths ({len(verdict.get('uncovered') or [])} uncovered)")
