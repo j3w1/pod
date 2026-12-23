@@ -203,6 +203,24 @@ class AcceptTests(CoreCase):
         self.assertIn('optional "basis" ("a", "b" or "advisory")', packet)
         self.assertIn("project's review rules", packet)
 
+    def test_accept_tidies_a_list_of_lines_and_says_which_locations_name_no_file(self):
+        self.implement({"src/a.py": "a\n", "src/b.py:3\n4": "literal\n"})
+        stated = {"src/a.py:970\n1221": "src/a.py:970, 1221", "src/a.py:1-4 ,\r\n 9  12 ": "src/a.py:1-4, 9, 12",
+                  "src/a.py:120,223": "src/a.py:120,223", "src/a.py:7:2": "src/a.py:7:2", "src/a.py": "src/a.py",
+                  "src/b.py:3\n4": "src/b.py:3\n4",                          # a tracked file of exactly that name
+                  "src/gone.py:3\n4": "src/gone.py:3\n4", "src/a.py: pay()": "src/a.py: pay()", "src/": "src/",
+                  "a.py": "a.py"}
+        output = self.review("fail", [{"path": path, "required": True, "text": "wrong"} for path in stated])
+        self.assertEqual([row["path"] for row in self.facts("review")[-1]["findings"]], list(stated.values()))
+        self.assertIn("a2.1 required (basis: none) src/a.py:970, 1221: wrong", output["findings"])
+        self.assertTrue(output["no_file"].startswith("a2.7, a2.8, a2.9: "), output["no_file"])
+        self.assertIn(". a2.10 (a.py): no such file in the reviewed commit", output["no_file"])
+        self.commit({"src/a.py": "a fixed\n"})
+        output = self.review("pass", [{"path": ["src/a.py", "src/b.py"], "required": False, "text": "nit"}])
+        self.assertTrue(output["no_file"].startswith("a3.1: "), output["no_file"])      # not text, and still recorded
+        self.assertNotIn("no_file", self.review("pass", [{"path": None, "required": False, "text": "nit"},
+                                                         {"path": "src/a.py:1", "required": False, "text": "nit"}]))
+
     def test_a_correction_review_blocks_only_on_a_finding_that_states_a_valid_reason(self):
         self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
         self.review("fail", [{"path": "src/a.py", "required": True, "text": "off by one"}])
@@ -408,6 +426,13 @@ class AcceptTests(CoreCase):
         self.set_orca(worker_stop_error=None, fail="worker-list")
         self.refused("orca_unknown", commands.accept, self.repo, None, "a3", discarded=True)
         self.assertEqual(self.facts("result"), [])
+
+    def test_the_refusal_for_a_worker_without_a_report_holds_the_whole_next_step(self):
+        commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
+        fix = self.refused("not_finished", commands.accept, self.repo, None, "a1").fix
+        for step in ("read its pane", "`pod accept a1 --refused` when its provider refused", "`pod accept a1 --discarded` otherwise",
+                     "dispatch again"):
+            self.assertIn(step, fix)
 
     def test_a_restart_abandoned_worker_is_refused_without_repeating_an_ineffective_stop(self):
         self.commit({"src/a.py": "candidate\n"})

@@ -82,6 +82,8 @@ every changed path needs a passing review by a worker that changed nothing.
 - A required finding closes when a later review of the corrected file passes, or the reviewer
   marks it fixed. A second opinion on unchanged content does not close it. In a correction review a
   finding blocks only when it states a reason, and Pod tells the reviewer which reasons count.
+- `pod accept` lists under `no_file` a finding whose location names no single file. It counts
+  against every path of its review until a later review covers them all or marks it fixed.
 - Only the person waives a finding, whatever `merge_authorization` says:
   `pod record --waive a2.1 --why "…" --words "what they said"`.
 - A provider's refusal is no review round. Settle it with `pod accept aN --refused` and dispatch the
