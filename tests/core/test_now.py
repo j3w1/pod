@@ -153,6 +153,13 @@ class NowTests(CoreCase):
         self.set_orca(workers={})
         self.assertEqual(self.now("record", "--note", "n"), "open; next: find a1 with `pod status`, Orca does not list it")
 
+    def test_a_task_typed_and_not_submitted_is_not_waited_for(self):
+        self.opened()
+        self.withheld()
+        self.refused("task_not_submitted", commands.dispatch, self.repo, None, role="investigate", title="look", spec="Look.")
+        self.assertEqual(self.now("record", "--note", "n"),
+                         f"open; next: for a1, typed and not submitted: {commands._not_submitted_step('a1')}")
+
     def test_a_read_that_fails_never_undoes_a_command_that_acted(self):
         self.opened()
         commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
