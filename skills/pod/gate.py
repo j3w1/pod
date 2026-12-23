@@ -265,6 +265,21 @@ def _on_target(root: Path, state: State, candidate: str, head: str | None) -> bo
     return bool(head) and candidate in known and candidate != state.objective.get("base") and gitio.is_ancestor(root, candidate, head)
 
 
+def issue_owed(state: State) -> tuple[list[dict], list[dict]]:
+    """The proved criteria a delivery still has to tick on the source issue, and those it has to comment."""
+    if state.objective["source"]["kind"] != "issue" or not any(state.merged(effect) for effect in state.merges()):
+        return [], []
+    done = _issue_updates(state)
+    ticked, commented = ({ident for outcome in done for ident in outcome.get(key, [])} for key in ("ticked", "commented"))
+    met = [row for row in state.criteria.values() if row["state"] == "met"]
+    return [row for row in met if "line" in row and row["id"] not in ticked], [row for row in met if row["id"] not in commented]
+
+
+def _issue_updates(state: State) -> list[dict]:
+    return [effect["outcome"] for effect in state.effects.values()
+            if effect["intent"]["effect"] == "issue_update" and effect["outcome"]]
+
+
 def _update_issue(writer, state: State, request: dict | None) -> dict:
     """Tick the proved criteria on the source issue and comment the evidence. Never untick.
 
@@ -272,18 +287,10 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
     call, and one that happened is never repeated.
     """
     source = state.objective["source"]
-    if source["kind"] != "issue":
-        return {}
-    done = [effect["outcome"] for effect in state.effects.values()
-            if effect["intent"]["effect"] == "issue_update" and effect["outcome"]]
-    ticked = {ident for outcome in done for ident in outcome.get("ticked", [])}
-    commented = {ident for outcome in done for ident in outcome.get("commented", [])}
-    met = [row for row in state.criteria.values() if row["state"] == "met"]
-    to_tick = [row for row in met if "line" in row and row["id"] not in ticked]
-    to_comment = [row for row in met if row["id"] not in commented]
+    to_tick, to_comment = issue_owed(state)
     if not to_tick and not to_comment:
         return {}
-    known = [source["digest"]] + [outcome["digest"] for outcome in done if outcome.get("digest")]
+    known = [source["digest"]] + [outcome["digest"] for outcome in _issue_updates(state) if outcome.get("digest")]
     ident = state.next_id("u", state.effects)
     writer.append({"kind": "effect", "effect": "issue_update", "phase": "intent", "id": ident,
                    "tick": [row["id"] for row in to_tick], "comment": [row["id"] for row in to_comment]})
