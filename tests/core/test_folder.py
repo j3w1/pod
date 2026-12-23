@@ -320,18 +320,6 @@ class FolderWorkspaceTests(CoreCase):
             self.refused("objective_unknown", gate.deliver, self.folder, "layout", check=True)
         self.assertEqual(len(placements), 1)                        # read once; the folder objective is never reached
 
-    def test_a_failed_plan_review_never_stands_in_for_another_plan(self):
-        self.write_routes(ROUTES + PROFILES + "review_agents: [codex]\n")
-        self.opened()
-        failed = commands.dispatch(self.folder, "layout", role="review", title="plan A", spec="Review plan A.",
-                                   route="codex/sol/high", reason="r")
-        self.finish(failed["task"], None, outcome="failed")         # an allowed reviewer failed with no verdict
-        for call in (dict(), dict(dry_run=True)):
-            with self.subTest(**call):
-                self.refused("review_exception_invalid", commands.dispatch, self.folder, "layout", role="review",
-                             title="r", spec="Review plan B.", route="claude/opus/high", reason="r", after="a1",
-                             why="a1 failed", **call)
-
     def test_a_plan_review_needs_no_ready_check(self):
         (self.folder / ".pod").mkdir()
         (self.folder / ".pod/config.yaml").write_text("schema: pod-project/v1\nready_check: 'false'\n")

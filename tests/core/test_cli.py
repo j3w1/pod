@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 from unittest.mock import patch
 
 from pod import cli, commands, log
@@ -267,6 +268,24 @@ class CliTests(CoreCase):
             with self.subTest(argv=argv):
                 code, out, _ = self.run_pod(*argv)
                 self.assertEqual((code, json.loads(out)["refused"]["code"]), (2, expected_code))
+
+
+class GuideTests(CoreCase):
+    def test_every_command_and_flag_the_guide_names_exists(self):
+        """The guide leaves the rare cases to `--help`, so what it does name has to be there."""
+        guide = (ROOT / "skills/pod/SKILL.md").read_text(encoding="utf-8")
+        subs = next(item for item in cli.parser()._actions if item.choices and "open" in item.choices).choices
+        named = [(name, flag) for span in re.findall(r"`pod ([^`]+)`", guide) if (name := span.split()[0]) in subs
+                 for flag in re.findall(r"--[a-z-]+", span)]
+        self.assertGreater(len(named), 10)
+        for name, flag in named:
+            with self.subTest(command=name, flag=flag):
+                self.assertIn(flag, subs[name].format_help())
+        for name, moved in (("record", "--coordinator-refused --run"), ("record", "one-more-round"),
+                            ("drop", "whose workspace Orca no longer lists"), ("accept", "read its pane"),
+                            ("dispatch", "Anthropic routes come last"), ("open", "line of work")):
+            with self.subTest(command=name, moved=moved):
+                self.assertIn(moved, " ".join(subs[name].format_help().split()))
 
 
 class ArchitectureTests(CoreCase):

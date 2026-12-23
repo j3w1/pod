@@ -60,8 +60,7 @@ on the snapshot they read. Outside Git, `pod status --local` and `pod dispatch -
 still read Orca to identify and verify the folder workspace. `--local` skips live worker
 status and GitHub reads, and `--dry-run` starts no worker. A lost start is recovered only from
 Orca's own receipt. Without a receipt it stays unknown. Sibling workspaces can share title
-markers in the same Run. An earlier failed plan review does not cover another plan (`--after`
-is refused). A folder objective is opened with
+markers in the same Run. A folder objective is opened with
 `--no-delivery`, logs under `folder-<project id>`, and has no branch, pull request, target or
 base. Workers start in that same workspace (`--worktree` must name it exactly; Pod makes no
 worktree for them, and reads and renames their tabs through the workspace address, never the shared path), a review reviews the plan in its task text, and an implement result is
@@ -273,7 +272,8 @@ event kinds unchanged.
 Structured waits on an open objective are recorded with repeatable `pod record --wait TYPE:VALUE`
 and cleared with repeatable `pod record --clear-wait TYPE:VALUE` under the folder/worktree guard
 (refusing another Git worktree with `workspace_mismatch`) and usual owner check. The wait flags
-can be combined only with each other. Mixing a wait flag with another `record` action refuses
+can be combined with each other and with a non-empty `--note`, all written in one append. Mixing a
+wait flag with any other `record` action refuses
 before anything is written, with `wait_exclusive` or the other action's own exclusivity code for
 `--coordinator-refused`, `--auto-round`, `--recommend` or `--delegated`. Closed or dropped
 objectives refuse with `objective_closed` while keeping their stored waits readable.
@@ -325,7 +325,7 @@ objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged
   For `new-*` worktrees it derives a human `--display-name` and `--name` slug from
   the assignment title (unless `--name` is given). After a successful start it reads the worker's
   current tab title and, only when it is empty, matches `worker-<taskId>` for the observed task,
-  matches the exact `--task-title` Pod passed, matches Orca's exact humanized form of that Task title, or is a daemon's `<Role> · <task title>` rename that begins the task title with this assignment's own `[<objective>:<ident>]` marker, renames it to
+  matches the exact `--task-title` Pod passed, begins with the words of this assignment's marker without its brackets (the short form Orca makes of a Task title), or is a daemon's `<Role> · <task title>` rename that begins the task title with this assignment's own `[<objective>:<ident>]` marker, renames it to
   `<Role> │ <model>/<effort> │ <description>` (U+2502 bar with one space each side, effort `medium` shown as `med`, description cut to 34 characters with `…`, no marker, no assignment id, role first and never the raw profile name: an explicit `--tab-role NAME` (trimmed, 1–24 characters, no `│` or newline, kept across retries and follow-ups), else profile role labels such
   as `Builder`, `Builder (deep)`, `Builder (UI)` for `ui-*` (`Designer` for `ui-design` in a folder workspace objective), `Reviewer (fast)`, `Reviewer (deep)`,
   `Scout`, `Scout (deep)`, `Analyst` or `Challenger` and short model names); an unreadable title
@@ -334,12 +334,11 @@ objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged
   identify Pod dispatches by two stable markers: the `worker-start` `--task-title` begins with
   `[<objective>:<ident>]` (objective id and assignment id, e.g. `[pod-…:a3]`), and request ids are
   derived from the repository, objective and assignment (`orca.request_id`). Orca has no atomic conditional rename, so this read-then-rename
-  guard accepts a narrow concurrent-rename window. A custom title identical to Orca's generated one
+  guard accepts a narrow concurrent-rename window. A custom title that begins with those same words
   cannot be told apart, because Orca exposes no title provenance. Objective ids that humanize identically
   (for example `issue-696`, `issue_696` and `issue--696`) produce the same title and cannot be told
   apart by the guard; it is applied only to the worker's own new terminal. A start recovered by `--retry` also applies the
-  guarded rename when its effective route is known. It recognizes the exact 0.23.2 Task title
-  as a default tab title, including when wrapped by the naming daemon.
+  guarded rename when its effective route is known.
   `pod status --json` keeps the formatted `assignments` strings and adds `assignment_records`:
   per assignment `requested_route` and `effective_route` (`{agent, model, effort, fallback_tag}`,
   plus `fallback_reason` when recorded) and `events` (`kind` is `dispatched`, `accepted` or
@@ -567,13 +566,13 @@ in which a closed or dropped objective holds nothing.
   and `unreadable`. It covers open and ended objectives on this host, from Pod's own files.
   A job is an objective with a review that counts toward `review_cap`; a round is a distinct
   reviewed commit or plan. A job belongs to the models that had written and coordinated it when
-  its first review was dispatched. Its writers are the workers whose integrated result was
-  accepted by then; when there are none, the coordinator. A worker discarded or refused by then,
-  or whose result changed nothing, wrote none of it. A worker dispatched before that review and
-  not accepted by then counts as an `unknown` writer, beside any that are known, whatever is
-  decided about it later; Pod does not look at whether the review read its commit. A worker
-  dispatched after that review is no writer of the first pass. So a job two models wrote counts
-  for both, and a coordinator's additions to a worker's job are not shown. `minutes` is null when
+  its first review was dispatched. Only workers dispatched before that review can be its writers:
+  - result integrated by then: a writer, unless the result changed nothing;
+  - result discarded or refused by then, or never started by Orca: not a writer;
+  - result not decided by then, or discarded after a lost start reply: an `unknown` writer,
+    whatever is decided later and whether or not the review read its commit.
+  A job with no writer in that list was written by its coordinator. A job two models wrote counts
+  once for each of them. When workers wrote a job, changes its coordinator added are not shown. `minutes` is null when
   no job of that model ended on a pass.
   The one recorded input is `coordinator` on an assignment: the `agent/model` that the nearest agent process
   above Pod states on its own command line, because Orca does not report a coordinator's model.
@@ -855,8 +854,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `words` (required verbatim single-line text up to 2000 characters; only the person changes
   preferences), optional `reason` and `source` (also bounded to 2000 characters), `set_by`
   (derived from the user environment, never caller-supplied), `set_at`, and optional `set_run` /
-  `set_handle` captured from Orca at set time so auto-ends and reset-hook ends can notify the Run
-  that set it. Malformed end conditions are refused clearly.
+  `set_handle` captured from Orca at set time, which record the conversation that set it. Malformed
+  end conditions are refused clearly.
   - `pod models overlay set NAME --profile NAME='<route> [...]' … --words '…' [--scope host|objective:ID] [--until manual|time:ISO|closed:objective:ID|reset:POOL] [--reason …] [--source …]`
     validates any referenced objective exists and is open and any `time:ISO` is in the future, then
     appends an active overlay under the preference lock with staged verification and headroom
@@ -891,37 +890,20 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     internal locked/staged reads inside `overlays.py` and `models/edit.py`; commands that do not
     read `config.yaml` at all (`status --all`, `models refresh`, `deliver --check`, and `record`
     actions that neither read preferences nor close the objective) do not evaluate. Fast path: when
-    no notice is pending and no active overlay uses `closed:` or `time:`, evaluation returns
-    immediately without locking, scanning objective logs or calling Orca. When an overlay's
-    objective is closed/dropped or its UTC timestamp has passed (`now >= until`), the first command
-    to observe it under `.config.lock` removes it from `overlays`, appends it to `ended_overlays`
-    with `ended_by: "pod"`, `ended_reason: "objective ID closed"` (or `"time YYYY-MM-DDTHH:MM:SSZ"`)
-    and `ended_words: "auto: <until>"`, verifies the staged file, replaces `config.yaml` atomically,
-    and only after that replace succeeds appends a pending end notice (`set_run`, `set_handle`,
-    reason, body and a per-end random request id kept stable across retries while new generations
-    get a new one) to `<state home>/overlay-end-notices-v2.json` under
-    `overlay-end-notices-v2.lock`. Any pre-existing `<state home>/overlay-end-notices.json` written
-    by earlier Pod versions before replacing `config.yaml` is left untouched and never read or
-    delivered. A failed replace enqueues nothing and falls back as an unwritable preference file. A
-    process crash between the two writes can lose that end's notice while leaving the overlay and
-    its audit row correct, without sending a notice for an end that did not commit. After a power
-    loss or OS crash (not an ordinary process crash), the file system may keep the notice queue
-    write but not the config rename, so a notice can disagree with the saved config (accepted by
-    the person). Outside `.config.lock`, and at the start of every evaluation point, Pod retries
-    persisted pending notices with `recover=True` (`request-show` before `send`, falling back to
-    `set_handle` before `run:ID` when `capacity_recipient` returns `run:ID`, and skipping
-    `notify_run` when Orca is unavailable). Delivered notices and `run_not_found` entries are
-    removed; queued end notices are never silently dropped by a count cap and are pruned only after
-    24 hours, and nothing calls Orca when no notice is pending. Notice body:
-    `"overlay NAME ended (objective ID closed); base routes apply"` or
-    `"overlay NAME ended (time YYYY-MM-DDTHH:MM:SSZ); base routes apply"` (or the remaining overlay).
-    A racing command re-reads under `.config.lock`, sees the overlay already gone, and sends no
-    duplicate notice. When `config.yaml` or `.config.lock` cannot be written (for example from a
+    no active overlay uses `closed:` or `time:`, evaluation returns immediately without locking or
+    scanning objective logs. When an overlay's objective is closed/dropped or its UTC timestamp has
+    passed (`now >= until`), the first command to observe it under `.config.lock` removes it from
+    `overlays`, appends it to `ended_overlays` with `ended_by: "pod"`, `ended_reason: "objective ID
+    closed"` (or `"time YYYY-MM-DDTHH:MM:SSZ"`) and `ended_words: "auto: <until>"`, verifies the
+    staged file and replaces `config.yaml` atomically. A failed replace falls back as an unwritable
+    preference file. Ending an overlay mails nobody and never calls Orca: `pod models overlay list`
+    shows what is active and what ended. A racing command re-reads under `.config.lock` and sees the
+    overlay already gone. When `config.yaml` or `.config.lock` cannot be written (for example from a
     read-only caller), evaluation derives due overlays as ended in memory for routing and views
     without writing or printing to stderr (surfacing a note in view headers/notes when available),
     and a later writable command performs the end. When an automatic end would exceed the 256 KiB
     config limit even after pruning prior `ended_overlays`, evaluation leaves the overlay active
-    (still routing), queues no notice, prints at most one warning line to stderr per command, and
+    (still routing), prints at most one warning line to stderr per command, and
     continues loading. `manual` overlays never end by themselves.
   - `reset:POOL` host hook: Pod does not read quota windows (one owner per fact; quota belongs to
     the host). `until: reset:POOL` is an inert label that Pod never evaluates on its own. When the
@@ -941,9 +923,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     `ended_by: "host"`, `ended_source` equal to `--source`, `ended_words: "auto: reset:POOL"`
     (unless `--words` is supplied), and `ended_reason: "pool POOL reset at YYYY-MM-DDTHH:MM:SSZ"`
     (or `"<reason> (reset at YYYY-MM-DDTHH:MM:SSZ)"` when `--reason` is supplied, recording `--at`
-    without adding a field), and queues/flushes one notice per ended overlay
-    (`"overlay NAME ended (pool POOL reset at YYYY-MM-DDTHH:MM:SSZ); ..."`) through the same
-    persisted end-notice path. When no active overlay matches `reset:POOL` with `set_at < --at`,
+    without adding a field). When no active overlay matches `reset:POOL` with `set_at < --at`,
     the hook succeeds with nothing ended (idempotent on host retries). Default `until` remains
     `manual` so overlays survive resets unless the person opts in with `--until reset:POOL`.
   - `pod models overlay list` and the additive `temporary` block at the top level of `pod models --json`
@@ -1036,7 +1016,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     worker sent a report is refused (`refusal_has_report`) and never becomes void, and a refused
     attempt never counts toward `review_cap`. On the coordinator's next `pod dispatch` for that
     same work (same commit and paths, or same folder-plan spec digest for folder-plan reviews, and
-    same profile, with no explicit `--route` or exception flags; Pod spawns nothing on its own), a
+    same profile, with no explicit `--route` or `--words`; Pod spawns nothing on its own), a
     settled refusal takes precedence over manual `Pin` so Pin never relaunches a refused route:
     - All `review` profiles (shipped `review-fast` and `review-deep` keep Claude out of their normal
       chains and list Claude by depth then `antigravity/gemini-4-neon/high` under `on-refusal`)
@@ -1051,10 +1031,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   also let enabled Anthropic routes be considered under the `claude_last_fallback` rule above. A
   manual `Pin` or explicit `--route` naming an Anthropic-family review route (on any agent), or
   using one ahead of a usable non-Anthropic route outside a settled provider refusal, requires the
-  person's own `--words`. To use a non-Claude agent outside `review_agents`, give the person's own
-  `--words` or use `--after aN --why "…"` after an allowed review of the same commit failed, was
-  voided without a review result, or was accepted as `--discarded` after its worker sent no report;
-  `--after`/`--why` never opens a Claude route. A manual `Pin` or explicit non-Claude `--route` on
+  person's own `--words`. So does any agent outside `review_agents`. Older logs can hold a
+  `review_exception` of kind `after`, from a flag Pod no longer has; it stays readable. A manual `Pin` or explicit non-Claude `--route` on
   an allowed agent (with `--reason` when outside configured profiles) is not filtered by author
   family and records its factual `review_independence` tag.
 - **Antigravity wire format.** `routefile.wire_route()` translates model-suffix routes such as

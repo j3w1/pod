@@ -141,6 +141,43 @@ class ResultsTests(CoreCase):
             return ()
         self.assertEqual(self.wrote(failed), {OPUS})
 
+    def test_a_worker_discarded_after_a_lost_start_reply_is_unknown(self):
+        def lost():
+            self.set_orca(lose_reply=True)
+            self.refused("orca_unknown", self.worker, "a")
+            self.finish("task_1", {"outcome": "succeeded"})
+            native = self.orca()
+            native["tasks"]["task_other"] = {**native["tasks"]["task_1"], "id": "task_other"}
+            native["workers"]["ctx_other"] = {**native["workers"]["ctx_1"], "dispatchId": "ctx_other", "taskId": "task_other"}
+            self.set_orca(tasks=native["tasks"], workers=native["workers"], requests={}, lose_reply=False)
+            self.assertTrue(commands.accept(self.repo, None, "a1", discarded=True, why="unattributed")["void"])
+            self.commit({"src/b.py": "b\n"})
+            return ()
+        self.assertEqual(self.wrote(lost), {"unknown"})
+
+    def test_a_worker_refused_by_then_wrote_none_of_it(self):
+        def refuse(started, *_):
+            native = self.orca()                 # Orca shows it stopped, with no report
+            native["tasks"][started["task"]]["status"] = "blocked"
+            native["workers"][started["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+            self.set_orca(tasks=native["tasks"], workers=native["workers"])
+            commands.accept(self.repo, None, started["assignment"], refused=True)
+
+        def by_then():
+            refuse(self.worker("a"))
+            self.commit({"src/b.py": "b\n"})
+            return ()
+        self.assertEqual(self.wrote(by_then), {OPUS})
+
+    def test_a_worker_refused_after_the_review_was_dispatched_is_unknown(self):
+        def refuse(started, _commit):
+            native = self.orca()                 # Orca shows it stopped, with no report
+            native["tasks"][started["task"]]["status"] = "blocked"
+            native["workers"][started["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+            self.set_orca(tasks=native["tasks"], workers=native["workers"])
+            commands.accept(self.repo, None, started["assignment"], refused=True)
+        self.assert_unknown(refuse)
+
     def test_a_second_worker_accepted_late_is_unknown_beside_the_one_that_is_known(self):
         def one_accepted():
             first, a, second, b = self.two()

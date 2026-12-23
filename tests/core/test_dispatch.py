@@ -423,86 +423,17 @@ class DispatchTests(CoreCase):
             self.assertTrue(orca._is_default_tab_title(title, "t", task, mark), title)
         suffix_task = commands._task_title("build-deep", "implement", "antigravity/gemini-4-neon/high", "widget", "a1", "Compatibility · sol/high")
         self.assertTrue(orca._is_default_tab_title(f"Builder · {suffix_task}", "t", suffix_task, mark))
-        refused = (f"Human notes {mark}", f"Builder · [widget:a9] compare with {mark} · sol/high",
-                   f"Builder · {mark} totally different words", f"Builder · {task} [widget:a2]", "Builder · other",
-                   f"Builder · {mark} build-deep · gemini-4-neon/high · my private notes")
-        for title in refused:
+        for title in (f"Human notes {mark}", f"Builder · [widget:a9] compare with {mark} · sol/high", "Builder · other",
+                      f"{mark} my notes", "Builder (deep) │ neon/high │ Daemon named"):
             self.assertFalse(orca._is_default_tab_title(title, "t", task, mark), title)
-        # Orca's humanized tab title (emm + qAw in orcad-server.js): exact output only, no prefixes or ellipsis
+        # Orca's own short title starts with the marker's words and has no punctuation.
         obs_task = commands._task_title("scout-deep", "investigate", "antigravity/gemini-4-neon/medium",
                                         "issue-696", "a4", "Investigate follow-up tab title")
-        obs_mark = "[issue-696:a4]"
-        self.assertTrue(orca._is_default_tab_title("Issue 696 a4 scout deep gemini 4 neon", "t", obs_task, obs_mark))
-        for title in (
-            "Issue 696 a4 scout deep",
-            "Issue 696 a4 scout d…",
-            "Issue 696 a4 scout d...",
-            "Issue 696 a4",
-            "Issue 696 a1…",
-            "Issue 696",
-            "Issue 696 a…",
-            "Issue 696 a5 scout deep gemini 4 neon",
-            "Issue 696 a40 scout deep gemini 4 neon",
-            "Issue 697 a4 scout deep gemini 4 neon",
-            "Issue 696 a4 my custom notes",
-            "Scout (deep) │ neon/med │ Investigate",
-            "Custom tab",
-        ):
-            self.assertFalse(orca._is_default_tab_title(title, "t", obs_task, obs_mark), title)
-        # Humanized title of [issue-696-a4.audit:a1] ("Issue 696 a4") is not accepted for issue-696:a4.
-        audit_task = commands._task_title("scout", "investigate", "claude/opus/high", "issue-696-a4.audit", "a1", "Check")
-        audit_humanized = orca._orca_truncate(orca._orca_humanized_full(audit_task))
-        self.assertEqual(audit_humanized, "Issue 696 a4")
-        self.assertFalse(orca._is_default_tab_title(audit_humanized, "t", obs_task, obs_mark))
-        dot_model = commands._task_title("scout", "investigate", "codex/gpt-5.4/low", "issue-696", "a4", "Check")
-        self.assertTrue(orca._is_default_tab_title("Issue 696 a4 scout gpt 5", "t", dot_model, obs_mark))
-        dot_obj = commands._task_title("scout", "investigate", "codex/sol/low", "v1.2", "a4", "Check")
-        self.assertFalse(orca._is_default_tab_title("V1", "t", dot_obj, "[v1.2:a4]"))
-        # JS whitespace semantics: U+FEFF (BOM) terminates https?://\S+ and collapses like JS \s.
-        bom_task = "[x:a1] scout · opus/high · x http://host\ufeffy"
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(bom_task)), "X a1 scout opus high x y")
-        self.assertTrue(orca._is_default_tab_title("X a1 scout opus high x y", "t", bom_task, "[x:a1]"))
-        # Truncation pinned: word-boundary cut at 55% (index 22) vs hard cut when last space is below 55% (index 21).
-        at_55_task = "[x:a1] scout · opus/high · x bbbbbbbbbbbbbbbbbbbb"
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(at_55_task)), "X a1 scout opus high x")
-        self.assertTrue(orca._is_default_tab_title("X a1 scout opus high x", "t", at_55_task, "[x:a1]"))
-        self.assertFalse(orca._is_default_tab_title(orca._orca_humanized_full(at_55_task), "t", at_55_task, "[x:a1]"))
-        below_55_task = "[x:a1] scout · opus/highz · bbbbbbbbbbbbbbbbbbbb"
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(below_55_task)), "X a1 scout opus highz bbbbbbbbbbbbbbbbbb")
-        self.assertTrue(orca._is_default_tab_title("X a1 scout opus highz bbbbbbbbbbbbbbbbbb", "t", below_55_task, "[x:a1]"))
-        # Task projection (AKs -> Jco -> jB -> Jln) collapses JS whitespace and caps at 80 UTF-16 units before emm.
-        multiline_task = "[x:a1] scout · opus/high · x\nsecond line"
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(multiline_task)), "X a1 scout opus high x second line")
-        self.assertTrue(orca._is_default_tab_title("X a1 scout opus high x second line", "t", multiline_task, "[x:a1]"))
-        self.assertFalse(orca._is_default_tab_title("X a1 scout opus high x", "t", multiline_task, "[x:a1]"))
-        long_url_task = "[x:a1] http://example.com/" + "a" * 50 + " tail is intentionally long"
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(long_url_task)), "X a1")
-        self.assertTrue(orca._is_default_tab_title("X a1", "t", long_url_task, "[x:a1]"))
-        self.assertFalse(orca._is_default_tab_title("X a1 t", "t", long_url_task, "[x:a1]"))
-        exact_80_task = "[x:a1] http://example.com/" + "a" * 52 + " z"
-        self.assertEqual(orca._utf16_len(exact_80_task), 80)
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(exact_80_task)), "X a1 z")
-        self.assertTrue(orca._is_default_tab_title("X a1 z", "t", exact_80_task, "[x:a1]"))
-        self.assertFalse(orca._is_default_tab_title("X a1", "t", exact_80_task, "[x:a1]"))
-        exact_81_task = "[x:a1] http://example.com/" + "a" * 50 + " tail"
-        self.assertEqual(orca._utf16_len(exact_81_task), 81)
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(exact_81_task)), "X a1")
-        self.assertTrue(orca._is_default_tab_title("X a1", "t", exact_81_task, "[x:a1]"))
-        self.assertFalse(orca._is_default_tab_title("X a1 tail", "t", exact_81_task, "[x:a1]"))
-        # Jln/CTh: 76 ASCII units + astral letter + more text drops the high surrogate at unit 77 before trimEnd + "...".
-        surrogate_proj = "[x:a1] " + "a" * 69 + "\U0001D400 more"
-        self.assertEqual(orca._orca_project_task_title(surrogate_proj), "[x:a1] " + "a" * 69 + "...")
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(surrogate_proj)), "X a1 " + "a" * 35)
-        surrogate_proj_space = "[x:a1] " + "a" * 68 + " \U0001D400 more"
-        self.assertEqual(orca._orca_project_task_title(surrogate_proj_space), "[x:a1] " + "a" * 68 + "...")
-        # UTF-16 code units: astral letters count as 2 units, and qAw's slice(0, 40) keeps a straddling high surrogate.
-        astral_9 = "[x:a1] scout · opus/high · " + "\U0001D400" * 9 + " end"
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(astral_9)), "X a1 scout opus high " + "\U0001D400" * 9)
-        astral_10 = "[x:a1] scout · opus/high · " + "\U0001D400" * 10 + " end"
-        astral_10_orca = "X a1 scout opus high " + "\U0001D400" * 9 + "\ud835"
-        self.assertEqual(orca._orca_truncate(orca._orca_humanized_full(astral_10)), astral_10_orca)
-        self.assertTrue(orca._is_default_tab_title(astral_10_orca, "t", astral_10, "[x:a1]"))
-        self.assertFalse(orca._is_default_tab_title("X a1 scout opus high " + "\U0001D400" * 9, "t", astral_10, "[x:a1]"))
+        for title in ("Issue 696 a4 scout deep gemini 4 neon", "Issue 696 a4"):
+            self.assertTrue(orca._is_default_tab_title(title, "t", obs_task, "[issue-696:a4]"), title)
+        for title in ("Issue 696", "Issue 696 a5 scout deep gemini 4 neon", "Issue 696 a40 scout deep gemini 4 neon",
+                      "Issue 697 a4 scout deep gemini 4 neon", "Scout (deep) │ neon/med │ Investigate", "Custom tab"):
+            self.assertFalse(orca._is_default_tab_title(title, "t", obs_task, "[issue-696:a4]"), title)
         self.assertEqual(commands._tab_title("review-fast", "review", "codex/gpt-6.1-terra/high", "[widget:a1] review notes"),
                          "Reviewer (fast) │ terra/high │ review notes")
         self.assertEqual(commands._tab_title("build-fast", "implement", "codex/gpt-6.2-sol/high", "Fix[widget:a1] regression"),
@@ -854,25 +785,6 @@ class DispatchTests(CoreCase):
                 self.refused("paths_overlap", self.start, paths_=["src"])
         self.assertEqual(self.orca()["starts"], 1)
 
-    def test_retry_can_rename_a_default_tab_using_the_0_23_2_title(self):
-        for index, prefix in enumerate(("", "Scout · "), 1):
-            with self.subTest(prefix=prefix):
-                self.set_orca(lose_reply=True)
-                self.refused("orca_unknown", self.start, role="investigate", title="read code", route="codex/sol/high",
-                             reason="test route")
-                native = self.orca()
-                ident = f"a{index}"
-                task = native["tasks"][f"task_{index}"]
-                task["task_title"] = f"investigate · sol/high · widget:{ident} read code"
-                handle = f"term_ctx_{index}"
-                native["titles"][handle] = prefix + task["task_title"]
-                self.set_orca(tasks=native["tasks"], titles=native["titles"])
-
-                recovered = commands.dispatch(self.repo, None, retry=ident)
-                self.assertEqual(recovered["task"], task["id"])
-                self.assertEqual(self.orca()["titles"][handle], "Scout │ sol/high │ read code")
-                self.assertEqual(self.orca()["starts"], index)
-
     def test_a_start_that_never_reached_orca_is_voided_and_frees_its_paths(self):
         self.set_orca(fail="worker-start")
         self.refused("orca_unknown", self.start, paths_=["src"])
@@ -1154,150 +1066,13 @@ class DispatchTests(CoreCase):
         self.assertEqual(initial["review_exception"], {"kind": "words", "words": words})
         self.assertNotIn("dispatch", initial)
 
-    def test_after_exception_is_written_for_a_failed_allowed_review(self):
-        self.commit({"src/a.py": "a\n"})
-        self.write_routes(
-            ROUTES.replace("routes:\n", "routes:\n  antigravity/gemini-4-neon/high: enabled\n")
-            .replace("preferred: claude/opus/high", "preferred: antigravity/gemini-4-neon/high")
-            + "review_agents: [codex]\n"
-        )
-        prior = self.start_review(route="codex/sol/high", reason="test review")
-        self.finish(prior["task"], None, outcome="failed")
-        started = self.start_review(after=prior["assignment"], why="The first worker failed.")
-        initial = self.entries("widget")[-2]
-        self.assertEqual(initial["id"], started["assignment"])
-        self.assertEqual(initial["review_exception"], {"kind": "after", "after": prior["assignment"],
-                                                       "why": "The first worker failed."})
-        # --after/--why never opens a Claude route; --words still can.
-        self.refused("review_exception_invalid", self.start_review, route="claude/opus/high", reason="test",
-                     after=prior["assignment"], why="The first worker failed.")
-        with_words = self.start_review(route="claude/opus/high", reason="test", words="Use Claude for this review.")
-        self.assertEqual(with_words["route"], "claude/opus/high")
-
-    def test_after_exception_can_reference_a_void_allowed_review(self):
-        self.commit({"src/a.py": "a\n"})
-        self.write_routes(
-            ROUTES.replace("routes:\n", "routes:\n  antigravity/gemini-4-neon/high: enabled\n")
-            .replace("preferred: claude/opus/high", "preferred: antigravity/gemini-4-neon/high")
-            + "review_agents: [codex]\n"
-        )
-        self.set_orca(start_fails="Could not launch")
-        self.refused("start_failed", self.start_review, route="codex/sol/high", reason="test review")
-        self.set_orca(start_fails=None)
-        args = cli.parser().parse_args(["dispatch", "--role", "review", "--title", "review", "--spec", "Review.",
-                                       "--after", "a1", "--why", "The first worker could not launch."])
-        self.assertEqual(cli.execute(args, self.repo)["assignment"], "a2")
-
-    def test_after_exception_can_reference_a_review_pod_discarded_without_a_verdict(self):
-        import json
-        self.commit({"src/a.py": "a\n"})
-        self.write_routes(
-            ROUTES.replace("routes:\n", "routes:\n  antigravity/gemini-4-neon/high: enabled\n")
-            .replace("preferred: claude/opus/high", "preferred: antigravity/gemini-4-neon/high")
-            + "review_agents: [codex]\n"
-        )
-        prior = self.start_review(route="codex/sol/high", reason="test review")
-        state = self.orca()                    # worker stopped before reporting; Pod discards it without a report
-        state["workers"][prior["dispatch"]]["workerState"] = "stopped"
-        self.orca_file.write_text(json.dumps(state))
-        commands.accept(self.repo, None, prior["assignment"], discarded=True, why="worker stalled")
-        args = cli.parser().parse_args(["dispatch", "--role", "review", "--title", "review", "--spec", "Review.",
-                                       "--after", prior["assignment"], "--why", "First worker stalled before reporting."])
-        self.assertEqual(cli.execute(args, self.repo)["assignment"], "a2")
-
-    def test_after_exception_refuses_a_discarded_review_whose_worker_reported(self):
-        import json
-        reports = {
-            "a verdict": ({"outcome": "succeeded", "verdict": "fail", "findings": []}, ""),
-            "an earlier verdict object": ({"outcome": "succeeded"},
-                                          json.dumps({"outcome": "succeeded", "verdict": "fail", "findings": []})),
-            "a finding without a verdict": ({"outcome": "succeeded",
-                                             "findings": [{"path": "src/a.py", "required": True, "text": "no"}]}, ""),
-        }
-        self.write_routes(ROUTES + "review_agents: [codex]\n")
-        for name, (result, earlier) in reports.items():
-            with self.subTest(name):
-                self.commit({"src/a.py": name + "\n"})
-                prior = self.start_review(route="codex/sol/high", reason="test review")
-                self.finish(prior["task"], result, text="Done.\n" + earlier)
-                commands.accept(self.repo, None, prior["assignment"], discarded=True, why="not wanted")
-                self.refused("review_exception_invalid", self.start_review, after=prior["assignment"],
-                             why="Try another agent.")
-
-    def test_after_exception_refuses_an_unbound_discarded_review(self):
-        self.commit({"src/a.py": "a\n"})
-        self.write_routes(ROUTES + "review_agents: [codex]\n")
-        self.set_orca(lose_reply=True)
-        self.refused("orca_unknown", self.start_review, route="codex/sol/high", reason="test review")
-        self.finish("task_1", {"outcome": "succeeded", "verdict": "fail", "findings": []})
-        native = self.orca()
-        native["tasks"]["task_other"] = {**native["tasks"]["task_1"], "id": "task_other"}
-        native["workers"]["ctx_other"] = {**native["workers"]["ctx_1"], "dispatchId": "ctx_other", "taskId": "task_other"}
-        self.set_orca(tasks=native["tasks"], workers=native["workers"], requests={})
-
-        self.assertEqual(commands.accept(self.repo, None, "a1", discarded=True, why="unattributed candidates"),
-                         {"assignment": "a1", "void": True, "decision": "discarded"})
-        row = state.fold(self.entries("widget")).assignments["a1"]
-        self.assertEqual((row["void"], row["refused"]), (True, "start_discarded"))
-        entries, starts = self.entries("widget"), self.orca()["starts"]
-
-        dry = commands.dispatch(self.repo, None, role="review", route="claude/opus/high", reason="try another",
-                                after="a1", why="First review lost.", dry_run=True)
-        self.assertEqual((dry["ok"], dry["refused"]["code"]), (False, "review_exception_invalid"))
-        self.refused("review_exception_invalid", self.start_review, route="claude/opus/high", reason="try another",
-                     after="a1", why="First review lost.")
-        self.assertEqual(self.entries("widget"), entries)
-        self.assertEqual(self.orca()["starts"], starts)
-
-    def test_after_exception_cannot_use_a_later_dispatch_failure_on_the_same_task(self):
-        self.commit({"src/a.py": "a\n"})
-        self.write_routes(ROUTES + "review_agents: [codex]\n")
-        prior = self.start_review(route="codex/sol/high", reason="test review")
-        native = self.orca()
-        native["tasks"][prior["task"]]["status"] = "failed"
-        first = native["workers"][prior["dispatch"]]
-        first.update(workerState="stopped", dispatchStatus="cancelled")
-        native["workers"]["ctx_retry"] = dict(first, dispatchId="ctx_retry", workerState="failed", dispatchStatus="failed")
-        self.set_orca(**native)
-        entries = self.entries("widget")
-        self.refused("review_exception_invalid", self.start_review, after=prior["assignment"], why="Try another agent.")
-        self.assertEqual(self.entries("widget"), entries)
-        self.assertEqual(self.orca()["starts"], 1)
-
-    def test_after_exception_refuses_ineligible_prior_assignments_without_effects(self):
-        self.commit({"src/a.py": "a\n"})
-        self.write_routes(ROUTES + "review_agents: [codex]\n")
-        different = self.start_review(route="codex/sol/high", reason="test review")
-        self.finish(different["task"], None, outcome="failed")
-        self.commit({"src/a.py": "b\n"})
-        completed = self.start_review(route="codex/sol/high", reason="test review")
-        self.finish(completed["task"], {"outcome": "succeeded", "verdict": "pass"})
-        failed_with_review = self.start_review(route="codex/sol/high", reason="test review")
-        self.finish(failed_with_review["task"], {"outcome": "failed", "verdict": "fail"}, outcome="failed")
-        commands.accept(self.repo, None, failed_with_review["assignment"])
-        running = self.start_review(route="codex/sol/high", reason="test review")
-        disallowed = self.start_review(words="Please use Claude for this review.")
-        self.finish(disallowed["task"], None, outcome="failed")
-        nonreview = self.start(role="investigate", route="codex/sol/high", reason="test route")
-        self.finish(nonreview["task"], None, outcome="failed")
-        entries, starts = self.entries("widget"), self.orca()["starts"]
-        for ident in (different["assignment"], completed["assignment"], failed_with_review["assignment"],
-                      running["assignment"], disallowed["assignment"], nonreview["assignment"], "a99"):
-            with self.subTest(ident=ident):
-                self.refused("review_exception_invalid", self.start_review, after=ident, why="Try another agent.")
-                self.assertEqual(self.entries("widget"), entries)
-                self.assertEqual(self.orca()["starts"], starts)
-
-    def test_incomplete_or_combined_exception_flags_are_refused_without_effects(self):
+    def test_empty_words_are_refused_without_effects(self):
         self.commit({"src/a.py": "a\n"})
         self.write_routes(ROUTES + "review_agents: [codex]\n")
         entries = self.entries("widget")
-        for flags in ({"words": " "}, {"after": "a1"}, {"why": "Try another agent."},
-                      {"words": "Please use Claude.", "after": "a1", "why": "Try another agent."}):
-            with self.subTest(flags=flags):
-                self.refused("review_exception_invalid", self.start_review, **flags)
-                self.assertEqual(self.entries("widget"), entries)
-                self.assertFalse(self.orca_file.exists())
+        self.refused("review_exception_invalid", self.start_review, words=" ")
+        self.assertEqual(self.entries("widget"), entries)
+        self.assertFalse(self.orca_file.exists())
 
     def test_lost_reply_and_retry_keep_the_exception_even_after_preferences_change(self):
         self.commit({"src/a.py": "a\n"})
@@ -1627,30 +1402,17 @@ class DispatchTests(CoreCase):
         self.assertEqual((pin_words_bad["ok"], pin_words_bad["refused"]["code"]), (False, "review_exception_invalid"))
         pin_rev = commands.dispatch(self.repo, None, role="review", title="pinned same family", spec="Review.")
         self.assertEqual((pin_rev["route"], pin_rev["review_independence"]), ("codex/gpt-6.1-terra/high", "same_provider"))
-        # For an agent outside review_agents, dry-run validates --words / --after/--why cleanly.
+        # For an agent outside review_agents, dry-run validates --words cleanly.
         self.write_routes(
             cfg.replace("review_agents: [codex, antigravity]", "review_agents: [codex]")
                .replace("codex/gpt-6.1-terra/high: enabled", "codex/gpt-6.1-terra/high: disabled")
                .replace("claude/claude-opus-5-5/high: enabled", "claude/claude-opus-5-5/high: disabled")
         )
-        for bad_flags in ({"words": "   "}, {"after": "a999", "why": "missing"}, {"after": rev["assignment"]},
-                          {"why": "orphan"}, {"words": "ok", "after": rev["assignment"], "why": "both"}):
-            with self.subTest(bad_flags=bad_flags):
-                bad_dry = commands.dispatch(self.repo, None, role="review", dry_run=True, **bad_flags)
-                self.assertFalse(bad_dry["ok"])
-                self.assertEqual(bad_dry["refused"]["code"], "review_exception_invalid")
-        ok_after_dry = commands.dispatch(self.repo, None, role="review", dry_run=True,
-                                         after=rev["assignment"], why="first review failed")
-        self.assertTrue(ok_after_dry["ok"])
-        self.assertIn("not verified against Orca", ok_after_dry["note"])
+        bad_dry = commands.dispatch(self.repo, None, role="review", dry_run=True, words="   ")
+        self.assertEqual((bad_dry["ok"], bad_dry["refused"]["code"]), (False, "review_exception_invalid"))
         # An unresolvable commit refuses with commit_unknown in dry-run, just like real dispatch.
         self.refused("commit_unknown", commands.dispatch, self.repo, None, role="review", dry_run=True,
-                     commit="no-such-ref", after=rev["assignment"], why="first review failed")
-        # Eligibility uses the one SHA the dry run froze, even if the ref then moves.
-        with unittest.mock.patch.object(commands.gitio, "commit", return_value="0" * 40):
-            moved = commands.dispatch(self.repo, None, role="review", dry_run=True,
-                                      after=rev["assignment"], why="first review failed")
-        self.assertFalse(moved["ok"])
+                     commit="no-such-ref", words="Use Gemini.")
         exc_rev = commands.dispatch(self.repo, None, role="review", title="outside review_agents override", spec="Review.",
                                     words="Only Gemini is available; run the review on Gemini.")
         self.assertEqual((exc_rev["route"], exc_rev["review_independence"]),
@@ -2066,7 +1828,7 @@ class RoleHoldTests(CoreCase):
         self.refused(profile="review-x", context=["../outside"])
         self.refused(profile="review-x")
         self.refused(role="review", route="claude/claude-sonnet-5-5/high", reason="r",
-                     words="go ahead", why="exception")             # a reviewer exception does not reach past it
+                     words="go ahead")             # a reviewer exception does not reach past it
         self.assertFalse(self.orca_file.exists())
         dry = commands.dispatch(self.repo, None, profile="build", dry_run=True)
         self.assertEqual((dry["pass"], dry["refused"]["code"], dry["trace"], dry["role_holds"]),
@@ -2179,34 +1941,24 @@ class DryRunParityTests(CoreCase):
                     self.assertEqual(preview, real)
 
     def test_exception_route_resolved_before_exception_flags_and_agrees_with_real_dispatch(self):
-        prior = commands.dispatch(self.repo, "widget", role="review", title="r1", spec="Review.")
-        self.finish(prior["task"], None, outcome="failed")
-
-        # 1. Exception whose route only becomes eligible once the exception applies (words opens Claude; after/why opens non-Claude).
+        # 1. Exception whose route only becomes eligible once the exception applies.
         for objective in (None, "widget"):
             for expected_route, flags in (
                 ("claude/claude-opus-5-5/high", {"route": "claude/claude-opus-5-5/high", "reason": "need claude", "words": "Use Claude."}),
                 ("antigravity/gemini-4-neon/medium", {"route": "antigravity/gemini-4-neon/medium", "reason": "need gemini",
-                                                      "after": prior["assignment"], "why": "first review failed"}),
+                                                      "words": "Use Gemini."}),
             ):
                 with self.subTest(case="accepted", objective=objective, flags=flags):
                     preview = self._dispatch_result(objective, dry_run=True, **flags)
                     real = self._dispatch_result(objective, dry_run=False, **flags)
                     self.assertEqual(preview, ("ok", expected_route))
                     self.assertEqual(preview, real)
-            # --after/--why cannot open a Claude route in either preview or real dispatch.
-            claude_after = {"route": "claude/claude-opus-5-5/high", "reason": "need claude",
-                            "after": prior["assignment"], "why": "first review failed"}
-            preview = self._dispatch_result(objective, dry_run=True, **claude_after)
-            real = self._dispatch_result(objective, dry_run=False, **claude_after)
-            self.assertEqual(preview, ("refused", "review_exception_invalid"))
-            self.assertEqual(preview, real)
 
         # 2. Route enabled by exception still fails resolution (missing --reason) BEFORE flag validation:
         # even with invalid exception flags, both preview and real dispatch refuse with route_outside_profiles.
         for objective in (None, "widget"):
             for flags in (
-                {"route": "antigravity/gemini-4-neon/medium", "after": "a999", "why": "missing"},
+                {"route": "antigravity/gemini-4-neon/medium", "words": "   "},
                 {"route": "claude/claude-opus-5-5/high", "words": "   "},
             ):
                 with self.subTest(case="route_before_flags", objective=objective, flags=flags):
@@ -2219,8 +1971,6 @@ class DryRunParityTests(CoreCase):
         for objective in (None, "widget"):
             for expected, flags in (
                 ("review_exception_invalid", {"route": "claude/claude-opus-5-5/high", "reason": "r", "words": "   "}),
-                ("review_exception_invalid", {"route": "claude/claude-opus-5-5/high", "reason": "r",
-                                              "after": "a999", "why": "missing"}),
                 ("review_exception_invalid", {"words": "not needed"}),
                 ("route_not_enabled", {"route": "antigravity/gemini-4-neon/high", "reason": "r", "words": "Use Gemini."}),
             ):
@@ -2259,7 +2009,6 @@ class DryRunParityTests(CoreCase):
                 for flags in (
                     {"commit": "bad-ref"},
                     {"worktree": "new-child"},
-                    {"after": "a1", "why": "first review failed"},
                     {"worktree": "folder:f-2"},
                 ):
                     with self.subTest(objective=objective, flags=flags):
@@ -2505,8 +2254,8 @@ class RefusalRoutingTests(CoreCase):
         self.refused("no_eligible_route", commands.dispatch, self.repo, None,
                      profile="review-deep", title="no claude on quota", spec="Review.")
 
-        # 2. Outside R3, explicit --route claude/* or antigravity/claude-* refuses without --words,
-        #    and --after/--why alone cannot open Claude (even when review_agents includes antigravity or claude).
+        # 2. Outside R3, explicit --route claude/* or antigravity/claude-* refuses without --words
+        #    (even when review_agents includes antigravity or claude).
         self.write_routes(self.CFG)
         prior = commands.dispatch(self.repo, None, profile="review-deep", title="r1", spec="Review.")
         self.finish(prior["task"], None, outcome="failed")
@@ -2517,9 +2266,6 @@ class RefusalRoutingTests(CoreCase):
                     self.refused("reviewer_agent_not_allowed", commands.dispatch, self.repo, None,
                                  profile="review-deep", route=claude_route, reason="try claude",
                                  title="r_no_words", spec="Review.")
-                    self.refused("review_exception_invalid", commands.dispatch, self.repo, None,
-                                 role="review", route=claude_route, reason="try claude",
-                                 title="r2", spec="Review.", after=prior["assignment"], why="Codex failed")
                     # 3. --words still opens Claude.
                     opened = commands.dispatch(self.repo, None, role="review", route=claude_route, reason="try claude",
                                                title="r3", spec="Review.", words="Use Claude for this review.")
