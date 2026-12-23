@@ -427,7 +427,7 @@ class ProofTests(CoreCase):
         commit = self.git(self.repo, "rev-parse", "HEAD")
         for path in ("HEAD:src/a.py", f"{commit[:8]}:src/a.py", "(src/a.py", "src/a.py-12", "src/a.py-12-18", "src/a.py/pay",
                      "src/a.py.", "src/gone.py#L3", "src/gone.md#usage", "Makefile#L3-L5",
-                     "src/a.py#Class.method", "src/a.py#self.x", "src/a.py@Foo.bar"):
+                     "src/a.py#Class.method", "src/a.py#self.x", "src/a.py@Foo.Bar"):
             with self.subTest(path=path):
                 review = {"commit": commit, "paths": ["src/a.py", "src/b.py"], "findings": [{"path": path}]}
                 self.assertEqual(proof.finding_paths(self.repo, review), {path: None})
