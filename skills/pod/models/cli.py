@@ -43,6 +43,9 @@ def _parser() -> argparse.ArgumentParser:
                         help="optional reason attached to --pause, --drain or --hold-role")
     parser.add_argument("--ttl", metavar="DURATION",
                         help="optional TTL attached to --pause or --drain (seconds or s/m/h/d such as 30m, 2h)")
+    parser.add_argument("--until", metavar="ISO",
+                        help="optional exact end of --pause or --drain, instead of --ttl: a future "
+                             "YYYY-MM-DDTHH:MM:SS with Z or an offset such as +08:00")
     parser.add_argument("--profile", action="append", default=[], metavar="NAME=SPEC",
                         help="set or update a profile: NAME='<role>[+mcp[:none|readonly|full]] <route> ... [on-refusal <route> ...]' (repeatable)")
     parser.add_argument("--delete-profile", action="append", default=[], metavar="NAME",
@@ -155,7 +158,8 @@ def _edit(args) -> list[str]:
         others = [flag for flag, value in (
             ("--enable", args.enable), ("--disable", args.disable), ("--preferred", args.preferred is not None),
             ("--pin", args.pin is not None), ("--pause", args.pause), ("--drain", args.drain),
-            ("--unpause", args.unpause), ("--ttl", args.ttl is not None), ("--profile", args.profile),
+            ("--unpause", args.unpause), ("--ttl", args.ttl is not None),
+            ("--until", args.until is not None), ("--profile", args.profile),
             ("--delete-profile", args.delete_profile), ("--default-profile", args.default_profile),
             ("--clear-default", args.clear_default), ("--review-agents", args.review_agents is not None),
             ("--max-workers", args.max_workers is not None), ("--max-workers-role", args.max_workers_role)) if value]
@@ -164,9 +168,10 @@ def _edit(args) -> list[str]:
                            fix="run --hold-role or --release-role with only --owner and an optional --reason")
         if args.reason is not None and not args.hold_role:
             raise PodError("role_hold_invalid", "--reason goes with --hold-role.", fix="drop --reason")
-    elif (args.reason is not None or args.ttl is not None) and not (args.pause or args.drain):
-        raise PodError("agent_invalid", "--reason and --ttl require --pause or --drain.",
-                       fix="pass --pause AGENT or --drain AGENT alongside --reason or --ttl")
+    elif ((args.reason is not None or args.ttl is not None or args.until is not None)
+          and not (args.pause or args.drain)):
+        raise PodError("agent_invalid", "--reason, --ttl and --until require --pause or --drain.",
+                       fix="pass --pause AGENT or --drain AGENT alongside --reason, --ttl or --until")
     if args.owner is not None:
         if not (args.hold_role or args.release_role or args.pause or args.drain or args.unpause):
             raise PodError("role_hold_invalid", "--owner requires a pool or role hold edit.",
@@ -190,6 +195,19 @@ def _edit(args) -> list[str]:
                            fix="name each agent under one action")
         ttl_seconds: int | None = None
         until: str | None = None
+        if args.ttl is not None and args.until is not None:
+            raise PodError("agent_invalid", "A hold takes --ttl or --until, not both.",
+                           fix="pass --until for an exact end, or --ttl for a duration from now")
+        if args.until is not None:
+            try:
+                end = routefile.parse_iso_utc(args.until)
+                if end <= datetime.now(timezone.utc):
+                    raise ValueError(f"--until {args.until!r} is not in the future")
+            except ValueError as exc:
+                raise PodError("agent_invalid", str(exc),
+                               fix="pass a future time with Z or an offset, such as --until 2030-01-31T10:45:00+08:00"
+                               ) from exc
+            until = end.isoformat(timespec="seconds").replace("+00:00", "Z")
         if args.ttl is not None:
             try:
                 ttl_seconds = routefile.parse_ttl(args.ttl)
@@ -674,7 +692,7 @@ def main(argv: list[str]) -> int:
         has_edit = bool(args.enable or args.disable or args.preferred is not None or args.pin is not None
                         or args.pause or args.drain or args.unpause
                         or args.hold_role or args.release_role or args.owner is not None
-                        or args.reason is not None or args.ttl is not None
+                        or args.reason is not None or args.ttl is not None or args.until is not None
                         or args.profile or args.delete_profile or args.default_profile
                         or args.clear_default or args.review_agents is not None
                         or args.max_workers is not None or args.max_workers_role)
