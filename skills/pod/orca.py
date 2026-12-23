@@ -250,6 +250,17 @@ def _worktree_id_from_start(result: dict) -> str | None:
     return _worktree_id_from_effects(result.get("effects"))
 
 
+def submit_withheld(dispatch: str | None) -> bool:
+    """Whether Orca shows now that it typed this worker's task and did not submit it. Unreadable is no such claim."""
+    if not isinstance(dispatch, str) or not dispatch:
+        return False
+    try:
+        worker = call("orchestration", "worker-show", "--dispatch", dispatch, timeout=15).get("worker")
+    except PodError:
+        return False
+    return isinstance(worker, dict) and worker.get("dispatchId") == dispatch and worker.get("stage") == "submit_withheld"
+
+
 def start(*, run: str, spec: str, title: str, worktree: str, route: tuple[str, str, str | None], request: str,
           name: str | None = None, worktree_name: str | None = None,
           new_from: tuple[str, str] | None = None) -> dict:
@@ -269,12 +280,15 @@ def start(*, run: str, spec: str, title: str, worktree: str, route: tuple[str, s
         ["--repo", f"path:{new_from[0]}", "--base-branch", new_from[1]] if new_from else [])
     result = call(*args, stdin=spec, timeout=180)
     launch = result.get("launch") or {}
-    if result.get("state") == "outcome_unknown" or not result.get("taskId"):
+    unknown = result.get("state") == "outcome_unknown"
+    withheld = unknown and submit_withheld(result.get("dispatchId"))
+    if (unknown and not withheld) or not result.get("taskId"):
         raise PodError("orca_unknown", "Orca accepted the start and does not know whether the worker is running.", fix=REPEAT)
     wt_id = _worktree_id_from_start(result)
     return {"task": result.get("taskId"), "dispatch": result.get("dispatchId"), "state": result.get("state"),
             "replayed": bool((result.get("mutation") or {}).get("replayed")),
             "effective": launch.get("effective"), "requested": launch.get("requested"),
+            **({"withheld": True} if withheld else {}),
             **({"worktree_id": wt_id} if wt_id else {})}
 
 
@@ -344,7 +358,7 @@ def follow_up(*, run: str, dispatch: str, spec: str, subject: str, request: str)
     the same request replays the first outcome instead of sending twice."""
     result = call("orchestration", "send", "--to", f"dispatch:{dispatch}", "--subject", subject, "--body-file", "-",
                   "--run", run, "--retry-request", request, stdin=spec, timeout=180)
-    if result.get("state") == "outcome_unknown":
+    if result.get("state") == "outcome_unknown" and not submit_withheld(result.get("dispatchId")):
         raise PodError("orca_unknown", "Orca accepted the follow-up and does not know whether the worker took it.", fix=REPEAT)
     return follow_up_receipt(result)
 
@@ -626,14 +640,16 @@ def _activity_from_show(result: dict) -> str | None:
 
 
 def _live_worker_record(result: dict, dispatch: str) -> dict | None:
-    """Match a worker-show result whose Dispatch is dispatched and worker has positive live evidence."""
+    """Match a worker-show result whose Dispatch is dispatched, or typed and not submitted, and whose worker has
+    positive live evidence."""
     dispatch_row = result.get("dispatch")
     worker = result.get("worker")
     if not (isinstance(dispatch_row, dict) and isinstance(worker, dict)):
         return None
     if dispatch_row.get("id") != dispatch or worker.get("dispatchId") != dispatch:
         return None
-    if dispatch_row.get("status") != "dispatched":
+    if dispatch_row.get("status") != "dispatched" and not (
+            dispatch_row.get("status") == "pending" and worker.get("stage") == "submit_withheld"):
         return None
     worker_state = worker.get("state")
     if not isinstance(worker_state, str) or not worker_state.strip():

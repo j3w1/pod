@@ -148,6 +148,10 @@ def dispatch(argv, env, read_stdin):
             state["tasks"][task]["status"] = "pending"
             receipt.pop("dispatchId")
             receipt["state"] = "outcome_unknown"
+        if state.get("start_withheld"):              # Orca typed the task and did not press Enter
+            state["workers"][dispatch_id].update(state["start_withheld"])
+            if state.get("start_receipt_state"):
+                receipt["state"] = state["start_receipt_state"]
         if state.get("lose_reply"):
             state["lose_reply"] = False
             with open(state_path, "w") as stream:
@@ -254,6 +258,9 @@ def dispatch(argv, env, read_stdin):
                    "delivery": state.get("delivery", "follow_up"), "followUpOf": old["dispatchId"],
                    "launch": {"requested": {"agent": None, "model": None, "effort": None},
                               "effective": state.get("follow_launch") or {"agent": None, "model": None, "effort": None}}}
+        if state.get("start_withheld"):
+            worker_row.update(state["start_withheld"])
+            receipt["state"] = state.get("start_receipt_state", "ready")
         if state.get("follow_effects") is not None:
             receipt["effects"] = state["follow_effects"]
         state["requests"][request] = {"spec": body, "receipt": receipt}

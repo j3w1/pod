@@ -258,6 +258,18 @@ class CoreCase(PodCase):
         self.orca_file.write_text(json.dumps(state))
         return handle
 
+    def withheld(self, receipt: str | None = None, *, stage: str = "submit_withheld") -> None:
+        """Sanitized live-sample Orca shape for the next starts: the task was typed and Enter was not pressed."""
+        self.set_orca(start_receipt_state=receipt, start_withheld={
+            "dispatchStatus": "pending", "workerState": "start_unknown", "stage": stage,
+            "lastError": "Orca typed the brief but did not press Enter: the screen showed a dialog (agent-approval-prompt). "
+                         "Answer it in the worker's terminal, then submit the brief.",
+            "projection": {"stage": {"worker": "start_unknown", "dispatch": "pending", "detail": stage, "activity": "done"},
+                           "outcome": "in_progress", "liveness": {"verdict": "live", "source": "agent_status"}},
+            "observation": {"status": "live", "exactWorker": True, "agentWait": None},
+            "liveTerminal": {"connected": True, "writable": True, "orphaned": False},
+        })
+
     def enqueue_waiter(self, name: str) -> str:
         from pod import commands
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=f"term_{name}"):
