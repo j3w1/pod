@@ -427,6 +427,13 @@ class AcceptTests(CoreCase):
         self.refused("orca_unknown", commands.accept, self.repo, None, "a3", discarded=True)
         self.assertEqual(self.facts("result"), [])
 
+    def test_the_refusal_for_a_worker_without_a_report_holds_the_whole_next_step(self):
+        commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
+        fix = self.refused("not_finished", commands.accept, self.repo, None, "a1").fix
+        for step in ("read its pane", "`pod accept a1 --refused` when its provider refused", "`pod accept a1 --discarded` otherwise",
+                     "dispatch again"):
+            self.assertIn(step, fix)
+
     def test_a_restart_abandoned_worker_is_refused_without_repeating_an_ineffective_stop(self):
         self.commit({"src/a.py": "candidate\n"})
         started = commands.dispatch(self.repo, None, role="review", title="r", spec="Review.",

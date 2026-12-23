@@ -1262,12 +1262,11 @@ def _review_disallowed_fix(
         if claude_route:
             fix += ", or pass the person's own --words for this Claude review"
         return f"clear or change the Pin in `pod models`, then {fix}" if preferences.pinned else fix
-    exc_hint = "pass the person's own --words" if claude_route else "pass a review exception (--words or --after/--why)"
     if preferences.pinned:
         return ("clear or change the Pin in `pod models`, and enable or unpause an eligible route on an allowed "
-                f"agent, wait for a pool, or {exc_hint}")
+                "agent, wait for a pool, or pass the person's own --words")
     return ("enable or unpause an eligible route on an allowed agent in `pod models`, wait for a pool, "
-            f"or {exc_hint}")
+            "or pass the person's own --words")
 
 
 def _review_route_block_reason(
@@ -1276,13 +1275,12 @@ def _review_route_block_reason(
     *,
     use_refusal_chain: bool,
     allow_review_exception: bool,
-    allow_claude_exception: bool,
     allow_claude_last: bool = False,
 ) -> tuple[str, str] | None:
     """Return `(trace_reason, error_message)` if a review candidate is disallowed, else None.
 
     Outside the R3 refusal hop (`use_refusal_chain`), any Anthropic-family review route (on any agent)
-    requires the person's `--words` (`allow_review_exception and allow_claude_exception`) for Pin,
+    requires the person's `--words` (`allow_review_exception`) for Pin,
     explicit `--route`, or running ahead of non-Anthropic routes. In a profile's normal review chain
     when no refusal hop is pending (`allow_claude_last=True`), Anthropic routes allowed by
     `review_agents` are held back for the last fallback instead of dropped. Non-Claude routes remain
@@ -1292,7 +1290,7 @@ def _review_route_block_reason(
         return None
     agent = split(cand)[0]
     if _is_claude_route(cand):
-        if allow_review_exception and allow_claude_exception:
+        if allow_review_exception:
             return None
         if preferences.review_agents and agent not in preferences.review_agents:
             return (
@@ -1547,7 +1545,6 @@ def resolve_dispatch(
     author_routes: set[str] | frozenset[str] = frozenset(),
     reviewer_notes: list[str] | tuple[str, ...] = (),
     allow_review_exception: bool = False,
-    allow_claude_exception: bool = True,
     refusal_hop: bool = False,
     refused_agents: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     refused_routes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
@@ -1697,7 +1694,6 @@ def resolve_dispatch(
                 preferences, preferences.pinned,
                 use_refusal_chain=False,
                 allow_review_exception=allow_review_exception,
-                allow_claude_exception=allow_claude_exception,
             )
             if blocked is not None:
                 trace_why, err_msg = blocked
@@ -1845,7 +1841,6 @@ def resolve_dispatch(
                 preferences, cand,
                 use_refusal_chain=is_refusal_chain,
                 allow_review_exception=allow_review_exception,
-                allow_claude_exception=allow_claude_exception,
                 allow_claude_last=hold_claude,
             )
             if blocked is not None:
@@ -1955,7 +1950,6 @@ def resolve_dispatch(
                 preferences, only.route,
                 use_refusal_chain=False,
                 allow_review_exception=allow_review_exception,
-                allow_claude_exception=allow_claude_exception,
             )
             err_msg = blocked[1] if blocked is not None else f"The review agent {agent} is outside review_agents."
             return Resolution(False, role, None, None, profile, mcp, None, trace,
@@ -2114,6 +2108,6 @@ def load_raw(path: Path | None = None) -> Preferences:
 
 def load(path: Path | None = None, *, notes: list[str] | None = None,
          now: datetime | None = None) -> Preferences:
-    """Load the live preference file after evaluating due overlays and flushing committed end notices."""
+    """Load the live preference file after evaluating due overlays."""
     from . import overlays
     return overlays.evaluate(path=path, notes=notes, now=now)
