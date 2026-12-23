@@ -65,21 +65,21 @@ Keep README.md approachable and follow the editorial structure of
 https://github.com/obra/superpowers/blob/main/README.md with original Pod wording. Document
 only implemented behaviour. Keep detailed contracts in the linked documents.
 
-Local tests may run without asking; `tests.support.PodCase` gives each test fresh `POD_STATE_HOME`,
-`POD_CONFIG_HOME` and `POD_CACHE_HOME` locations. Installer trials may also run without asking, using a truly scrubbed
+Tests, checks and installer trials run in hosted CI, never on the maintainer's host: push, open
+the pull request and read the result of its `linux` check. Outside contributors stay free to run
+them on their own machine. `tests.support.PodCase` gives each test fresh `POD_STATE_HOME`,
+`POD_CONFIG_HOME` and `POD_CACHE_HOME` locations. An installer trial uses a truly scrubbed
 fresh temporary home: every installer base-directory variable (`HOME`, `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
 `POD_CONFIG_HOME`, `POD_STATE_HOME`, `POD_CACHE_HOME`, `ZDOTDIR`) is contained there or unset, and PATH
-cannot select the real Pod launcher. These permissions cover only that process; never affect real
-launchers, skills, rc files, data, config or state.
+cannot select the real Pod launcher. A trial never affects real launchers, skills, rc files,
+data, config or state.
 
 Every pull request and `main` push runs three plain `unittest` jobs (`core`, `models`,
 `install`) in hosted CI, which is free for this public repository. A pull request, a release
 (a root `VERSION` change) included, merges only when its independent review passes and the
-required `linux` check is green on its exact head. Locally, run the test module you are
-changing (`PYTHONPATH=skills python -m unittest tests.core.test_gate`); the hosted run is the
-complete one. Keep tests fast: build fixtures once and never sleep for time to pass. A job
-timeout is the only clock.
+required `linux` check is green on its exact head. Keep tests fast: build
+fixtures once and never sleep for time to pass. A job timeout is the only clock.
 
 Fixture execution uses disposable projects; existing host and ordinary project trials are
 read-only. No production or provider mutation, and no package or release publication.
