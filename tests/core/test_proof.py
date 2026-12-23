@@ -299,7 +299,7 @@ class ProofTests(CoreCase):
 
     def test_a_finding_on_a_range_or_list_of_lines_closes_once_the_corrected_file_passes(self):
         self.implement({"src/a.py": "bad\n", "src/b.py": "b\n"})
-        locations = ["src/a.py:165-169", "src/a.py:120,223", "src/a.py:12-18, 40"]
+        locations = ["src/a.py:165-169", "src/a.py:120,223", "src/a.py:12-18, 40", "src/a.py:182–203"]
         self.review("fail", [{"path": p, "required": True, "text": "wrong"} for p in locations])
         opened = lambda: [row["path"] for row in proof.open_required(
             self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))]
@@ -342,16 +342,110 @@ class ProofTests(CoreCase):
                      "src/a.py:1:2:3", "src/a.py:0-4", "src/a.py:4-", "src/a.py:4,", "src/a.py:4-5-6",
                      "the PR body", "src/a.py:111:2"]  # last could name either tracked file
         self.review("fail", [{"path": p, "required": True, "text": "wrong"} for p in locations])
+        review = fold(self.entries("widget")).of("review")[0]
+        self.assertEqual(proof.finding_paths(self.repo, review), dict.fromkeys(locations))
         self.implement({"src/a.py": "fixed\n", "src/a.py:111": "literal fixed\n"})
+        opened = lambda: [row["path"] for row in proof.open_required(
+            self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))]
+        self.review("pass", paths_=["src/a.py"])
+        self.assertEqual(opened(), locations)
         self.review("pass")
-        opened = proof.open_required(self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))
-        self.assertEqual([row["path"] for row in opened], locations)
+        self.assertEqual(opened(), [])
 
     def test_a_location_with_no_file_keeps_its_review_from_covering_anything(self):
         self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
         self.review("fail", [{"path": ":5", "required": True, "text": "wrong somewhere"}])
         self.assertEqual(proof.finding_paths(self.repo, fold(self.entries("widget")).of("review")[0]), {":5": None})
         self.assertEqual(self.uncovered(), ["src/a.py", "src/b.py"])
+
+    def test_a_required_finding_whose_location_names_no_file_counts_against_every_path_of_its_review(self):
+        self.raised()
+        self.commit({"src/a.py": "a fixed\n", "src/b.py": "b2\n", "src/c.py": "c2\n"})
+        for path in ("src/a.py: pay()", "src/", "src", "src/a.py#L3", "./src/a.py", "src/a.py@12", "src/a.py[12]",
+                     "src/a.py(pay)", "src/gone.py(pay)", "src/a.py|src/b.py", "src/a.py,src/b.py", "`src/a.py`", "src/*.py"):
+            with self.subTest(path=path):
+                self.review("fail", [{"path": path, "required": True, "basis": "a", "text": "still wrong"}])
+                review = fold(self.entries("widget")).of("review")[-1]
+                self.assertEqual(proof.finding_paths(self.repo, review), {path: None})
+                self.assertEqual(self.uncovered(), ["src/a.py", "src/b.py", "src/c.py"])
+                self.assertIn("a2.1", self.opened_ids())
+
+    def test_a_finding_whose_location_names_no_file_closes_as_one_without_a_location_does(self):
+        for index, path in enumerate(("src/a.py: pay()", None)):
+            with self.subTest(path=path):
+                if index:
+                    commands.drop(self.repo, None, why="next case")
+                    commands.open_(self.repo, text="Next", objective="next", criteria=["it works"])
+                self.implement({"src/a.py": f"a {index}\n", "src/b.py": f"b {index}\n"})
+                self.review("fail", [{"path": path, "required": True, "text": "wrong"}])
+                ident = self.opened_ids_in(index)[0]
+                self.review("pass")
+                self.assertEqual(self.opened_ids_in(index), [ident])        # a second opinion on the same content
+                self.commit({"src/a.py": f"a {index} fixed\n"})
+                self.review("pass", paths_=["src/a.py"])
+                self.assertEqual(self.opened_ids_in(index), [ident])        # it did not cover every path
+                self.review("pass", paths_=["src/a.py", "src/b.py"])
+                self.assertEqual(self.opened_ids_in(index), [])
+
+    def opened_ids_in(self, index: int) -> list[str]:
+        state = fold(self.entries("next" if index else "widget"))
+        return [row["id"] for row in proof.open_required(self.repo, state, self.git(self.repo, "rev-parse", "HEAD"))]
+
+    def test_a_finding_that_asks_for_a_missing_file_stays_open_until_that_file_is_added_and_reviewed(self):
+        self.write_routes(ROUTES + "review_cap: 20\n")
+        missing = ["app/(auth)/page.test.tsx", "app/[id]/[slug].tsx", "docs/C#/intro.md", "src/a.pyi", "src/a.py-notes.md", "Makefile"]
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": path, "required": True, "text": "missing; add it"} for path in missing])
+        self.assertEqual(self.uncovered(), [])                              # the files that are there were examined
+        opened = lambda: [row["path"] for row in proof.open_required(
+            self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))]
+        self.commit({"src/a.py": "a, unrelated\n"})
+        self.review("pass")
+        self.assertEqual(opened(), missing)
+        self.commit(dict.fromkeys(missing, "added\n"))
+        self.review("pass")
+        self.assertEqual(opened(), [])
+
+    def test_a_deleted_file_whose_name_is_not_plain_still_names_itself(self):
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({"old notes (1), draft": "old\n"})
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.git(self.repo, "reset", "-q", "--hard", "main")
+        self.commit({"old notes (1), draft": None, "src/a.py": "a\n"})
+        self.review("fail", [{"path": "old notes (1), draft", "required": True, "text": "still needed"}])
+        self.assertEqual(self.uncovered(), ["old notes (1), draft"])
+
+    def test_a_mistyped_plain_path_stays_open_and_blocks_until_a_mark_names_the_fix(self):
+        self.raised("a.py")                                                 # meant src/a.py; it reads as a file to add
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass")
+        self.assertEqual((self.uncovered(), self.opened_ids()), ([], ["a2.1"]))
+        needs = gate.evaluate(self.repo, fold(self.entries("widget")), remote=False)["needs"]
+        self.assertTrue(any("finding a2.1" in need for need in needs), needs)
+        self.review("pass", marks=self.fixed("src/a.py"))
+        self.assertEqual(self.opened_ids(), [])
+
+    def test_a_fixed_mark_closes_a_finding_whose_location_names_no_file(self):
+        self.raised("src/a.py: pay()")
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass", paths_=["src/b.py"], marks=self.fixed("src/b.py"))
+        self.assertEqual(self.opened_ids(), [])
+
+    def test_a_recorded_location_over_two_lines_closes_after_a_passing_review_of_its_file(self):
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": "src/a.py:970", "required": True, "text": "wrong"}])
+        entries = self.entries("widget")                                    # as an earlier Pod recorded it
+        written = "src/a.py:970\n1221"
+        entries[-1]["findings"][0]["path"] = written
+        self.assertEqual(proof.finding_paths(self.repo, entries[-1]), {written: "src/a.py"})
+        opened = lambda: [row["path"] for row in proof.open_required(
+            self.repo, fold([*entries, *self.entries("widget")[len(entries):]]), self.git(self.repo, "rev-parse", "HEAD"))]
+        self.commit({"src/a.py": "a fixed\n", "src/b.py": "b changed\n"})
+        self.review("pass", paths_=["src/b.py"])
+        self.assertEqual(opened(), [written])
+        self.review("pass", paths_=["src/a.py"])
+        self.assertEqual(opened(), [])
 
     def test_a_tracked_colon_filename_keeps_its_identity(self):
         self.implement({"src/a.py": "bad\n", "src/a.py:111": "literal bad\n"})

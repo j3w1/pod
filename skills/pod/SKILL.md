@@ -139,6 +139,10 @@ review by a worker that changed nothing.
 - A required finding stays open until a later review of the corrected file passes, or fails
   only over other files, or the reviewer marks it fixed, or the person waives it. A second
   reviewer's pass on the same content does not close it.
+- A finding's location is a file, or a file with its lines (`P:12, 40`). `pod accept` lists under
+  `no_file` any that names no single file: a required one counts against every path of its review,
+  and closes by a later review of all of them or by a fixed mark. It also lists a path that is not
+  in the commit: when that is a typo, only a fixed mark or the person's waiver closes the finding.
 - A review dispatched while an earlier required finding is open is a correction review; Pod decides
   that and tells the reviewer. In it a finding blocks only when it states a reason: the earlier
   problem remains, the fault can really happen here, or it risks a send, money, data or security.
