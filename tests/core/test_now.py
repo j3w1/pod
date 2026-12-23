@@ -54,7 +54,7 @@ class NowTests(CoreCase):
         self.project("schema: pod-project/v1\nreview: required\n")
         self.opened()
         wrong = [{"path": "src/a.py", "required": True, "text": "wrong", "basis": "a"}]
-        for number, says in ((1, "correct and commit a1.1, then dispatch a review of the changed paths (1 uncovered)"),
+        for number, says in ((1, "with a1.1 corrected and committed, dispatch a review of the changed paths (1 uncovered)"),
                              (2, "no further review yet (review_cap): split the job")):
             self.commit({"src/a.py": f"{number}\n"})
             started = commands.dispatch(self.repo, None, role="review", title="review", spec="Review it.",
@@ -93,6 +93,60 @@ class NowTests(CoreCase):
         gate.deliver(self.repo, None)
         self.assertEqual(self.now("record", "--note", "merged"),
                          "open; next: prove c2 and record each with `pod record --met`, then `pod deliver`")
+
+    def test_a_criterion_proved_after_the_merge_still_owes_the_issue_its_update(self):
+        from pod import gate
+        self.issue(5, "Widget", "- [ ] it works\n- [ ] it runs\n")
+        commands.open_(self.repo, source="5", objective="widget")
+        self.commit({"src/a.py": "a\n"})
+        commands.record(self.repo, None, met=["c1"], why="seen", after_merge=["c2"], authorize=True, words="go")
+        self.pull_request()
+        gate.deliver(self.repo, None)
+        self.assertTrue(self.now("record", "--met", "c2", "--why", "seen").startswith("closed; next: `pod deliver`, which updates"))
+        self.assertTrue(self.now("resume").startswith("closed; next: `pod deliver`, which updates"))
+        gate.deliver(self.repo, None)
+        self.assertNotIn("- [ ]", self.gh()["issues"]["5"]["body"])
+        self.assertEqual(self.now("resume"), "closed; next: nothing, this objective is finished")
+
+    def test_closing_with_something_kept_says_so(self):
+        self.opened(delivery=False)
+        commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
+        reply = self.pod("record", "--met", "c1", "--why", "seen")
+        self.assertIn("still running", reply["cleanup"]["kept"][0])
+        self.assertEqual(reply["now"], "closed; next: deal with what cleanup lists as kept and run `pod deliver`, or leave it")
+
+    def test_a_withdrawn_authorization_is_named_whoever_may_authorize(self):
+        self.write_routes(ROUTES + "merge_authorization: coordinator\n")
+        self.opened()
+        self.commit({"src/a.py": "a\n"})
+        self.assertEqual(self.now("record", "--met", "c1", "--why", "seen"), "open; next: push and `pod deliver`")
+        self.assertEqual(self.now("record", "--withdraw", "--words", "stop"),
+                         "open; next: get the person's merge authorization (`pod record --authorize --words`), then push and `pod deliver`")
+
+    def test_a_new_commit_after_a_merge_is_a_new_delivery(self):
+        from pod import gate
+        self.opened("it works", "it runs")
+        self.commit({"src/a.py": "a\n"})
+        commands.record(self.repo, None, met=["c1"], why="seen", after_merge=["c2"], authorize=True, words="go")
+        self.pull_request()
+        gate.deliver(self.repo, None)
+        self.commit({"src/b.py": "b\n"})
+        self.assertTrue(self.now("record", "--note", "n").endswith(
+            "then get the person's merge authorization (`pod record --authorize --words`), then push and `pod deliver`"))
+
+    def test_a_ready_check_that_has_not_run_comes_before_the_review(self):
+        self.project("schema: pod-project/v1\nreview: required\nready_check: test ! -e broken\n")
+        self.opened()
+        self.commit({"src/a.py": "a\n"})
+        self.assertTrue(self.now("record", "--note", "n").startswith(
+            "open; next: run `pod record --objective widget --check 'test ! -e broken'`"))
+        self.assertTrue(self.now("record", "--check", "test ! -e broken").startswith("open; next: dispatch a review"))
+
+    def test_a_worker_orca_does_not_list_is_named(self):
+        self.opened()
+        commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
+        self.set_orca(workers={})
+        self.assertEqual(self.now("record", "--note", "n"), "open; next: find a1 with `pod status`, Orca does not list it")
 
     def test_a_read_that_fails_never_undoes_a_command_that_acted(self):
         self.opened()

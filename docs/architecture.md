@@ -719,8 +719,8 @@ No file means no rule. A file this version cannot read requires review and says 
 tree. The latest run on that tree decides. A check a worker reported, one bound to another tree
 and one run on uncommitted work do not count. The dispatch fetches the target branch to read the
 rule; `--dry-run` uses the copy already here. Without a reachable remote the last known copy
-applies. Folder objectives have no such rule. When the file cannot be read, the review starts and
-its `note` says no ready check was applied, so the change that repairs the file can be reviewed.
+applies. Folder objectives have no such rule. When the file cannot be read, no ready check is applied and the
+`note` says so, so the change that repairs the file can be reviewed.
 
 **Review depth.** When the project names a `review_risk` command, a review dispatched without
 `--profile` or `--route` uses the profile it answers. Pod runs it in the worktree with `POD_COMMIT`,
@@ -731,20 +731,21 @@ why. Rules that cannot be read also mean `review-deep`, with a note. The command
 branch's, like the ready check. It must only read: `--dry-run` runs it as well. A script inside the
 repository would run in the candidate's version, so write the rule in the command itself or name a
 program outside the repository. An explicit `--profile` or `--route` wins, and then it does
-not run. Both profiles are looked up in the person's preferences like any named profile.
+not run. When the person's preferences do not have the chosen profile, the dispatch refuses with
+`profile_unknown`, and naming a profile or route is the way on.
 
 **Job size.** An objective's first review reports `changed_files`, all the files the objective changes
 against its target, also when `--paths` limits the review. Above five, `pod dispatch` refuses with
 `many_files` until `--reason` says in one line why the files belong together; the assignment keeps it.
-An attempt that was void or discarded reviewed nothing, so the next one is still the first. Later
-reviews, corrections included, are not asked.
+An attempt that ended without a recorded review (void, discarded or no verdict) reviewed nothing, so
+the next one is still the first. Later reviews, corrections included, are not asked.
 
 ## The end of a reply
 
 `open`, `dispatch`, `accept`, `record` and `resume` end with one field, `now`: the objective's state,
 its recorded waits and the next steps in order. Pod derives it when it replies, from Orca's workers and
-the local part of the gate, and stores nothing. It does not read GitHub, so it always ends at
-`pod deliver`, which does. The command has already acted by then: when something cannot be read, `now`
+the local part of the gate, and stores nothing. It does not read GitHub: a delivery ends at
+`pod deliver`, which does. While a worker runs, the next step is to end the turn. The command has already acted by then: when something cannot be read, `now`
 says so and the command does not fail. `status`, `config` and `dispatch --dry-run` do not carry it.
 
 ## Preferences

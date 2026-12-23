@@ -1,6 +1,6 @@
 from unittest.mock import patch
 
-from pod import commands
+from pod import commands, gitio
 from tests.core.support import CoreCase, ROUTES
 from tests.support import ROOT
 
@@ -84,6 +84,21 @@ class JobSizeTests(FirstReviewTests):
                 self.refused("many_files", commands.dispatch, self.repo, name, **{**asked, "reason": None})
                 self.git(self.repo, "reset", "-q", "--hard", "main")
 
+    def test_a_review_without_a_verdict_leaves_the_next_one_the_first(self):
+        self.opened()
+        self.files(1)
+        started = self.ask()
+        self.finish(started["task"], None)
+        commands.accept(self.repo, None, started["assignment"])
+        self.files(9, "b\n")
+        self.refused("many_files", self.ask)
+
+    def test_a_running_review_makes_the_next_one_a_later_one(self):
+        self.opened()
+        self.files(6)
+        self.ask(reason="belongs together", paths_=["src/f0.py"])
+        self.assertNotIn("changed_files", self.ask(paths_=["src/f1.py"]))
+
     def test_the_preview_shows_the_refusal_with_its_usual_keys(self):
         self.opened()
         self.files(5)
@@ -156,6 +171,42 @@ class ReviewDepthTests(FirstReviewTests):
         self.assertEqual(self.ask(profile="review-deep")["profile"], "review-deep")
         self.ask(route="codex/sol/high")
         self.assertFalse((self.repo / "ran").exists())
+
+    def test_a_profile_the_person_does_not_have_is_refused_with_the_way_on(self):
+        for rule, why in (("echo review-deep", "do not have."), ("x" * 300, "could not be read)")):
+            with self.subTest(rule[:20]):
+                self.git(self.repo, "switch", "-q", "-C", "work", "main")
+                self.project(f"schema: pod-project/v1\nreview: required\nreview_risk: {rule}\n")
+                self.write_routes(ROUTES)
+                name = f"o{len(rule)}"
+                commands.open_(self.repo, text=name, objective=name, criteria=["x"])
+                self.commit({"src/a.py": name})
+                ask = dict(role="review", title="review", spec="Review it.")
+                caught = self.refused("profile_unknown", commands.dispatch, self.repo, name, **ask)
+                self.assertIn(why, str(caught))
+                self.assertIn("--profile, or a route with --route and --reason", caught.fix)
+                preview = commands.dispatch(self.repo, name, dry_run=True, **ask)
+                self.assertEqual(preview["refused"]["message"], str(caught))
+                self.assertIn("assignment", commands.dispatch(self.repo, name, route="codex/sol/high", reason="repair", **ask))
+
+    def test_a_refused_review_is_dispatched_again_past_the_route_that_refused(self):
+        self.write_routes(ROUTES + PROFILES.replace("review-deep: review codex/sol/high", "review-deep: review codex/sol/high on-refusal claude/opus/high"))
+        self.project("schema: pod-project/v1\nreview: required\nreview_risk: echo review-deep\n")
+        self.opened()
+        self.commit({"src/a.py": "a\n"})
+        started = self.ask()
+        state = self.orca()
+        state["workers"][started["dispatch"]]["workerState"] = "stopped"
+        self.set_orca(workers=state["workers"])
+        commands.accept(self.repo, None, started["assignment"], refused=True)
+        preview, again = self.ask(dry_run=True), self.ask()
+        self.assertEqual([(row["profile"], row["route"], row["refusal_of"]["assignment"]) for row in (preview, again)],
+                         [("review-deep", "claude/opus/high", "a1")] * 2)
+
+    def test_the_preview_reads_the_rule_already_here_and_does_not_fetch(self):
+        self.rule("echo review-fast")
+        with patch.object(gitio, "fetch", side_effect=AssertionError("a preview fetched")):
+            self.assertEqual(self.ask(dry_run=True)["profile"], "review-fast")
 
     def test_other_roles_do_not_run_the_command(self):
         self.rule("touch ran; echo review-fast")
