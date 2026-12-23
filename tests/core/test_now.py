@@ -75,8 +75,7 @@ class NowTests(CoreCase):
     def test_record_that_closes_the_objective(self):
         self.opened(delivery=False)
         self.assertIn("next: prove c1", self.now("record", "--note", "n"))
-        self.assertEqual(self.now("record", "--met", "c1", "--why", "seen"),
-                         "closed; next: nothing, this objective is finished")
+        self.assertEqual(self.now("record", "--met", "c1", "--why", "seen"), "closed")
 
     def test_resume(self):
         self.opened()
@@ -106,14 +105,20 @@ class NowTests(CoreCase):
         self.assertTrue(self.now("resume").startswith("closed; next: `pod deliver`, which updates"))
         gate.deliver(self.repo, None)
         self.assertNotIn("- [ ]", self.gh()["issues"]["5"]["body"])
-        self.assertEqual(self.now("resume"), "closed; next: nothing, this objective is finished")
+        self.assertEqual(self.now("resume"), "closed")
 
-    def test_closing_with_something_kept_says_so(self):
-        self.opened(delivery=False)
-        commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
-        reply = self.pod("record", "--met", "c1", "--why", "seen")
-        self.assertIn("still running", reply["cleanup"]["kept"][0])
-        self.assertEqual(reply["now"], "closed; next: deal with what cleanup lists as kept and run `pod deliver`, or leave it")
+    def test_an_objective_that_ended_shows_only_its_state(self):
+        for name, state in (("closed", "closed"), ("dropped", "dropped")):
+            with self.subTest(name):
+                commands.open_(self.repo, text=name, objective=name, criteria=["x"], delivery=False)
+                commands.dispatch(self.repo, name, role="investigate", title="look", spec="Look.")
+                if name == "dropped":
+                    commands.drop(self.repo, name, why="not needed")
+                else:                                      # its worker still runs: the reply lists that, `now` claims nothing
+                    reply = self.pod("record", "-o", name, "--met", "c1", "--why", "seen")
+                    self.assertIn("still running", reply["cleanup"]["kept"][0])
+                    self.assertEqual(reply["now"], state)
+                self.assertEqual(self.now("resume", "-o", name), state)
 
     def test_a_withdrawn_authorization_is_named_whoever_may_authorize(self):
         self.write_routes(ROUTES + "merge_authorization: coordinator\n")

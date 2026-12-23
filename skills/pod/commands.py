@@ -3084,7 +3084,8 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
 
 
 def now(cwd: Path, objective: str | None, reply: dict) -> str:
-    """The objective's state and next step, for the end of a command's reply.
+    """The objective's state and next step, for the end of a command's reply. One that ended shows its state,
+    and the issue update when that is still owed; what cleanup kept is in the reply's own list.
 
     The command has already acted, so what cannot be read here is said and never refuses. GitHub is not
     read; `pod deliver` does that."""
@@ -3094,25 +3095,16 @@ def now(cwd: Path, objective: str | None, reply: dict) -> str:
     except PodError as exc:
         return f"state not read ({exc.code}); next: run `pod status`"
     if state.closed:
-        return f"{'dropped' if state.dropped else 'closed'}; next: {_after_closing(state, reply)}"
+        from . import gate as gates
+        owed = not state.dropped and any(gates.issue_owed(state))
+        return "dropped" if state.dropped else "closed" + (
+            "; next: `pod deliver`, which updates the issue with what was proved since" if owed else "")
     waits = _format_waits(_waits(state))
     try:
         steps = _next_steps(root, state, target)
     except PodError as exc:
         steps = [f"run `pod status`; a read failed ({exc.code})"]
     return f"open{f', waiting for {waits}' if waits else ''}; next: {', then '.join(steps)}"
-
-
-def _after_closing(state: State, reply: dict) -> str:
-    from . import gate as gates
-    if not state.dropped and any(gates.issue_owed(state)):
-        return "`pod deliver`, which updates the issue with what was proved since"
-    if reply.get("next"):
-        return reply["next"]
-    if (reply.get("cleanup") or {}).get("kept"):
-        again = f"pod record --objective {state.id} --note …" if folder(state) else "pod deliver"
-        return f"deal with what cleanup lists as kept and run `{again}`, or leave it"
-    return "nothing, this objective is finished"
 
 
 def _next_steps(root: Path, state: State, target: Path) -> list[str]:

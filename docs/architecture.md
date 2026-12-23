@@ -745,7 +745,8 @@ the next one is still the first. Later reviews, corrections included, are not as
 `open`, `dispatch`, `accept`, `record` and `resume` end with one field, `now`: the objective's state,
 its recorded waits and the next steps in order. Pod derives it when it replies, from Orca's workers and
 the local part of the gate, and stores nothing. It does not read GitHub: a delivery ends at
-`pod deliver`, which does. While a worker runs, the next step is to end the turn. The command has already acted by then: when something cannot be read, `now`
+`pod deliver`, which does. While a worker runs, the next step is to end the turn. An objective that
+ended shows only its state, and the issue update when `pod deliver` still owes it. The command has already acted by then: when something cannot be read, `now`
 says so and the command does not fail. `status`, `config` and `dispatch --dry-run` do not carry it.
 
 ## Preferences
