@@ -310,7 +310,8 @@ objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged
   While Orca's `worker-show` gives the worker stage `submit_withheld`, `pod dispatch`, `--retry`
   and `--follow-up` record the Task and Dispatch and refuse with `task_not_submitted`: Orca typed
   the task and did not submit it, so the worker has not begun. `pod status` shows such an
-  assignment as `start unknown` with the same next step after its title. It keeps its paths and
+  assignment as `not read`, never as running or finished, with the same next step after its title.
+  `start unknown` stays the state of an assignment without a Dispatch. It keeps its paths and
   workspace until it is settled. Pod reads the stage each time, stores nothing and never types
   into the tab. Any other stage, or an unreadable worker, is answered as usual.
   An `absent` receipt can mean Orca pruned it. For fresh Git starts, Pod reads the Run's full

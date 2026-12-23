@@ -1003,7 +1003,8 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         if state.closed:
             raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
         if retry:
-            return _submitted(_settle_start(writer, state, retry, root=root))
+            settled = _settle_start(writer, state, retry, root=root)
+            return settled if state.result(retry) else _submitted(settled)
         if follow_up:
             return _submitted(_follow_up(writer, target, root, state, follow_up, title=title, spec=spec, commit=commit))
         if (role is None and profile is None) or (role is not None and role not in ROLES) or not (title or "").strip() or not spec:
@@ -1064,12 +1065,12 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                 if other["role"] != "implement" or other["id"] not in live or live.get(other["id"]) is False:
                     continue
                 if gitio.overlap(paths_, other.get("paths") or []):
-                    raise PodError("paths_overlap", f"Assignment {other['id']} is still running and may change the same files.",
+                    raise PodError("paths_overlap", f"Assignment {other['id']} is not settled and may change the same files.",
                                    fix=f"wait for {other['id']}, stop it through Orca, or declare paths that do not overlap")
                 other_raw = other.get("worktree") or "current"
                 other_wt = None if other_raw.startswith("new-") else (str(root) if other_raw in ("current", f"path:{root}") else other_raw)
                 if target_wt is not None and other_wt == target_wt:
-                    raise PodError("worktree_busy", f"Assignment {other['id']} is already implementing in this worktree.",
+                    raise PodError("worktree_busy", f"Assignment {other['id']} already holds this worktree.",
                                    fix=f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
         run = _dispatch_run(writer, state, new_run_lock)
         ident = state.next_id("a", state.assignments)
@@ -1989,6 +1990,8 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 elif stop_unconfirmed:
                     fix = (f"Orca did not confirm {ident} stopped; check "
                            f"`orca orchestration worker-show --dispatch {row['dispatch']}` and accept again once Orca shows it stopped")
+                elif not asked and orca.submit_withheld(row.get("dispatch")):
+                    fix = _not_submitted_step(ident)
                 raise PodError("not_finished", f"{ident} has not reported a result (Orca says {task and task['status']}"
                                + (f", its worker {worker.get('state') or 'not listed'}" if asked else "") + ").",
                                fix=fix)
@@ -2999,7 +3002,8 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
         done = state.result(row["id"])
         status = ("void (refused)" if row.get("refusal") else "void" if row.get("void")
                   else f"accepted ({done['decision']}, {done['outcome']})" if done
-                  else "start unknown" if not row.get("dispatch") or row["id"] in withheld
+                  else "start unknown" if not row.get("dispatch")
+                  else "not read" if row["id"] in withheld    # bound, and neither running nor finished
                   else f"idle, no report (next: pod accept {row['id']} --refused|--discarded)" if row["id"] in idle_unreported
                   else "running" if live.get(row["id"])
                   else "finished, not accepted" if live.get(row["id"]) is False else "not read")

@@ -5,8 +5,9 @@ import re
 from pod import commands, state
 from tests.core.support import CoreCase
 
-# The row states CE Dev's reader accepts for a worker that is not settled; the message follows the title.
-ROW = re.compile(r"(a[1-9][0-9]*) (implement|review|investigate) (running|not read|start unknown): (.*)")
+# The row states an outside reader accepts for an unsettled worker with a Dispatch ("start unknown" means it has
+# none); the message follows the title.
+ROW = re.compile(r"(a[1-9][0-9]*) (implement|review|investigate) (running|finished, not accepted|not read): (.*)")
 
 
 class WithheldTests(CoreCase):
@@ -61,7 +62,7 @@ class WithheldTests(CoreCase):
         for typed in (False, True):
             line, = commands.status(self.repo, None, typed=typed)["assignments"]
             _, _, shown, text = ROW.fullmatch(line).groups()
-            self.assertEqual(shown, "start unknown")
+            self.assertEqual(shown, "not read")                 # neither running nor finished
             self.assertTrue(text.startswith("work ("), text)
             for part in ("typed but not submitted", "no dialog", "pod accept a1 --discarded", "its owner"):
                 self.assertIn(part, text)
@@ -105,14 +106,26 @@ class WithheldTests(CoreCase):
     def test_a_second_worker_waits_until_the_first_is_settled(self):
         self.withheld()
         self.refused("task_not_submitted", self.start)
-        self.refused("paths_overlap", self.start)
-        self.refused("worktree_busy", self.start, paths_=["docs"])
+        self.assertNotIn("running", str(self.refused("paths_overlap", self.start)))
+        self.assertNotIn("implementing", str(self.refused("worktree_busy", self.start, paths_=["docs"])))
         self.assertEqual(self.orca()["starts"], 1)
+        unfinished = self.refused("not_finished", commands.accept, self.repo, None, "a1")
+        self.assertIn("read the worker's screen; no dialog", unfinished.fix)
+        self.assertNotIn("still works", unfinished.fix)
         settled = commands.accept(self.repo, None, "a1", discarded=True)
         self.assertEqual(settled["runtime_ended"]["proof"], "worker_stopped")
         self.assertEqual(self.orca()["stop_calls"], ["ctx_1"])
         self.set_orca(start_withheld=None)
         self.assertEqual(self.start()["assignment"], "a2")
+
+    def test_retry_after_settlement_repeats_no_step(self):
+        self.withheld()
+        self.refused("task_not_submitted", self.start)
+        commands.accept(self.repo, None, "a1", discarded=True)
+        workers = self.orca()["workers"]
+        workers["ctx_1"]["stage"] = "submit_withheld"        # Orca kept the stage
+        self.set_orca(workers=workers)
+        self.assertTrue(commands.dispatch(self.repo, None, retry="a1")["already"])
 
     def test_an_unconfirmed_stop_keeps_it_unsettled(self):
         self.withheld()
