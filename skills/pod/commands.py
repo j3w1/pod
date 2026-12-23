@@ -1003,9 +1003,10 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         if state.closed:
             raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
         if retry:
-            return _settle_start(writer, state, retry, root=root)
+            settled = _settle_start(writer, state, retry, root=root)
+            return settled if state.result(retry) else _submitted(settled)
         if follow_up:
-            return _follow_up(writer, target, root, state, follow_up, title=title, spec=spec, commit=commit)
+            return _submitted(_follow_up(writer, target, root, state, follow_up, title=title, spec=spec, commit=commit))
         if (role is None and profile is None) or (role is not None and role not in ROLES) or not (title or "").strip() or not spec:
             raise PodError("dispatch_incomplete", "A dispatch needs a role (or profile), a title and the task text.",
                            fix="pass --role implement|review|investigate (or --profile NAME), --title and --spec or --spec-file")
@@ -1064,12 +1065,12 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                 if other["role"] != "implement" or other["id"] not in live or live.get(other["id"]) is False:
                     continue
                 if gitio.overlap(paths_, other.get("paths") or []):
-                    raise PodError("paths_overlap", f"Assignment {other['id']} is still running and may change the same files.",
+                    raise PodError("paths_overlap", f"Assignment {other['id']} is not settled and may change the same files.",
                                    fix=f"wait for {other['id']}, stop it through Orca, or declare paths that do not overlap")
                 other_raw = other.get("worktree") or "current"
                 other_wt = None if other_raw.startswith("new-") else (str(root) if other_raw in ("current", f"path:{root}") else other_raw)
                 if target_wt is not None and other_wt == target_wt:
-                    raise PodError("worktree_busy", f"Assignment {other['id']} is already implementing in this worktree.",
+                    raise PodError("worktree_busy", f"Assignment {other['id']} already holds this worktree.",
                                    fix=f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
         run = _dispatch_run(writer, state, new_run_lock)
         ident = state.next_id("a", state.assignments)
@@ -1143,7 +1144,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                   title=title, flagged=bool(exception), tab_role=tab_role)
         if note or ready_note:
             result["note"] = "; ".join(filter(None, (note, ready_note)))
-        return result
+        return _submitted(result, withheld=started.get("withheld", False))
 
 
 def _log_name(target: Path) -> str:
@@ -1711,6 +1712,20 @@ def _effective_review_proof(
     return routefile.review_tag(actual_route, normalized, primary_agent, fallback=refusal_hop), None, None
 
 
+def _not_submitted_step(ident: str) -> str:
+    return (f"read the worker's screen; no dialog: run `pod accept {ident} --discarded`, then dispatch the work again; "
+            "a real dialog: its owner answers it in Orca")
+
+
+def _submitted(result: dict, *, withheld: bool = False) -> dict:
+    """The reply for a bound start, refused while Orca shows its task typed and not submitted."""
+    if withheld or orca.submit_withheld(result.get("dispatch")):
+        ident = result["assignment"]
+        raise PodError("task_not_submitted", f"Orca typed {ident}'s task ({result['dispatch']}) and did not submit it: "
+                       "the worker has not begun.", fix=_not_submitted_step(ident))
+    return result
+
+
 def _started(writer, ident: str, started: dict, route: str, *, resolution: routefile.Resolution | None = None,
              role: str | None = None, authors: set[str] | None = None, primary_agent: str | None = None,
              fallback_reason: str | None = None, claude_last_fallback: dict | None = None,
@@ -1807,7 +1822,8 @@ def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
     if row.get("follows"):
         # Only Orca's own receipt ties a Task to this follow-up; a title proves nothing, and no receipt proves no send.
         if (answer.get("state") == "completed" and isinstance(answer.get("receipt"), dict)
-                and answer["receipt"].get("state") != "outcome_unknown"):
+                and (answer["receipt"].get("state") != "outcome_unknown"
+                     or orca.submit_withheld(answer["receipt"].get("dispatchId")))):
             return _settle_follow_up(writer, state, ident, orca.follow_up_receipt(answer["receipt"]))
         raise PodError("start_unknown", f"Orca holds no receipt for {ident}'s request {row['request']}, so whether the "
                        "follow-up was sent is unknown.", fix=f"run `pod dispatch --retry {ident}` once Orca records it, or {FRESH}")
@@ -1974,6 +1990,8 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 elif stop_unconfirmed:
                     fix = (f"Orca did not confirm {ident} stopped; check "
                            f"`orca orchestration worker-show --dispatch {row['dispatch']}` and accept again once Orca shows it stopped")
+                elif not asked and orca.submit_withheld(row.get("dispatch")):
+                    fix = _not_submitted_step(ident)
                 raise PodError("not_finished", f"{ident} has not reported a result (Orca says {task and task['status']}"
                                + (f", its worker {worker.get('state') or 'not listed'}" if asked else "") + ").",
                                fix=fix)
@@ -2977,18 +2995,22 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
                             idle_unreported.add(row["id"])
                     except PodError:
                         pass
+    withheld = {ident for ident, worker in live_workers.items()
+                if live.get(ident) and worker.get("state") == "start_unknown" and orca.submit_withheld(worker["dispatch"])}
     rows = []
     for row in state.assignments.values():
         done = state.result(row["id"])
         status = ("void (refused)" if row.get("refusal") else "void" if row.get("void")
                   else f"accepted ({done['decision']}, {done['outcome']})" if done
                   else "start unknown" if not row.get("dispatch")
+                  else "not read" if row["id"] in withheld    # bound, and neither running nor finished
                   else f"idle, no report (next: pod accept {row['id']} --refused|--discarded)" if row["id"] in idle_unreported
                   else "running" if live.get(row["id"])
                   else "finished, not accepted" if live.get(row["id"]) is False else "not read")
         follows = f" (follows {row['follows']})" if row.get("follows") else ""
         skipped = _format_route_skips(row.get("route_skips")) if status_format == "text" else ""
-        rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}{skipped}")
+        unsent = f" (task typed but not submitted; {_not_submitted_step(row['id'])})" if row["id"] in withheld else ""
+        rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}{skipped}{unsent}")
     if rows:
         result["assignments"] = rows
     trees: dict = {}                     # one command over one repository lists each commit's tree once

@@ -307,6 +307,13 @@ objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged
   starts. A pending request stays pending. A receipt that names only a Task requires one visible
   Dispatch for that Task. An `outcome_unknown` receipt also requires that readback, even if it
   names a Dispatch.
+  While Orca's `worker-show` gives the worker stage `submit_withheld`, `pod dispatch`, `--retry`
+  and `--follow-up` record the Task and Dispatch and refuse with `task_not_submitted`: Orca typed
+  the task and did not submit it, so the worker has not begun. `pod status` shows such an
+  assignment as `not read`, never as running or finished, with the same next step after its title.
+  `start unknown` stays the state of an assignment without a Dispatch. It keeps its paths and
+  workspace until it is settled. Pod reads the stage each time, stores nothing and never types
+  into the tab. Any other stage, or an unreadable worker, is answered as usual.
   An `absent` receipt can mean Orca pruned it. For fresh Git starts, Pod reads the Run's full
   Task specs as well. The frozen packet starts with the assignment heading and its
   repository-scoped request id. Pod can recover one Task only when it is the sole candidate,
@@ -477,7 +484,7 @@ no longer change files, in this order.
    and `worker_stage`.
 3. **Live worker without report.** When the Task has no report and fresh
    `orca orchestration worker-show --dispatch` shows matching `dispatch.id` and `worker.dispatchId`
-   with `dispatch.status: "dispatched"`, positive liveness (`projection.liveness.verdict: "live"`
+   with `dispatch.status: "dispatched"` (or `"pending"` in worker stage `submit_withheld`), positive liveness (`projection.liveness.verdict: "live"`
    and no contradicting `observation` or disconnected `terminal`), and a live `worker.state` (not
    terminal, `stopping`, `stop_unknown` or `abandoned`, and no task report in the reply), whatever
    `projection.stage.activity` says, Pod runs `orca orchestration worker-stop --dispatch` once and
