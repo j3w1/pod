@@ -21,6 +21,8 @@ _SPAN = rf"{_NUMBER}(?:[-–]{_NUMBER})?"
 _BETWEEN = r"\s*,\s*|\s+"
 LINES = rf"\s*{_SPAN}(?:(?:{_BETWEEN}){_SPAN})*\s*"   # 12, 12-18, 12,40 or 12-18, 40, even over several lines
 LINE_COLUMN = rf"{_NUMBER}:{_NUMBER}"
+_EXTENSION = r"[^/]\.[A-Za-z]\w*$"
+_ANCHOR = r"#L\d[\dLC-]*$|\.[A-Za-z]\w*#(?!.*\.[A-Za-z]\w*$)"   # a.py#L3 or a.md#usage, and not C#.md
 
 
 def checks(state: State, tree: str) -> list[dict]:
@@ -75,12 +77,23 @@ def _resolve(cwd: Path, commit: str, reviewed: list[str], given: list[str], tree
 def _plain(name: str, files: dict) -> bool:
     """Whether a name that is no file in this tree reads as the path of a file to add, and not as a file with
     something around or after it, a pattern or a directory. Folders may hold brackets, as in `app/(auth)/page.tsx`."""
-    if re.search(r"""[\s*?|`"<>]|^'""", name) or re.search(r"[:#,;]|[)\]]$", name.rsplit("/", 1)[-1]):
+    if re.search(r"""[\s*?|`"<>]|^'""", name) or re.search(rf"[:,;]|[)\]]$|{_ANCHOR}", name.rsplit("/", 1)[-1]):
         return False
     if posixpath.normpath(name) != name or name.split("/")[0] in ("", ".", ".."):
         return False
-    return not any(path.startswith(f"{name}/") or (name.startswith(path) and not re.match(r"[\w.~+/-]", name[len(path):]))
-                   for path in files)
+    if re.sub(r"^(?:[^:]*:|[(\[])", "", name) in files:         # HEAD:src/a.py or (src/a.py
+        return False
+    return not any(path.startswith(f"{name}/") or (name.startswith(path) and _trails(path, name[len(path):])) for path in files)
+
+
+def _trails(path: str, rest: str) -> bool:
+    """Whether the text after a tracked file's name says something about that file, as in `src/a.py#A.pay`, `src/a.py-12`,
+    `src/a.py/pay` or `src/a.py.`, and is not the rest of a longer name, as in `units/app@.service` or `src/a.pyi`."""
+    if rest == "." or rest[0] in ",;:":
+        return True
+    if re.match(r"[\w.~+]|-(?!\d{1,6}(?:[-–]\d{1,6})?$)", rest) or not re.search(_EXTENSION, path):
+        return False
+    return bool(re.match(r"[#@][^.]", rest)) or not re.search(_EXTENSION, rest)
 
 
 def _clean(review: dict, name: str, locations: dict) -> bool:
