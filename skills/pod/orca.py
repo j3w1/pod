@@ -197,7 +197,7 @@ def capacity_recipient(run: str) -> str:
     return binding["coordinator_handle"] or f"run:{run}"
 
 
-def notify_run(run: str | None, recipient: str, request: str, *, subject: str, body: str,
+def notify_run(run: str, recipient: str, request: str, *, subject: str, body: str,
                recover: bool = False, retry_absent: bool = True) -> bool:
     """Confirm one mail delivery to a Run (via terminal handle or run:ID), optionally checking an earlier receipt."""
     result = None
@@ -217,11 +217,9 @@ def notify_run(run: str | None, recipient: str, request: str, *, subject: str, b
     if not isinstance(message, dict) or not isinstance(message.get("id"), str) or not message["id"]:
         return False
     destination = message.get("to_handle")
-    if run is not None:
-        if destination and destination != f"run:{run}":
-            raise PodError("wake_misdirected", "Orca routed the handoff to a different mailbox.")
-        return destination == f"run:{run}"
-    return bool(destination)
+    if destination and destination != f"run:{run}":
+        raise PodError("wake_misdirected", "Orca routed the handoff to a different mailbox.")
+    return destination == f"run:{run}"
 
 
 def wake_for_capacity(run: str, recipient: str, request: str, *, recover: bool) -> bool:

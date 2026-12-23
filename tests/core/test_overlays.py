@@ -7,11 +7,10 @@ import io
 import json
 import os
 import threading
-import time
 import unittest
 from unittest.mock import patch
 
-from pod import cli, commands, gate, log, maintenance, orca, overlays, paths, routefile, state, yamlsubset
+from pod import cli, commands, gate, log, maintenance, orca, overlays, paths, routefile, yamlsubset
 from pod.errors import PodError
 from pod.models import cli as models_cli, edit as models_edit, view as models_view
 from tests.core.support import CoreCase
@@ -539,10 +538,10 @@ class OverlayReplayTests(CoreCase):
 
     def test_slice_c_evaluation_points_from_a_dispatched_worker(self):
         # Verify each read/closure evaluation point (dispatch, accept, status, models, record) ends a closed overlay once,
-        # including when triggered from a dispatched worker in a different Run (the #393 terminal-addressed path).
+        # including when triggered from a dispatched worker in a different Run.
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
             director_run = orca.run_create("Director Run")
-        # Create a nested worker terminal in widget's Run to prove cross-run terminal-addressed notification works.
+        # A worker terminal in widget's Run, which reads the preferences from another Run than the setter's.
         parent = commands.dispatch(self.repo, "widget", profile="build-fast", title="parent",
                                    spec="Work.", paths_=["src/ev0.py"])
         nested_sender = self.orca()["workers"][parent["dispatch"]]["agentTerminalHandle"]
@@ -564,7 +563,7 @@ class OverlayReplayTests(CoreCase):
         commands.open_(self.repo, text="Nested obj", objective="nested-obj", criteria=["done"])
         setup_closed("ev-dispatch", "ov-dispatch")
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE=nested_sender):
-            # Prove direct run: send would fail with dispatch_run_mismatch, whereas #393 terminal-addressed succeeds.
+            # This worker cannot mail the setter's Run, and does not need to.
             self.refused("dispatch_run_mismatch", orca.call, "orchestration", "send",
                          "--environment", "local", "--to", f"run:{director_run}", "--type", "handoff",
                          "--retry-request", "direct-run-check", "--subject", "Direct", "--body", "Check")
@@ -594,7 +593,7 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
 
         # 6. Setter had no Run yet at set time (set_run=None, set_handle recorded), then later bound a Run:
-        # auto-end still notifies that Run via set_handle.
+        # the overlay still ends by itself.
         commands.open_(self.repo, text="Late run obj", objective="late-run", criteria=["done"], delivery=False)
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_late"):
             code, out, err = self.run_models(
@@ -607,7 +606,7 @@ class OverlayReplayTests(CoreCase):
             self.assertEqual((code, err), (0, ""), out)
             ov_late = json.loads(out)["overlay"]
             self.assertEqual((ov_late["set_run"], ov_late["set_handle"]), (None, "term_late"))
-            late_run = orca.run_create("Late Run")
+            orca.run_create("Late Run")
         commands.record(self.repo, "late-run", met=["c1"], why="done")
         self.assertEqual(routefile.load_raw(self.config_path).overlays, [])
 
@@ -817,7 +816,7 @@ class OverlayReplayTests(CoreCase):
         with patch.object(overlays, "now_utc", return_value=t_after):
             self.assertEqual(self.overlay_list_json()["overlays"], [])
 
-    def test_slice_d_racing_time_evaluations_end_and_notify_once(self):
+    def test_slice_d_racing_time_evaluations_end_it_once(self):
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director"):
             orca.run_create("Director Run")
         t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
@@ -971,7 +970,7 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual(json.loads(out)["ended"], [])
         self.assertEqual(self.config_path.read_bytes(), before_retry)
 
-        # Two racing --when reset:claude-max calls end claude-reset once and notify once.
+        # Two racing --when reset:claude-max calls end claude-reset once.
         barrier = threading.Barrier(2)
         real_apply_locked = overlays._apply_ended_locked
 

@@ -854,8 +854,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `words` (required verbatim single-line text up to 2000 characters; only the person changes
   preferences), optional `reason` and `source` (also bounded to 2000 characters), `set_by`
   (derived from the user environment, never caller-supplied), `set_at`, and optional `set_run` /
-  `set_handle` captured from Orca at set time so auto-ends and reset-hook ends can notify the Run
-  that set it. Malformed end conditions are refused clearly.
+  `set_handle` captured from Orca at set time, which record the conversation that set it. Malformed
+  end conditions are refused clearly.
   - `pod models overlay set NAME --profile NAME='<route> [...]' … --words '…' [--scope host|objective:ID] [--until manual|time:ISO|closed:objective:ID|reset:POOL] [--reason …] [--source …]`
     validates any referenced objective exists and is open and any `time:ISO` is in the future, then
     appends an active overlay under the preference lock with staged verification and headroom
@@ -1016,7 +1016,7 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
     worker sent a report is refused (`refusal_has_report`) and never becomes void, and a refused
     attempt never counts toward `review_cap`. On the coordinator's next `pod dispatch` for that
     same work (same commit and paths, or same folder-plan spec digest for folder-plan reviews, and
-    same profile, with no explicit `--route` or exception flags; Pod spawns nothing on its own), a
+    same profile, with no explicit `--route` or `--words`; Pod spawns nothing on its own), a
     settled refusal takes precedence over manual `Pin` so Pin never relaunches a refused route:
     - All `review` profiles (shipped `review-fast` and `review-deep` keep Claude out of their normal
       chains and list Claude by depth then `antigravity/gemini-4-neon/high` under `on-refusal`)

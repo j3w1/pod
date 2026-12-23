@@ -82,8 +82,10 @@ every changed path needs a passing review by a worker that changed nothing.
 - A required finding closes when a later review of the corrected file passes, or the reviewer
   marks it fixed. A second opinion on unchanged content does not close it. In a correction review a
   finding blocks only when it states a reason, and Pod tells the reviewer which reasons count.
-- `pod accept` lists under `no_file` a finding whose location names no single file. It counts
-  against every path of its review until a later review covers them all or marks it fixed.
+- `pod accept` lists under `no_file` a finding whose location names no single file: it counts
+  against every path of its review until a later review covers them all or marks it fixed. It also
+  lists a path that is not in the commit: if mistyped, only a fixed mark or the person's waiver
+  closes that finding.
 - Only the person waives a finding, whatever `merge_authorization` says:
   `pod record --waive a2.1 --why "…" --words "what they said"`.
 - A provider's refusal is no review round. Settle it with `pod accept aN --refused` and dispatch the
@@ -101,7 +103,8 @@ every changed path needs a passing review by a worker that changed nothing.
 - Worker success, local checks, hosted checks, independent review, project acceptance and the
   merge are separate facts. Report them separately.
 - The person's decisions are theirs. For a merge authorization, a waiver or a change of scope, ask,
-  then record their words with `--words`. Only `merge_authorization: coordinator` in their
+  then record their words with `--words`. The one cut you may make yourself is the one the
+  `review_cap` refusal offers. Only `merge_authorization: coordinator` in their
   preferences lets you authorize a merge yourself.
 
 ## Continuing and stopping

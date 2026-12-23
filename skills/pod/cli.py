@@ -137,7 +137,8 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--run", metavar="RUN", help="with --coordinator-refused: the objective's Orca Run")
     one.add_argument("--terminal", metavar="HANDLE", help="with --coordinator-refused: the refused coordinator's terminal")
 
-    one = command("status", "Show the objective: criteria, workers, findings and what delivery still needs.")
+    one = command("status", "Show the objective: criteria, workers, findings and what delivery still needs.",
+                  rare="--objective ID also finds a folder objective whose workspace Orca no longer lists, from any terminal.")
     which = one.add_mutually_exclusive_group()
     which.add_argument("--all", action="store_true", help="list every open objective on this host (reads no provider)")
     which.add_argument("--results", action="store_true",
