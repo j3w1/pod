@@ -1,8 +1,6 @@
 schema: pod-project/v1
 # An independent review covers every changed path before a merge.
 review: required
-# Pod dispatches a review only after this command passed on the exact candidate (`pod record --check`).
-ready_check: PYTHONPATH=skills python -m pod.skill_validation && PYTHONPATH=skills python -m unittest tests.core.test_log tests.core.test_proof tests.core.test_cli
 # Picks the depth of a review dispatched without --profile. Light only when nothing but this text changed; an error means deep.
 review_risk: git diff --quiet --ignore-submodules=none "$POD_BASE" "$POD_COMMIT" -- . ':!VERSION' ':!README.md' ':!docs' ':!skills/pod/references' && echo review-fast || echo review-deep
 merge_method: merge

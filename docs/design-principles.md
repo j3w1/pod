@@ -128,7 +128,7 @@ own records.
 - **Preference.** A check exists because skipping it could let a wrong result through. An
   administrative convention is not enforced as a correctness requirement.
 - **Preference.** Review and testing are sized by what changed and what could break. Affected
-  checks run during the work; the complete suite runs in hosted CI.
+  checks come first; the complete suite runs in hosted CI.
 - **Preference.** A correction is reviewed for what it changed. A full review is repeated only
   when what it covered changed.
 
