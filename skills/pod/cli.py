@@ -11,6 +11,7 @@ import sys
 from . import __version__
 from .errors import PodError
 
+ENDS_WITH_NOW = ("open", "dispatch", "accept", "record", "resume")
 COMMANDS = "open, dispatch, accept, record, status, deliver, resume, drop; config, models, doctor, update"
 
 
@@ -46,7 +47,8 @@ def parser() -> argparse.ArgumentParser:
                      help="with --no-delivery: mark a standing seat objective that closes or drops only with --words")
 
     one = command("dispatch", "Start one supervised worker through Orca.",
-                  rare="Without --profile or --route Pod uses the Pin, else the role's default profile. A review takes the first "
+                  rare="Without --profile or --route Pod uses the Pin, else the role's default profile; for a review, review-deep or "
+                       "review-fast when the project's review_risk command picks one. A review takes the first "
                        "usable route of its profile; Anthropic routes come last and need --words to go earlier. A follow-up keeps "
                        "its worker's route, so while that agent is on hold wait, or dispatch fresh; also dispatch fresh when "
                        "the job changed or the worker's context is spent. A message sent to a worker through Orca itself is "
@@ -57,7 +59,8 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--spec", help="the task text")
     one.add_argument("--spec-file", metavar="PATH", help="read the task text from a file, or - for standard input")
     one.add_argument("--route", metavar="AGENT/MODEL/EFFORT", help="default: the Pin, else the profile or default profile")
-    one.add_argument("--reason", metavar="TEXT", help="required when --route is outside every configured profile")
+    one.add_argument("--reason", metavar="TEXT", help="one line, recorded: required when --route is outside every configured profile, and for a first "
+                          "review of more than 5 changed files")
     one.add_argument("--exclude-agent", action="append", metavar="AGENT",
                      help="exclude an agent or pool (repeatable). Cannot skip an implement profile route")
     one.add_argument("--dry-run", action="store_true",
@@ -268,6 +271,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         result = execute(args, Path.cwd())
+        if args.command in ENDS_WITH_NOW and not getattr(args, "dry_run", False):
+            from . import commands
+            result["now"] = commands.now(Path.cwd(), args.objective, result)
     except PodError as exc:
         if args.json:
             print(json.dumps({"refused": exc.as_dict()}, indent=2))

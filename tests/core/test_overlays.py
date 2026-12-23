@@ -396,7 +396,7 @@ class OverlayReplayTests(CoreCase):
             self.finish(wother["task"], {"outcome": "succeeded", "commit": cother, "summary": "done"})
             commands.accept(self.repo, "other-lane", wother["assignment"], integrated=cother)
 
-        # Deliver issue-686 (after reminting Director's handle via run-use to verify #393 terminal-addressed routing).
+        # Deliver issue-686 after the Director's terminal changed: the overlay still ends, and nobody is told.
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_director_new"):
             orca.run_use(director_run)
         self.pull_request(number=686, head=cother)

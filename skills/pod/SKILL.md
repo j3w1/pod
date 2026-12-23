@@ -20,8 +20,8 @@ owns workers, Git owns content, GitHub owns checks and merges. Never copy their 
 - **An objective.** Open one when the work goes through a pull request, uses workers or must
   survive this conversation. A programme is several small objectives under one parent issue.
 - **Workers** are for work that is independent, bounded and worth a second session: a separable
-  implementation, a review by someone who did not write the change, an investigation that would
-  flood your context. Do the rest yourself.
+  implementation, an independent review, an investigation that would flood your context. Do the
+  rest yourself.
 
 ## The eight commands
 
@@ -36,8 +36,9 @@ owns workers, Git owns content, GitHub owns checks and merges. Never copy their 
 | `pod resume` | Continues an objective from a new conversation |
 | `pod drop --why "…"` | Stops an objective that will not be delivered |
 
-`pod COMMAND --help` holds the flags and the rare cases. A refusal prints a `fix:` line with the
-whole next step; do that instead of trying variations.
+`pod COMMAND --help` holds the flags and the rare cases. Replies end with `now`: the state and
+next steps. A refusal prints a `fix:` line with the whole next step. Do that instead of trying
+variations.
 
 ## The normal path
 
@@ -58,8 +59,8 @@ When a worker stops without reporting, read its pane to see why, then settle it:
 `pod accept aN --refused` when its provider refused the work, `--discarded` otherwise. Then
 dispatch again.
 
-After a lost reply from `pod dispatch`, run `pod dispatch --retry aN`; it never starts a second
-worker. The next step of the same investigation is `pod dispatch --follow-up aN --spec "…"`.
+After a lost reply, `pod dispatch --retry aN` never starts a second worker. The next step of the
+same investigation is `pod dispatch --follow-up aN --spec "…"`.
 Reviews and implement steps always start fresh.
 
 Work with no Git checkout, such as an analysis, runs from the terminal of an Orca folder
@@ -71,10 +72,10 @@ task text. The objective closes when no criterion is open.
 The project decides whether review is required (`.pod/config.yaml` on the target branch). Then
 every changed path needs a passing review by a worker that changed nothing.
 
+- Keep a job to five changed files. Above that its first review needs a `--reason`.
 - Commit the candidate and run the project's `ready_check`, if it names one, with
   `pod record --check`. Then dispatch with `--role review`. Ask for every finding in one pass
-  (collect mode): the reviewer reports all of them and repairs nothing, and you correct them
-  together.
+  (collect mode): the reviewer reports all and repairs nothing; you correct them together.
 - A review keeps covering a file while its content stays the same. After corrections, commit and
   review only the changed paths (`--paths`). When a fix is in another file than the finding,
   include that file. `pod status` lists what is uncovered.
@@ -121,9 +122,10 @@ every changed path needs a passing review by a worker that changed nothing.
 ## Routes and models
 
 Workers run only on routes the person enabled, and only on the Pin when one is set. Choose the
-profile by the task's difficulty, risk and size; without one Pod uses the role's default.
+profile by the task's difficulty, risk and size. Without one Pod uses the role's default, or for a
+review what the project's `review_risk` command answers.
 `--dry-run` previews the route. Pod skips paused routes by itself. When every worker slot is
-taken, end your turn; Orca wakes you when one is free. A held role waits for its owner.
+taken, end your turn; Orca wakes you when one is free.
 `pod models` is the person's: do not change their preferences without their direction.
 
 ## Document types

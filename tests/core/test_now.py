@@ -1,0 +1,133 @@
+import contextlib
+import io
+import json
+import os
+from unittest.mock import patch
+
+from pod import cli, commands, orca
+from pod.errors import PodError
+from tests.core.support import CoreCase, ROUTES
+
+
+class NowTests(CoreCase):
+    """Five commands end with the objective's state and its next step, as one field that `--json` carries too."""
+
+    def pod(self, *argv) -> dict:
+        out, here = io.StringIO(), os.getcwd()
+        os.chdir(self.repo)
+        try:
+            with contextlib.redirect_stdout(out):
+                code = cli.main([*argv, "--json"])
+        finally:
+            os.chdir(here)
+        reply = json.loads(out.getvalue())
+        self.assertEqual(code, 0, reply)
+        return reply
+
+    def now(self, *argv) -> str:
+        reply = self.pod(*argv)
+        self.assertEqual(list(reply)[-1], "now", "a reply ends with it")
+        return reply["now"]
+
+    def test_open(self):
+        self.assertEqual(self.now("open", "--text", "Make it", "--criterion", "it works"),
+                         "open; next: prove c1 and record each with `pod record --met`, then get the person's merge "
+                         "authorization (`pod record --authorize --words`), then push and `pod deliver`")
+
+    def test_dispatch(self):
+        self.opened()
+        ask = ("dispatch", "--role", "investigate", "--title", "look", "--spec", "Look.")
+        self.assertEqual(self.now(*ask), "open; next: end your turn; Orca wakes you when a1 reports")
+        self.finish("task_1", {"outcome": "succeeded"})
+        self.assertEqual(self.now(*ask), "open; next: `pod accept a1`, then end your turn; Orca wakes you when a2 reports")
+
+    def test_accept(self):
+        self.project("schema: pod-project/v1\nreview: required\n")
+        self.opened()
+        started = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.")
+        commit = self.commit({"src/a.py": "a\n"})
+        self.finish(started["task"], {"outcome": "succeeded", "commit": commit})
+        self.assertIn("next: dispatch a review of the changed paths (1 uncovered), then prove c1 ",
+                      self.now("accept", "a1", "--integrated", commit))
+
+    def test_accept_of_a_failed_review_names_the_findings_and_at_the_cap_the_ways_on(self):
+        self.project("schema: pod-project/v1\nreview: required\n")
+        self.opened()
+        wrong = [{"path": "src/a.py", "required": True, "text": "wrong", "basis": "a"}]
+        for number, says in ((1, "correct and commit a1.1, then dispatch a review of the changed paths (1 uncovered)"),
+                             (2, "no further review yet (review_cap): split the job")):
+            self.commit({"src/a.py": f"{number}\n"})
+            started = commands.dispatch(self.repo, None, role="review", title="review", spec="Review it.",
+                                        route="codex/sol/high", reason="test")
+            self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "findings": wrong})
+            self.assertIn(says, self.now("accept", started["assignment"]))
+
+    def test_record(self):
+        self.opened()
+        self.assertTrue(self.now("record", "--wait", "issue:12").startswith("open, waiting for issue:12; next: prove c1"))
+        self.assertNotIn("waiting", self.now("record", "--clear-wait", "issue:12"))
+        (self.repo / "left.txt").write_text("x\n")
+        self.assertTrue(self.now("record", "--note", "n").startswith("open; next: commit or remove 1 uncommitted paths, then prove"))
+        (self.repo / "left.txt").unlink()
+        self.assertTrue(self.now("record", "--met", "c1", "--why", "seen").startswith("open; next: get the person's"))
+        self.assertEqual(self.now("record", "--authorize", "--words", "go"), "open; next: push and `pod deliver`")
+
+    def test_record_that_closes_the_objective(self):
+        self.opened(delivery=False)
+        self.assertIn("next: prove c1", self.now("record", "--note", "n"))
+        self.assertEqual(self.now("record", "--met", "c1", "--why", "seen"),
+                         "closed; next: nothing, this objective is finished")
+
+    def test_resume(self):
+        self.opened()
+        commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
+        self.assertEqual(self.now("resume"), "open; next: end your turn; Orca wakes you when a1 reports")
+
+    def test_after_the_merge_only_the_late_criteria_remain(self):
+        from pod import gate
+        self.opened("it works", "it runs")
+        self.commit({"src/a.py": "a\n"})
+        commands.record(self.repo, None, met=["c1"], why="seen", after_merge=["c2"], authorize=True, words="go")
+        self.assertEqual(self.now("record", "--note", "n"), "open; next: push and `pod deliver`")
+        self.pull_request()
+        gate.deliver(self.repo, None)
+        self.assertEqual(self.now("record", "--note", "merged"),
+                         "open; next: prove c2 and record each with `pod record --met`, then `pod deliver`")
+
+    def test_a_read_that_fails_never_undoes_a_command_that_acted(self):
+        self.opened()
+        commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
+        with patch.object(orca, "workers", side_effect=PodError("orca_unknown", "no answer", fix="retry")):
+            self.assertEqual(self.now("record", "--note", "kept"), "open; next: run `pod status`; a read failed (orca_unknown)")
+        self.assertEqual(self.entries("widget")[-1]["note"], "kept")
+
+    def test_a_lost_start_is_read_back_first(self):
+        self.opened()
+        with patch.object(orca, "start", side_effect=PodError("orca_unknown", "no answer", fix="retry")):
+            self.refused("orca_unknown", commands.dispatch, self.repo, None, role="investigate", title="look", spec="Look.")
+        self.assertEqual(self.now("record", "--note", "n"), "open; next: `pod dispatch --retry a1`")
+
+    def test_what_ce_dev_reads_keeps_its_fields(self):
+        """Pinned key by key: a reader refuses a field it does not know."""
+        self.write_routes(ROUTES.replace("preferred: claude/opus/high", "preferred: codex/sol/high"))
+        self.opened()
+        self.commit({"src/a.py": "a\n"})
+        self.assertEqual(set(self.pod("status", "--local")),
+                         {"objective", "state", "source", "target", "branch", "run", "pr", "criteria", "review_rounds",
+                          "pending_decisions", "decisions", "candidate", "gate", "assignment_records", "events",
+                          "coordinator_refusals", "waits"})
+        listed = self.pod("status", "--all")
+        self.assertEqual(set(listed), {"schema", "objectives", "coordinator_refusals"})
+        self.assertEqual(set(listed["objectives"][0]),
+                         {"objective", "repository", "worktree", "branch", "run", "pr", "target", "opened", "unaccepted",
+                          "assignment_records", "events"})
+        self.assertEqual(set(self.pod("config")),
+                         {"path", "capabilities", "status", "enabled", "preferred", "pinned", "merge_authorization",
+                          "review_cap", "review_auto_round", "review_agents", "paused_agents", "soft_drained_agents",
+                          "role_holds", "max_active_workers", "max_active_workers_by_role", "default_profiles", "profiles",
+                          "authorization_verifier"})
+        for role in ("implement", "review"):
+            self.assertEqual(set(self.pod("dispatch", "--dry-run", "--role", role)),
+                             {"dry_run", "pass", "ok", "role", "profile", "mcp", "route", "wire", "author_families",
+                              "review_independence", "paused_agents", "soft_drained_agents", "role_holds",
+                              "excluded_agents", "trace"})

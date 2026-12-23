@@ -8,12 +8,12 @@ FILE = ".pod/config.yaml"
 SCHEMA = "pod-project/v1"
 METHODS = ("merge", "squash", "rebase")
 STRICT = {"review": True, "final_tree_review": False, "merge_method": "merge", "required_checks": None,
-          "ready_check": None}
+          "ready_check": None, "review_risk": None}
 COMMAND_LIMIT = 300                # as much of a command as a check fact keeps; a rule is shorter, so no cut command equals it
 
 
 def rules(cwd: Path, ref: str) -> dict:
-    """Review requirement, merge method, and optionally the required checks and the ready check.
+    """Review requirement, merge method, and optionally the required checks, the ready check and the risk command.
 
     No file means the project set no rule. A file this version cannot read is not treated as
     permission: review is then required, and the problem is reported.
@@ -35,10 +35,11 @@ def rules(cwd: Path, ref: str) -> dict:
         required = yamlsubset.sequence(blocks["required_checks"]) if "required_checks" in blocks else None
         if required is not None and any(not isinstance(name, str) for name in required):
             raise ValueError("required_checks must list check names")
-        ready = value.get("ready_check")
-        if "ready_check" in value and not (isinstance(ready, str) and 0 < len(ready) < COMMAND_LIMIT):
-            raise ValueError(f"ready_check must be one command under {COMMAND_LIMIT} characters")
+        for name in ("ready_check", "review_risk"):
+            if name in value and not (isinstance(value[name], str) and 0 < len(value[name]) < COMMAND_LIMIT):
+                raise ValueError(f"{name} must be one command under {COMMAND_LIMIT} characters")
         return {"review": review == "required", "final_tree_review": final, "merge_method": method,
-                "required_checks": required or None, "ready_check": ready, "source": f"{FILE} at {ref[:12]}"}
+                "required_checks": required or None, "ready_check": value.get("ready_check"),
+                "review_risk": value.get("review_risk"), "source": f"{FILE} at {ref[:12]}"}
     except ValueError as exc:
         return {**STRICT, "source": f"{FILE} at {ref[:12]}", "problem": str(exc)}

@@ -9,6 +9,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -37,6 +38,7 @@ MARKS_FORMAT = ('"marks": [{"finding": "a2.1", "fixed": true, "files": ["<file w
                 '{"finding": "a2.2", "fixed": false}]')
 FINDING_BASES = ("a", "b", "advisory")
 PROVIDER_REFUSAL = "provider_refusal"
+SPLIT_ABOVE = 5                      # changed files a first review takes without a reason
 CHECK_SOURCE = "run by pod"          # a check Pod ran and observed; a worker's own is "reported by aN"
 
 
@@ -613,21 +615,63 @@ def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, str
     return resolved
 
 
-def _require_ready(root: Path, state: State, commit: str, *, fetch: bool = True) -> str | None:
-    """Refuse a review until the project's ready check, run by Pod, exited 0 on the candidate's tree.
-
-    The rule is the target branch's, like the gate's; without a remote, the last copy known here.
-    Returns a note when that file cannot be read: which command it names is then unknown, and a
-    refusal would also stop the review of the change that repairs it."""
+def _target_rules(root: Path, state: State, *, fetch: bool = True) -> dict:
+    """The project's rules on the target branch, like the gate's; without a remote, the last copy known here."""
     target = state.objective["target"]
     try:
         head = gitio.fetch(root, "origin", target) if fetch else None
     except PodError:                 # a remote that never answers is one that cannot be read
         head = None
     head = head or gitio.known(root, f"origin/{target}") or gitio.known(root, target)
-    rules = project.rules(root, head) if head else project.STRICT
+    return project.rules(root, head) if head else project.STRICT
+
+
+def _review_depth(root: Path, state: State, rules: dict, commit: str) -> tuple[str | None, str | None]:
+    """The review profile the project's own risk command picks for this commit, and why when it did not decide.
+
+    None leaves the role's default profile. Only a clean exit with a known answer can pick the lighter review."""
+    command, target = rules["review_risk"], state.objective["target"]
+    if rules.get("problem"):         # which command the file names is unknown
+        return "review-deep", f"review-deep is used because {project.FILE} could not be read"
+    if not command:
+        return None, None
+    base = gitio.merge_base(root, commit, f"origin/{target}") or gitio.merge_base(root, commit, target)
+    try:
+        done = subprocess.run(command, shell=True, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                              env={**os.environ, "POD_BASE": base or "", "POD_COMMIT": commit})
+        answer = done.stdout.decode(errors="replace").strip()
+        if done.returncode == 0 and answer in ("review-deep", "review-fast"):
+            return answer, None
+        ended = f"exited {done.returncode}" if done.returncode else f"answered {answer[:40]!r}"
+    except subprocess.TimeoutExpired:
+        ended = "did not finish within 60 seconds"
+    return "review-deep", f"review-deep is used because this project's review_risk command {ended}"
+
+
+def _first_review_size(root: Path, state: State, commit: str, reason: str | None, *, trees: dict | None = None) -> int | None:
+    """How many files the objective changes, when this is its first review; many need a reason to stay one job.
+
+    The whole change counts, also when the review is limited to some paths. An attempt that was void or
+    discarded reviewed nothing, so the next one is still the first."""
+    if any(row["role"] == "review" and not row.get("void")
+           and (state.result(row["id"]) or {}).get("decision") != "discarded" for row in state.assignments.values()):
+        return None
+    count = len(_review_paths(root, state, commit, [], strict=False, trees=trees))
+    if count > SPLIT_ABOVE and not (reason or "").strip():
+        raise PodError("many_files", f"This objective changes {count} files and asks for its first review; above {SPLIT_ABOVE} "
+                       "Pod suggests a split, because a smaller job passes review more easily.",
+                       fix="split the job and open a smaller objective for each part, or dispatch again with "
+                           '--reason "<one line: why these files belong together>"')
+    return count
+
+
+def _require_ready(root: Path, state: State, commit: str, rules: dict) -> str | None:
+    """Refuse a review until the project's ready check, run by Pod, exited 0 on the candidate's tree.
+
+    Returns a note when the rules cannot be read: which command they name is then unknown, and a
+    refusal would also stop the review of the change that repairs them."""
     if rules.get("problem"):
-        return f"{project.FILE} on {target} is not readable ({rules['problem']}), so no ready check was applied"
+        return f"{project.FILE} on {state.objective['target']} is not readable ({rules['problem']}), so no ready check was applied"
     ready = rules["ready_check"]
     if not ready:
         return None
@@ -863,6 +907,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
     refused_override: dict | None = None
     preview_note: str | None = None
     refusal_of: dict | None = None
+    rules = project.STRICT
     if admission.error_code in ("role_held", "exclude_agent_implement"):    # the admission decision comes before Git and folder checks
         res = admission
     else:
@@ -881,6 +926,9 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
                     eff_role = prof_obj.role if prof_obj else None
                 if eff_role == "review":
                     match_paths = _review_paths(root, folded, frozen, declared_paths, strict=False)
+                    rules = _target_rules(root, folded, fetch=False)
+                    if profile is None and route is None:
+                        profile, preview_note = _review_depth(root, folded, rules, frozen)
         res, _exception, refused_override, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
             author_families=authors, author_routes=author_routes, reviewer_notes=notes,
@@ -891,7 +939,8 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         try:
             _check_worker_cap(preferences, res.role, target, folded)
             if res.role == "review" and folded is not None and not folder(folded):
-                preview_note = _require_ready(root, folded, frozen, fetch=False)
+                _first_review_size(root, folded, frozen, reason)
+                preview_note = "; ".join(filter(None, (preview_note, _require_ready(root, folded, frozen, rules))))
         except PodError as exc:
             refused_override = exc.as_dict()
     ok = res.ok and refused_override is None
@@ -1027,13 +1076,17 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         match_paths = paths_
         plan_digest = _plan_digest(spec) if in_folder else None
         trees: dict = {}
+        rules, depth_note, size = project.STRICT, None, None
         if not in_folder:
             eff_role = role
             if eff_role is None and profile:
                 prof_obj = routefile.effective_profiles(preferences, objective=state.id).get(profile)
                 eff_role = prof_obj.role if prof_obj else None
             if eff_role == "review":
+                rules = _target_rules(root, state)
                 match_paths = _review_paths(root, state, base, paths_, strict=False, trees=trees)
+                if profile is None and route is None:
+                    profile, depth_note = _review_depth(root, state, rules, base)
         res, exception, refused_override, refusal_of = _resolve_review_dispatch(
             preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=excluded,
             author_families=authors, author_routes=author_routes, reviewer_notes=notes,
@@ -1056,7 +1109,8 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         elif role == "review":
             paths_ = _review_paths(root, state, base, paths_, strict=True, trees=trees)
             corrects = [row["id"] for row in proof.open_required(root, state, base, trees=trees)]
-            ready_note = _require_ready(root, state, base)
+            size = _first_review_size(root, state, base, reason, trees=trees)
+            ready_note = _require_ready(root, state, base, rules)
         elif role == "implement":
             live = _live(state)
             target_wt = None if worktree.startswith("new-") else (str(root) if worktree in ("current", f"path:{root}") else worktree)
@@ -1141,8 +1195,10 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                                   requested_route=route,
                                   effective_route=routefile.canonical_effective(started.get("effective")) or route,
                                   title=title, flagged=bool(exception), tab_role=tab_role)
-        if note or ready_note:
-            result["note"] = "; ".join(filter(None, (note, ready_note)))
+        if size is not None:
+            result["changed_files"] = size
+        if note or depth_note or ready_note:
+            result["note"] = "; ".join(filter(None, (note, depth_note, ready_note)))
         return result
 
 
@@ -3014,6 +3070,62 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     result["gate"] = verdict["needs"] or ("ready to deliver" if verdict["authorized"] else
                                            "passes; `pod deliver` still needs a merge authorization for this commit")
     return result
+
+
+def now(cwd: Path, objective: str | None, reply: dict) -> str:
+    """The objective's state and next step, for the end of a command's reply.
+
+    The command has already acted, so what cannot be read here is said and never refuses. GitHub is not
+    read; `pod deliver` does that."""
+    try:
+        target, root, _, _ = locate(cwd, reply.get("objective") or objective)
+        state = fold(log.read(target))
+    except PodError as exc:
+        return f"state not read ({exc.code}); next: run `pod status`"
+    if state.closed:
+        return f"{'dropped' if state.dropped else 'closed'}; next: {reply.get('next') or 'nothing, this objective is finished'}"
+    waits = _format_waits(_waits(state))
+    try:
+        steps = _next_steps(root, state, target)
+    except PodError as exc:
+        steps = [f"run `pod status`; a read failed ({exc.code})"]
+    return f"open{f', waiting for {waits}' if waits else ''}; next: {', then '.join(steps)}"
+
+
+def _next_steps(root: Path, state: State, target: Path) -> list[str]:
+    """What an open objective needs, in order: first its workers, then what the gate still lacks."""
+    live = _live(state)
+    if live:
+        running = [ident for ident, up in live.items() if up and state.assignments[ident].get("dispatch")]
+        return [*(f"`pod dispatch --retry {ident}`" for ident in live if not state.assignments[ident].get("dispatch")),
+                *(f"`pod accept {ident}`" for ident, up in live.items() if up is False),
+                *(f"find {ident} with `pod status`, Orca does not list it" for ident, up in live.items() if up is None),
+                *([f"end your turn; Orca wakes you when {', '.join(running)} reports"] if running else [])]
+    from . import gate as gates
+    merged = any(state.merged(effect) for effect in state.merges())
+    todo = ", ".join(row["id"] for row in state.open_criteria(before_merge_only=not merged))
+    prove = [f"prove {todo} and record each with `pod record --met`"] if todo else []
+    if state.objective.get("delivery") == "none":
+        return prove or ["`pod status`"]
+    trees: dict = {}
+    candidate = gitio.commit(root)
+    found = proof.open_required(root, state, candidate, trees=trees)
+    verdict = gates.evaluate(root, state, remote=False, open_required=(candidate, found), trees=trees)
+    steps = [f"commit or remove {len(verdict['dirty'])} uncommitted paths"] if verdict["dirty"] else []
+    if found or verdict.get("uncovered"):
+        review = (f"correct and commit {', '.join(row['id'] for row in found)}, then " if found else "") + (
+            f"dispatch a review of the changed paths ({len(verdict.get('uncovered') or [])} uncovered)")
+        if any(row["verdict"] == "fail" for row in state.of("review")):     # else the cap is left to the dispatch: reading it is slow
+            try:
+                _refuse_at_cap(state, target, routefile.load(), root, candidate)
+            except PodError as exc:
+                review = f"no further review yet ({exc.code}): {exc.fix}"
+        steps.append(review)
+    steps += prove
+    preferences = routefile.load()
+    if not (merged or verdict["authorized"] or preferences.merge_authorization == "coordinator" or preferences.authorization_verifier):
+        steps.append("get the person's merge authorization (`pod record --authorize --words`)")
+    return [*steps, "`pod deliver`" if merged else "push and `pod deliver`"]
 
 
 def _coordinator_refusals(state: State) -> list[dict]:

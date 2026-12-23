@@ -69,7 +69,11 @@ verify several cards in the same window. Each card gets a receipt from
 Whether an independent review is required is your project's rule, kept in `.pod/config.yaml`
 on the target branch. When it is required, every file the candidate changes needs a passing
 review by a worker that changed nothing. The same file can name a `ready_check`: a quick command
-that must pass on the exact commit before Pod starts a review of it.
+that must pass on the exact commit before Pod starts a review of it. It can also name a
+`review_risk` command, which picks a light or a deep review from what changed.
+
+Small jobs pass review more easily. When an objective changes more than five files, Pod suggests
+a split before the first review, and goes on once the coordinator says why the files belong together.
 
 Pod derives what a review still covers from Git: a review holds for a file while that file's
 content is unchanged. After a correction only the corrected files need another look, and
