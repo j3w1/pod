@@ -406,6 +406,32 @@ class ProofTests(CoreCase):
         self.review("pass")
         self.assertEqual(opened(), [])
 
+    def test_a_missing_file_with_a_rare_name_stays_open_until_it_is_added_and_reviewed(self):
+        self.write_routes(ROUTES + "review_cap: 20\n")
+        missing = ["units/app@.service", "units/app@host", "units/app-12", "docs/C#.md", "docs/C#", "(auth)/page.tsx",
+                   "app.log-20261223"]
+        self.implement({"src/a.py": "a\n", "units/app": "app\n", "app.log": "log\n"})
+        self.review("fail", [{"path": path, "required": True, "text": "missing; add it"} for path in missing])
+        opened = lambda: [row["path"] for row in proof.open_required(
+            self.repo, fold(self.entries("widget")), self.git(self.repo, "rev-parse", "HEAD"))]
+        self.commit({"src/a.py": "a, unrelated\n", "units/app": "app, unrelated\n", "app.log": "log, unrelated\n"})
+        self.review("pass")
+        self.assertEqual(opened(), missing)
+        self.assertEqual(self.uncovered(), [])
+        self.commit(dict.fromkeys(missing, "added\n"))
+        self.review("pass")
+        self.assertEqual(opened(), [])
+
+    def test_a_tracked_file_with_text_around_its_name_is_no_missing_file(self):
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n", "Makefile": "all:\n"})
+        commit = self.git(self.repo, "rev-parse", "HEAD")
+        for path in ("HEAD:src/a.py", f"{commit[:8]}:src/a.py", "(src/a.py", "src/a.py-12", "src/a.py-12-18", "src/a.py/pay",
+                     "src/a.py.", "src/gone.py#L3", "src/gone.md#usage", "Makefile#L3-L5",
+                     "src/a.py#Class.method", "src/a.py#self.x", "src/a.py@Foo.Bar"):
+            with self.subTest(path=path):
+                review = {"commit": commit, "paths": ["src/a.py", "src/b.py"], "findings": [{"path": path}]}
+                self.assertEqual(proof.finding_paths(self.repo, review), {path: None})
+
     def test_a_deleted_file_whose_name_is_not_plain_still_names_itself(self):
         self.git(self.repo, "switch", "-q", "main")
         self.commit({"old notes (1), draft": "old\n"})
