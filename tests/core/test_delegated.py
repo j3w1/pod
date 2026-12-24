@@ -338,10 +338,12 @@ else:
         self.assertEqual((status["pending_decisions"], status["review_rounds"]["failed"]), ([], 0))
         self.assertTrue(status["open_required_findings"])
         self.refused("person_decides", commands.record, self.repo, None, waive="a1.1", why="Delegated.")
-        self.assertFalse(gate.deliver(self.repo, None, check=True)["pass"])
+        verdict = gate.deliver(self.repo, None, check=True)
+        self.assertFalse(verdict["pass"])
+        self.assertTrue([need for need in verdict["needs"] if "an independent passing review" in need], verdict["needs"])
         self.commit({"a.py": "corrected"})
         self.review()
-        self.assertFalse(self.status()["open_required_findings"])
+        self.assertNotIn("open_required_findings", self.status())
 
     def test_after_the_statement_split_answers_the_same_failed_reviews(self):
         self.opened()
