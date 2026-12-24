@@ -868,7 +868,10 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `auto_round_left` is 0, `--auto-round` is refused, a round already granted does not start, and
   the way on is the re-scope if it is left, or the person, whose decision for one more round works whatever the number. A
   finding whose `basis` names another open finding is the same problem and counts once. An
-  objective with no review of its own counts the open findings of its line of work; a folder
+  objective with no counting review of its own counts the open findings of the nearest objective it
+  continues that has one, judged on its own candidate, and of no other; the refusal then names that
+  objective, because `pod status` of the new one does not list them. When none it continues has a
+  counting review, it counts those of its whole line of work. A folder
   objective has no candidate, so it never has an automatic round. A late
   failure from a review dispatched before `auto_round` counts as an ordinary failure without
   spending or blocking it. Any second `--auto-round` on the objective (or calling it when the
