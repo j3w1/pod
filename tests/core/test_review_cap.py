@@ -254,6 +254,18 @@ class ReviewCapTests(CoreCase):
         commands.record(self.repo, None, decision="Go on.", words="   ")
         self.assertEqual(self.rounds()["failed"], 2)
 
+    def test_j3w1s_decision_clears_failed_reviews_only_at_the_cap(self):
+        self.change("a\n")
+        self.failed_review()
+        commands.record(self.repo, None, decision="Use the blue icon.", words=WORDS)      # about something else
+        self.assertEqual(self.rounds(), {"failed": 1, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
+        self.change("b\n")
+        self.failed_review()
+        self.assertEqual(self.rounds()["failed"], 2)
+        self.refused("review_cap", self.review)
+        commands.record(self.repo, None, decision="One more round.", words=WORDS)
+        self.assertEqual(self.rounds()["failed"], 0)
+
     def test_a_dropped_objective_still_shows_its_rounds(self):
         self.change("a\n")
         self.failed_review()
