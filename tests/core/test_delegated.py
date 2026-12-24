@@ -307,6 +307,113 @@ else:
         self.assertEqual(commands.status(self.repo, "widget", remote=False, typed=True)["pending_decisions"], [])
         self.refused("objective_closed", self.delegate, objective="widget")
 
+    def test_a_statement_that_nothing_can_be_cut_opens_the_decision_and_clears_nothing(self):
+        self.opened()
+        first = self.fail_review("first")
+        self.verify()
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.refused("decision_not_pending", self.delegate)
+        fix = self.refused("review_cap", self.review).fix
+        self.assertIn("pod record --scope", fix)
+        self.assertIn("pod record --nothing-to-cut", fix)
+        self.assertIn("--revision", fix)
+        shape = self.status().keys()
+
+        self.run_cli("record", "--nothing-to-cut", "  Every part is needed.  ")
+        self.assertEqual(self.entries("widget")[-1]["text"], "Every part is needed.")
+        status = self.status()
+        self.assertEqual(status.keys(), shape)
+        self.assertEqual(status["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [first]}])
+        self.assertEqual(status["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        fix = self.refused("review_cap", self.review).fix
+        self.assertIn("--delegated", fix)
+        self.assertNotIn("--nothing-to-cut", fix)
+
+        self.verify(verified=False)                  # the host refuses a protected card, statement or not
+        self.refused("delegation_unverified", self.delegate)
+        self.verify()
+        self.delegate()
+        self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], [first])
+        status = self.status()
+        self.assertEqual((status["pending_decisions"], status["review_rounds"]["failed"]), ([], 0))
+        self.assertTrue(status["open_required_findings"])
+        self.refused("person_decides", commands.record, self.repo, None, waive="a1.1", why="Delegated.")
+        self.assertFalse(gate.deliver(self.repo, None, check=True)["pass"])
+        self.commit({"a.py": "corrected"})
+        self.review()
+        self.assertFalse(self.status()["open_required_findings"])
+
+    def test_after_the_statement_split_answers_the_same_failed_reviews(self):
+        self.opened()
+        first = self.fail_review("first")
+        commands.record(self.repo, None, nothing_to_cut="Every part is needed.")
+        self.verify("split")
+        self.delegate("split")
+        self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], [first])
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.assertEqual(self.status()["review_rounds"]["failed"], 1)
+
+    def unavailable(self, code="nothing_to_cut_unavailable", why="Every part is needed.", **extra):
+        before = self.entries("widget")
+        self.refused(code, commands.record, self.repo, "widget", nothing_to_cut=why, **extra)
+        self.assertEqual(self.entries("widget"), before)
+
+    def test_the_statement_needs_the_cap_a_reason_and_the_unused_re_scope(self):
+        self.opened()
+        self.unavailable()
+        first = self.fail_review("first")
+        for blank in ("", "  "):
+            self.unavailable("reason_required", why=blank)
+        self.unavailable("nothing_to_cut_exclusive", note="And a note.")
+        commands.record(self.repo, None, nothing_to_cut="Every part is needed.")
+        self.unavailable()
+        commands.record(self.repo, None, scope="Cut it after all.")          # the one re-scope is given up
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [first]}])
+        commands.drop(self.repo, None, why="Done.")
+        self.unavailable("objective_closed")
+
+    def test_the_statement_is_refused_after_a_re_scope(self):
+        self.capped()
+        self.unavailable()
+
+    def test_the_statement_waits_until_the_automatic_round_is_spent(self):
+        self.write_routes(self.routes + "review_auto_round: true\n")
+        self.opened()
+        first = self.fail_review("first")
+        self.assertNotIn("--nothing-to-cut", self.refused("review_cap", self.review).fix)
+        self.unavailable()                                                   # available
+        commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+        self.unavailable()                                                   # granted
+        review = commands.dispatch(self.repo, None, role="review", title="review", spec="Look.", route="codex/sol/high",
+                                   reason="test review")
+        self.unavailable()                                                   # running
+        self.finish(review["task"], {"outcome": "succeeded", "verdict": "fail", "findings": []})
+        commands.accept(self.repo, None, review["assignment"])
+        second = next(row for row in reversed(self.entries("widget")) if row.get("fact") == "review")
+        expected = sorted([first, f"acme--widgets/widget#{second['n']}"])
+        self.verify()
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.refused("decision_not_pending", self.delegate)
+        self.assertIn("--nothing-to-cut", self.refused("review_cap", self.review).fix)
+        commands.record(self.repo, None, nothing_to_cut="Every part is needed.")
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": expected}])
+        self.delegate()
+        self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], expected)
+        self.assertEqual(self.status()["review_rounds"]["failed"], 0)
+
+    def test_with_more_than_two_open_findings_the_statement_opens_the_decision(self):
+        self.write_routes(self.routes + "review_auto_round: true\n")
+        self.opened()
+        self.commit({"a.py": "first"})
+        self.review("fail", [{"path": "a.py", "required": True, "text": f"Problem {n}."} for n in range(3)])
+        self.assertEqual(self.status()["pending_decisions"], [])
+        commands.record(self.repo, None, nothing_to_cut="Every part is needed.")
+        pending = self.status()["pending_decisions"]
+        self.assertEqual([(row["kind"], len(row["failed_reviews"])) for row in pending], [("review_cap", 1)])
+        self.verify()
+        self.delegate()
+        self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], pending[0]["failed_reviews"])
+
     def test_routine_person_decisions_stay_out_of_status_and_rows_are_bounded(self):
         self.opened()
         quiet = len(json.dumps(self.status()))
