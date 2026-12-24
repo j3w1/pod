@@ -148,13 +148,69 @@ class ProofTests(CoreCase):
 
     def test_a_fixed_mark_closes_nothing_without_a_changed_file_the_review_covered(self):
         self.raised()
-        self.commit({"src/a.py": "a fixed\n", "src/b.py": "b fixed\n"})
+        self.commit({"src/b.py": "b fixed\n"})                              # the finding's own file did not change
         for files, scope in (([], None), (["src/c.py"], None), (["src/b.py", "src/c.py"], None), (["missing.py"], None),
                              (["src/b.py"], ["src/a.py"])):
             with self.subTest(files=files, scope=scope):
                 output = self.review("pass", paths_=scope, marks=self.fixed(*files))
                 self.assertIn("stays open", output["earlier_findings"][0])
                 self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_a_fixed_mark_that_does_not_hold_leaves_the_pass_on_the_findings_own_file_to_close_it(self):
+        self.raised()
+        self.commit({"src/a.py": "a fixed\n", "src/b.py": "b fixed\n"})
+        output = self.review("pass", paths_=["src/a.py"], marks=self.fixed("src/b.py"))
+        entry = fold(self.entries("widget")).of("review")[-1]["n"]
+        self.assertEqual(output["earlier_findings"], [f"a2.1 fixed by src/b.py: closed (passed in entry {entry})"])
+        self.assertEqual(self.opened_ids(), [])
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        for files in ([], ["src/b.py"], ["src/a.py", "src/b.py"], ["missing.py"]):
+            with self.subTest(files=files):
+                state = fold(self.entries("widget"))
+                state.of("review")[-1]["marks"][0]["files"] = files
+                self.assertEqual(proof.finding_closed(self.repo, state, "a2.1", head), f"passed in entry {entry}")
+        for changes in ({"wrote": True}, {"same_session": True}, {"completed": False}, {"carried": "an earlier record"}):
+            with self.subTest(changes=changes):
+                state = fold(self.entries("widget"))
+                state.of("review")[-1].update(changes)
+                self.assertIsNone(proof.finding_closed(self.repo, state, "a2.1", head))
+        self.commit({"src/a.py": "a\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # the candidate no longer holds what passed
+
+    def test_a_fixed_mark_that_does_not_hold_closes_nothing_when_the_pass_does_not_speak_for_the_findings_file(self):
+        self.raised()
+        self.commit({"src/a.py": "a fixed\n", "src/b.py": "b fixed\n"})
+        output = self.review("pass", paths_=["src/b.py"], marks=self.fixed("src/a.py"))      # its file was not reviewed
+        reason = output["earlier_findings"][0].partition("stays open, because ")[2]
+        self.assertIn("was in the review's paths", reason)
+        self.assertEqual(commands.status(self.repo, None, remote=False)["open_required_findings"],
+                         [f"a2.1 (basis: none) src/a.py: a breaks b; marked fixed, but it stays open, because {reason}"])
+        for verdict, finding in (("fail", {"path": "src/a.py", "required": True, "basis": "a", "text": "still wrong"}),
+                                 ("pass", {"path": "src/a.py", "required": True, "text": "no basis, so advisory"})):
+            with self.subTest(finding=finding):
+                self.review(verdict, [finding], paths_=["src/a.py"], marks=self.fixed("src/b.py"))
+                self.assertIn("a2.1", self.opened_ids())
+
+    def test_a_fixed_mark_that_does_not_hold_closes_nothing_on_content_marked_still_open(self):
+        self.raised()
+        self.commit({"src/a.py": "a, half fixed\n"})
+        self.review("pass", marks=[{"finding": "a2.1", "fixed": False}])
+        output = self.review("pass", paths_=["src/a.py"], marks=self.fixed("src/b.py"))
+        self.assertIn("stays open", output["earlier_findings"][0])
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass", paths_=["src/a.py"], marks=self.fixed("src/b.py"))
+        self.assertEqual(self.opened_ids(), [])
+
+    def test_a_fixed_mark_that_does_not_hold_counts_like_no_mark_for_a_file_that_stays_deleted(self):
+        self.write_routes(ROUTES + "review_cap: 20\n")
+        self.implement({"README.md": None, "src/b.py": "b\n"})
+        self.review("fail", [{"path": "README.md", "required": True, "text": "b still names it"}])
+        self.review("pass", marks=self.fixed("missing.py"))
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # nothing changed at all
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass", marks=self.fixed("missing.py"))
+        self.assertEqual(self.opened_ids(), [])
 
     def test_a_fixed_mark_from_a_review_that_does_not_count_closes_nothing(self):
         self.raised()
