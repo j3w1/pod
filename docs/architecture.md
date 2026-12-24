@@ -689,7 +689,7 @@ names no failed reviews, so ask again after it.
   leaves the count in place and the coordinator carries out the split separately.
 - `scope` requires the exact approved scope text (1–2000 trimmed characters) and can be
   recorded independently of a pending review cap. It records the scope answer and clears
-  the current counted failures just like `--decision TEXT --words WORDS`. The separate
+  the current counted failures, at the cap or below it. The separate
   one-time re-scope allowance follows its existing rules.
 - New records accept only those three kinds. Previously recorded `park` answers still
   resolve their original cap question while leaving the review count in place. A delegated answer
@@ -810,8 +810,10 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   is unused, counting facts recorded earlier in the same `pod record` call, carries
   `review_reset: true` and clears them, once per line of work; a `scope` recorded below the
   cap keeps that meaning even if the cap changes later. Before or after that a `decision` carrying the
-  person's nonblank `--words` or a [verified delegated round or scope answer](#delegated-decisions) clears
-  what is counted when it is recorded. A decision recorded
+  person's nonblank `--words`, recorded while the count is at the cap, or a
+  [verified delegated round or scope answer](#delegated-decisions) clears what is counted when it is
+  recorded. Below the cap a decision with words is recorded with an empty `cleared` list and clears
+  nothing; decisions already recorded keep what they cleared. A decision recorded
   before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
   strictly before it. When `review_auto_round: true` is set by the person, once per objective
   at the cap (`failed >= review_cap`, using lineage counting), whether or not the re-scope was

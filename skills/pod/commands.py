@@ -1480,7 +1480,7 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     or after, an `auto_round` fact (when enabled by the person,
     once per objective) allows one review assignment at the cap (re-usable only if void, discarded or a provider
     refusal; spent by any other recorded result), and only while one or two problems are open
-    (`_problems_left`). A person's decision or a verified one-more-round clears the failures.
+    (`_problems_left`). A person's decision at the cap or a verified one-more-round clears the failures.
     """
     uncounted, rescoped = _uncounted(state, target)
     allowance = _auto_round_allowance(state, target)
@@ -2793,11 +2793,14 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             if given.get(kind):
                 reset = {}
                 uncounted, rescoped = _uncounted(state, target, pending=entries)
+                at_cap = len(set(uncounted.values())) >= routefile.load().review_cap
                 if kind == "scope":            # a re-scope at the cap is the one self-service reset of the review count
-                    if len(set(uncounted.values())) >= routefile.load().review_cap and not rescoped:
+                    if at_cap and not rescoped:
                         reset = {"review_reset": True, "cleared": sorted(uncounted)}
-                elif str(given.get("words") or "").strip():      # the person's decision clears what is counted now
-                    reset = {"cleared": sorted(uncounted)}
+                elif str(given.get("words") or "").strip():
+                    # At the cap the person's decision clears what is counted now; below it, it is about something else.
+                    # The list is written even when empty: without one, the decision reads as a record from before 0.23.17.
+                    reset = {"cleared": sorted(uncounted) if at_cap else []}
                 entries.append({"kind": "fact", "fact": kind, "text": given[kind][:2000], **_words(given), **reset})
                 done.append(f"{kind} recorded" + (" (review rounds reset)" if reset.get("cleared") or reset.get("review_reset") else ""))
         fields = {key: given[key] for key in ("note", "pr", "branch") if given.get(key) is not None}
