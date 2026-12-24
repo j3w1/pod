@@ -220,15 +220,14 @@ def _delivered(cwd: Path, state: State, review: dict, finding: dict, later: list
         tried = set()
         for other in reversed(later):
             fixed = other["commit"]
-            if (fixed in tried or not other.get("completed", True) or other.get("wrote") or other.get("same_session")
-                    or not _within(cwd, fixed, base, trees)):
+            if fixed in tried or not other.get("completed", True) or other.get("wrote") or other.get("same_session"):
                 continue
             tried.add(fixed)
+            closed, closer, files, _ = _closing(cwd, review, finding, later, fixed, locations, trees)
+            if closed is None or not _within(cwd, fixed, base, trees):      # Git's history is the slow question, so it comes last
+                continue
             if any(_within(cwd, fixed, commit, trees) for commit in raised):
                 continue                 # read before the fault was there, so it shows no fix
-            closed, closer, files, _ = _closing(cwd, review, finding, later, fixed, locations, trees)
-            if closed is None:
-                continue
             if any(n > other["n"] for n in still):
                 return None, None
             before = gitio.blobs(cwd, review["commit"], closer["paths"], trees=trees)

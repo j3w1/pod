@@ -616,7 +616,7 @@ def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, str
             if before := gitio.merge_base(root, review["commit"], against):
                 changed.update(set(gitio.changed(root, before, review["commit"]))
                                & set(gitio.changed(root, review["commit"], base)))
-        locations = proof.finding_paths(root, review)
+        locations = proof.finding_paths(root, review, trees=trees)
         wanted = {locations[item["path"]] for item in review.get("findings", [])
                   if item.get("required") and item.get("path") and item["id"] not in delivered}
         if wanted - {None}:
@@ -1137,7 +1137,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         counts = _check_worker_cap(preferences, role, target, state, writer=writer, new_run_lock=new_run_lock)
         auto_round_claim, corrects, ready_note = None, [], None
         if role == "review":
-            auto_round_claim = _refuse_at_cap(state, target, preferences, root, base)
+            auto_round_claim = _refuse_at_cap(state, target, preferences, root, base, trees=trees)
         if role == "review" and in_folder:
             pass                    # a plan review reads the task text; there is no commit or change to bind it to
         elif role == "review":
@@ -1389,16 +1389,18 @@ def _person_decision(entry: dict) -> bool:
     return entry.get("fact") == "decision" and bool(str(entry.get("words") or "").strip())
 
 
-def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool]:
+def _uncounted(state: State, target: Path, pending: list[dict] | tuple = (),
+               line: list[tuple[str, State]] | None = None) -> tuple[dict[str, str], bool]:
     """Failed reviews no reset cleared, as {identity: reviewed target}, and whether the re-scope was used.
 
-    `pending` are entries this call is about to append; they get the numbers the log will give them. An automatic
+    `pending` are entries this call is about to append; they get the numbers the log will give them. `line` is the
+    line of work (`_lineage`) when the caller already read it. An automatic
     round started before a re-scope belongs to the rounds before the cut, so its later failure is not counted."""
     failures: dict[str, tuple[str, str, int, str]] = {}
     cleared: set[str] = set()
     unnamed: list[tuple[str, dict]] = []
     rescoped = False
-    for name, one in _lineage(state, target):
+    for name, one in line or _lineage(state, target):
         entries = list(one.entries)
         if one is state:
             entries += [{**entry, "n": len(one.entries) + offset, "at": "~"} for offset, entry in enumerate(pending)]
@@ -1458,23 +1460,25 @@ def _auto_round_allowance(state: State, target: Path) -> dict | None:
     return {"status": "free", "fact": fact_key}
 
 
-def _problems_left(root: Path, state: State, target: Path, candidate: str | None = None) -> int:
+def _problems_left(root: Path, state: State, target: Path, candidate: str | None = None, *, trees: dict | None = None,
+                   line: list[tuple[str, State]] | None = None) -> int:
     """How many problems reviewers left open on the candidate; a finding that repeats an open one is the same problem.
 
     An objective with no review of its own yet answers for the line of work it continues. A folder objective has no
     candidate, so nothing is open on one."""
     if folder(state):
         return 0
-    states = [state] if state.of("review") else [one for _, one in _lineage(state, target)]
+    states = [state] if state.of("review") else [one for _, one in line or _lineage(state, target)]
     left = 0
     for one in states:
-        rows = proof.open_required(root, one, candidate or gitio.commit(root))
+        rows = proof.open_required(root, one, candidate or gitio.commit(root), trees=trees)
         ids = {row["id"] for row in rows}
         left += sum(row.get("basis") not in ids for row in rows)
     return left
 
 
-def _passed_last(state: State, target: Path, root: Path, candidate: str | None = None) -> bool:
+def _passed_last(state: State, target: Path, root: Path, candidate: str | None = None, *, trees: dict | None = None,
+                 line: list[tuple[str, State]] | None = None) -> bool:
     """Whether the newest counting review of the line of work passed after every failed one and nothing is open.
 
     After a failed one means dispatched after it and recorded after it; between two logs a shared second proves
@@ -1483,7 +1487,7 @@ def _passed_last(state: State, target: Path, root: Path, candidate: str | None =
     over the reviews of the whole line in time order, so one in this log can close a finding of another. A
     carried pass is the coordinator's own record and opens nothing, and a folder review read no commit."""
     rows, reviews, waivers = [], [], []
-    for name, one in _lineage(state, target):
+    for name, one in line or _lineage(state, target):
         begun: dict[str, dict] = {}              # each assignment as first recorded, at its dispatch
         now = ""                                 # never runs back within a log, whose own order is certain
         for entry in one.entries:
@@ -1509,13 +1513,13 @@ def _passed_last(state: State, target: Path, root: Path, candidate: str | None =
                                                    for one, two in ((began, asked), (review, last))):
             return False
     ordered = [{**row[3], "n": index} for index, row in enumerate(sorted(reviews, key=lambda row: row[:3]), 1)]
-    line, trees = State(objective=state.objective, facts=[*ordered, *waivers]), {}
-    return (not proof.open_required(root, line, last["commit"], trees=trees)
-            or not proof.open_required(root, line, candidate or gitio.commit(root), trees=trees))
+    whole, trees = State(objective=state.objective, facts=[*ordered, *waivers]), {} if trees is None else trees
+    return (not proof.open_required(root, whole, last["commit"], trees=trees)
+            or not proof.open_required(root, whole, candidate or gitio.commit(root), trees=trees))
 
 
 def _review_point(state: State, target: Path, preferences: routefile.Preferences, root: Path,
-                  candidate: str | None = None) -> tuple[dict, list[str], dict | None]:
+                  candidate: str | None = None, *, trees: dict | None = None) -> tuple[dict, list[str], dict | None]:
     """Review counts, failed review ids awaiting a person decision, and any automatic allowance.
 
     A round is a distinct reviewed target (a commit, or a folder review's plan) that a review failed; two
@@ -1530,13 +1534,15 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     (`_problems_left`). A person's decision at the cap or a verified one-more-round clears the failures.
     At the cap the allowance has the status `passed` while the next review may start anyway (`_passed_last`).
     """
-    uncounted, rescoped = _uncounted(state, target)
+    trees = {} if trees is None else trees
+    line = _lineage(state, target)       # every log of the line is read once for this answer
+    uncounted, rescoped = _uncounted(state, target, line=line)
     allowance = _auto_round_allowance(state, target)
     ungranted = preferences.review_auto_round and allowance is None
     failed = len(set(uncounted.values()))
     at_cap = not state.closed and failed >= preferences.review_cap
     narrow = (at_cap and (ungranted or (allowance or {}).get("status") == "free")
-              and 1 <= _problems_left(root, state, target, candidate) <= 2)
+              and 1 <= _problems_left(root, state, target, candidate, trees=trees, line=line) <= 2)
     rounds = {
         "failed": failed,
         "cap": preferences.review_cap,
@@ -1545,7 +1551,7 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     }
     if not at_cap:
         return rounds, [], None
-    if _passed_last(state, target, root, candidate):
+    if _passed_last(state, target, root, candidate, trees=trees, line=line):
         return rounds, [], {"status": "passed"}
     if allowance and allowance["status"] == "free" and not narrow:
         allowance = {**allowance, "status": "withheld"}
@@ -1558,26 +1564,27 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     return rounds, failures, allowance
 
 
-def _passed_paths(root: Path, state: State, candidate: str | None) -> list[str]:
+def _passed_paths(root: Path, state: State, candidate: str | None, *, trees: dict | None = None) -> list[str]:
     """The candidate's changed paths a review covers and no open required finding touches."""
     against = candidate and (gitio.merge_base(root, candidate, f"origin/{state.objective['target']}")
                              or gitio.merge_base(root, candidate, state.objective["target"]))
     if not against:
         return []
     reviews = {review["n"]: review for review in state.of("review")}
-    cover = proof.coverage(root, state, candidate, against)
+    cover = proof.coverage(root, state, candidate, against, trees=trees)
     covered, blocked = set(cover["covered"]), set()
-    for row in proof.open_required(root, state, candidate):
+    for row in proof.open_required(root, state, candidate, trees=trees):
         review = reviews[row["review"]]
-        at = proof.finding_paths(root, review)[row["path"]] if row.get("path") else None
+        at = proof.finding_paths(root, review, trees=trees)[row["path"]] if row.get("path") else None
         # A location that is no file of the change, such as "src/" or "a.py: pay()", may mean any of them.
         blocked.update([at] if at in review["paths"] or at in cover["changed"] else covered)
     return sorted(covered - blocked)
 
 
 def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preferences, root: Path,
-                   candidate: str | None) -> str | None:
-    rounds, pending, allowance = _review_point(state, target, preferences, root, candidate)
+                   candidate: str | None, *, trees: dict | None = None) -> str | None:
+    trees = {} if trees is None else trees
+    rounds, pending, allowance = _review_point(state, target, preferences, root, candidate, trees=trees)
     failed, cap = rounds["failed"], rounds["cap"]
     if failed < cap or (allowance and allowance["status"] == "passed"):
         return None
@@ -1595,7 +1602,7 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
                     f"accept it (`pod accept {ident}`), or settle it as void before retrying"
                     + (f"; or cut the job, still meeting j3w1's words, and {rescope}" if rounds["rescope_left"] else ""),
             )
-    passed = _passed_paths(root, state, candidate)
+    passed = _passed_paths(root, state, candidate, trees=trees)
     ways = ("split the job into smaller ones, or cut it to the parts that passed ("
             + (", ".join(passed) if passed else "no path has passed in this objective yet") + ")")
     decide = ("send it to j3w1 as a decision with options, record the wait with `pod record --wait owner:<card id>` and "
@@ -3147,7 +3154,8 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     result["criteria"] = [f"{row['id']} {row['state']}{' (after merge)' if row.get('after_merge') else ''}: {row['text'][:160]}"
                           for row in state.criteria.values()]
     preferences = routefile.load()
-    result["review_rounds"], failures, _ = _review_point(state, target, preferences, root)
+    trees: dict = {}                     # one command over one repository lists each commit's tree once
+    result["review_rounds"], failures, _ = _review_point(state, target, preferences, root, trees=trees)
     if status_format:
         result.update(_decision_status(state, failures, typed=status_format == "json"))
     if preferences.role_holds:
@@ -3196,7 +3204,6 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
         rows.append(f"{row['id']} {row['role']}{follows} {status}: {row['title'][:80]}{skipped}{unsent}")
     if rows:
         result["assignments"] = rows
-    trees: dict = {}                     # one command over one repository lists each commit's tree once
     required = None
     if not folder(state):
         candidate = gitio.commit(root)
@@ -3278,7 +3285,7 @@ def _next_steps(root: Path, state: State, target: Path) -> list[str]:
         review = f"dispatch a review of the changed paths ({len(verdict.get('uncovered') or [])} uncovered)"
         try:
             if any(row["verdict"] == "fail" for row in state.of("review")):     # else left to the dispatch: reading it is slow
-                _refuse_at_cap(state, target, routefile.load(), root, candidate)
+                _refuse_at_cap(state, target, routefile.load(), root, candidate, trees=trees)
             _require_ready(root, state, candidate, verdict["rules"])
         except PodError as exc:
             review = f"no further review yet ({exc.code}): {exc.fix}" if exc.code == "review_cap" else exc.fix

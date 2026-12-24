@@ -800,6 +800,26 @@ class DeliveredFixTests(CoreCase):
         self.assertEqual((self.repo / "src/a.py").read_text(), "a from another job\n")
         self.assertEqual(self.opened_ids(), ["a2.1"])
 
+    def test_it_is_open_while_the_candidate_has_not_taken_the_delivered_fix_from_the_target(self):
+        self.fixed()
+        self.deliver()
+        self.git(self.repo, "switch", "-q", "-c", "older", "origin/main^1")     # the target before the fix reached it
+        self.commit({"src/c.py": "c on the older base\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+        self.git(self.repo, "rm", "-q", "src/c.py")
+        self.git(self.repo, "commit", "-q", "-m", "leave c.py to the target")
+        self.git(self.repo, "merge", "-q", "--no-edit", "main")
+        self.assertEqual(self.opened_ids(), [])
+
+    def test_it_is_open_when_the_candidate_changes_only_the_mode_of_the_file(self):
+        self.fixed()
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        (self.repo / "src/a.py").chmod(0o755)
+        self.commit({})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
     def test_it_is_open_when_no_review_ever_closed_it(self):
         self.raised()
         self.commit({"src/a.py": "a, said to be fixed\n"})
