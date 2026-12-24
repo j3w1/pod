@@ -599,16 +599,18 @@ in which a closed or dropped objective holds nothing.
 is behind the person's `close_out: true` in the preference file. With it off, commands do and say
 what they do without it; only a lock Pod took earlier is still given back.
 
-**While it is open.** After `open`, `resume`, `dispatch`, `accept` or `record`, Pod locks the objective's worktree with
-`git worktree lock --reason "Pod job open"`, and the worktree of the same repository that the coordinator's terminal
-sits in. The folders are recorded in the objective's `folders` field before they are locked. A lock with exactly that
-text is adopted, any other lock is never touched, a missing folder is named, and the main checkout, which Git cannot
-lock, is skipped. A lock that fails never fails the command; the reply's `lock` list says what happened.
+**While it is open.** After `open`, `resume`, `dispatch`, `accept` or `record`, Pod locks the objective's worktree
+with `git worktree lock --reason "Pod job open"`, and the worktree of the same repository that the coordinator's
+terminal sits in; a folder of another repository is that repository's. The folders are recorded in the objective's
+`folders` field before they are locked. A lock with exactly that text is adopted, any other lock is never touched, a
+missing folder is named, and the main checkout, which Git cannot lock, is skipped. A lock that fails never fails the
+command; the reply's `lock` list says what happened.
 
-**Landed.** The commit is the tip of the objective's branch when the objective recorded work or proof for it, else the
-newest commit it recorded, and never its base. It has landed when the freshly fetched target contains it, or when
-merging it (`git merge-tree`) would give the target's own tree. A branch that went on since has not landed. When the
-target cannot be read, nothing is deleted, the locks stay and the reply says so.
+**Landed.** Only commits that hold the objective's own changes count: reviewed, checked by the gate, integrated with
+changed paths, or delivered. A commit it only read, discarded, authorized or was opened on proves nothing. The newest
+of them and the tip of the objective's branch must both be on the freshly fetched target: contained in it, or merging
+them (`git merge-tree`) would give the target's own tree. A branch that went on since has not landed. When the target
+cannot be read, nothing is deleted, the locks stay and the reply says so.
 
 **At the end** (`deliver`, `drop`, or a `record` that closes the objective), after the workers are released:
 
@@ -616,19 +618,20 @@ target cannot be read, nothing is deleted, the locks stay and the reply says so.
    commented as at a delivery.
 2. The source issue is closed, unless a criterion is not met (a dropped one is not), its text changed since `open`, a
    box anywhere in it is not ticked, it names no criteria but a title, it has a `wait:` or `on-hold:` label, another
-   open objective was opened from it or from text that names it, or somebody opened it again after Pod closed it. The
-   reply names each reason.
+   open objective was opened from it or from text that names it, or Pod closed it before, or may have, and it is open.
+   The reply names each reason.
 3. When no other open objective uses the folder or the branch, Pod sets `branch.NAME.base` to the target, so that Orca
    can prove the local branch merged, and deletes the GitHub branch with a push that GitHub refuses when the branch is
-   no longer at the landed commit. The target, the default branch and a branch an open pull request comes from or goes
-   into stay.
+   no longer at the landed commit. A push that failed is settled by reading the branch again. The target, the default
+   branch and a branch an open pull request comes from or goes into stay.
 4. The paths Git ignores in the folder are listed.
 5. Last, Pod removes its own lock from each recorded folder that no other open objective uses.
 
 Work that has not landed only loses its lock; the reply and the closing mail name its branch and folder. A log that
-cannot be read counts as an open objective that uses everything. When a read or a write fails on the way, the locks stay
-and `next` names the command to run again; it does only what is missing and never comments twice. Pod removes no folder
-and no local branch: those are Orca's.
+cannot be read counts as an open objective that uses everything. When a read or a write fails on the way, the locks
+stay and `next` names the command, with its objective, that finishes the rest. It does only what is missing, and
+before it repeats a comment whose reply was lost it reads the issue's comments. Pod removes no folder and no local
+branch: those are Orca's.
 
 **From elsewhere.** `pod drop --objective ID` from another checkout of the repository also ends an objective whose work
 has landed and whose Run has no coordinator, under the same authority as an orphaned one (the `drop-orphan` request or

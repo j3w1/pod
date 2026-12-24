@@ -38,7 +38,8 @@ def dispatch(argv, env, read_stdin):
         row = state["issues"].get(args[2])
         if not row:
             return 1, "", "issue not found\n"
-        return 0, json.dumps({"number": int(args[2]), "state": "OPEN", "url": "", **row}) + "\n", ""
+        return 0, json.dumps({"number": int(args[2]), "state": "OPEN", "url": "",
+                              "comments": [{"body": text} for text in state.get("comments", [])], **row}) + "\n", ""
     if what == ["issue", "edit"]:
         state["issues"][args[2]]["body"] = read_stdin()
         state["edits"] = state.get("edits", 0) + 1
@@ -47,7 +48,7 @@ def dispatch(argv, env, read_stdin):
     if what == ["issue", "comment"]:
         state.setdefault("comments", []).append(read_stdin())
         _save(state_path, state)
-        return 0, "", ""
+        return int("issue comment" in state.get("lost", [])), "", ""        # posted, and the reply may be lost
     if what == ["issue", "close"]:
         state["issues"][args[2]]["state"] = "CLOSED"
         state["closes"] = state.get("closes", 0) + 1

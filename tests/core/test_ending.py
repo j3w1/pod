@@ -6,10 +6,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from unittest.mock import patch
 
-from pod import cli, ending, gitio, log, orca
+from pod import cli, ending, github, gitio, log, orca
 from pod.errors import PodError
 from tests.core.support import CoreCase, ROUTES, SLUG
 
@@ -57,9 +58,18 @@ class EndingCase(CoreCase):
     def on_github(self, name: str = "work") -> str:
         return self.git(self.main, "ls-remote", "origin", f"refs/heads/{name}").partition("\t")[0]
 
+    def fact(self, objective: str, **fields) -> None:
+        with log.writer(log.path("acme--widgets", objective)) as writer:
+            writer.append({"kind": "fact", **fields})
+
+    def reviewed(self, commit: str, objective: str = "issue-5") -> None:
+        self.fact(objective, fact="review", commit=commit, tree=self.git(self.main, "rev-parse", f"{commit}^{{tree}}"), paths=["src"],
+                  context=[], verdict="pass", reviewer="carried", wrote=False, findings=[])
+
     def recorded(self, name: str = "src/a.py", *, met: bool = True, objective: str = "issue-5") -> str:
-        """A commit the objective recorded an authorization for, pushed to its own branch."""
+        """A reviewed and authorized commit of the objective, pushed to its own branch."""
         commit = self.commit({name: "a\n"})
+        self.reviewed(commit, objective)
         self.pod("record", "-o", objective, "--authorize", *(["--met", "c1", "--why", "seen"] if met else []))
         self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/work")
         return commit
@@ -229,7 +239,21 @@ class LockTests(EndingCase):
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_f"):
             self.assertNotIn("lock", self.pod("open", "--issue", f"{SLUG}#5", "--no-delivery", cwd=folder))
             ended = self.pod("record", "--met", "c1", "--why", "seen", cwd=folder)["ended"]
-        self.assertEqual(ended, {"issue": "stays open: its work is not on the target", "lock": []})
+        self.assertEqual(ended, {"issue": "stays open: nothing shows its work on the target", "lock": []})
+
+    def test_a_folder_of_another_repository_is_neither_locked_nor_held_by_this_objective(self):
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        far, origin = self.tmp / "far", self.tmp / "far.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.bare), str(origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "-q", str(origin), str(far)], check=True, capture_output=True)
+        self.git(far, "switch", "-q", "-c", "far-work", "origin/main")
+        self.pod("open", "--text", "Work elsewhere", "--objective", "far", cwd=far)       # its terminal sits in self.repo
+        opened, = [path for path in log.every() if path.stem == "far"]
+        self.assertNotIn(str(self.repo), [name for row in log.read(opened) for name in row.get("folders", [])])
+        ended = self.drop()["ended"]
+        self.assertEqual((ended["branch"], ended["lock"]), ("work deleted on GitHub", [f"{self.repo} unlocked"]))
 
 
 class LandedTests(EndingCase):
@@ -275,7 +299,7 @@ class LandedTests(EndingCase):
         self.recorded()
         ended = self.drop()["ended"]
         self.assert_untouched()
-        self.assertEqual(ended["not_landed"], f"deleted nothing: branch work in {self.repo}")
+        self.assertEqual(ended["not_landed"], f"Nothing was deleted: branch work in {self.repo}.")
         self.assertIsNone(self.locked())
 
     def test_the_base_is_no_work_and_a_branch_that_went_on_has_not_landed(self):
@@ -286,6 +310,30 @@ class LandedTests(EndingCase):
         self.land()
         self.commit({"src/more.py": "more\n"})
         self.assertIn("not_landed", self.drop("two")["ended"])
+        self.assertTrue(self.on_github())
+
+    def test_a_commit_that_was_the_targets_own_is_no_work_of_the_objective(self):
+        other = self.worktree("other")
+        (other / "other.txt").write_text("other\n")
+        self.git(other, "add", "-A")
+        self.git(other, "commit", "-q", "-m", "somebody else's")
+        self.git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self.git(self.repo, "reset", "-q", "--hard", "other")                       # the branch only caught up
+        moved = self.git(self.repo, "rev-parse", "HEAD")
+        self.pod("record", "--authorize")
+        self.fact("issue-5", fact="result", assignment="a1", role="investigate", outcome="succeeded", commit=moved, decision="read", summary="")
+        self.fact("issue-5", fact="result", assignment="a2", role="implement", outcome="succeeded", commit=moved, decision="discarded",
+                  summary="", paths=["src/a.py"])
+        self.assertEqual(self.pod("status", "--all", "--landed")["objectives"], [])
+        self.assertIn("not_landed", self.drop()["ended"])
+        self.assertFalse(any(row.get("effect") == "merge" for row in self.entries("issue-5")))
+
+    def test_a_newer_recorded_commit_on_another_branch_must_have_landed_too(self):
+        self.recorded()
+        self.land()
+        self.git(self.repo, "switch", "-q", "-c", "fix")
+        self.reviewed(self.commit({"src/fix.py": "fix\n"}))
+        self.assertIn("not_landed", self.drop()["ended"])
         self.assertTrue(self.on_github())
 
     def test_an_unreadable_target_keeps_everything_and_the_next_run_finishes(self):
@@ -313,9 +361,49 @@ class LandedTests(EndingCase):
         self.land()
         moved = self.git(self.repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "someone else")
         self.git(self.repo, "push", "-q", "origin", f"{moved}:refs/heads/work")
-        with patch.object(gitio, "remote_branch", return_value=("main", commit)):
+        with patch.object(gitio, "remote_branch", side_effect=[("main", commit), ("main", moved)]):
             self.assertIn("GitHub refused to delete it", self.drop()["ended"]["branch"])
         self.assertEqual(self.on_github(), moved)
+
+    def test_a_push_that_failed_keeps_the_lock_and_the_next_run_deletes_the_branch(self):
+        self.recorded()
+        self.land()
+        real = gitio.git
+
+        def git(cwd, *args, **options):
+            if args[0] == "push":
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: the connection was lost")
+            return real(cwd, *args, **options)
+
+        with patch.object(gitio, "git", side_effect=git):
+            reply = self.drop()
+        self.assertIn("the connection was lost", reply["ended"]["unfinished"])
+        self.assertIn("pod drop --objective issue-5", reply["next"])
+        self.assertEqual((self.locked(), bool(self.on_github())), (LOCK, True))
+        self.assert_finished({**self.drop()["ended"], "issue": "closed"})
+
+    def test_a_deletion_whose_reply_was_lost_counts_as_done(self):
+        self.recorded()
+        self.land()
+        real = gitio.git
+
+        def git(cwd, *args, **options):
+            done = real(cwd, *args, **options)
+            return subprocess.CompletedProcess(args, 1, b"", b"fatal: the reply was lost") if args[0] == "push" else done
+
+        with patch.object(gitio, "git", side_effect=git):
+            self.assertEqual(self.drop()["ended"]["branch"], "work deleted on GitHub")
+
+    def test_githubs_own_refusal_is_final(self):
+        self.recorded()
+        self.land()
+        hook = self.bare / "hooks" / "pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nprintf '%0300d\\n' 0 >&2        # a long explanation comes first\nexit 1\n")
+        hook.chmod(0o755)
+        ended = self.drop()["ended"]
+        self.assertIn("GitHub refused to delete it", ended["branch"])
+        self.assertEqual((ended["lock"], bool(self.on_github())), ([f"{self.repo} unlocked"], True))
 
     def test_a_branch_already_deleted_on_github_is_said_and_the_local_one_can_be_proved(self):
         self.recorded()
@@ -402,6 +490,13 @@ class IssueTests(EndingCase):
         self.issue(5, "Make the widget", BODY + "```\n- [ ] example\n```\n")
         self.assertEqual(self.ended(), "closed")
 
+    def test_a_comment_mark_in_inline_code_hides_no_box(self):
+        self.issue(5, "Make the widget", BODY + "Write `<!--` first.\n\n- [ ] ask first\n")
+        self.pod("open", "--issue", "5", "--criterion", "it works")
+        self.recorded()
+        self.land()
+        self.assert_open(self.drop()["ended"]["issue"], "it has a box that is not ticked")
+
     def test_a_text_that_changed_meanwhile(self):
         self.pod("open", "--issue", "5")
         self.recorded()
@@ -430,6 +525,9 @@ class IssueTests(EndingCase):
         for text, home, named in (("Deliver #5", SLUG, True), ("see acme/widgets#5.", "acme/other", True), ("widgets#5", "acme/other", True),
                                   ("https://github.com/Acme/Widgets/issues/5", None, True), ("issue 5 again", SLUG, True),
                                   ("#5", "folder-notes", True), ("#5", "acme/other", False), ("acme/other#5", SLUG, False),
+                                  ("Finish what issue-5 left", SLUG, True), ("issue: 5", SLUG, True), ("issue no. 5", SLUG, True),
+                                  ("GH-5", SLUG, True), ("issue#5", SLUG, True), ("closes#5", SLUG, True), ("issue-15", SLUG, False),
+                                  ("issue-5", "acme/other", False), ("gadgets#5", "acme/other", False),
                                   ("https://github.com/acme/other/issues/5", SLUG, False), ("#55", SLUG, False), ("5 things", SLUG, False)):
             with self.subTest(text=text, home=home):
                 self.assertEqual(ending._names({"source": {"kind": "text", "text": text}, "repository": home}, source), named)
@@ -437,8 +535,31 @@ class IssueTests(EndingCase):
     def test_an_issue_somebody_opened_again_stays_open(self):
         self.assertEqual(self.ended(), "closed")
         self.change_issue(state="OPEN")
-        self.assertIn("it was opened again after Pod closed it", self.drop()["ended"]["issue"])
+        self.assertIn("Pod closed it before, or may have, and it is open", self.drop()["ended"]["issue"])
         self.assertEqual((self.issue_state(), self.gh()["closes"], len(self.gh()["comments"])), ("OPEN", 1, 1))
+
+    def test_a_close_that_never_got_its_answer_counts_when_somebody_opened_the_issue_again(self):
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        with patch.object(github, "close_issue", side_effect=PodError("gh_timeout", "no answer")):
+            self.assertIn("no answer", self.drop()["ended"]["unfinished"])
+        self.assert_open(self.drop()["ended"]["issue"], "Pod closed it before, or may have, and it is open")
+
+    def test_a_comment_whose_reply_was_lost_is_never_posted_twice(self):
+        real = github.comment_issue
+
+        def killed(*args):
+            real(*args)
+            raise PodError("gh_timeout", "no answer")
+
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        with patch.object(github, "comment_issue", side_effect=killed):
+            self.assertIn("no answer", self.drop()["ended"]["unfinished"])
+        self.assertEqual(self.drop()["ended"]["issue"], "closed")
+        self.assertEqual((len(self.gh()["comments"]), self.gh()["closes"]), (1, 1))
 
     def test_a_comment_or_a_close_that_failed_is_done_by_the_next_run_and_nothing_twice(self):
         self.set_gh(fail=["issue comment"])
@@ -474,13 +595,31 @@ class DeliverTests(EndingCase):
         self.ready()
         self.set_gh(fail=["issue close"])
         reply = self.pod("deliver")
-        self.assertEqual((reply["state"], reply["next"]), ("closed", "run `pod deliver` again to finish"))
+        self.assertEqual((reply["state"], reply["next"]), ("closed", "run `pod record --objective issue-5 --note …` to finish"))
         self.assertEqual(self.locked(), LOCK)
         self.set_gh(fail=[])
-        self.assertEqual(self.pod("deliver")["ended"]["issue"], "closed")
+        self.assertEqual(self.pod("record", "-o", "issue-5", "--note", "finish")["ended"]["issue"], "closed")
         state = self.gh()
         self.assertEqual((state["merges"], state["edits"], len(state["comments"]), state["closes"]), (1, 1, 1, 1))
         self.assertIsNone(self.locked())
+
+    def test_a_lost_reply_to_the_comment_posts_no_second_one_in_the_same_delivery(self):
+        self.ready()
+        self.set_gh(lost=["issue comment"])
+        self.assertEqual(self.pod("deliver")["ended"]["issue"], "closed")
+        self.assertEqual((len(self.gh()["comments"]), self.gh()["closes"]), (1, 1))
+
+    def test_the_command_that_finishes_names_its_own_objective_when_another_is_open_in_the_folder(self):
+        self.ready()
+        self.pod("open", "--text", "The next thing", "--objective", "two")
+        self.set_gh(fail=["issue close"])
+        reply = self.pod("deliver", "-o", "issue-5")
+        self.assertIn("pod record --objective issue-5", reply["next"])
+        self.set_gh(fail=[])
+        ended = self.pod("record", "-o", "issue-5", "--note", "finish")["ended"]
+        self.assertEqual(ended["issue"], "closed")
+        self.assertIn("acme--widgets/two still uses it", ended["branch"])
+        self.assertFalse(any(row.get("effect") == "merge" for row in self.entries("two")))
 
     def test_the_last_criterion_after_the_merge_ends_it_the_same_way(self):
         self.issue(5, "Make the widget", BODY + "- [ ] it runs\n")
@@ -502,6 +641,7 @@ class DeliverTests(EndingCase):
         self.git(other, "add", "-A")
         self.git(other, "commit", "-q", "-m", "two")
         self.pod("record", "--authorize", cwd=other)
+        self.reviewed(self.git(other, "rev-parse", "HEAD"), "two")
         self.git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
         self.git(self.repo, "reset", "-q", "--hard", "other")
         self.ready()
@@ -650,11 +790,11 @@ class ElsewhereTests(EndingCase):
         self.recorded()
         self.drop()
         message, = self.orca()["run_mail"]
-        self.assertIn(f"Pod deleted nothing (its work is not on main): branch work in {self.repo}.", message["body"])
+        self.assertIn(f"Nothing was deleted: branch work in {self.repo}.", message["body"])
 
     def test_the_closing_mail_of_landed_work_says_nothing_of_it(self):
         self.recorded()
         self.land()
         self.drop()
         message, = self.orca()["run_mail"]
-        self.assertNotIn("deleted nothing", message["body"])
+        self.assertNotIn("Nothing was deleted", message["body"])

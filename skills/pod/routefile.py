@@ -2037,17 +2037,21 @@ def load_raw(path: Path | None = None) -> Preferences:
             if isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= 20:
                 raise ValueError("review_cap must be a whole number from 1 to 20")
             result.review_cap = cap
-        for name in [name for name in ("review_auto_round", "close_out") if name in blocks]:
-            block = blocks[name]
+        if "review_auto_round" in blocks:
+            block = blocks["review_auto_round"]
             if block.lines:
-                raise ValueError(f"{name} must be true or false")
+                raise ValueError("review_auto_round must be true or false")
             try:
-                chosen = yamlsubset.scalar(block.value)
+                auto = yamlsubset.scalar(block.value)
             except ValueError as exc:
-                raise ValueError(f"{name} must be true or false") from exc
-            if not isinstance(chosen, bool):
-                raise ValueError(f"{name} must be true or false")
-            setattr(result, name, chosen)
+                raise ValueError("review_auto_round must be true or false") from exc
+            if not isinstance(auto, bool):
+                raise ValueError("review_auto_round must be true or false")
+            result.review_auto_round = auto
+        if "close_out" in blocks:
+            result.close_out = None if blocks["close_out"].lines else yamlsubset.scalar(blocks["close_out"].value)
+            if not isinstance(result.close_out, bool):
+                raise ValueError("close_out must be true or false")
         if "max_active_workers" in blocks:
             result.max_active_workers = worker_cap_value(yamlsubset.scalar(blocks["max_active_workers"].value))
         if "max_active_workers_by_role" in blocks:

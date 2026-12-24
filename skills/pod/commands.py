@@ -2917,7 +2917,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             _notify_closed(writer, after)
             result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
                                        again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
-            result.update(ending.finish(writer, target, root, again=f"pod record --objective {after.id} --note …"))
+            result.update(ending.finish(writer, target, root))
     if closed:
         overlays.evaluate()
     return result
@@ -3502,7 +3502,7 @@ def _notify_closed(writer, state: State, *, left: str | None = None) -> None:
         if intent.get("merge_commit"):
             body += f" Merge commit {intent['merge_commit']}."
         if intent.get("left"):
-            body += f" Pod {intent['left']}."
+            body += f" {intent['left']}"
         request = orca.request_id(repository, state.id, intent["id"], 1)
         outcome = {}
         # On recovery, a missing receipt can be pruned or scoped to an earlier caller.
@@ -3682,7 +3682,6 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
             writer.append({"kind": "objective", "dropped": True, "why": why,
                            **proof, **seat_words})
             state = fold(writer.entries)
-        _notify_closed(writer, state, left=ending.left(root, state))
         result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_gone']['run']} is gone"]}
@@ -3691,6 +3690,8 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
         else:
             result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
                                        again=f"pod drop --objective {state.id} --why …"))
-        result.update(ending.finish(writer, target, root, again=f"pod drop --objective {state.id} --why …"))
+        result.update(ending.finish(writer, target, root))
+        ended = result.get("ended", {})
+        _notify_closed(writer, state, left=ended.get("not_landed") or ended.get("unfinished"))
     overlays.evaluate()
     return result

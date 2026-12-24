@@ -32,7 +32,7 @@ def _json(*args: str):
 
 
 def issue(repository: str, number: int) -> dict:
-    value, problem = _json("issue", "view", str(number), "--repo", repository, "--json", "number,title,body,state,url,labels")
+    value, problem = _json("issue", "view", str(number), "--repo", repository, "--json", "number,title,body,state,url,labels,comments")
     if value is None:
         raise PodError("issue_unreadable", f"Issue {repository}#{number} could not be read: {problem}",
                        fix="check the issue number and `gh auth status`")

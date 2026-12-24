@@ -98,7 +98,7 @@ def criteria(body: str) -> list[dict]:
 
 def boxes(body: str) -> list[str]:
     """The mark of every checklist box anywhere in the body, a quoted one included: a space when it is not ticked."""
-    lines = (body or "").split("\n")
+    lines = re.sub(r"(?<!`)`[^`\n]+`(?!`)", "", body or "").split("\n")          # inline code opens no comment
     found = [re.match(r"[\s>]*" + BULLET + r"\[([ xX])\]\s", line) for line, prose in zip(lines, _prose(lines)) if prose]
     return [box[1] for box in found if box]
 

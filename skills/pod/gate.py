@@ -184,7 +184,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
             _notify_closed(writer, state)
             result = {"objective": state.id, "state": "closed",
                       **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver"),
-                      **ending.finish(writer, target, root, again="pod deliver")}
+                      **ending.finish(writer, target, root)}
             closed = True
         else:
             verdict = evaluate(root, state)
@@ -254,7 +254,7 @@ def _report(writer, target: Path, root: Path, candidate: str, request: dict | No
     if state.closed:
         tidied = cleanup.tidy(writer, root, state, target_head=target_head, again="pod deliver")
         result.update({**tidied, **({"next": result.get("next") or tidied["next"]} if tidied.get("next") else {})})
-        result.update(ending.finish(writer, target, root, again="pod deliver"))
+        result.update(ending.finish(writer, target, root))
     return result
 
 
@@ -264,7 +264,9 @@ def _on_target(root: Path, state: State, candidate: str, head: str | None) -> bo
     The candidate must be a commit this objective recorded work or proof for, and Git must show
     it on the target. A branch that merely sits on the target proves no delivery.
     """
-    return bool(head) and candidate in ending.recorded(state) and gitio.is_ancestor(root, candidate, head)
+    known = {fact.get(key) for fact in state.facts if fact["fact"] in ("result", "review", "authorization", "ci")
+             for key in ("commit", "integrated_at", "candidate")} - {None}
+    return bool(head) and candidate in known and candidate != state.objective.get("base") and gitio.is_ancestor(root, candidate, head)
 
 
 def issue_owed(state: State) -> tuple[list[dict], list[dict]]:
@@ -293,6 +295,7 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
     if not to_tick and not to_comment:
         return {}
     known = [source["digest"]] + [outcome["digest"] for outcome in _issue_updates(state) if outcome.get("digest")]
+    tried = {row for effect in state.effects.values() for row in effect["intent"].get("comment", [])}
     ident = state.next_id("u", state.effects)
     writer.append({"kind": "effect", "effect": "issue_update", "phase": "intent", "id": ident,
                    "tick": [row["id"] for row in to_tick], "comment": [row["id"] for row in to_comment]})
@@ -306,10 +309,12 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
         body = issue.tick(document["body"], [row["line"] for row in to_tick])
         if body == document["body"] or github.edit_issue(source["repository"], source["number"], body):
             outcome["ticked"], outcome["digest"] = [row["id"] for row in to_tick], issue.digest(body)
-    if to_comment:
+    lines = {row["id"]: f"- {row['text']}" + (f" ({row['why']})" if row.get("why") else "") for row in to_comment}
+    posted = "\n".join(row["body"] for row in document.get("comments") or [])          # an earlier reply may have been lost
+    outcome["commented"] = [ident for ident, line in lines.items() if ident in tried and line in posted]
+    if fresh := [line for ident, line in lines.items() if ident not in outcome["commented"]]:
         where = f"pull request {request['number']}" if request else "the target branch"
-        text = "\n".join([f"Delivered through {where}. Criteria proved:", ""] + [
-            f"- {row['text']}" + (f" ({row['why']})" if row.get("why") else "") for row in to_comment] + (
+        text = "\n".join([f"Delivered through {where}. Criteria proved:", ""] + fresh + (
             ["", "The issue text changed after the objective opened, so its checklist was left as it is."] if changed else []))
         if github.comment_issue(source["repository"], source["number"], text):
             outcome["commented"] = [row["id"] for row in to_comment]
