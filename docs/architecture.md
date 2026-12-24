@@ -748,7 +748,8 @@ not run. When the person's preferences do not have the chosen profile, the dispa
 
 **Job size.** An objective's first review reports `changed_files`, all the files the objective changes
 against its target, also when `--paths` limits the review. Above five, `pod dispatch` refuses with
-`many_files` until `--reason` says in one line why the files belong together; the assignment keeps it.
+`many_files` until `--reason` says in one line why the files belong together. The assignment keeps it as
+`size_reason`, and as `reason` too only when the route is outside every configured profile and needed one.
 An attempt that ended without a recorded review (void, discarded or no verdict) reviewed nothing, so
 the next one is still the first. Later reviews, corrections included, are not asked.
 

@@ -50,7 +50,37 @@ class JobSizeTests(FirstReviewTests):
         started = self.ask(reason="one rename across its callers")
         self.assertEqual(started["changed_files"], 6)
         row = self.entries("widget")[-2]
-        self.assertEqual((row["id"], row["reason"]), (started["assignment"], "one rename across its callers"))
+        self.assertEqual((row["id"], row["size_reason"]), (started["assignment"], "one rename across its callers"))
+        self.assertNotIn("reason", row)
+
+    def assert_reasons(self, expected: dict, **options) -> None:
+        """The preview, the reply and the recorded assignment name the same fields."""
+        preview, started = self.ask(dry_run=True, **options), self.ask(**options)
+        row = next(entry for entry in self.entries("widget") if entry.get("id") == started["assignment"])
+        for shown in (preview, started, row):
+            self.assertEqual({key: shown[key] for key in ("reason", "size_reason") if key in shown}, expected)
+
+    def test_many_files_on_a_route_of_the_profile_record_only_a_size_reason(self):
+        self.opened()
+        self.files(6)
+        self.assert_reasons({"size_reason": "one rename"}, profile="review-fast", reason="one rename")
+
+    def test_many_files_on_a_route_of_another_profile_record_only_a_size_reason(self):
+        self.opened()
+        self.files(6)
+        self.assert_reasons({"size_reason": "one rename"}, profile="review-fast", route="codex/sol/high", reason="one rename")
+
+    def test_many_files_on_a_route_outside_every_profile_record_both_reasons(self):
+        self.write_routes(ROUTES + PROFILES.replace("codex/sol/high", "claude/opus/high"))
+        self.opened()
+        self.files(6)
+        self.assert_reasons({"size_reason": "one rename", "reason": "one rename"},
+                            profile="review-fast", route="codex/sol/high", reason="one rename")
+
+    def test_few_files_with_a_reason_record_it_as_before(self):
+        self.opened()
+        self.files(5)
+        self.assert_reasons({"reason": "a second look"}, profile="review-fast", route="codex/sol/high", reason="a second look")
 
     def test_a_correction_review_is_never_asked(self):
         self.opened()
