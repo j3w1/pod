@@ -1472,25 +1472,27 @@ def _problems_left(root: Path, state: State, target: Path, candidate: str | None
     objective, as words for a refusal; a finding that repeats an open one is the same problem.
 
     An objective with no counting review of its own yet answers with those of the nearest objective it continues
-    that has one, and only when there is none with those of its whole line of work. A folder objective has no
-    candidate, so nothing is open on one."""
+    that has one, and with what a review that does not count left open in itself or on the way there. Only when
+    there is no such objective it answers for its whole line of work. A folder objective has no candidate, so
+    nothing is open on one."""
     if folder(state):
         return 0, ""
-    if any(_counts(entry) for entry in state.of("review")):
-        judged = [state]
-    else:
+    judged, nearest = [state], state
+    if not any(_counts(entry) for entry in state.of("review")):
         line, continued = lineage or _lineage(state, target)
-        nearest = next((one for one in continued if any(_counts(entry) for entry in one.of("review"))), None)
-        judged = [nearest] if nearest else [one for _, one in line]
+        at = next((at for at, one in enumerate(continued) if any(_counts(entry) for entry in one.of("review"))), None)
+        judged, nearest = (([one for _, one in line], state) if at is None else
+                           ([state, *continued[:at + 1]], continued[at]))
     left, sources = 0, []
     for one in judged:
         rows = proof.open_required(root, one, candidate or gitio.commit(root), trees=trees)
         ids = {row["id"] for row in rows}
         count = sum(row.get("basis") not in ids for row in rows)
         left += count
-        if one is not state and (count or len(judged) == 1):
-            sources.append(one.id)
-    return left, f" (from {', '.join(sources)}, on the same line of work)" if sources else ""
+        if count:
+            sources.append(one)
+    sources = sources or [nearest]
+    return left, "" if sources == [state] else f" (from {', '.join(one.id for one in sources)}, on the same line of work)"
 
 
 def _passed_last(state: State, target: Path, root: Path, candidate: str | None = None, *, trees: dict | None = None,
