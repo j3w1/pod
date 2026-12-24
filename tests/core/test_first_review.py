@@ -50,7 +50,8 @@ class JobSizeTests(FirstReviewTests):
         started = self.ask(reason="one rename across its callers")
         self.assertEqual(started["changed_files"], 6)
         row = self.entries("widget")[-2]
-        self.assertEqual((row["id"], row["reason"]), (started["assignment"], "one rename across its callers"))
+        self.assertEqual((row["id"], row["size_reason"]), (started["assignment"], "one rename across its callers"))
+        self.assertNotIn("reason", row)
 
     def assert_reasons(self, expected: dict, **options) -> None:
         """The preview, the reply and the recorded assignment name the same fields."""

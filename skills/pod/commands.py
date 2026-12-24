@@ -673,6 +673,15 @@ def _first_review_size(root: Path, state: State, commit: str, reason: str | None
     return count
 
 
+def _reason_fields(res: routefile.Resolution, size: int | None) -> dict:
+    """What `--reason` explained: the size of a first review, the route, or both. A gate reads `reason` as a route's."""
+    if not res.reason:
+        return {}
+    if size is None or size <= SPLIT_ABOVE:
+        return {"reason": res.reason}
+    return {"size_reason": res.reason, **({"reason": res.reason} if res.outside_profiles else {})}
+
+
 def _require_ready(root: Path, state: State, commit: str, rules: dict) -> str | None:
     """Refuse a review until the project's ready check, run by Pod, exited 0 on the candidate's tree.
 
@@ -924,7 +933,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
     refused_override: dict | None = None
     preview_note: str | None = None
     refusal_of: dict | None = None
-    rules, depth = project.STRICT, (None, None)
+    rules, depth, size = project.STRICT, (None, None), None
     if admission.error_code in ("role_held", "exclude_agent_implement"):    # the admission decision comes before Git and folder checks
         res = admission
     else:
@@ -956,7 +965,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         try:
             _check_worker_cap(preferences, res.role, target, folded)
             if res.role == "review" and folded is not None and not folder(folded):
-                _first_review_size(root, folded, frozen, reason)
+                size = _first_review_size(root, folded, frozen, reason)
                 preview_note = "; ".join(filter(None, (depth[1], _require_ready(root, folded, frozen, rules))))
         except PodError as exc:
             refused_override = exc.as_dict()
@@ -981,7 +990,7 @@ def _dry_run_dispatch(cwd: Path, objective: str | None, *, role: str | None = No
         "soft_drained_agents": list(active_drained),
         "role_holds": sorted(preferences.role_holds),
         "excluded_agents": sorted({item.strip() for item in excluded if item and item.strip()}),
-        **({"reason": res.reason} if ok and res.reason else {}),
+        **(_reason_fields(res, size) if ok else {}),
         **({"note": preview_note} if ok and preview_note else {}),
         **({"reviewer_notes": list(res.reviewer_notes)} if res.reviewer_notes else {}),
         "trace": [{"route": step.route, "status": step.status, "code": step.code, "reason": step.reason}
@@ -1157,7 +1166,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                           routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
                           if res.profile else None),
                       "route_skips": route_skips,
-                      **({"reason": res.reason} if res.reason else {}),
+                      **_reason_fields(res, size),
                       **({"context": context} if context else {}),
                       **({"corrects": corrects} if corrects else {}),
                       **({"plan": plan_digest} if role == "review" and in_folder and plan_digest else {}),
@@ -1206,7 +1215,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                            fix="dispatch the review in a fresh worker session")
         result = _started(writer, ident, started, route, resolution=res, authors=authors,
                           primary_agent=preferences.review_agents[0] if preferences.review_agents else None,
-                          refusal_of=refusal_of)
+                          refusal_of=refusal_of, size=size)
         capacity.wake(started=run, role=role, counts=counts, preferences=preferences)
         _ensure_new_child_parent(worktree, in_folder=in_folder, started=started, root=root)
         note = _rename_worker_tab(run, state, ident, started, profile=res.profile, role=role,
@@ -1802,7 +1811,7 @@ def _submitted(result: dict, *, withheld: bool = False) -> dict:
 def _started(writer, ident: str, started: dict, route: str, *, resolution: routefile.Resolution | None = None,
              role: str | None = None, authors: set[str] | None = None, primary_agent: str | None = None,
              fallback_reason: str | None = None, claude_last_fallback: dict | None = None,
-             refusal_of: dict | None = None) -> dict:
+             refusal_of: dict | None = None, size: int | None = None) -> dict:
     effective = routefile.canonical_effective(started.get("effective"))
     actual_role = resolution.role if resolution else role
     req_fallback = resolution.review_fallback_reason if resolution else fallback_reason
@@ -1814,8 +1823,8 @@ def _started(writer, ident: str, started: dict, route: str, *, resolution: route
     if resolution and resolution.profile:
         result["profile"] = resolution.profile
         result["mcp"] = resolution.mcp
-    if resolution and resolution.reason:
-        result["reason"] = resolution.reason
+    if resolution:
+        result.update(_reason_fields(resolution, size))
     if refusal_of:
         result["refusal_of"] = refusal_of
     if actual_role == "review":

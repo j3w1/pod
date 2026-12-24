@@ -158,6 +158,7 @@ class Resolution:
     author_families: tuple[str, ...] = ()
     reviewer_notes: tuple[str, ...] = ()
     reason: str | None = None
+    outside_profiles: bool = False         # an explicit --route no configured profile lists, which needs a reason
     review_fallback_reason: str | None = None
     claude_last_fallback: dict | None = None
     pinned: str | None = None
@@ -1719,6 +1720,7 @@ def resolve_dispatch(
         trace.append(TraceStep(chosen, "selected", "selected", f"Selected Pin {chosen}{extra}."))
         return Resolution(True, role, chosen, wired, profile, mcp, tag, trace,
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
+                          outside_profiles=route is not None and chosen not in profile_routes,
                           pinned=chosen if route is None else None,
                           profile_routes=prof.routes if prof is not None else ())
 
@@ -1932,6 +1934,7 @@ def resolve_dispatch(
         trace.append(TraceStep(chosen, "selected", "selected", f"Selected {chosen}{extra}."))
         return Resolution(True, role, chosen, wire_route(chosen), profile, mcp, tag, trace,
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
+                          outside_profiles=route is not None and chosen not in profile_routes,
                           review_fallback_reason=review_fallback_reason,
                           claude_last_fallback=claude_last_fallback,
                           profile_routes=prof.routes if prof is not None else ())
