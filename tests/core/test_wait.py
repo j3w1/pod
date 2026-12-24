@@ -456,6 +456,50 @@ class WaitTests(CoreCase):
         self.refused("auto_round_exclusive", commands.record, self.repo, "excl",
                      auto_round=True, why="narrow", wait=["release:0.23.45"])
 
+    def test_status_all_names_the_repository_of_same_named_objectives(self):
+        body = "## Proof of Done\n- [ ] it works\n"
+        self.issue(482, "PES: Same number", body)
+        other = self.tmp / "other"
+        self.git(self.tmp, "clone", "-q", "-b", "main", str(self.bare), str(other))
+        url = "https://github.com/acme/gadgets.git"
+        self.git(other, "config", f"url.{self.bare}.insteadOf", url)
+        self.git(other, "remote", "set-url", "origin", url)
+        self.git(other, "switch", "-q", "-c", "other-work")
+
+        expected = {"acme/widgets": (self.repo, "term_one", ["release:1.2.3", "owner:oq-1"]),
+                    "acme/gadgets": (other, "term_other", ["issue:7"])}
+        facts = {}
+        for repository, (cwd, terminal, waits) in expected.items():
+            os.environ["ORCA_TERMINAL_HANDLE"] = terminal
+            run = orca.run_create(repository)
+            opened = commands.open_(cwd, source="482", run=run)
+            self.assertEqual(opened["objective"], "issue-482")
+            commands.record(cwd, "issue-482", wait=waits)
+            facts[repository] = (run, commands.record(cwd, "issue-482", coordinator_refused=True, run=run,
+                                                      terminal=terminal, why="refused")["fact"])
+
+        code, out, err = self.run_pod("status", "--all", "--json")
+        self.assertEqual((code, err), (0, ""))
+        listed = json.loads(out)
+        self.assertEqual({(row["repository"], row["objective"]) for row in listed["objectives"]},
+                         {(repository, "issue-482") for repository in expected})
+        self.assertEqual({(row["repository"], row["objective"], f"{row['type']}:{row['value']}") for row in listed["waits"]},
+                         {(repository, "issue-482", wait) for repository, (_, _, waits) in expected.items() for wait in waits})
+        self.assertEqual({(row["repository"], row["objective"], row["run"]) for row in listed["coordinator_refusals"]},
+                         {(repository, "issue-482", run) for repository, (run, _) in facts.items()})
+
+        code, text, err = self.run_pod("status", "--all")
+        self.assertEqual((code, err), (0, ""))
+        for repository, (_, terminal, waits) in expected.items():
+            run, fact = facts[repository]
+            self.assertIn(f"{repository} issue-482: {' '.join(waits)}\n", text)
+            self.assertIn(f"{repository} #{fact} issue-482 {run} {terminal}: refused", text)
+
+        # One objective keeps its own shape: the repository is already named there.
+        single = commands.status(other, None, remote=False, typed=True)
+        self.assertEqual([set(row) for row in single["waits"]], [{"type", "value", "at"}])
+        self.assertNotIn("repository", single["coordinator_refusals"][0])
+
     def test_status_all_json_and_text_preserve_row_and_unaccepted_keys(self):
         self.write_routes(ROUTES)
         commands.open_(self.repo, text="Alpha", objective="alpha", criteria=["a works"])
@@ -521,7 +565,7 @@ class WaitTests(CoreCase):
             ],
         )
         for item in after_all["waits"]:
-            self.assertEqual(set(item), {"objective", "type", "value", "at"})
+            self.assertEqual(set(item), {"objective", "repository", "type", "value", "at"})
             self.assertIsInstance(item["at"], int)
 
         # Plain-text `pod status --all` includes open waits and omits closed gamma.

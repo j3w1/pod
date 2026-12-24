@@ -3198,11 +3198,10 @@ def _format_coordinator_refusal(row: dict) -> str:
     return f"#{row['fact']} {row['objective']} {row['run']} {row['terminal']}: {_line(str(row.get('why') or ''), 160)}"
 
 
-def _waits(state: State, *, with_objective: bool = False) -> list[dict]:
+def _waits(state: State) -> list[dict]:
     """Derived active waits from the objective log, in log order."""
     return [
         {
-            **({"objective": state.id} if with_objective else {}),
             "type": fact["type"],
             "value": fact["value"],
             "at": _epoch(fact.get("at")),
@@ -3218,10 +3217,10 @@ def _format_waits(rows: list[dict]) -> str:
 
 def _format_listing_waits(rows: list[dict]) -> list[str]:
     """Plain-text status lines for active waits across open objectives."""
-    grouped: dict[str, list[str]] = {}
+    grouped: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
-        grouped.setdefault(row["objective"], []).append(f"{row['type']}:{row['value']}")
-    return [f"{objective}: {' '.join(items)}" for objective, items in grouped.items()]
+        grouped.setdefault((row["repository"], row["objective"]), []).append(row)
+    return [f"{repository} {objective}: {_format_waits(items)}" for (repository, objective), items in grouped.items()]
 
 
 def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool = False) -> dict:
@@ -3279,8 +3278,9 @@ def listing(*, typed: bool = False) -> dict:
                                     for row in state.assignments.values() if not row.get("void") and not state.result(row["id"])]}
         if typed:
             objective["assignment_records"], objective["events"] = _assignment_records(state)
-        refusals.extend(_coordinator_refusals(state))
-        waits.extend(_waits(state, with_objective=True))
+        named = {"objective": state.id, "repository": objective["repository"]}
+        refusals.extend({**named, **row} for row in _coordinator_refusals(state))
+        waits.extend({**named, **row} for row in _waits(state))
         rows.append(objective)
     result = {"schema": "pod-objectives/v1", "objectives": rows}
     if typed:
@@ -3289,7 +3289,7 @@ def listing(*, typed: bool = False) -> dict:
             result["waits"] = waits
     else:
         if refusals:
-            result["coordinator_refusals"] = [_format_coordinator_refusal(row) for row in refusals]
+            result["coordinator_refusals"] = [f"{row['repository']} {_format_coordinator_refusal(row)}" for row in refusals]
         if waits:
             result["waits"] = _format_listing_waits(waits)
     return result

@@ -270,8 +270,9 @@ number without appending. The appended `coordinator_refused` fact (`why` strippe
 overlays. `pod status --json` and `pod status --all --json` surface recorded refusals in a
 top-level `coordinator_refusals: [{objective, run, terminal, fact, why, at}]` list (`fact` is the
 fact number, `at` is epoch seconds or null, always present and empty when none; plain-text status
-prints one line per refusal), leaving objective rows, `unaccepted[]`, `assignment_records[]` and
-event kinds unchanged.
+prints one line per refusal). With `--all`, each row also has `repository`, the objective row's
+value, and each plain-text line starts with it. This leaves objective rows, `unaccepted[]`,
+`assignment_records[]` and event kinds unchanged.
 
 Structured waits on an open objective are recorded with repeatable `pod record --wait TYPE:VALUE`
 and cleared with repeatable `pod record --clear-wait TYPE:VALUE` under the folder/worktree guard
@@ -290,9 +291,11 @@ the active set in log order (exact `TYPE:VALUE` match; re-setting re-adds with t
 timestamp), and stores and shows waits without interpreting them. Single-objective
 `pod status --json` exposes top-level `waits: [{type, value, at}]` (always present, `[]` when none;
 plain-text status shows one line `waits: TYPE:VALUE …`), and `pod status --all --json` exposes
-top-level `waits: [{objective, type, value, at}]` beside `coordinator_refusals` only when at least
-one listed objective has an active wait (`at` is epoch seconds of the setting fact), leaving
-objective rows, `unaccepted[]`, `assignment_records[]` and event kinds unchanged.
+top-level `waits: [{objective, repository, type, value, at}]` beside `coordinator_refusals` only
+when at least one listed objective has an active wait (`at` is epoch seconds of the setting fact,
+`repository` is the objective row's value; plain text shows one
+`REPOSITORY OBJECTIVE: TYPE:VALUE …` line per objective), leaving objective rows,
+`unaccepted[]`, `assignment_records[]` and event kinds unchanged.
 
 - `pod resume` takes the destination objective lock first, then the rebinding lock exclusively.
   `run-use` can unbind retained Runs beyond the one visible through `run-current`. The exclusive
