@@ -450,7 +450,9 @@ each finding may carry an optional `"basis": "a" | "b" | "advisory"` (any other 
 normalised to absent, and `basis` is stored on the finding row only when given). `pod status`,
 `pod resume` and `pod accept` show the basis when present, mark required findings without one as
 `basis: none`, and add nothing to advisory findings without one. In a first review the basis is
-only shown.
+only shown. Only file content in the commit closes a finding, so the brief of a review of a commit
+says that a required finding is about a file of the commit, and that a remark on text outside it,
+such as the pull request description, is advisory.
 
 A review dispatched on a commit while a required finding from an earlier review of the objective
 is open is a **correction review**. Pod decides this at dispatch, records the open finding ids as

@@ -385,6 +385,10 @@ def packet(state: State, assignment: dict, spec: str) -> str:
                   + ". There is no commit." if in_folder else f"- Review commit {assignment['base']}, these paths: " + ", ".join(paths_),
                   "- Report every finding in one pass. Do not change any file; the writer makes corrections.",
                   "- Mark a finding required only when the change must not merge without it.",
+                  *([] if in_folder else [
+                      "- A required finding is about a file of the commit. If something has to be written down, name the path of "
+                      "the file that should hold it. A remark on text outside the commit, such as the pull request description, "
+                      "is advisory."]),
                   "- `outcome` says whether you completed the review; `verdict` says whether the change passes.",
                   "- Include brief `notes` (checked invariants or partial progress) in your result JSON so findings persist across handoffs."]
         if assignment.get("corrects"):
