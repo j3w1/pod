@@ -9,7 +9,7 @@ a repeated call after a lost response settles what happened instead of doing it 
 from pathlib import Path
 import time
 
-from . import cleanup, github, gitio, issue, log, overlays, project, proof, routefile, verifier
+from . import cleanup, ending, github, gitio, issue, log, overlays, project, proof, routefile, verifier
 from .errors import PodError
 from .state import State, fold
 
@@ -183,7 +183,8 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
             from .commands import _notify_closed, _target_head
             _notify_closed(writer, state)
             result = {"objective": state.id, "state": "closed",
-                      **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver")}
+                      **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver"),
+                      **ending.finish(writer, target, root, again="pod deliver")}
             closed = True
         else:
             verdict = evaluate(root, state)
@@ -202,7 +203,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                                            merge_commit=((request or {}).get("mergeCommit") or {}).get("oid") if landed else None))
                     delivered = True
             if delivered:
-                result = _report(writer, root, candidate, request, verdict["target_head"])
+                result = _report(writer, target, root, candidate, request, verdict["target_head"])
                 closed = result.get("state") == "closed"
             else:
                 if not verdict["pass"]:
@@ -231,14 +232,16 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                                    fix="run `pod deliver` again; it reads GitHub first and never merges twice")
                 writer.append(_outcome(ident, True, "pull request merged", merge_commit=(after.get("mergeCommit") or {}).get("oid")))
                 result = {"merge_commit": (after.get("mergeCommit") or {}).get("oid"),
-                          **_report(writer, root, candidate, after, verdict["target_head"])}
+                          **_report(writer, target, root, candidate, after, verdict["target_head"])}
                 closed = result.get("state") == "closed"
     if closed:
         overlays.evaluate()
+    if routefile.load().close_out and (rows := ending.landed_open(root, only=target.parent.name)["objectives"]):
+        result["landed_open"] = rows
     return result
 
 
-def _report(writer, root: Path, candidate: str, request: dict | None, target_head: str | None) -> dict:
+def _report(writer, target: Path, root: Path, candidate: str, request: dict | None, target_head: str | None) -> dict:
     """What a delivery left behind it: the issue updated, and, once the objective is closed, its workers and
     worktrees released. Neither can undo the merge; what could not be done is said and tried again next time."""
     state = fold(writer.entries)
@@ -251,6 +254,7 @@ def _report(writer, root: Path, candidate: str, request: dict | None, target_hea
     if state.closed:
         tidied = cleanup.tidy(writer, root, state, target_head=target_head, again="pod deliver")
         result.update({**tidied, **({"next": result.get("next") or tidied["next"]} if tidied.get("next") else {})})
+        result.update(ending.finish(writer, target, root, again="pod deliver"))
     return result
 
 
@@ -260,9 +264,7 @@ def _on_target(root: Path, state: State, candidate: str, head: str | None) -> bo
     The candidate must be a commit this objective recorded work or proof for, and Git must show
     it on the target. A branch that merely sits on the target proves no delivery.
     """
-    known = {fact.get(key) for fact in state.facts if fact["fact"] in ("result", "review", "authorization", "ci")
-             for key in ("commit", "integrated_at", "candidate")} - {None}
-    return bool(head) and candidate in known and candidate != state.objective.get("base") and gitio.is_ancestor(root, candidate, head)
+    return bool(head) and candidate in ending.recorded(state) and gitio.is_ancestor(root, candidate, head)
 
 
 def issue_owed(state: State) -> tuple[list[dict], list[dict]]:

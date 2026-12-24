@@ -96,6 +96,13 @@ def criteria(body: str) -> list[dict]:
     return found
 
 
+def boxes(body: str) -> list[str]:
+    """The mark of every checklist box anywhere in the body, a quoted one included: a space when it is not ticked."""
+    lines = (body or "").split("\n")
+    found = [re.match(r"[\s>]*" + BULLET + r"\[([ xX])\]\s", line) for line, prose in zip(lines, _prose(lines)) if prose]
+    return [box[1] for box in found if box]
+
+
 def tick(body: str, lines: list[int]) -> str:
     """The body with those checklist lines ticked and not one other character changed."""
     rows = body.split("\n")

@@ -480,6 +480,7 @@ def _apply_ended_locked(
                     or result.merge_authorization != current.merge_authorization
                     or result.review_cap != current.review_cap
                     or result.review_auto_round != current.review_auto_round
+                    or result.close_out != current.close_out
                     or result.max_active_workers != current.max_active_workers
                     or result.max_active_workers_by_role != current.max_active_workers_by_role
                     or result.authorization_verifier != current.authorization_verifier

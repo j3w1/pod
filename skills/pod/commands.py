@@ -18,7 +18,7 @@ import subprocess
 import sys
 import unicodedata
 
-from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, project, proof, results, routefile, verifier
+from . import capacity, cleanup, ending, github, gitio, issue, log, orca, overlays, project, proof, results, routefile, verifier
 from .errors import PodError
 from .state import ROLES, State, apply, fold
 
@@ -2915,8 +2915,9 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         closed = after.closed
         if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
             _notify_closed(writer, after)
-            result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
-                                       again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
+            again = f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"
+            result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after), again=again))
+            result.update(ending.finish(writer, target, root, again=again))
     if closed:
         overlays.evaluate()
     return result
@@ -3599,18 +3600,19 @@ def _missing_checkout(path: object) -> bool:
     return False
 
 
-def _orphan_drop(state: State, shown: dict, words: str | None) -> dict | None:
-    """Check the issue, checkout and authority for an unowned Git objective."""
+def _orphan_drop(state: State, shown: dict, words: str | None, root: Path) -> dict | None:
+    """Check the issue and checkout, or that the work landed, and the authority for an unowned Git objective."""
     info = state.objective
     repository, worktree = info.get("repository"), info.get("worktree")
     source = info.get("source") or {}
     number, source_repo = source.get("number"), source.get("repository")
-    if (folder(state) or not repository
+    commit = ending.landed(root, state) if repository and routefile.load().close_out else None
+    if not commit and (folder(state) or not repository
             or source.get("kind") != "issue" or not source_repo or type(number) is not int or number <= 0
             or not _missing_checkout(worktree)):
         return None
-    issue_row = github.issue(source_repo, number)
-    if not isinstance(issue_row, dict) or issue_row.get("number") != number or issue_row.get("state") != "CLOSED":
+    issue_row = None if commit else github.issue(source_repo, number)
+    if not commit and (not isinstance(issue_row, dict) or issue_row.get("number") != number or issue_row.get("state") != "CLOSED"):
         return None
     owner_words = _seat_words(words)
     run = shown["id"]
@@ -3622,12 +3624,12 @@ def _orphan_drop(state: State, shown: dict, words: str | None) -> dict | None:
     # The external reads can take time. Recheck the Run binding and the path before recording the drop.
     latest = orca.run_show(run)
     if (latest["coordinator_handle"] is not None or latest["consumer_generation"] != shown["consumer_generation"]
-            or not _missing_checkout(worktree)):
+            or not (commit or _missing_checkout(worktree))):
         return None
-    return {"run_unowned": {"run": run, "orca": "no_coordinator"}, **owner_words}
+    return {"run_unowned": {"run": run, "orca": "no_coordinator"}, **({"landed": commit} if commit else {}), **owner_words}
 
 
-def _drop_proof(state: State, here: dict | None, *, explicit: bool, words: str | None) -> dict:
+def _drop_proof(state: State, here: dict | None, *, explicit: bool, words: str | None, root: Path) -> dict:
     """Check ownership and the narrowly scoped exceptions to it."""
     gone = _gone_workspace(state, here, command="drop")
     if gone:
@@ -3648,8 +3650,11 @@ def _drop_proof(state: State, here: dict | None, *, explicit: bool, words: str |
                     and "coordinator_handle" in shown and shown["coordinator_handle"] is None):
                 if state.seat:
                     return {"run_unowned": {"run": run, "orca": "no_coordinator"}}
-                if explicit and (orphan := _orphan_drop(state, shown, words)) is not None:
+                if explicit and (orphan := _orphan_drop(state, shown, words, root)) is not None:
                     return orphan
+            elif explicit and routefile.load().close_out and isinstance(shown, dict) and shown.get("coordinator_handle"):
+                raise PodError("not_current_owner", f"Terminal {shown['coordinator_handle']} coordinates objective {state.id}'s Run "
+                               f"{run}.", fix=f"let that conversation end it, or run `pod resume --objective {state.id}` to take it over")
         raise
     return {}
 
@@ -3661,7 +3666,7 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
     that proof is recorded with the drop."""
     target, root, here = _drop_target(cwd, objective)
     with _write_objective(target) as (writer, state):
-        proof = _drop_proof(state, here, explicit=objective is not None, words=words)
+        proof = _drop_proof(state, here, explicit=objective is not None, words=words, root=root)
         seat_words = _seat_words(words) if state.seat else {}
         if state.seat and (not state.dropped or "run_unowned" in proof) and not seat_words:
             raise PodError(
@@ -3682,5 +3687,6 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
         else:
             result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
                                        again=f"pod drop --objective {state.id} --why …"))
+        result.update(ending.finish(writer, target, root, again=f"pod drop --objective {state.id} --why …"))
     overlays.evaluate()
     return result
