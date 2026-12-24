@@ -47,6 +47,14 @@ class DispatchTests(CoreCase):
         self.assertEqual(row["packet"], hashlib.sha256(task["spec"].encode()).hexdigest())
         self.assertNotIn("spec", row)                # the task text is Orca's; Pod keeps its digest
 
+    def test_a_review_brief_says_a_required_finding_is_about_a_file_of_the_commit(self):
+        self.commit({"src/a.py": "a\n"})
+        started = self.start(role="review", route="codex/sol/high", reason="test route")
+        spec = self.orca()["tasks"][started["task"]]["spec"]
+        self.assertIn("A required finding is about a file of the commit.", spec)
+        self.assertIn("name the path of the file that should hold it", spec)
+        self.assertIn("such as the pull request description, is advisory", spec)
+
     def test_status_lists_typed_routes_and_events_next_to_the_strings(self):
         self.start(paths_=["src/"], route="codex/sol/high", reason="test route", title="typed status")
         view = commands.status(self.repo, None, remote=False, typed=True)
