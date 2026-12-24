@@ -408,7 +408,9 @@ class LineageTests(CoreCase):
         commands.open_(self.repo, text="Continue it", objective="child", continues="parent")
         self.commit({"a.py": "2\n"})
         passed = commands.dispatch(self.repo, "child", **ask)
+        commands.resume(self.repo, "parent")
         self.reviewed("parent", "fail", "3\n")                          # dispatched later, recorded earlier
+        commands.resume(self.repo, "child")
         self.finish(passed["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         commands.accept(self.repo, "child", passed["assignment"])
         self.assertEqual(self.rounds("child")["failed"], 2)
