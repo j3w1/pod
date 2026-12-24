@@ -134,11 +134,12 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     its review. A second opinion on the same content does not overrule a finding, a carried review never closes one, and bringing the offending content back reopens it. Neither does a review whose
     own required finding on that path was changed to advisory. Otherwise only a waiver closes it.
 
-    A correction review may mark the finding instead, and then only its mark speaks for that review.
-    Still open raises the finding on the content that review read as well, and whatever closes the
-    finding must differ from every content it was raised on: once a review said still open, a change
-    to some other file is no correction, even when the finding's own file is gone. Fixed closes it
-    through the files the mark names, wherever they are (`_unfixed`).
+    A correction review may mark the finding. Still open keeps it open for that review, and raises the finding
+    on the content that review read as well, and whatever closes the finding must differ from every content
+    it was raised on: once a review said still open, a change to some other file is no correction, even when
+    the finding's own file is gone. Fixed closes it through the files the mark names, wherever they are.
+    When they did not bear it out on the commit the review read (`_unfixed`), the review counts as if it had
+    no mark; when they did and no longer do, the review closes nothing.
     """
     reviews = state.of("review")
     trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
@@ -151,23 +152,26 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
             at = locations[review["n"]][finding["path"]] if finding.get("path") else None
             wanted = review["paths"] if at is None else [at]
             marks = {other["n"]: row for other in later for row in other.get("marks") or [] if row["finding"] == finding["id"]}
-            raised = [review["commit"], *(other["commit"] for other in later
-                                          if other["n"] in marks and not marks[other["n"]]["fixed"])]
+            still = {other["n"]: other["commit"] for other in later if other["n"] in marks and not marks[other["n"]]["fixed"]}
+            raised = [review["commit"], *still.values()]
             closed = f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived else None
             unfixed = None
             for other in later if closed is None else ():
                 mark = marks.get(other["n"])
+                if mark and not mark["fixed"]:
+                    continue
                 if mark:
-                    if not mark["fixed"]:
-                        continue
                     unfixed = _unfixed(cwd, raised, other, mark["files"], candidate, locations, trees)
                     if unfixed is None:
                         closed = f"fixed in entry {other['n']}"
                         break
-                elif (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
-                      and not _lowered_on(other, wanted, locations)
-                      and _corrected(cwd, raised[0], other, wanted, candidate, trees)
-                      and all(_corrected(cwd, commit, other["commit"], wanted, candidate, trees) for commit in raised[1:])):
+                    known = [review["commit"], *(commit for n, commit in still.items() if n < other["n"])]
+                    if _unfixed(cwd, known, other, mark["files"], other["commit"], locations, trees) is None:
+                        continue             # it held on what the review read: the fix it named is gone since
+                if (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
+                        and not _lowered_on(other, wanted, locations)
+                        and _corrected(cwd, raised[0], other, wanted, candidate, trees)
+                        and all(_corrected(cwd, commit, other["commit"], wanted, candidate, trees) for commit in raised[1:])):
                     closed = f"passed in entry {other['n']}"
                     break
             rows.append({**finding, "review": review["n"], "open": closed is None, "closed": closed,

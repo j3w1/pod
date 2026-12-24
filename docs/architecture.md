@@ -107,17 +107,21 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   that review changed since the original review and the candidate still holds those reviewed
   contents. A second opinion on the same content and a carried review close nothing, and
   bringing the content back reopens it.
-- A review dispatched while required findings are open is told which (`corrects` on its
-  assignment), and its result may mark each one: `"marks": [{"finding", "fixed", "files"}]`, kept
-  on the review fact. For a marked finding the mark replaces the rule above for that review.
-  `fixed: true` closes it when the review is completed and independent, names at least one file,
-  and every named file changed since the finding was raised, is among the review's paths with
-  nothing required on it, and is in the candidate as reviewed. `fixed: false` raises the finding
-  on the content that review read as well: whatever closes it must differ from every content it was
-  raised on, so neither a second opinion nor putting earlier content back does. Nor does a change
-  to another file when the finding's own file was absent at that review: the absent-path case above
-  no longer applies, and only a fixed mark or new content at its path closes it. A finding with no
-  mark, and every record made before marks existed, follows the rule above.
+- A review dispatched while required findings are open is told which (`corrects` on its assignment),
+  and its result may mark each one: `"marks": [{"finding", "fixed", "files"}]`, kept on the review
+  fact. `fixed: true` closes it when the review is completed and independent, names at least one
+  file, and every named file changed since the finding was raised, is among the review's paths
+  with nothing required on it, and is in the candidate as reviewed. When that does not hold on the
+  commit the review read, the review counts as if it had no mark and the rule above decides; if
+  the finding stays open, `pod accept` says why the mark does not count. A mark that held there
+  and no longer does, because a named file changed again, reopens the finding whatever the rule
+  above says. `fixed: false` keeps the finding open for that review, whatever the rule above says,
+  and raises it on the content that review read as well: whatever closes it must differ from every
+  content it was raised on, so neither a second opinion nor putting earlier content back does. Nor
+  does a change to another file when the finding's own file was absent at that review: the
+  absent-path case above no longer applies, and only a fixed mark or new content at its path
+  closes it. A finding with no mark, and every record made before marks existed, follows the rule
+  above.
 - A waiver always carries the person's words; `merge_authorization` does not cover it. Waivers
   recorded without words by earlier versions keep their effect.
 - `proof.finding_closed(cwd, state, finding, candidate)` answers for a host's own gate what closed

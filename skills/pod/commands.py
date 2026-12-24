@@ -413,7 +413,8 @@ def packet(state: State, assignment: dict, spec: str) -> str:
                         for row in review["findings"] if row["id"] in corrects), "",
                       "Check each one against this commit and add your answers to the result object:", "", MARKS_FORMAT, "",
                       "- Fixed: name every file whose change fixed it, even when that is not the file the finding names. Name only",
-                      "  paths you review here that changed since the finding was raised; any other name keeps the finding open.",
+                      "  paths you review here that changed since the finding was raised; with any other name the mark does not",
+                      "  count, and the review then speaks for the finding as if you had left it out.",
                       "- Still open: also report what remains as a required finding, on the file that must change, with the",
                       "  earlier finding's id as its `basis`.",
                       "- Leave out a finding you could not check, and say so in `notes`.", ""]
