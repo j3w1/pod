@@ -864,7 +864,9 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   work passed, was dispatched and recorded after every failed one, and no required finding is open
   on the commit it reviewed or none is open on the candidate to be reviewed (HEAD when no commit is
   given). One of the two is enough: a later merge may touch a file that once had a finding, and the
-  pass may have read another branch of the same work, where such a file has other content. The
+  pass may have read another branch of the same work, where such a file has other content.
+  `pod status` and `pod record` always judge HEAD, so run them from a checkout of the commit to be
+  reviewed. The
   reviews of the whole line are judged together in time order, so a review in one objective can close
   a finding of another. The failed rounds stay
   counted, so a failed next review puts the work back at the cap with the same ways on, and a pass

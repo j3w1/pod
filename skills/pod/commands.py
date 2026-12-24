@@ -1472,7 +1472,7 @@ def _problems_left(root: Path, state: State, target: Path, candidate: str | None
 
 
 def _passed_last(state: State, target: Path, root: Path, candidate: str | None = None) -> bool:
-    """Whether the newest counting review of the line of work passed after every failed one and left nothing open.
+    """Whether the newest counting review of the line of work passed after every failed one and nothing is open.
 
     After a failed one means dispatched after it and recorded after it; between two logs a shared second proves
     neither. Nothing may be open on the commit that review read, since a later merge may touch a corrected file, or
@@ -1506,9 +1506,9 @@ def _passed_last(state: State, target: Path, root: Path, candidate: str | None =
                                                    for one, two in ((began, asked), (review, last))):
             return False
     ordered = [{**row[3], "n": index} for index, row in enumerate(sorted(reviews, key=lambda row: row[:3]), 1)]
-    line = State(facts=[*ordered, *waivers])
-    return (not proof.open_required(root, line, last["commit"])
-            or not proof.open_required(root, line, candidate or gitio.commit(root)))
+    line, trees = State(facts=[*ordered, *waivers]), {}
+    return (not proof.open_required(root, line, last["commit"], trees=trees)
+            or not proof.open_required(root, line, candidate or gitio.commit(root), trees=trees))
 
 
 def _review_point(state: State, target: Path, preferences: routefile.Preferences, root: Path,
@@ -2528,7 +2528,7 @@ def _record_nothing_to_cut(writer, state: State, target: Path, root: Path, *, gi
     if rounds["failed"] < rounds["cap"]:
         problem, fix = f"reviews have failed {rounds['failed']} of {rounds['cap']} rounds", "dispatch the next review normally"
     elif allowance and allowance["status"] == "passed":
-        problem, fix = "the newest review passed and left nothing open", "dispatch the next review normally"
+        problem, fix = "the newest review passed and nothing is open on its commit or on HEAD", "dispatch the next review normally"
     elif not rounds["rescope_left"]:
         problem, fix = "the one re-scope is already used or given up", "check `pod status` for the pending decision"
     elif rounds["auto_round_left"] or (allowance and allowance["status"] in ("free", "pending")):

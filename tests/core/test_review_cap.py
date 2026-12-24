@@ -1555,7 +1555,10 @@ class AfterAPassTests(CoreCase):
         self.refused("review_cap", self.start)                          # here the finding is open on both commits
         self.settle(self.start(commit=first, paths_=["a.py"]), "pass")    # the second branch is checked out
         self.pass_on_a_second_branch("head")
+        commands.record(self.repo, None, nothing_to_cut="Every part is needed.")
+        self.assertEqual([row["kind"] for row in self.status()["pending_decisions"]], ["review_cap"])
         self.git(self.repo, "checkout", "-q", "head-one")
+        self.assertEqual(self.status()["pending_decisions"], [])        # status judges what is checked out
         self.assertNotIn("open_required_findings", self.status())
         self.settle(self.start(paths_=["a.py"]), "fail")
         self.assertEqual(self.status()["review_rounds"]["failed"], 3)
