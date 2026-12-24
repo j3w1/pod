@@ -42,6 +42,12 @@ def main_checkout(cwd: Path) -> Path:
     return Path(first[len("worktree "):]) if first.startswith("worktree ") and not bare else root(cwd)
 
 
+def worktrees(cwd: Path) -> list[dict]:
+    """Every worktree Git lists, the main checkout first, as Git's own fields; `locked` holds the reason."""
+    out = git(cwd, "worktree", "list", "--porcelain", "-z").stdout.decode(errors="surrogateescape")
+    return [dict(field.partition(" ")[::2] for field in block.split("\0")) for block in out.split("\0\0") if block]
+
+
 def repository(cwd: Path) -> tuple[str, str | None]:
     """A stable id for this repository's logs, and its GitHub `owner/name` when the origin names one."""
     url = git(cwd, "config", "--get", "remote.origin.url", check=False).stdout.decode().strip()
@@ -100,6 +106,26 @@ def merge_base(cwd: Path, one: str, other: str) -> str | None:
 
 def is_ancestor(cwd: Path, older: str, newer: str) -> bool:
     return git(cwd, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
+def holds(cwd: Path, head: str, work: str) -> bool:
+    """Whether a commit's work is in another: contained, or merging it would leave the other's tree as it is."""
+    if is_ancestor(cwd, work, head):
+        return True
+    done = git(cwd, "merge-tree", "--write-tree", head, work, check=False)
+    return done.returncode == 0 and done.stdout.decode(errors="replace").split("\n")[0] == tree(cwd, head)
+
+
+def remote_branch(cwd: Path, name: str) -> tuple[str | None, str | None]:
+    """The remote's default branch and the commit its branch `name` is at, read now; None for one it does not have."""
+    lines = _text(cwd, "ls-remote", "--symref", "origin", "HEAD", f"refs/heads/{name}").splitlines()
+    refs = {ref: value for value, _, ref in (line.partition("\t") for line in lines) if ref != "HEAD" or value.startswith("ref: ")}
+    return refs.get("HEAD", "").removeprefix("ref: refs/heads/") or None, refs.get(f"refs/heads/{name}")
+
+
+def ignored(cwd: Path) -> list[str]:
+    out = git(cwd, "status", "--porcelain=v1", "-z", "--ignored").stdout.decode(errors="replace")
+    return [item[3:] for item in out.split("\0") if item.startswith("!! ")]
 
 
 def changed(cwd: Path, base: str, head: str) -> list[str]:

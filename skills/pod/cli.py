@@ -156,6 +156,7 @@ def parser() -> argparse.ArgumentParser:
     which.add_argument("--all", action="store_true", help="list every open objective on this host (reads no provider)")
     which.add_argument("--results", action="store_true",
                        help="first-pass rate, rounds and minutes per model, over every open and ended objective on this host")
+    one.add_argument("--landed", action="store_true", help="with --all: open objectives whose work is on their target, and what ends each")
     one.add_argument("--local", action="store_true", help="skip live worker status and GitHub reads")
 
     one = command("deliver", "Run the gate and merge the exact candidate, once.")
@@ -164,9 +165,10 @@ def parser() -> argparse.ArgumentParser:
 
     command("resume", "Continue an objective from this conversation.")
     one = command("drop", "Stop an objective. A dropped objective holds nothing.",
-                  rare="Two kinds can be dropped from elsewhere with --objective ID. A Git objective whose issue is closed, whose "
+                  rare="Three kinds can be dropped from elsewhere with --objective ID. A Git objective whose issue is closed, whose "
                        "worktree is gone and whose Run has no coordinator: from another checkout of its repository, by the "
-                       "lead the host verifies or with the owner's --words; its Run and workers stay as they are. A folder "
+                       "lead the host verifies or with the owner's --words; its Run and workers stay as they are. With close_out on, one whose "
+                       "work has landed and whose Run has no coordinator, in the same way. A folder "
                        "objective whose workspace Orca no longer lists: from any terminal.")
     one.add_argument("--why", required=True)
     one.add_argument("--words", help="the owner's words for an orphaned Git objective, or j3w1's or the Director's "
@@ -194,6 +196,7 @@ def _config(edit: bool) -> dict:
             "enabled": found.enabled(), "preferred": found.preferred, "pinned": found.pinned,
             "merge_authorization": found.merge_authorization, "review_cap": found.review_cap,
             "review_auto_round": found.review_auto_round,
+            **({"close_out": True} if found.close_out else {}),
             "review_agents": found.review_agents,
             "paused_agents": found.paused_agents,
             **({"paused_meta": {k: routefile.hold_as_dict(v) for k, v in found.paused_meta.items() if v.has_metadata}}
@@ -221,6 +224,9 @@ def execute(args: argparse.Namespace, cwd: Path) -> dict:
     if name == "status" and args.results:
         from . import results
         return results.per_model(typed=bool(args.json))
+    if name == "status" and args.landed:
+        from . import ending
+        return ending.landed_open(cwd)
     if name == "status" and args.all:
         return commands.listing(typed=bool(args.json))
     if name == "open":
@@ -282,7 +288,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = execute(args, Path.cwd())
         if args.command in ENDS_WITH_NOW and not getattr(args, "dry_run", False):
-            from . import commands
+            from . import commands, ending
+            if not getattr(args, "coordinator_refused", False):          # someone else records that
+                result.update(ending.hold(Path.cwd(), result.get("objective") or args.objective, args.command in ("open", "resume")))
             result["now"] = commands.now(Path.cwd(), args.objective, result)
     except PodError as exc:
         if args.json:

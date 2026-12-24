@@ -176,6 +176,7 @@ class Preferences:
     merge_authorization: str = "person"
     review_cap: int = 2                    # failed review rounds before a re-scope or the person's decision
     review_auto_round: bool = False        # one automatic extra review round at the cap, once per objective
+    close_out: bool = False                # lock an open objective's folder; close its issue and branch once landed
     max_active_workers: int | None = None
     max_active_workers_by_role: dict[str, int] = field(default_factory=dict)
     authorization_verifier: list | None = None
@@ -2047,6 +2048,10 @@ def load_raw(path: Path | None = None) -> Preferences:
             if not isinstance(auto, bool):
                 raise ValueError("review_auto_round must be true or false")
             result.review_auto_round = auto
+        if "close_out" in blocks:
+            result.close_out = None if blocks["close_out"].lines else yamlsubset.scalar(blocks["close_out"].value)
+            if not isinstance(result.close_out, bool):
+                raise ValueError("close_out must be true or false")
         if "max_active_workers" in blocks:
             result.max_active_workers = worker_cap_value(yamlsubset.scalar(blocks["max_active_workers"].value))
         if "max_active_workers_by_role" in blocks:
@@ -2101,7 +2106,7 @@ def load_raw(path: Path | None = None) -> Preferences:
         result.status, result.problem = "invalid", str(exc)
         result.routes, result.preferred, result.pinned = {}, None, None
         result.merge_authorization, result.authorization_verifier, result.review_cap = "person", None, 2
-        result.review_auto_round = False
+        result.review_auto_round = result.close_out = False
         result.review_agents, result.paused_agents, result.paused_meta = [], [], {}
         result.soft_drained_agents, result.soft_drained_meta, result.profiles = [], {}, {}
         result.default_profiles, result.role_holds, result.overlays, result.ended_overlays = {}, {}, [], []

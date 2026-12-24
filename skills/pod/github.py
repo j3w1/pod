@@ -32,7 +32,7 @@ def _json(*args: str):
 
 
 def issue(repository: str, number: int) -> dict:
-    value, problem = _json("issue", "view", str(number), "--repo", repository, "--json", "number,title,body,state,url")
+    value, problem = _json("issue", "view", str(number), "--repo", repository, "--json", "number,title,body,state,url,labels,comments")
     if value is None:
         raise PodError("issue_unreadable", f"Issue {repository}#{number} could not be read: {problem}",
                        fix="check the issue number and `gh auth status`")
@@ -44,6 +44,17 @@ def pull_request(repository: str, selector: str) -> dict | None:
     value, _ = _json("pr", "view", str(selector), "--repo", repository, "--json",
                      "number,state,isDraft,headRefOid,headRefName,baseRefName,mergeCommit,mergedAt,mergeStateStatus,url")
     return value
+
+
+def requests_on(repository: str, branch: str) -> list[int]:
+    """The open pull requests from or into a branch. One that cannot be read is a refusal, never an empty list."""
+    found = []
+    for side in ("--head", "--base"):
+        rows, problem = _json("pr", "list", "--repo", repository, "--state", "open", side, branch, "--json", "number")
+        if rows is None:
+            raise PodError("pull_requests_unreadable", f"The open pull requests on {branch} could not be read: {problem}")
+        found += [row["number"] for row in rows]
+    return found
 
 
 def checks(repository: str, number: int, required: list[str] | None = None) -> dict:
@@ -92,3 +103,7 @@ def edit_issue(repository: str, number: int, body: str) -> bool:
 
 def comment_issue(repository: str, number: int, text: str) -> bool:
     return gh("issue", "comment", str(number), "--repo", repository, "--body-file", "-", stdin=text).returncode == 0
+
+
+def close_issue(repository: str, number: int) -> bool:
+    return gh("issue", "close", str(number), "--repo", repository, "--reason", "completed").returncode == 0

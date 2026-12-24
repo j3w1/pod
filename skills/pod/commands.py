@@ -18,7 +18,7 @@ import subprocess
 import sys
 import unicodedata
 
-from . import capacity, cleanup, github, gitio, issue, log, orca, overlays, project, proof, results, routefile, verifier
+from . import capacity, cleanup, ending, github, gitio, issue, log, orca, overlays, project, proof, results, routefile, verifier
 from .errors import PodError
 from .state import ROLES, State, apply, fold
 
@@ -2917,6 +2917,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             _notify_closed(writer, after)
             result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
                                        again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
+            result.update(ending.finish(writer, target, root))
     if closed:
         overlays.evaluate()
     return result
@@ -3461,7 +3462,7 @@ def resume(cwd: Path, objective: str | None) -> dict:
     return view(root, state, target)
 
 
-def _notify_closed(writer, state: State) -> None:
+def _notify_closed(writer, state: State, *, left: str | None = None) -> None:
     """Send or settle the closed objective's best-effort handoff under its lock."""
     run = state.objective.get("run")
     if not run:
@@ -3490,7 +3491,7 @@ def _notify_closed(writer, state: State) -> None:
                 return  # A refused Run address can be replaced by a newly reachable coordinator of that Run.
             intent = {"kind": "effect", "effect": "closure_mail", "phase": "intent",
                       "id": state.next_id("w", state.effects), "lead": lead, "recipient": recipient,
-                      "closure": "dropped" if state.dropped else "closed"}
+                      "closure": "dropped" if state.dropped else "closed", **({"left": left} if left else {})}
             if not state.dropped:
                 merge = next((effect["outcome"] for effect in reversed(state.merges()) if state.merged(effect)), {})
                 if merge.get("merge_commit"):
@@ -3500,6 +3501,8 @@ def _notify_closed(writer, state: State) -> None:
         body = f"Pod objective {subject}."
         if intent.get("merge_commit"):
             body += f" Merge commit {intent['merge_commit']}."
+        if intent.get("left"):
+            body += f" {intent['left']}"
         request = orca.request_id(repository, state.id, intent["id"], 1)
         outcome = {}
         # On recovery, a missing receipt can be pruned or scoped to an earlier caller.
@@ -3599,17 +3602,17 @@ def _missing_checkout(path: object) -> bool:
     return False
 
 
-def _orphan_drop(state: State, shown: dict, words: str | None) -> dict | None:
-    """Check the issue, checkout and authority for an unowned Git objective."""
+def _orphan_drop(state: State, shown: dict, words: str | None, commit: str | None = None) -> dict | None:
+    """Check the authority for an unowned Git objective, and its issue and checkout unless its work landed as `commit`."""
     info = state.objective
     repository, worktree = info.get("repository"), info.get("worktree")
     source = info.get("source") or {}
     number, source_repo = source.get("number"), source.get("repository")
-    if (folder(state) or not repository
+    if not commit and (folder(state) or not repository
             or source.get("kind") != "issue" or not source_repo or type(number) is not int or number <= 0
             or not _missing_checkout(worktree)):
         return None
-    issue_row = github.issue(source_repo, number)
+    issue_row = {"number": number, "state": "CLOSED"} if commit else github.issue(source_repo, number)   # landed work needs no such proof
     if not isinstance(issue_row, dict) or issue_row.get("number") != number or issue_row.get("state") != "CLOSED":
         return None
     owner_words = _seat_words(words)
@@ -3622,12 +3625,12 @@ def _orphan_drop(state: State, shown: dict, words: str | None) -> dict | None:
     # The external reads can take time. Recheck the Run binding and the path before recording the drop.
     latest = orca.run_show(run)
     if (latest["coordinator_handle"] is not None or latest["consumer_generation"] != shown["consumer_generation"]
-            or not _missing_checkout(worktree)):
+            or not (commit or _missing_checkout(worktree))):
         return None
-    return {"run_unowned": {"run": run, "orca": "no_coordinator"}, **owner_words}
+    return {"run_unowned": {"run": run, "orca": "no_coordinator"}, **({"landed": commit} if commit else {}), **owner_words}
 
 
-def _drop_proof(state: State, here: dict | None, *, explicit: bool, words: str | None) -> dict:
+def _drop_proof(state: State, here: dict | None, *, explicit: bool, words: str | None, root: Path) -> dict:
     """Check ownership and the narrowly scoped exceptions to it."""
     gone = _gone_workspace(state, here, command="drop")
     if gone:
@@ -3650,6 +3653,12 @@ def _drop_proof(state: State, here: dict | None, *, explicit: bool, words: str |
                     return {"run_unowned": {"run": run, "orca": "no_coordinator"}}
                 if explicit and (orphan := _orphan_drop(state, shown, words)) is not None:
                     return orphan
+                commit = ending.landed(root, state) if explicit and routefile.load().close_out else None
+                if commit and (orphan := _orphan_drop(state, shown, words, commit)) is not None:
+                    return orphan
+            elif explicit and routefile.load().close_out and isinstance(shown, dict) and shown.get("coordinator_handle"):
+                raise PodError("not_current_owner", f"Terminal {shown['coordinator_handle']} coordinates objective {state.id}'s Run "
+                               f"{run}.", fix=f"let that conversation end it, or run `pod resume --objective {state.id}` to take it over")
         raise
     return {}
 
@@ -3661,7 +3670,7 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
     that proof is recorded with the drop."""
     target, root, here = _drop_target(cwd, objective)
     with _write_objective(target) as (writer, state):
-        proof = _drop_proof(state, here, explicit=objective is not None, words=words)
+        proof = _drop_proof(state, here, explicit=objective is not None, words=words, root=root)
         seat_words = _seat_words(words) if state.seat else {}
         if state.seat and (not state.dropped or "run_unowned" in proof) and not seat_words:
             raise PodError(
@@ -3673,7 +3682,6 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
             writer.append({"kind": "objective", "dropped": True, "why": why,
                            **proof, **seat_words})
             state = fold(writer.entries)
-        _notify_closed(writer, state)
         result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_gone']['run']} is gone"]}
@@ -3682,5 +3690,8 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
         else:
             result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
                                        again=f"pod drop --objective {state.id} --why …"))
+        result.update(ending.finish(writer, target, root))
+        ended = result.get("ended", {})
+        _notify_closed(writer, state, left=ended.get("not_landed") or ended.get("unfinished"))
     overlays.evaluate()
     return result

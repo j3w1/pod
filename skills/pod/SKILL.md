@@ -123,6 +123,10 @@ every changed path needs a passing review by a worker that changed nothing.
 - An objective closes by itself when its delivery is merged and no criterion is open. The command
   that ends it releases its finished workers and removes the clean, delivered worktrees Orca made
   for it. Deal with what it lists as kept and run it again, or leave it. Never force a removal.
+- With the person's `close_out` on, Pod locks the folder while the objective is open and, once its work is on the
+  target, closes the issue, deletes the GitHub branch and unlocks the folder. `ended` says what it did or why not. When `next`
+  names a command, run it again. Work that landed without `pod deliver` ends with `pod drop`;
+  `pod status --all --landed` lists what is still open.
 
 ## Routes and models
 
