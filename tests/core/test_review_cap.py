@@ -378,6 +378,42 @@ class LineageTests(CoreCase):
                 self.refused("review_cap", commands.dispatch, self.repo, second, **ask)
                 commands.drop(self.repo, second, why="next case")
 
+    def test_in_a_reopened_objective_a_narrow_pass_keeps_the_way_open_and_a_waiver_counts(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        commands.open_(self.repo, source="8", objective="first")
+        for text in ("a\n", "b\n"):
+            self.reviewed("first", "fail", text)
+        commands.drop(self.repo, "first", why="reopen")
+        commands.open_(self.repo, source="8", objective="second")
+        commands.record(self.repo, "second", auto_round=True, why="Narrow fix.")
+
+        def passes(files, findings=(), **options):
+            self.commit(files)
+            started = commands.dispatch(self.repo, "second", role="review", title="r", spec="Review.",
+                                        route="codex/sol/high", reason="r", **options)
+            self.finish(started["task"], {"outcome": "succeeded", "verdict": "pass", "findings": list(findings)})
+            commands.accept(self.repo, "second", started["assignment"])
+        passes({"a.py": "c\n", "other.py": "0\n"}, [{"path": "other.py", "required": True, "basis": "a", "text": "odd"}])
+        self.refused("review_cap", passes, {"other.py": "still\n"})
+        commands.record(self.repo, "second", waive="a1.1", why="accepted", words=WORDS)
+        passes({"other.py": "1\n"}, paths_=["other.py"])                # it never looks at a.py, which is unchanged
+        passes({"other.py": "2\n"}, paths_=["other.py"])
+        self.reviewed("second", "fail", "d\n")
+        self.refused("review_cap", passes, {"other.py": "3\n"})
+
+    def test_a_failure_in_another_log_dispatched_after_the_pass_keeps_the_way_closed(self):
+        ask = dict(role="review", title="r", spec="Review.", route="codex/sol/high", reason="r")
+        commands.open_(self.repo, text="Make the widget", objective="parent")
+        self.reviewed("parent", "fail", "1\n")
+        commands.open_(self.repo, text="Continue it", objective="child", continues="parent")
+        self.commit({"a.py": "2\n"})
+        passed = commands.dispatch(self.repo, "child", **ask)
+        self.reviewed("parent", "fail", "3\n")                          # dispatched later, recorded earlier
+        self.finish(passed["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, "child", passed["assignment"])
+        self.assertEqual(self.rounds("child")["failed"], 2)
+        self.refused("review_cap", commands.dispatch, self.repo, "child", **ask)
+
     def test_every_objective_of_a_line_sees_the_same_count_while_the_one_it_continues_is_open(self):
         commands.open_(self.repo, source="8", objective="parent")
         self.reviewed("parent", "fail", "a\n")
@@ -1477,6 +1513,18 @@ class AfterAPassTests(CoreCase):
         failed, passed = self.two_running("incomplete")
         self.settle(failed, "fail")
         self.settle(passed, "pass", outcome="failed")
+        self.refused("review_cap", self.start)
+
+    def test_a_reviewed_commit_that_is_gone_stays_refused_and_status_still_answers(self):
+        import json
+        from pod import log
+        failed, passed = self.two_running("gone")
+        self.settle(failed, "fail")
+        self.settle(passed, "pass")
+        entries = self.entries("gone")
+        next(row for row in entries if row.get("fact") == "review")["commit"] = "0" * 40
+        log.path("acme--widgets", "gone").write_text("".join(json.dumps(row) + "\n" for row in entries))
+        self.assertEqual(self.status()["review_rounds"]["failed"], 2)
         self.refused("review_cap", self.start)
 
     def test_a_carried_pass_opens_nothing(self):

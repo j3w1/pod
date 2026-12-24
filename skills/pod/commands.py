@@ -1476,15 +1476,23 @@ def _passed_last(state: State, target: Path, root: Path) -> bool:
 
     After a failed one means dispatched after it and recorded after it; between two logs a shared second proves
     neither. What is open is judged on the commit that review read, since a later merge may touch a corrected file,
-    and in the line's other logs this review closes a finding as it would in its own. A carried pass is the
-    coordinator's own record and opens nothing, and a folder review read no commit."""
-    line, rows = _lineage(state, target), []
-    for name, one in line:
+    and over the reviews of the whole line in time order, so one in this log can close a finding of another. A
+    carried pass is the coordinator's own record and opens nothing, and a folder review read no commit."""
+    rows, reviews, waivers = [], [], []
+    for name, one in _lineage(state, target):
         begun: dict[str, dict] = {}              # each assignment as first recorded, at its dispatch
+        now = ""                                 # never runs back within a log, whose own order is certain
         for entry in one.entries:
+            now = max(now, entry.get("at") or "")
             if entry.get("kind") == "assignment":
                 begun.setdefault(entry["id"], entry)
-            elif _counts(entry) and not (entry.get("carried") and entry["verdict"] == "pass"):
+            elif entry.get("fact") == "waiver":
+                waivers.append({**entry, "finding": f"{name}#{entry['finding']}"})
+            elif entry.get("fact") == "review":  # a finding's id is unique only within its log
+                reviews.append((now, name, entry["n"], {
+                    **entry, "findings": [{**row, "id": f"{name}#{row['id']}"} for row in entry.get("findings", [])],
+                    "marks": [{**row, "finding": f"{name}#{row['finding']}"} for row in entry.get("marks") or []]}))
+            if _counts(entry) and not (entry.get("carried") and entry["verdict"] == "pass"):
                 rows.append((name, begun.get(entry.get("reviewer"), entry), entry))
     if not rows:
         return False
@@ -1496,13 +1504,8 @@ def _passed_last(state: State, target: Path, root: Path) -> bool:
         if review["verdict"] == "fail" and not all(one.get(key) and two.get(key) and one[key] < two[key]
                                                    for one, two in ((began, asked), (review, last))):
             return False
-    trees: dict = {}
-    for name, one in line:
-        if name != owner:                        # finding ids belong to one log, so a mark says nothing in another
-            one = State(facts=[*one.facts, {**last, "n": len(one.entries) + 1, "marks": []}])
-        if proof.open_required(root, one, last["commit"], trees=trees):
-            return False
-    return True
+    ordered = [{**row[3], "n": index} for index, row in enumerate(sorted(reviews, key=lambda row: row[:3]), 1)]
+    return not proof.open_required(root, State(facts=[*ordered, *waivers]), last["commit"])
 
 
 def _review_point(state: State, target: Path, preferences: routefile.Preferences, root: Path,

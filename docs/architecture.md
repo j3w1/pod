@@ -863,11 +863,13 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   At the cap a review may still start after a pass: when the newest counting review of the line of
   work passed, was dispatched and recorded after every failed one, and left no required finding open
   on the commit it reviewed. Pod judges that commit and not the present candidate, since a merge may
-  touch a file that once had a finding. A finding of
-  another objective of the line counts as open unless that review closes it. The failed rounds stay
+  touch a file that once had a finding. The
+  reviews of the whole line are judged together in time order, so a review in one objective can close
+  a finding of another. The failed rounds stay
   counted, so a failed next review puts the work back at the cap with the same ways on, and a pass
   keeps the way open. Meanwhile no decision is pending, and such a review uses neither the re-scope
-  nor a granted automatic round. A pass and a failure in the same second in two logs stay refused. A
+  nor a granted automatic round; a `scope` recorded then still takes the re-scope, as at any cap.
+  Several reviews may start before the first of them is settled, as below the cap. A pass and a failure in the same second in two logs stay refused. A
   carried pass never opens this way. Neither does a folder review, which reads no commit.
   Otherwise a review dispatch at the cap is
   refused with `review_cap`. Its fix names two ways on, to split the job or to cut it to the parts
