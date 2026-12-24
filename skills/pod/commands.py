@@ -1471,12 +1471,13 @@ def _problems_left(root: Path, state: State, target: Path, candidate: str | None
     return left
 
 
-def _passed_last(state: State, target: Path, root: Path) -> bool:
+def _passed_last(state: State, target: Path, root: Path, candidate: str | None = None) -> bool:
     """Whether the newest counting review of the line of work passed after every failed one and left nothing open.
 
     After a failed one means dispatched after it and recorded after it; between two logs a shared second proves
-    neither. What is open is judged on the commit that review read, since a later merge may touch a corrected file,
-    and over the reviews of the whole line in time order, so one in this log can close a finding of another. A
+    neither. Nothing may be open on the commit that review read, since a later merge may touch a corrected file, or
+    else on the candidate (HEAD when none is given), since that review may have read another branch. Both are judged
+    over the reviews of the whole line in time order, so one in this log can close a finding of another. A
     carried pass is the coordinator's own record and opens nothing, and a folder review read no commit."""
     rows, reviews, waivers = [], [], []
     for name, one in _lineage(state, target):
@@ -1505,7 +1506,9 @@ def _passed_last(state: State, target: Path, root: Path) -> bool:
                                                    for one, two in ((began, asked), (review, last))):
             return False
     ordered = [{**row[3], "n": index} for index, row in enumerate(sorted(reviews, key=lambda row: row[:3]), 1)]
-    return not proof.open_required(root, State(facts=[*ordered, *waivers]), last["commit"])
+    line = State(facts=[*ordered, *waivers])
+    return (not proof.open_required(root, line, last["commit"])
+            or not proof.open_required(root, line, candidate or gitio.commit(root)))
 
 
 def _review_point(state: State, target: Path, preferences: routefile.Preferences, root: Path,
@@ -1539,7 +1542,7 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     }
     if not at_cap:
         return rounds, [], None
-    if _passed_last(state, target, root):
+    if _passed_last(state, target, root, candidate):
         return rounds, [], {"status": "passed"}
     if allowance and allowance["status"] == "free" and not narrow:
         allowance = {**allowance, "status": "withheld"}
