@@ -44,7 +44,7 @@ def dispatch(argv, env, read_stdin):
         state["issues"][args[2]]["body"] = read_stdin()
         state["edits"] = state.get("edits", 0) + 1
         _save(state_path, state)
-        return 0, "", ""
+        return int("issue edit" in state.get("lost", [])), "", ""
     if what == ["issue", "comment"]:
         state.setdefault("comments", []).append(read_stdin())
         _save(state_path, state)

@@ -546,6 +546,25 @@ class IssueTests(EndingCase):
             self.assertIn("no answer", self.drop()["ended"]["unfinished"])
         self.assert_open(self.drop()["ended"]["issue"], "Pod closed it before, or may have, and it is open")
 
+    def test_pods_own_tick_is_no_change_by_somebody_else_when_its_reply_was_lost(self):
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        self.set_gh(lost=["issue edit"])
+        self.assertIn("did not take", self.drop()["ended"]["unfinished"])
+        self.assertEqual(self.drop()["ended"]["issue"], "closed")
+        self.assertEqual((self.gh()["edits"], len(self.gh()["comments"]), self.gh()["closes"]), (1, 1, 1))
+        self.assertNotIn("left as it is", self.gh()["comments"][0])
+
+    def test_a_change_after_a_tick_whose_reply_was_lost_keeps_the_issue_open(self):
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        self.set_gh(lost=["issue edit"])
+        self.drop()
+        self.change_issue(body=self.gh()["issues"]["5"]["body"] + "One more wish.\n")
+        self.assert_open(self.drop()["ended"]["issue"], "its text changed after the objective opened")
+
     def test_a_comment_whose_reply_was_lost_is_never_posted_twice(self):
         real = github.comment_issue
 

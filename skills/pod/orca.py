@@ -96,12 +96,6 @@ def folder_workspace(path: str) -> dict | None:
     return found if found and found["path"] == path and terminal.get("worktreePath") in (None, path) else None
 
 
-def terminal_folder() -> str | None:
-    """The folder Orca started the calling terminal in, or None outside an Orca terminal."""
-    handle = os.environ.get("ORCA_TERMINAL_HANDLE")
-    return (call("terminal", "show", "--terminal", handle).get("terminal") or {}).get("worktreePath") if handle else None
-
-
 AMBIGUOUS = re.compile(r"(several|multiple|more than one) (folder )?(workspaces|worktrees)|matches several", re.I)
 
 

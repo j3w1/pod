@@ -1,10 +1,9 @@
 """What goes with an objective: its folder is locked while it is open, and once its work has landed
-its issue is closed, its GitHub branch deleted and the folder released.
-
-All that writes is behind the person's `close_out` preference. Whatever is in doubt stays as it is and is
-named; repeating a command does only what is missing.
+its issue is closed, its GitHub branch deleted and the folder released. All that writes is behind the person's
+`close_out` preference. Whatever is in doubt stays as it is and is named.
 """
 
+import os
 from pathlib import Path
 import re
 
@@ -101,15 +100,15 @@ def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
         with _write_objective(target) as (writer, state):
             if state.closed or state.objective.get("workspace_kind") == "folder":
                 return {}
-            known, listed = state.objective.get("folders") or [], gitio.worktrees(root)
-            folders = known
+            known, listed, ours = state.objective.get("folders") or [], gitio.worktrees(root), []
             if arrived or not known:
                 try:
-                    seat = orca.terminal_folder()
+                    handle = os.environ.get("ORCA_TERMINAL_HANDLE")
+                    seat = handle and (orca.call("terminal", "show", "--terminal", handle).get("terminal") or {}).get("worktreePath")
                 except PodError as exc:
                     seat = said.append(f"the folder of this terminal could not be read ({exc.code})")
-                ours = seat in [row["worktree"] for row in listed]              # another repository's folder is its own
-                folders = list(dict.fromkeys([*known, state.objective["worktree"], *([seat] if ours else [])]))
+                ours = [row["worktree"] for row in listed if row["worktree"] == seat]      # another repository's folder is its own
+            folders = list(dict.fromkeys([*known, state.objective["worktree"], *ours]))
             if folders != known:                # recorded first, so that a lock Pod took is one it can find again
                 writer.append({"kind": "objective", "folders": folders})
             said += _lock(root, folders, listed, take=True)
@@ -126,7 +125,7 @@ def finish(writer, target: Path, root: Path) -> dict:
         return {}
     try:
         if on:
-            _settle(writer, target, root, said)
+            _settle(writer, state, target, root, said)
         for folder in folders:
             users = _using(target, _inside(folder))
             locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
@@ -139,9 +138,8 @@ def finish(writer, target: Path, root: Path) -> dict:
     return {"ended": {**said, "lock": locks}}
 
 
-def _settle(writer, target: Path, root: Path, said: dict) -> None:
+def _settle(writer, state: State, target: Path, root: Path, said: dict) -> None:
     """The issue and the branch, each only when the work has landed and nothing else needs it."""
-    state = fold(writer.entries)
     info, commit = state.objective, landed(root, state)
     if commit and not any(state.merged(effect) for effect in state.merges()):       # someone else delivered it
         both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
@@ -169,14 +167,13 @@ def _close_issue(writer, target: Path) -> str:
         raise PodError("issue_owed", "GitHub did not take the issue's tick or comment.")
     if document["state"] != "OPEN":
         return "already closed"
-    updates, boxes = _issue_updates(state), issue.boxes(document["body"])
-    digest = [source["digest"], *(row["digest"] for row in updates if row.get("digest"))][-1]
+    known, boxes = [source["digest"], *(row.get("digest") for row in _issue_updates(state))], issue.boxes(document["body"])
     unmet = [row["id"] for row in state.criteria.values() if row["state"] != "met"]
     labels = [row["name"] for row in document.get("labels") or [] if row["name"].lower().startswith(("wait:", "on-hold:"))]
     users = _using(target, lambda info: _names(info, source))
     why = [text for wrong, text in (
         (unmet, f"{', '.join(unmet)} not met"),
-        (issue.digest(document["body"]) != digest, "its text changed after the objective opened"),
+        (issue.digest(document["body"]) not in known, "its text changed after the objective opened"),
         (" " in boxes, "it has a box that is not ticked"),
         (not boxes and all(row["text"] == source["title"] for row in state.criteria.values()), "it names no criteria, only a title"),
         (labels, f"it is labelled {', '.join(labels)}"),

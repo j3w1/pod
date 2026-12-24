@@ -280,8 +280,8 @@ def issue_owed(state: State) -> tuple[list[dict], list[dict]]:
 
 
 def _issue_updates(state: State) -> list[dict]:
-    return [effect["outcome"] for effect in state.effects.values()
-            if effect["intent"]["effect"] == "issue_update" and effect["outcome"]]
+    return [effect["outcome"] or {"digest": effect["intent"].get("digest")} for effect in state.effects.values()
+            if effect["intent"]["effect"] == "issue_update"]           # one without an answer: only the text it may have written
 
 
 def _update_issue(writer, state: State, request: dict | None) -> dict:
@@ -295,23 +295,24 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
     if not to_tick and not to_comment:
         return {}
     known = [source["digest"]] + [outcome["digest"] for outcome in _issue_updates(state) if outcome.get("digest")]
-    tried = {row for effect in state.effects.values() for row in effect["intent"].get("comment", [])}
     ident = state.next_id("u", state.effects)
-    writer.append({"kind": "effect", "effect": "issue_update", "phase": "intent", "id": ident,
-                   "tick": [row["id"] for row in to_tick], "comment": [row["id"] for row in to_comment]})
     document = github.issue(source["repository"], source["number"])
-    outcome = {"kind": "effect", "effect": "issue_update", "phase": "outcome", "id": ident, "ticked": [], "commented": []}
-    changed = bool(to_tick) and issue.digest(document["body"]) != known[-1]
+    changed = bool(to_tick) and issue.digest(document["body"]) not in known
+    body = issue.tick(document["body"], [row["line"] for row in to_tick if not changed])
+    wrote = {"digest": issue.digest(body)} if to_tick and not changed else {}      # kept first, so that Pod knows its own edit again
+    writer.append({"kind": "effect", "effect": "issue_update", "phase": "intent", "id": ident, **wrote,
+                   "tick": [row["id"] for row in to_tick], "comment": [row["id"] for row in to_comment]})
+    outcome = {"kind": "effect", "effect": "issue_update", "phase": "outcome", "id": ident, "ticked": [], "commented": [], **wrote}
     if to_tick and changed:
         outcome["ticked"] = [row["id"] for row in to_tick]       # settled: a text the person changed is left as it is
         outcome["left_unedited"] = True
     elif to_tick:
-        body = issue.tick(document["body"], [row["line"] for row in to_tick])
         if body == document["body"] or github.edit_issue(source["repository"], source["number"], body):
-            outcome["ticked"], outcome["digest"] = [row["id"] for row in to_tick], issue.digest(body)
+            outcome["ticked"] = [row["id"] for row in to_tick]
     lines = {row["id"]: f"- {row['text']}" + (f" ({row['why']})" if row.get("why") else "") for row in to_comment}
     posted = "\n".join(row["body"] for row in document.get("comments") or [])          # an earlier reply may have been lost
-    outcome["commented"] = [ident for ident, line in lines.items() if ident in tried and line in posted]
+    outcome["commented"] = [one for one, line in lines.items() if line in posted and any(
+        one in effect["intent"].get("comment", []) for effect in state.effects.values())]
     if fresh := [line for ident, line in lines.items() if ident not in outcome["commented"]]:
         where = f"pull request {request['number']}" if request else "the target branch"
         text = "\n".join([f"Delivered through {where}. Criteria proved:", ""] + fresh + (

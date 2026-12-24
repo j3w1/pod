@@ -609,8 +609,9 @@ command; the reply's `lock` list says what happened.
 **Landed.** Only commits that hold the objective's own changes count: reviewed, checked by the gate, integrated with
 changed paths, or delivered. A commit it only read, discarded, authorized or was opened on proves nothing. The newest
 of them and the tip of the objective's branch must both be on the freshly fetched target: contained in it, or merging
-them (`git merge-tree`) would give the target's own tree. A branch that went on since has not landed. When the target
-cannot be read, nothing is deleted, the locks stay and the reply says so.
+them (`git merge-tree`) would give the target's own tree. A branch that went on since has not landed. After a squash
+merge, later changes to the same lines on the target can hide the work; then the issue and the branch stay. When the
+target cannot be read, nothing is deleted, the locks stay and the reply says so.
 
 **At the end** (`deliver`, `drop`, or a `record` that closes the objective), after the workers are released:
 
@@ -630,8 +631,9 @@ cannot be read, nothing is deleted, the locks stay and the reply says so.
 Work that has not landed only loses its lock; the reply and the closing mail name its branch and folder. A log that
 cannot be read counts as an open objective that uses everything. When a read or a write fails on the way, the locks
 stay and `next` names the command, with its objective, that finishes the rest. It does only what is missing, and
-before it repeats a comment whose reply was lost it reads the issue's comments. Pod removes no folder and no local
-branch: those are Orca's.
+before it repeats a comment whose reply was lost it reads the issue's comments. The text an issue edit is about to
+write is recorded first, so that Pod's own tick is never taken for somebody's change. Pod removes no folder and no
+local branch: those are Orca's.
 
 **From elsewhere.** `pod drop --objective ID` from another checkout of the repository also ends an objective whose work
 has landed and whose Run has no coordinator, under the same authority as an orphaned one (the `drop-orphan` request or
