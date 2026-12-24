@@ -129,8 +129,10 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   closed it (the finding's own path, or the files a fixed mark names) exactly as that merge base has them; and
   in none of them is what the fix changed, content or file mode, again as it was where the finding was raised
   or marked still open. For a file that stayed absent, the other changed files of the closing review count
-  too. The newest such commit decides. The finding stays open when Git cannot answer, when the commit is no
-  newer than the fault, or when a review recorded later marked it still open. The closing keeps its words
+  too. The newest such commit decides. The finding stays open when Git cannot answer, when the commit does not
+  have every commit the finding was raised or marked still open on in its history (it is older than the fault, beside
+  it, or a rebase replaced the faulty commit), when a commit reviewed and delivered after it has the faulty
+  content again, or when a review recorded later marked it still open. The closing keeps its words
   (`passed in entry N` or `fixed in entry N`). `pod status` of one objective lists these under
   `findings_closed_earlier`, each with its review and that commit, only when there are any; `pod status --all`
   does not. Limit: whole file contents are compared, so a fault that returns inside otherwise new content is
@@ -163,7 +165,7 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   location names no single file or a path that is not there. Locations already recorded are never rewritten.
 - Review dispatch includes required finding paths changed since their original review, within
   the requested scope, even when their correction leaves no net diff against the target. A finding closed
-  by a delivered fix adds none: what changed there since is other jobs' work. While a
+  by a delivered fix adds no path of its own: what changed there since is other jobs' work. While a
   required finding is open, the same holds for every path its review's commit had changed.
 - A review Orca did not report as completed keeps its findings, covers nothing and closes
   nothing.

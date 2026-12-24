@@ -125,8 +125,8 @@ def _lowered_on(review: dict, names: list[str], locations: dict) -> bool:
     return False
 
 
-def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = None) -> list[dict]:
-    """Every finding with whether it is open for this candidate.
+def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = None, only: str | None = None) -> list[dict]:
+    """Every finding, or `only` the one with this id, with whether it is open for this candidate.
 
     A finding is closed by a later completed review, from a worker that changed nothing, that
     raised nothing required on the finding's path, of content that differs from what the finding
@@ -152,6 +152,8 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     for review in reviews:
         later = [other for other in reviews if other["n"] > review["n"] and not other.get("carried")]
         for finding in review.get("findings", []):
+            if only is not None and finding["id"] != only:
+                continue
             closed, unfixed, delivered = None, None, None
             if finding["id"] in waived:
                 closed = f"waived in entry {waived[finding['id']]['n']}"
@@ -209,8 +211,10 @@ def _delivered(cwd: Path, state: State, review: dict, finding: dict, later: list
     Other jobs change a delivered file later, under their own reviews. The closing holds when the finding was
     closed on a commit a later counting review read, Git shows that commit in the merge base of the candidate
     and the target, the candidate changes none of the files that closed it against that merge base, and none
-    of them has the faulty content again. The newest such commit decides. Whatever Git cannot answer, a
-    still-open mark recorded after that review, and a commit older than the fault leave the finding open."""
+    of them has the faulty content again. The newest such commit decides. It must have the commit the finding was
+    raised on in its history: one older than the fault or beside it never held the fault, so it fixed nothing.
+    Whatever Git cannot answer, a still-open mark recorded after that review, and a commit reviewed and
+    delivered after it that has the faulty content again leave the finding open."""
     still = _still_open(finding, later)
     raised = [review["commit"], *still.values()]
     try:
@@ -226,8 +230,8 @@ def _delivered(cwd: Path, state: State, review: dict, finding: dict, later: list
             closed, closer, files, _ = _closing(cwd, review, finding, later, fixed, locations, trees)
             if closed is None or not _within(cwd, fixed, base, trees):      # Git's history is the slow question, so it comes last
                 continue
-            if any(_within(cwd, fixed, commit, trees) for commit in raised):
-                continue                 # read before the fault was there, so it shows no fix
+            if not all(_within(cwd, commit, fixed, trees) for commit in raised):
+                continue                 # older than the fault or beside it, so it shows no fix
             if any(n > other["n"] for n in still):
                 return None, None
             before = gitio.blobs(cwd, review["commit"], closer["paths"], trees=trees)
@@ -237,9 +241,16 @@ def _delivered(cwd: Path, state: State, review: dict, finding: dict, later: list
             now, target, then = (gitio.blobs(cwd, commit, files, trees=trees) for commit in (candidate, base, fixed))
             if now != target:
                 return None, None
-            for commit in raised:
-                faulty = gitio.blobs(cwd, commit, files, trees=trees)
-                if any(_returned(faulty[name], then[name], now[name]) for name in files):
+            wrong = [gitio.blobs(cwd, commit, files, trees=trees) for commit in raised]
+            if any(_returned(faulty[name], then[name], now[name]) for faulty in wrong for name in files):
+                return None, None
+            for later_read in {row["commit"] for row in later} - {fixed, *raised}:     # the job itself may have undone the fix
+                try:
+                    seen = gitio.blobs(cwd, later_read, files, trees=trees)
+                    undone = any(_returned(faulty[name], then[name], seen[name]) for faulty in wrong for name in files)
+                except PodError:         # not readable, so it counts as undone when it is in the target's history
+                    undone = True
+                if undone and _within(cwd, later_read, base, trees) and not _within(cwd, later_read, fixed, trees):
                     return None, None
             return closed, {"review": closer.get("reviewer"), "commit": fixed}
     except PodError:
@@ -276,7 +287,7 @@ def finding_closed(cwd: Path, state: State, finding: str, candidate: str, *, tre
     """What closed this finding for this commit, or None while it is open. An unknown finding is not closed.
 
     For a host that runs its own merge gate: the one answer that also counts waivers and reviewers' marks."""
-    return next((row["closed"] for row in findings(cwd, state, candidate, trees=trees) if row["id"] == finding), None)
+    return next((row["closed"] for row in findings(cwd, state, candidate, trees=trees, only=finding)), None)
 
 
 def _unfixed(cwd: Path, raised: list[str], review: dict, files: list[str], candidate: str, locations: dict,
