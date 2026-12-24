@@ -129,14 +129,15 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   closed it (the finding's own path, or the files a fixed mark names) exactly as that merge base has them; and
   in none of them is what the fix changed, content or file mode, again as it was where the finding was raised
   or marked still open. For a file that stayed absent, the other changed files of the closing review count
-  too. The newest such commit decides. The finding stays open when Git cannot answer, when the commit does not
+  too. The newest such commit decides. The finding stays open when Git gives no clear answer to any of these questions, when the commit does not
   have every commit the finding was raised or marked still open on in its history (it is older than the fault, beside
   it, or a rebase replaced the faulty commit), when a commit reviewed and delivered after it has the faulty
   content again, or when a review recorded later marked it still open. The closing keeps its words
   (`passed in entry N` or `fixed in entry N`). `pod status` of one objective lists these under
   `findings_closed_earlier`, each with its review and that commit, only when there are any; `pod status --all`
-  does not. Limit: whole file contents are compared, so a fault that returns inside otherwise new content is
-  for the review of the job that brings it back.
+  does not. Limits: whole file contents are compared, so a fault that returns inside otherwise new content is
+  for the review of the job that brings it back. Pod also misses a fault this job put back when that commit's
+  review was recorded before the finding.
 - A waiver always carries the person's words; `merge_authorization` does not cover it. Waivers
   recorded without words by earlier versions keep their effect.
 - `proof.finding_closed(cwd, state, finding, candidate)` answers for a host's own gate what closed

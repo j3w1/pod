@@ -245,12 +245,9 @@ def _delivered(cwd: Path, state: State, review: dict, finding: dict, later: list
             if any(_returned(faulty[name], then[name], now[name]) for faulty in wrong for name in files):
                 return None, None
             for later_read in {row["commit"] for row in later} - {fixed, *raised}:     # the job itself may have undone the fix
-                try:
-                    seen = gitio.blobs(cwd, later_read, files, trees=trees)
-                    undone = any(_returned(faulty[name], then[name], seen[name]) for faulty in wrong for name in files)
-                except PodError:         # not readable, so it counts as undone when it is in the target's history
-                    undone = True
-                if undone and _within(cwd, later_read, base, trees) and not _within(cwd, later_read, fixed, trees):
+                seen = gitio.blobs(cwd, later_read, files, trees=trees)
+                if (any(_returned(faulty[name], then[name], seen[name]) for faulty in wrong for name in files)
+                        and _within(cwd, later_read, base, trees) and not _within(cwd, later_read, fixed, trees)):
                     return None, None
             return closed, {"review": closer.get("reviewer"), "commit": fixed}
     except PodError:
@@ -276,10 +273,14 @@ def _merge_base(cwd: Path, state: State, candidate: str, trees: dict) -> str | N
 
 
 def _within(cwd: Path, older: str, newer: str, trees: dict) -> bool:
-    """Whether a commit is the other or in its history, asked of Git once per command."""
+    """Whether a commit is the other or in its history, asked of Git once per command. No clear answer is an error."""
     key = ("within", older, newer)
     if key not in trees:
-        trees[key] = gitio.is_ancestor(cwd, older, newer)
+        done = gitio.git(cwd, "merge-base", "--is-ancestor", older, newer, check=False)
+        if done.returncode not in (0, 1):
+            raise PodError("git_failed", f"Git did not say whether {older[:12]} is in the history of {newer[:12]}.",
+                           fix="resolve the Git error and retry")
+        trees[key] = done.returncode == 0
     return trees[key]
 
 
