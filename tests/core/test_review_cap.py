@@ -1193,3 +1193,104 @@ class AfterTwoFailuresTests(CoreCase):
         self.commit({"a.py": "4\n"})
         self.review("fail", self.findings(1))
         self.assertEqual(self.rounds()["auto_round_left"], 1)
+
+    def fail_twice(self, count=1):
+        """Fail two rounds with `count` open problems on a.py and the re-scope unused."""
+        self.commit({"a.py": "0\n", "ok.py": "fine\n"})
+        self.review("fail", self.findings(count))
+        self.fail_again("1\n")
+
+    def fail_again(self, text):
+        self.commit({"a.py": text})
+        self.review("fail", [{"path": "a.py", "required": True, "basis": "a1.1", "text": "still wrong"}])
+
+    def test_the_automatic_round_needs_no_re_scope_and_starts_exactly_one_review(self):
+        self.fail_twice()
+        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
+        fix = self.refused("review_cap", self.review).fix
+        self.assertIn("pod record --scope", fix)
+        self.assertIn("pod record --auto-round", fix)
+        self.assertIn("--words", fix)
+        commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Again.")
+        self.commit({"a.py": "2\n"})
+        started = commands.dispatch(self.repo, None, role="review", title="extra", spec="Review.",
+                                    route="codex/sol/high", reason="r")
+        running = self.refused("review_cap", self.review).fix
+        self.assertIn("still running", running)
+        self.assertIn("pod record --scope", running)
+        self.assertNotIn("--auto-round", running)
+        self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "findings": [
+            {"path": "a.py", "required": True, "basis": "a1.1", "text": "still wrong"}]})
+        commands.accept(self.repo, None, started["assignment"])
+        self.assertEqual(self.rounds(), {"failed": 3, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
+        spent = self.refused("review_cap", self.review).fix
+        self.assertIn("pod record --scope", spent)
+        self.assertNotIn("--auto-round", spent)
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Again.")
+
+    def test_every_order_of_the_re_scope_and_the_automatic_round_allows_five_rounds(self):
+        def scope():
+            commands.record(self.repo, None, scope="Cut it.")
+
+        def auto():
+            commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+
+        def scope_while_it_runs():
+            auto()
+            self.commit({"a.py": "running\n"})
+            started = commands.dispatch(self.repo, None, role="review", title="extra", spec="Review.",
+                                        route="codex/sol/high", reason="r")
+            scope()
+            self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "findings": [
+                {"path": "a.py", "required": True, "basis": "a1.1", "text": "still wrong"}]})
+            commands.accept(self.repo, None, started["assignment"])
+            self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+
+        # Each step is a way on, then the failed rounds it allows before the next refusal.
+        for name, steps in (("auto first", ((auto, 1), (scope, 2))), ("re-scope first", ((scope, 2), (auto, 1))),
+                            ("re-scope while it runs", ((scope_while_it_runs, 2),)),
+                            ("re-scope before it starts", ((lambda: (auto(), scope()), 3),))):
+            with self.subTest(order=name):
+                commands.drop(self.repo, None, why="next order")
+                commands.open_(self.repo, text=name, objective=name.replace(" ", "-"), criteria=["it works"])
+                self.fail_twice()
+                for index, (way, allowed) in enumerate(steps):
+                    self.refused("review_cap", self.review)
+                    way()
+                    for number in range(allowed):
+                        self.fail_again(f"{name} {index} {number}\n")
+                fix = self.refused("review_cap", self.review).fix
+                self.assertIn("only j3w1", fix)
+                self.assertNotIn("--scope", fix)
+                self.assertNotIn("--auto-round", fix)
+                failed = [row for row in self.entries(name.replace(" ", "-"))
+                          if row.get("fact") == "review" and row["verdict"] == "fail"]
+                self.assertEqual(len({row["commit"] for row in failed}), 5)
+                self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Again.")
+
+    def test_with_the_re_scope_left_the_automatic_round_keeps_its_other_limits(self):
+        def unavailable(rescope_left=1):
+            rounds = self.rounds()
+            self.assertEqual((rounds["rescope_left"], rounds["auto_round_left"]), (rescope_left, 0))
+            self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Narrow.")
+
+        self.commit({"a.py": "0\n"})
+        self.review("fail", self.findings(1))
+        unavailable()                                                       # one finding, but below the cap
+        self.fail_again("1\n")
+        self.assertEqual(self.rounds()["auto_round_left"], 1)
+        self.write_routes(ROUTES + "review_auto_round: false\n")
+        unavailable()
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        for row in commands.status(self.repo, None, remote=False)["open_required_findings"]:
+            commands.record(self.repo, None, waive=row.split()[0], why="accepted", words=WORDS)
+        unavailable()                                                       # nothing is open
+        commands.drop(self.repo, None, why="next case")
+        commands.open_(self.repo, text="Three", objective="three", criteria=["it works"])
+        self.fail_twice(3)
+        unavailable()
+        fix = self.refused("review_cap", self.review).fix
+        self.assertIn("--scope", fix)
+        self.assertNotIn("--auto-round", fix)
