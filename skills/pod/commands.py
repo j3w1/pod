@@ -1471,6 +1471,43 @@ def _problems_left(root: Path, state: State, target: Path, candidate: str | None
     return left
 
 
+def _passed_last(state: State, target: Path, root: Path) -> bool:
+    """Whether the newest counting review of the line of work passed after every failed one and left nothing open.
+
+    After a failed one means dispatched after it and recorded after it; between two logs a shared second proves
+    neither. What is open is judged on the commit that review read, since a later merge may touch a corrected file,
+    and over the reviews of the whole line in time order, so one in this log can close a finding of another. A
+    carried pass is the coordinator's own record and opens nothing, and a folder review read no commit."""
+    rows, reviews, waivers = [], [], []
+    for name, one in _lineage(state, target):
+        begun: dict[str, dict] = {}              # each assignment as first recorded, at its dispatch
+        now = ""                                 # never runs back within a log, whose own order is certain
+        for entry in one.entries:
+            now = max(now, entry.get("at") or "")
+            if entry.get("kind") == "assignment":
+                begun.setdefault(entry["id"], entry)
+            elif entry.get("fact") == "waiver":
+                waivers.append({**entry, "finding": f"{name}#{entry['finding']}"})
+            elif entry.get("fact") == "review":  # a finding's id is unique only within its log
+                reviews.append((now, name, entry["n"], {
+                    **entry, "findings": [{**row, "id": f"{name}#{row['id']}"} for row in entry.get("findings", [])],
+                    "marks": [{**row, "finding": f"{name}#{row['finding']}"} for row in entry.get("marks") or []]}))
+            if _counts(entry) and not (entry.get("carried") and entry["verdict"] == "pass"):
+                rows.append((name, begun.get(entry.get("reviewer"), entry), entry))
+    if not rows:
+        return False
+    owner, asked, last = max(rows, key=lambda row: (row[2].get("at") or "", row[2]["n"]))
+    if last["verdict"] != "pass" or not last.get("commit"):
+        return False
+    for name, began, review in rows:
+        key = "n" if name == owner else "at"
+        if review["verdict"] == "fail" and not all(one.get(key) and two.get(key) and one[key] < two[key]
+                                                   for one, two in ((began, asked), (review, last))):
+            return False
+    ordered = [{**row[3], "n": index} for index, row in enumerate(sorted(reviews, key=lambda row: row[:3]), 1)]
+    return not proof.open_required(root, State(facts=[*ordered, *waivers]), last["commit"])
+
+
 def _review_point(state: State, target: Path, preferences: routefile.Preferences, root: Path,
                   candidate: str | None = None) -> tuple[dict, list[str], dict | None]:
     """Review counts, failed review ids awaiting a person decision, and any automatic allowance.
@@ -1485,6 +1522,7 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     once per objective) allows one review assignment at the cap (re-usable only if void, discarded or a provider
     refusal; spent by any other recorded result), and only while one or two problems are open
     (`_problems_left`). A person's decision at the cap or a verified one-more-round clears the failures.
+    At the cap the allowance has the status `passed` while the next review may start anyway (`_passed_last`).
     """
     uncounted, rescoped = _uncounted(state, target)
     allowance = _auto_round_allowance(state, target)
@@ -1501,6 +1539,8 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     }
     if not at_cap:
         return rounds, [], None
+    if _passed_last(state, target, root):
+        return rounds, [], {"status": "passed"}
     if allowance and allowance["status"] == "free" and not narrow:
         allowance = {**allowance, "status": "withheld"}
     if not rescoped or rounds["auto_round_left"] or (allowance and allowance["status"] in ("free", "pending")):
@@ -1533,7 +1573,7 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
                    candidate: str | None) -> str | None:
     rounds, pending, allowance = _review_point(state, target, preferences, root, candidate)
     failed, cap = rounds["failed"], rounds["cap"]
-    if failed < cap:
+    if failed < cap or (allowance and allowance["status"] == "passed"):
         return None
     rescope = 'record `pod record --scope "<what was cut>"` (the one re-scope left)'
     if allowance is not None:
@@ -1552,7 +1592,8 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
     passed = _passed_paths(root, state, candidate)
     ways = ("split the job into smaller ones, or cut it to the parts that passed ("
             + (", ".join(passed) if passed else "no path has passed in this objective yet") + ")")
-    decide = "send it to j3w1 as a decision with options and record `pod record --decision \"…\" --words \"<j3w1's words>\"`"
+    decide = ("send it to j3w1 as a decision with options, record the wait with `pod record --wait owner:<card id>` and "
+              "the answer with `pod record --decision \"…\" --words \"<j3w1's words>\"`")
     automatic = ('for a narrow, risk-free fix use the one automatic extra round: '
                  '`pod record --auto-round --why "<why the fix is narrow and risk-free>"`')
     if rounds["rescope_left"]:
@@ -2483,6 +2524,8 @@ def _record_nothing_to_cut(writer, state: State, target: Path, root: Path, *, gi
     rounds, _, allowance = _review_point(state, target, routefile.load(), root)
     if rounds["failed"] < rounds["cap"]:
         problem, fix = f"reviews have failed {rounds['failed']} of {rounds['cap']} rounds", "dispatch the next review normally"
+    elif allowance and allowance["status"] == "passed":
+        problem, fix = "the newest review passed and left nothing open", "dispatch the next review normally"
     elif not rounds["rescope_left"]:
         problem, fix = "the one re-scope is already used or given up", "check `pod status` for the pending decision"
     elif rounds["auto_round_left"] or (allowance and allowance["status"] in ("free", "pending")):

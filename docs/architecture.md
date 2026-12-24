@@ -672,12 +672,14 @@ A missing verifier, unsuccessful exit, malformed verdict or mismatched request f
 refuses with `delegation_unverified` and appends nothing. Status never calls the hook.
 
 An open objective has a pending `review_cap` decision when the failed count has reached
-the cap, the line of work has used or given up its re-scope, and no automatic round remains to be
-granted, used or settled.
+the cap, the line of work has used or given up its re-scope, no automatic round remains to be
+granted, used or settled, and the next review may not start after a pass (see Review rounds under
+the preferences).
 
 When nothing can honestly be cut, `pod record --nothing-to-cut WHY` gives the unused re-scope up.
 It stands on its own, needs a reason (kept to 600 characters) and works only at the cap, with the
-re-scope unused and no automatic round available or running; otherwise it refuses with
+re-scope unused, no automatic round available or running and the next review not free to start
+after a pass; otherwise it refuses with
 `nothing_to_cut_unavailable`. It records a `scope` fact with `review_reset: true` and an empty
 `cleared` list: the re-scope is used, every failed review still counts and no review is allowed by
 it. The decision is then pending as after a used re-scope. A host card asked before the statement
@@ -857,12 +859,25 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   receives; folder reviews recorded before 0.23.17 have no hash, so each failed one counts as its
   own round in the bootstrap count. `pod status` (open, closed or dropped) shows `review_rounds: {failed, cap,
   rescope_left, auto_round_left}` (plain-text status also prints the `auto_round` why when used);
-  the `pod status --all` listing does not. At the cap a review dispatch is
+  the `pod status --all` listing does not.
+  At the cap a review may still start after a pass: when the newest counting review of the line of
+  work passed, was dispatched and recorded after every failed one, and left no required finding open
+  on the commit it reviewed. Pod judges that commit and not the present candidate, since a merge may
+  touch a file that once had a finding. The
+  reviews of the whole line are judged together in time order, so a review in one objective can close
+  a finding of another. The failed rounds stay
+  counted, so a failed next review puts the work back at the cap with the same ways on, and a pass
+  keeps the way open. Meanwhile no decision is pending, and such a review uses neither the re-scope
+  nor a granted automatic round; a `scope` recorded then still takes the re-scope, as at any cap.
+  Several reviews may start before the first of them is settled, as below the cap. A pass and a failure in the same second in two logs stay refused. A
+  carried pass never opens this way. Neither does a folder review, which reads no commit.
+  Otherwise a review dispatch at the cap is
   refused with `review_cap`. Its fix names two ways on, to split the job or to cut it to the parts
   that passed, and lists those paths: the changed paths a review covers and no open required
   finding touches. While an open finding has a location that is no file of the change, none is
   listed. It also names the re-scope when it is left, `--auto-round` when that is left, and
-  `--nothing-to-cut` when the re-scope is left and no automatic round is;
+  `--nothing-to-cut` when the re-scope is left and no automatic round is; where it sends the
+  question to the person, it also names the wait to record, `--wait owner:<card id>`;
   while the automatic round's review runs, it says so and names the re-scope if it is left. A review
   dispatched under a recorded reviewer exception gets `⚑ ` before the role in its tab title.
 

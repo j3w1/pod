@@ -356,6 +356,66 @@ class LineageTests(CoreCase):
         self.refused("review_cap", commands.dispatch, self.repo, "line-c", role="review", title="r", spec="Review.",
                      route="codex/sol/high", reason="r")
 
+    def test_a_pass_in_a_reopened_objective_opens_the_next_review_only_when_it_closes_the_lines_findings(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        for number, paths, opens in ((8, None, True), (9, ["ok.py"], False)):
+            with self.subTest(paths=paths):
+                first, second = f"first-{number}", f"second-{number}"
+                commands.open_(self.repo, source=str(number), objective=first)
+                self.commit({"ok.py": f"{number}\n"})
+                for text in ("a\n", "b\n"):
+                    self.reviewed(first, "fail", f"{number} {text}")
+                commands.drop(self.repo, first, why="reopen")
+                commands.open_(self.repo, source=str(number), objective=second)
+                commands.record(self.repo, second, auto_round=True, why="Narrow fix.")
+                self.commit({"a.py": f"{number} c\n"})
+                ask = dict(role="review", title="r", spec="Review.", route="codex/sol/high", reason="r")
+                started = commands.dispatch(self.repo, second, paths_=paths, **ask)
+                self.finish(started["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+                commands.accept(self.repo, second, started["assignment"])
+                if opens:
+                    self.reviewed(second, "fail", f"{number} d\n")
+                self.refused("review_cap", commands.dispatch, self.repo, second, **ask)
+                commands.drop(self.repo, second, why="next case")
+
+    def test_in_a_reopened_objective_a_narrow_pass_keeps_the_way_open_and_a_waiver_counts(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        commands.open_(self.repo, source="8", objective="first")
+        for text in ("a\n", "b\n"):
+            self.reviewed("first", "fail", text)
+        commands.drop(self.repo, "first", why="reopen")
+        commands.open_(self.repo, source="8", objective="second")
+        commands.record(self.repo, "second", auto_round=True, why="Narrow fix.")
+
+        def passes(files, findings=(), **options):
+            self.commit(files)
+            started = commands.dispatch(self.repo, "second", role="review", title="r", spec="Review.",
+                                        route="codex/sol/high", reason="r", **options)
+            self.finish(started["task"], {"outcome": "succeeded", "verdict": "pass", "findings": list(findings)})
+            commands.accept(self.repo, "second", started["assignment"])
+        passes({"a.py": "c\n", "other.py": "0\n"}, [{"path": "other.py", "required": True, "basis": "a", "text": "odd"}])
+        self.refused("review_cap", passes, {"other.py": "still\n"})
+        commands.record(self.repo, "second", waive="a1.1", why="accepted", words=WORDS)
+        passes({"other.py": "1\n"}, paths_=["other.py"])                # it never looks at a.py, which is unchanged
+        passes({"other.py": "2\n"}, paths_=["other.py"])
+        self.reviewed("second", "fail", "d\n")
+        self.refused("review_cap", passes, {"other.py": "3\n"})
+
+    def test_a_failure_in_another_log_dispatched_after_the_pass_keeps_the_way_closed(self):
+        ask = dict(role="review", title="r", spec="Review.", route="codex/sol/high", reason="r")
+        commands.open_(self.repo, text="Make the widget", objective="parent")
+        self.reviewed("parent", "fail", "1\n")
+        commands.open_(self.repo, text="Continue it", objective="child", continues="parent")
+        self.commit({"a.py": "2\n"})
+        passed = commands.dispatch(self.repo, "child", **ask)
+        commands.resume(self.repo, "parent")
+        self.reviewed("parent", "fail", "3\n")                          # dispatched later, recorded earlier
+        commands.resume(self.repo, "child")
+        self.finish(passed["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, "child", passed["assignment"])
+        self.assertEqual(self.rounds("child")["failed"], 2)
+        self.refused("review_cap", commands.dispatch, self.repo, "child", **ask)
+
     def test_every_objective_of_a_line_sees_the_same_count_while_the_one_it_continues_is_open(self):
         commands.open_(self.repo, source="8", objective="parent")
         self.reviewed("parent", "fail", "a\n")
@@ -648,6 +708,8 @@ class AutoRoundTests(CoreCase):
         self.write_routes(ROUTES + "review_auto_round: false\n")
         self.assertEqual(self.review()["verdict"], "pass")
         # Once the bound assignment settles with a counting verdict (even pass), the allowance is spent.
+        self.change("f\n")
+        self.failed_review()
         after_pass = self.refused("review_cap", self.review)
         self.assertIn("only j3w1", after_pass.fix)
         self.assertNotIn("--auto-round", after_pass.fix)
@@ -702,6 +764,8 @@ class AutoRoundTests(CoreCase):
         self.finish(final_run["task"], {"outcome": "succeeded", "verdict": "pass", "findings": [], "summary": "clean"})
         commands.accept(self.repo, None, final_run["assignment"])
         self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        self.change("f\n")
+        self.failed_review()
         spent_refusal = self.refused("review_cap", commands.dispatch, self.repo, None, role="review",
                                      title="after pass", spec="Review.", route="codex/sol/high", reason="r")
         self.assertNotIn("still running", spent_refusal.fix)
@@ -840,6 +904,8 @@ class AutoRoundTests(CoreCase):
         # First post-grant dispatch is still allowed even though failed rose to 3.
         self.change("e\n")
         self.assertEqual(self.review("pass")["verdict"], "pass")
+        self.change("f\n")
+        self.failed_review()
         self.refused("review_cap", self.review)
 
     def test_auto_round_same_commit_failure_still_consumes_the_extra_round(self):
@@ -1020,9 +1086,7 @@ class AutoRoundTests(CoreCase):
         commands.record(self.repo, "child", auto_round=True, why="Narrow fix in child.")
         self.change("h\n")
         self.assertEqual(self.review("pass")["verdict"], "pass")
-        after_child = self.refused("review_cap", commands.dispatch, self.repo, "child", role="review", title="r",
-                                   spec="Review.", route="codex/sol/high", reason="r")
-        self.assertIn("only j3w1", after_child.fix)
+        self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="twice")
 
     def test_overlay_auto_end_preserves_review_auto_round(self):
         from pod import overlays, routefile
@@ -1327,3 +1391,170 @@ class AfterTwoFailuresTests(CoreCase):
         self.finish(late["task"], {"outcome": "succeeded", "verdict": "fail", "findings": self.findings(1)})
         commands.accept(self.repo, None, late["assignment"])
         self.assertEqual(self.rounds()["failed"], 1)
+
+
+class AfterAPassTests(CoreCase):
+    """pod#509: at the cap the next review may start after a pass that came last and left nothing open."""
+
+    def setUp(self):
+        super().setUp()
+        self.opened()
+
+    def status(self):
+        return commands.status(self.repo, None, remote=False, typed=True)
+
+    def start(self, **options):
+        return commands.dispatch(self.repo, None, role="review", title="review", spec="Review.", route="codex/sol/high",
+                                 reason="r", **options)
+
+    def settle(self, started, verdict, findings=None, *, outcome="succeeded", **result):
+        if findings is None:
+            findings = [{"path": "a.py", "required": True, "basis": "a1.1", "text": "no"}] if verdict == "fail" else []
+        self.finish(started["task"], {"outcome": outcome, "verdict": verdict, "findings": findings, **result}, outcome=outcome)
+        commands.accept(self.repo, None, started["assignment"])
+
+    def two_running(self, name, **options):
+        """One failed round, then a review of each of the next two commits, both still running."""
+        commands.drop(self.repo, None, why="next case")
+        commands.open_(self.repo, text=name, objective=name, criteria=["it works"])
+        self.commit({"a.py": f"{name} 1\n", "ok.py": f"{name}\n"})
+        self.settle(self.start(), "fail")
+        self.commit({"a.py": f"{name} 2\n"})
+        earlier = self.start()
+        self.commit({"a.py": f"{name} 3\n"})
+        return earlier, self.start(**options)
+
+    def merge(self, text):
+        """Merge a side branch that changes a.py, the file every finding here is on."""
+        branch = self.git(self.repo, "rev-parse", "--abbrev-ref", "HEAD")
+        self.git(self.repo, "checkout", "-q", "-b", "side")
+        self.commit({"a.py": text})
+        self.git(self.repo, "checkout", "-q", branch)
+        self.commit({"other.py": text})
+        self.git(self.repo, "merge", "-q", "--no-ff", "-m", "merge", "side")
+        self.git(self.repo, "branch", "-q", "-D", "side")
+
+    def test_after_a_pass_and_a_merge_one_review_starts_and_its_failure_is_back_at_the_cap(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        for text in ("a\n", "b\n"):
+            self.commit({"a.py": text})
+            self.settle(self.start(), "fail")
+        self.refused("review_cap", self.start)
+        commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+        self.commit({"a.py": "c\n"})
+        self.settle(self.start(), "pass")
+        self.merge("merged\n")
+        self.assertTrue(self.status()["open_required_findings"])       # the merge changed the corrected file again
+        self.assertEqual(self.status()["review_rounds"], {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
+        self.settle(self.start(), "fail")
+        self.assertEqual(self.status()["review_rounds"], {"failed": 3, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
+        fix = self.refused("review_cap", self.start).fix
+        self.assertIn("pod record --scope", fix)
+        self.assertNotIn("--auto-round", fix)
+
+    def test_a_pass_keeps_the_way_open(self):
+        failed, passed = self.two_running("open")
+        self.settle(failed, "fail")
+        self.refused("review_cap", self.start)
+        self.settle(passed, "pass")
+        for number in range(3):
+            self.commit({"a.py": f"more {number}\n"})
+            self.settle(self.start(), "pass")
+        self.assertEqual(self.status()["review_rounds"]["failed"], 2)
+
+    def test_meanwhile_no_decision_is_pending_and_nothing_is_used_up(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        failed, passed = self.two_running("unused")
+        self.settle(failed, "fail")
+        self.settle(passed, "pass")
+        self.commit({"a.py": "merged\n"})
+        self.refused("nothing_to_cut_unavailable", commands.record, self.repo, None, nothing_to_cut="Every part is needed.")
+        commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+        started = self.start()
+        self.settle(started, "fail")
+        self.assertEqual(self.status()["review_rounds"]["rescope_left"], 1)
+        self.commit({"a.py": "after\n"})
+        extra = self.start()                                            # the granted round is still there to use
+        bound = [row["id"] for row in self.entries("unused") if row.get("kind") == "assignment" and row.get("auto_round")]
+        self.assertEqual(bound, [extra["assignment"]])
+
+        self.write_routes(ROUTES)
+        self.settle(extra, "fail")
+        failed, passed = self.two_running("pending")
+        self.settle(failed, "fail")
+        commands.record(self.repo, None, nothing_to_cut="Every part is needed.")
+        self.assertEqual([row["kind"] for row in self.status()["pending_decisions"]], ["review_cap"])
+        self.settle(passed, "pass")
+        self.assertEqual(self.status()["pending_decisions"], [])
+
+    def test_it_stays_refused_when_the_pass_left_a_required_finding_open(self):
+        failed, passed = self.two_running("own-finding")
+        self.settle(failed, "fail")
+        self.settle(passed, "pass", [{"path": "a.py", "required": True, "basis": "a", "text": "still"}])
+        self.refused("review_cap", self.start)
+        failed, passed = self.two_running("other-file", paths_=["ok.py"])
+        self.settle(failed, "fail")
+        self.settle(passed, "pass")                                     # it never looked at a.py
+        self.refused("review_cap", self.start)
+
+    def test_it_stays_refused_when_a_failed_review_came_after_the_pass(self):
+        failed, passed = self.two_running("recorded-after")
+        self.settle(passed, "pass")
+        self.settle(failed, "fail")
+        self.refused("review_cap", self.start)
+        passed, failed = self.two_running("dispatched-after")
+        self.settle(failed, "fail")
+        self.settle(passed, "pass")                                     # of the commit before the one that failed
+        self.refused("review_cap", self.start)
+
+    def test_it_stays_refused_when_the_passing_review_does_not_count(self):
+        failed, passed = self.two_running("wrote")
+        self.settle(failed, "fail")
+        self.settle(passed, "pass", commit=self.commit({"b.py": "the reviewer's\n"}))
+        self.refused("review_cap", self.start)
+        failed, passed = self.two_running("incomplete")
+        self.settle(failed, "fail")
+        self.settle(passed, "pass", outcome="failed")
+        self.refused("review_cap", self.start)
+
+    def test_a_reviewed_commit_that_is_gone_stays_refused_and_status_still_answers(self):
+        import json
+        from pod import log
+        failed, passed = self.two_running("gone")
+        self.settle(failed, "fail")
+        self.settle(passed, "pass")
+        entries = self.entries("gone")
+        next(row for row in entries if row.get("fact") == "review")["commit"] = "0" * 40
+        log.path("acme--widgets", "gone").write_text("".join(json.dumps(row) + "\n" for row in entries))
+        self.assertEqual(self.status()["review_rounds"]["failed"], 2)
+        self.refused("review_cap", self.start)
+
+    def test_a_carried_pass_opens_nothing(self):
+        for text in ("a\n", "b\n"):
+            self.commit({"a.py": text})
+            self.settle(self.start(), "fail", [])                       # no finding is open to hold it back
+        commands.record(self.repo, None, carried="an earlier record", commit="HEAD", paths=["a.py"], verdict="pass")
+        self.refused("review_cap", self.start)
+
+    def test_a_refusal_that_names_the_question_to_the_person_names_the_wait_to_record(self):
+        def asks(*also):
+            fix = self.refused("review_cap", self.start).fix
+            for text in ("send it to j3w1", "pod record --wait owner:", *also):
+                self.assertIn(text, fix)
+
+        def fail(*texts):
+            for text in texts:
+                self.commit({"a.py": text})
+                self.settle(self.start(), "fail")
+        fail("a\n", "b\n")
+        asks("--scope")
+        commands.record(self.repo, None, scope="Cut it.")
+        fail("c\n", "d\n")
+        asks("only j3w1")
+        self.write_routes(ROUTES + "authorization_verifier:\n- /bin/true\n")
+        asks("--delegated")
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        asks("--auto-round")
+        commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+        fail("e\n")
+        asks("automatic extra round were used")
