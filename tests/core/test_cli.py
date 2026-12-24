@@ -226,6 +226,31 @@ class CliTests(CoreCase):
         self.assertEqual(rev_row["paths"], ["a.py", "b.py", "c.py"])
         self.assertEqual(rev_row["context"], ["docs/two.md", "docs/one.md", "docs/two.md"])
 
+    def test_files_are_separated_by_commas_spaces_or_both(self):
+        for command, option in (("dispatch", "--paths"), ("dispatch", "--context"), ("record", "--paths")):
+            for given in (
+                [option, "c.py,a.py,b.py"],
+                [option, "c.py", "a.py", "b.py"],
+                [option, "c.py,", "a.py", ",", "b.py"],
+                [option, "c.py,a.py", "b.py"],
+                [option, "c.py", "a.py", option, "b.py"],
+                [option, "c.py", option, "a.py,b.py"],
+            ):
+                with self.subTest(command=command, given=given):
+                    parsed = cli.parser().parse_args([command, "--objective", "widget", *given, "--commit", "HEAD"])
+                    self.assertEqual(getattr(parsed, option[2:]), ["c.py", "a.py", "b.py"])
+                    self.assertEqual((parsed.objective, parsed.commit), ("widget", "HEAD"))
+
+        self.opened()
+        self.commit({"c.py": "c\n", "a.py": "a\n", "b.py": "b\n"})
+        code, _, err = self.run_pod("dispatch", "-o", "widget", "--role", "review", "--title", "rev", "--spec", "Review it.",
+                                    "--route", "codex/sol/high", "--reason", "review",
+                                    "--context", "docs/two.md", "docs/one.md,docs/three.md", "--paths", "c.py", "a.py,", "b.py")
+        self.assertEqual((code, err), (0, ""))
+        row = next(row for row in self.entries("widget") if row.get("kind") == "assignment")
+        self.assertEqual(row["paths"], ["a.py", "b.py", "c.py"])
+        self.assertEqual(row["context"], ["docs/two.md", "docs/one.md", "docs/three.md"])
+
     def test_repeated_record_list_options_concatenate_and_preserve_exclusivity(self):
         omitted = cli.parser().parse_args(["record"])
         self.assertIsNone(omitted.facts)
@@ -271,6 +296,11 @@ class CliTests(CoreCase):
 
 
 class GuideTests(CoreCase):
+    def test_the_guide_says_where_open_findings_are_shown(self):
+        guide = (ROOT / "skills/pod/SKILL.md").read_text(encoding="utf-8")
+        row = next(line for line in guide.splitlines() if line.startswith("| `pod status` |"))
+        self.assertIn("open findings", row)
+
     def test_every_command_and_flag_the_guide_names_exists(self):
         """The guide leaves the rare cases to `--help`, so what it does name has to be there."""
         guide = (ROOT / "skills/pod/SKILL.md").read_text(encoding="utf-8")
