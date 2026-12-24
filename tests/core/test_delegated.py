@@ -340,7 +340,7 @@ else:
         self.refused("person_decides", commands.record, self.repo, None, waive="a1.1", why="Delegated.")
         verdict = gate.deliver(self.repo, None, check=True)
         self.assertFalse(verdict["pass"])
-        self.assertTrue([need for need in verdict["needs"] if "an independent passing review" in need], verdict["needs"])
+        self.assertTrue([need for need in verdict["needs"] if need.startswith("finding a1.1 resolved by a review")], verdict["needs"])
         self.commit({"a.py": "corrected"})
         self.review()
         self.assertNotIn("open_required_findings", self.status())
