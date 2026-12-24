@@ -181,10 +181,8 @@ class ProofTests(CoreCase):
         self.raised()
         self.commit({"src/a.py": "a fixed\n", "src/b.py": "b fixed\n"})
         output = self.review("pass", paths_=["src/b.py"], marks=self.fixed("src/a.py"))      # its file was not reviewed
-        reason = output["earlier_findings"][0].partition("stays open, because ")[2]
-        self.assertIn("was in the review's paths", reason)
-        self.assertEqual(commands.status(self.repo, None, remote=False)["open_required_findings"],
-                         [f"a2.1 (basis: none) src/a.py: a breaks b; marked fixed, but it stays open, because {reason}"])
+        self.assertIn("stays open, because a mark counts only", output["earlier_findings"][0])
+        self.assertEqual(self.opened_ids(), ["a2.1"])
         for verdict, finding in (("fail", {"path": "src/a.py", "required": True, "basis": "a", "text": "still wrong"}),
                                  ("pass", {"path": "src/a.py", "required": True, "text": "no basis, so advisory"})):
             with self.subTest(finding=finding):

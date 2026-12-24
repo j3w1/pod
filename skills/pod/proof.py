@@ -134,11 +134,11 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     its review. A second opinion on the same content does not overrule a finding, a carried review never closes one, and bringing the offending content back reopens it. Neither does a review whose
     own required finding on that path was changed to advisory. Otherwise only a waiver closes it.
 
-    A correction review may mark the finding instead, and then only its mark speaks for that review.
-    Still open raises the finding on the content that review read as well, and whatever closes the
-    finding must differ from every content it was raised on: once a review said still open, a change
-    to some other file is no correction, even when the finding's own file is gone. Fixed closes it
-    through the files the mark names, wherever they are (`_unfixed`).
+    A correction review may mark the finding. Still open keeps it open for that review, and raises the finding
+    on the content that review read as well, and whatever closes the finding must differ from every content
+    it was raised on: once a review said still open, a change to some other file is no correction, even when
+    the finding's own file is gone. Fixed closes it through the files the mark names, wherever they are;
+    when they do not bear it out (`_unfixed`), the review counts as if it had no mark.
     """
     reviews = state.of("review")
     trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
@@ -157,17 +157,17 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
             unfixed = None
             for other in later if closed is None else ():
                 mark = marks.get(other["n"])
+                if mark and not mark["fixed"]:
+                    continue
                 if mark:
-                    if not mark["fixed"]:
-                        continue
                     unfixed = _unfixed(cwd, raised, other, mark["files"], candidate, locations, trees)
                     if unfixed is None:
                         closed = f"fixed in entry {other['n']}"
                         break
-                elif (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
-                      and not _lowered_on(other, wanted, locations)
-                      and _corrected(cwd, raised[0], other, wanted, candidate, trees)
-                      and all(_corrected(cwd, commit, other["commit"], wanted, candidate, trees) for commit in raised[1:])):
+                if (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
+                        and not _lowered_on(other, wanted, locations)
+                        and _corrected(cwd, raised[0], other, wanted, candidate, trees)
+                        and all(_corrected(cwd, commit, other["commit"], wanted, candidate, trees) for commit in raised[1:])):
                     closed = f"passed in entry {other['n']}"
                     break
             rows.append({**finding, "review": review["n"], "open": closed is None, "closed": closed,
