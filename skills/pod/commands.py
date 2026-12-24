@@ -1284,8 +1284,9 @@ def _issue_key(source: dict) -> tuple[str, object] | None:
     return str(source.get("repository") or "").lower(), source.get("number")     # GitHub names ignore case
 
 
-def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
-    """The line of work this objective is on, itself first, each with its log name.
+def _lineage(state: State, target: Path) -> tuple[list[tuple[str, State]], list[State]]:
+    """The line of work this objective is on, itself first, each with its log name; and those of it that this
+    objective continues, nearest first.
 
     An objective continues the one it names with `--continues` (an objective id in its own log namespace; a name
     with no log there joins nothing, and nothing is inferred for it). One that names none continues its issue's
@@ -1297,13 +1298,13 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
     separate items, a folder objective is only itself, and a log that cannot be listed or read joins nothing."""
     found = [(_log_name(target), state)]
     if folder(state):
-        return found
+        return found, []
     logs, histories = {target: state}, {}
     if _issue_key(state.objective.get("source") or {}) is not None:
         try:
             histories[target] = _history(state.entries)
         except Exception:                        # its own history cannot be replayed: it counts alone
-            return found
+            return found, []
     try:
         every = log.every()
     except OSError:
@@ -1382,7 +1383,12 @@ def _lineage(state: State, target: Path) -> list[tuple[str, State]]:
         for near in joined[todo.pop()] - line:
             line.add(near)
             todo.append(near)
-    return found + [(_log_name(path), logs[path]) for path in sorted(line - {target})]
+    continued, step = [], parent.get(target)
+    while step is not None and step != target and step not in continued:
+        continued.append(step)
+        step = parent.get(step)
+    return (found + [(_log_name(path), logs[path]) for path in sorted(line - {target})],
+            [logs[path] for path in continued])
 
 
 def _person_decision(entry: dict) -> bool:
@@ -1400,7 +1406,7 @@ def _uncounted(state: State, target: Path, pending: list[dict] | tuple = (),
     cleared: set[str] = set()
     unnamed: list[tuple[str, dict]] = []
     rescoped = False
-    for name, one in line or _lineage(state, target):
+    for name, one in line or _lineage(state, target)[0]:
         entries = list(one.entries)
         if one is state:
             entries += [{**entry, "n": len(one.entries) + offset, "at": "~"} for offset, entry in enumerate(pending)]
@@ -1461,20 +1467,32 @@ def _auto_round_allowance(state: State, target: Path) -> dict | None:
 
 
 def _problems_left(root: Path, state: State, target: Path, candidate: str | None = None, *, trees: dict | None = None,
-                   line: list[tuple[str, State]] | None = None) -> int:
-    """How many problems reviewers left open on the candidate; a finding that repeats an open one is the same problem.
+                   lineage: tuple[list[tuple[str, State]], list[State]] | None = None) -> tuple[int, str]:
+    """How many problems reviewers left open on the candidate, and where they come from when that is not this
+    objective, as words for a refusal; a finding that repeats an open one is the same problem.
 
-    An objective with no review of its own yet answers for the line of work it continues. A folder objective has no
-    candidate, so nothing is open on one."""
+    An objective with no counting review of its own yet answers with those of the nearest objective it continues
+    that has one, and with what a review that does not count left open in itself or on the way there. Only when
+    there is no such objective it answers for its whole line of work. A folder objective has no candidate, so
+    nothing is open on one."""
     if folder(state):
-        return 0
-    states = [state] if state.of("review") else [one for _, one in line or _lineage(state, target)]
-    left = 0
-    for one in states:
+        return 0, ""
+    judged, nearest = [state], state
+    if not any(_counts(entry) for entry in state.of("review")):
+        line, continued = lineage or _lineage(state, target)
+        at = next((at for at, one in enumerate(continued) if any(_counts(entry) for entry in one.of("review"))), None)
+        judged, nearest = (([one for _, one in line], state) if at is None else
+                           ([state, *continued[:at + 1]], continued[at]))
+    left, sources = 0, []
+    for one in judged:
         rows = proof.open_required(root, one, candidate or gitio.commit(root), trees=trees)
         ids = {row["id"] for row in rows}
-        left += sum(row.get("basis") not in ids for row in rows)
-    return left
+        count = sum(row.get("basis") not in ids for row in rows)
+        left += count
+        if count:
+            sources.append(one)
+    sources = sources or [nearest]
+    return left, "" if sources == [state] else f" (from {', '.join(one.id for one in sources)}, on the same line of work)"
 
 
 def _passed_last(state: State, target: Path, root: Path, candidate: str | None = None, *, trees: dict | None = None,
@@ -1487,7 +1505,7 @@ def _passed_last(state: State, target: Path, root: Path, candidate: str | None =
     over the reviews of the whole line in time order, so one in this log can close a finding of another. A
     carried pass is the coordinator's own record and opens nothing, and a folder review read no commit."""
     rows, reviews, waivers = [], [], []
-    for name, one in line or _lineage(state, target):
+    for name, one in line or _lineage(state, target)[0]:
         begun: dict[str, dict] = {}              # each assignment as first recorded, at its dispatch
         now = ""                                 # never runs back within a log, whose own order is certain
         for entry in one.entries:
@@ -1535,14 +1553,16 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     At the cap the allowance has the status `passed` while the next review may start anyway (`_passed_last`).
     """
     trees = {} if trees is None else trees
-    line = _lineage(state, target)       # every log of the line is read once for this answer
+    lineage = _lineage(state, target)    # every log of the line is read once for this answer
+    line = lineage[0]
     uncounted, rescoped = _uncounted(state, target, line=line)
     allowance = _auto_round_allowance(state, target)
     ungranted = preferences.review_auto_round and allowance is None
     failed = len(set(uncounted.values()))
     at_cap = not state.closed and failed >= preferences.review_cap
-    narrow = (at_cap and (ungranted or (allowance or {}).get("status") == "free")
-              and 1 <= _problems_left(root, state, target, candidate, trees=trees, line=line) <= 2)
+    left, source = (_problems_left(root, state, target, candidate, trees=trees, lineage=lineage)
+                    if at_cap and (ungranted or (allowance or {}).get("status") == "free") else (0, ""))
+    narrow = 1 <= left <= 2
     rounds = {
         "failed": failed,
         "cap": preferences.review_cap,
@@ -1554,7 +1574,7 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     if _passed_last(state, target, root, candidate, trees=trees, line=line):
         return rounds, [], {"status": "passed"}
     if allowance and allowance["status"] == "free" and not narrow:
-        allowance = {**allowance, "status": "withheld"}
+        allowance = {**allowance, "status": "withheld", "open": f"{left or 'none'} {'is' if left == 0 else 'are'} open{source}"}
     if not rescoped or rounds["auto_round_left"] or (allowance and allowance["status"] in ("free", "pending")):
         return rounds, [], allowance
     failures = sorted(uncounted)
@@ -1624,8 +1644,8 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
     elif allowance and allowance["status"] == "spent":
         fix = f"{ways}: the re-scope and automatic extra round were used, so only j3w1 decides: {decide}"
     elif allowance:
-        fix = (f"{ways}: the automatic extra round runs only while one or two required findings are open, "
-               f"so only j3w1 decides: {decide}")
+        fix = (f"{ways}: the automatic extra round runs only while one or two required findings are open "
+               f"and {allowance['open']}, so only j3w1 decides: {decide}")
     else:
         fix = f"{ways}: the re-scope was used, so only j3w1 decides: {decide}"
     raise PodError("review_cap", f"Reviews failed {failed} rounds on this work (cap {cap}).", fix=fix)
@@ -2590,11 +2610,12 @@ def _record_auto_round(writer, state: State, target: Path, root: Path, *, given:
             f"The objective is not at the review cap (reviews have failed {failed} of {preferences.review_cap} rounds).",
             fix="dispatch the next review normally",
         )
-    if not 1 <= (left := _problems_left(root, state, target)) <= 2:
+    left, source = _problems_left(root, state, target)
+    if not 1 <= left <= 2:
         raise PodError(
             "auto_round_unavailable",
             f"An automatic extra round needs one or two open required findings; {left or 'none'} "
-            f"{'is' if left == 0 else 'are'} open.",
+            f"{'is' if left == 0 else 'are'} open{source}.",
             fix="split the job or cut it to the parts that passed, or send it to j3w1 as a decision with options and record "
                 "`pod record --decision \"…\" --words \"<j3w1's words>\"`",
         )

@@ -441,6 +441,129 @@ class LineageTests(CoreCase):
         commands.open_(self.repo, source="9", objective="other-item")
         self.assertEqual(self.rounds("other-item")["failed"], 0)
 
+    def job(self, objective, problems, continues=None, *, issue=None, outcome="succeeded", ends=True):
+        """An objective with one failed review and this many open problems, or no review when it is None."""
+        work = {"source": issue} if issue else {"text": "Make the widget", "criteria": ["it works"]}
+        commands.open_(self.repo, objective=objective, continues=continues, **work)
+        if problems is not None:
+            self.commit({"a.py": f"{objective}\n"})
+            started = commands.dispatch(self.repo, objective, role="review", title="r", spec="Review.",
+                                        route="codex/sol/high", reason="r")
+            self.finish(started["task"], {"outcome": outcome, "verdict": "fail", "summary": "read", "findings": [
+                {"path": "a.py", "required": True, "text": f"problem {number}"} for number in range(problems)]},
+                outcome=outcome)
+            commands.accept(self.repo, objective, started["assignment"])
+        if ends:
+            commands.drop(self.repo, objective, why="reopen")
+
+    def test_a_continued_objective_counts_only_the_problems_of_the_one_it_continues(self):
+        self.write_routes(ROUTES + "review_auto_round: true\nreview_cap: 3\n")
+        self.job("oldest", 5)
+        self.job("older", 4, continues="oldest")
+        self.job("parent", 1, continues="older")
+        commands.open_(self.repo, text="Finish the widget", objective="child", continues="parent")
+        self.assertEqual(self.rounds("child"), {"failed": 3, "cap": 3, "rescope_left": 1, "auto_round_left": 1})
+        commands.record(self.repo, "child", auto_round=True, why="One narrow problem is left.")
+        self.assertEqual(self.rounds("child"), {"failed": 3, "cap": 3, "rescope_left": 1, "auto_round_left": 0})
+        self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="twice")
+
+    def test_an_objective_without_a_review_is_walked_past_to_the_nearest_reviewed_one(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.job("oldest", 5)
+        self.job("parent", 2, continues="oldest")
+        self.job("between", None, continues="parent")
+        commands.open_(self.repo, text="Finish the widget", objective="child", continues="between")
+        self.assertEqual(self.rounds("child")["auto_round_left"], 1)
+        commands.record(self.repo, "child", auto_round=True, why="Two narrow problems are left.")
+
+    def test_a_review_that_does_not_count_leaves_the_answer_with_the_continued_objective(self):
+        routes = ROUTES + "review_auto_round: true\n"
+        self.write_routes(routes + "review_cap: 3\n")
+        self.job("oldest", 5)
+        self.job("parent", 1, continues="oldest")
+        commands.open_(self.repo, text="Finish the widget", objective="child", continues="parent")
+        started = commands.dispatch(self.repo, "child", role="review", title="r", spec="Review.", route="codex/sol/high",
+                                    reason="r")
+        self.finish(started["task"], {"outcome": "failed", "verdict": "fail", "summary": "stopped", "findings": []},
+                    outcome="failed")
+        commands.accept(self.repo, "child", started["assignment"])
+        self.write_routes(routes)
+        self.assertEqual(self.rounds("child"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
+
+    def test_what_a_review_that_does_not_count_left_open_is_counted_and_named(self):
+        routes = ROUTES + "review_auto_round: true\n"
+        self.write_routes(routes + "review_cap: 3\n")
+        self.job("oldest", 5)
+        self.job("parent", 1, continues="oldest")
+        self.job("between", 3, continues="parent", outcome="failed")
+        commands.open_(self.repo, text="Finish the widget", objective="child", continues="between")
+        self.write_routes(routes)
+        self.assertEqual(self.rounds("child"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
+        refusal = self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="x")
+        self.assertIn("4 are open (from between, parent, on the same line of work).", str(refusal))
+        commands.drop(self.repo, "child", why="next case")
+        self.write_routes(routes + "review_cap: 3\n")
+        self.job("own", 3, continues="parent", outcome="failed", ends=False)
+        self.write_routes(routes)
+        refusal = self.refused("auto_round_unavailable", commands.record, self.repo, "own", auto_round=True, why="x")
+        self.assertIn("4 are open (from own, parent, on the same line of work).", str(refusal))
+
+    def test_a_reopened_issue_counts_only_the_problems_of_its_latest_objective(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.job("first", 5, issue="8")
+        self.job("second", 1, issue="8")
+        commands.open_(self.repo, source="8", objective="third")
+        self.assertEqual(self.rounds("third"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
+
+    def test_an_objective_that_continues_no_reviewed_one_still_answers_for_its_whole_line(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        commands.open_(self.repo, text="Make the widget", objective="umbrella")
+        self.job("one", 1, continues="umbrella")
+        self.job("two", 1, continues="umbrella")
+        self.assertEqual(self.rounds("umbrella"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
+
+    def test_too_many_or_no_problems_in_the_continued_objective_refuse_the_automatic_round_and_name_it(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        for problems, words in ((3, "3 are open"), (0, "none is open")):
+            with self.subTest(problems=problems):
+                self.job(f"old-{problems}", 1)
+                self.job(f"parent-{problems}", problems, continues=f"old-{problems}")
+                child = f"child-{problems}"
+                commands.open_(self.repo, text="Finish the widget", objective=child, continues=f"parent-{problems}")
+                self.assertEqual(self.rounds(child)["auto_round_left"], 0)
+                refusal = self.refused("auto_round_unavailable", commands.record, self.repo, child, auto_round=True, why="x")
+                self.assertIn(f"{words} (from parent-{problems}, on the same line of work).", str(refusal))
+                commands.drop(self.repo, child, why="next case")
+
+    def test_the_problems_of_an_objective_with_its_own_review_name_no_other_objective(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.job("parent", 1)
+        commands.open_(self.repo, text="Finish the widget", objective="child", continues="parent")
+        self.commit({"a.py": "child\n"})
+        started = commands.dispatch(self.repo, "child", role="review", title="r", spec="Review.", route="codex/sol/high",
+                                    reason="r")
+        self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "read", "findings": [
+            {"path": "a.py", "required": True, "text": f"problem {number}"} for number in range(3)]})
+        commands.accept(self.repo, "child", started["assignment"])
+        refusal = self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="x")
+        self.assertIn("3 are open.", str(refusal))
+
+    def test_a_granted_round_withheld_for_the_continued_objectives_problems_names_it(self):
+        from pod import log
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        self.job("oldest", 1)
+        self.job("parent", 1, continues="oldest")
+        commands.open_(self.repo, text="Finish the widget", objective="child", continues="parent")
+        commands.record(self.repo, "child", auto_round=True, why="One narrow problem is left.")
+        review = next(row for row in self.entries("parent") if row.get("fact") == "review")
+        with log.writer(log.path("acme--widgets", "parent")) as writer:         # a late review of the earlier objective
+            writer.append({**{key: value for key, value in review.items() if key not in ("n", "at")}, "reviewer": "a9",
+                           "findings": [{**review["findings"][0], "id": f"a9.{number}"} for number in (1, 2)]})
+        commands.record(self.repo, "child", nothing_to_cut="Every part is needed.")
+        refusal = self.refused("review_cap", commands.dispatch, self.repo, "child", role="review", title="r",
+                               spec="Review.", route="codex/sol/high", reason="r")
+        self.assertIn("3 are open (from parent, on the same line of work)", refusal.fix)
+
     def test_a_named_objective_with_no_log_joins_nothing_and_nothing_is_inferred(self):
         commands.open_(self.repo, source="8", objective="failed-end")
         self.reviewed("failed-end", "fail", "a\n")
