@@ -160,6 +160,8 @@ class ReviewCapTests(CoreCase):
         self.change("c\n")
         self.failed_review()
         self.assertEqual(self.rounds()["failed"], 1)
+        self.change("d\n")
+        self.failed_review()
         commands.record(self.repo, None, decision="Again.", words=WORDS)
         self.assertEqual(self.rounds()["failed"], 0)
 
@@ -258,6 +260,7 @@ class ReviewCapTests(CoreCase):
         self.change("a\n")
         self.failed_review()
         commands.record(self.repo, None, decision="Use the blue icon.", words=WORDS)      # about something else
+        self.assertEqual(self.entries("widget")[-1]["cleared"], [])      # with no list it would read as an old record
         self.assertEqual(self.rounds(), {"failed": 1, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
         self.change("b\n")
         self.failed_review()
@@ -333,6 +336,7 @@ class LineageTests(CoreCase):
         for text in ("a\n", "b\n"):
             self.reviewed("item-a", "fail", text)
         self.reviewed("item-b", "fail", "c\n")
+        self.reviewed("item-b", "fail", "c2\n")
         commands.record(self.repo, "item-b", decision="Go on.", words=WORDS)
         self.assertEqual((self.rounds("item-a")["failed"], self.rounds("item-b")["failed"]), (2, 0))
         self.reviewed("item-b", "fail", "d\n")
