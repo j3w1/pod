@@ -1529,6 +1529,44 @@ class AfterAPassTests(CoreCase):
         self.assertEqual(self.status()["review_rounds"]["failed"], 2)
         self.refused("review_cap", self.start)
 
+    def pass_on_a_second_branch(self, name, findings=()):
+        """Two failed rounds on a.py and ok.py, then a pass of ok.py alone on a branch where a.py has other content.
+
+        On the first branch the second failed review marks the finding on a.py fixed. Returns that branch's commit."""
+        commands.drop(self.repo, None, why="next case")
+        commands.open_(self.repo, text=name, objective=name, criteria=["it works"])
+        self.git(self.repo, "checkout", "-q", "-B", f"{name}-one")
+        self.commit({"a.py": f"{name} bad\n", "ok.py": f"{name} bad\n"})
+        self.settle(self.start(), "fail", [{"path": "a.py", "required": True, "basis": "a", "text": "no"}])
+        self.commit({"a.py": f"{name} good\n"})
+        self.settle(self.start(), "fail", [{"path": "ok.py", "required": True, "basis": "a", "text": "no"}],
+                    marks=[{"finding": "a1.1", "fixed": True, "files": ["a.py"]}])
+        first = self.commit({"ok.py": f"{name} good\n"})
+        self.git(self.repo, "checkout", "-q", "-b", f"{name}-two")
+        self.commit({"a.py": f"{name} rewritten elsewhere\n"})
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+        self.settle(self.start(paths_=["ok.py"]), "pass", list(findings))
+        return first
+
+    def test_a_pass_on_a_second_branch_opens_the_review_of_the_first(self):
+        first = self.pass_on_a_second_branch("named")
+        self.assertEqual([row.split()[0] for row in self.status()["open_required_findings"]], ["a1.1"])
+        self.refused("review_cap", self.start)                          # here the finding is open on both commits
+        self.settle(self.start(commit=first, paths_=["a.py"]), "pass")    # the second branch is checked out
+        self.pass_on_a_second_branch("head")
+        self.git(self.repo, "checkout", "-q", "head-one")
+        self.assertNotIn("open_required_findings", self.status())
+        self.settle(self.start(paths_=["a.py"]), "fail")
+        self.assertEqual(self.status()["review_rounds"]["failed"], 3)
+        self.refused("review_cap", self.start)                          # a failure after the pass
+
+    def test_it_stays_refused_when_a_required_finding_is_open_on_both_branches(self):
+        first = self.pass_on_a_second_branch("both", [{"path": "ok.py", "required": True, "basis": "a", "text": "still"}])
+        self.refused("review_cap", self.start, commit=first, paths_=["a.py"])
+        self.git(self.repo, "checkout", "-q", "both-one")
+        self.refused("review_cap", self.start)
+
     def test_a_carried_pass_opens_nothing(self):
         for text in ("a\n", "b\n"):
             self.commit({"a.py": text})
