@@ -19,6 +19,13 @@ def _list(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+class _Files(argparse.Action):
+    """Files separated by commas, spaces or both; a repeated option adds to the list."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, [*(getattr(namespace, self.dest) or []), *(item for value in values for item in value)])
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="pod", description="A lightweight coordinator over Orca. Commands: " + COMMANDS)
     top.add_argument("--version", action="version", version=__version__)
@@ -65,11 +72,11 @@ def parser() -> argparse.ArgumentParser:
                      help="exclude an agent or pool (repeatable). Cannot skip an implement profile route")
     one.add_argument("--dry-run", action="store_true",
                      help="preview routing and worker cap admission without starting a worker")
-    one.add_argument("--paths", action="extend", type=_list, metavar="A,B",
-                     help="implement: the only paths it may change; review: limit the review (repeatable)")
+    one.add_argument("--paths", action=_Files, nargs="+", type=_list, metavar="A,B",
+                     help="implement: the only paths it may change; review: limit the review (commas or spaces, repeatable)")
     one.add_argument("--commit", help="review: the commit to review (default: HEAD)")
-    one.add_argument("--context", action="extend", type=_list, metavar="A,B",
-                     help="review: paths whose later change lapses this review (repeatable)")
+    one.add_argument("--context", action=_Files, nargs="+", type=_list, metavar="A,B",
+                     help="review: paths whose later change lapses this review (commas or spaces, repeatable)")
     one.add_argument("--worktree", help="Orca worktree selector (default: this worktree)")
     one.add_argument("--name", help="display name for the worker")
     one.add_argument("--tab-role", metavar="NAME",
@@ -116,8 +123,8 @@ def parser() -> argparse.ArgumentParser:
                      help="the person's own words for a waiver, authorization, scope change, decision or seat closure")
     one.add_argument("--carried", metavar="REFERENCE", help="a review carried from an earlier record; it closes no required finding")
     one.add_argument("--commit", help="with --carried: the reviewed commit")
-    one.add_argument("--paths", action="extend", type=_list, metavar="A,B",
-                     help="with --carried: the reviewed paths (repeatable)")
+    one.add_argument("--paths", action=_Files, nargs="+", type=_list, metavar="A,B",
+                     help="with --carried: the reviewed paths (commas or spaces, repeatable)")
     one.add_argument("--verdict", choices=("pass", "fail"), help="with --carried")
     one.add_argument("--scope", metavar="TEXT", help="a change of scope")
     one.add_argument("--decision", metavar="TEXT")

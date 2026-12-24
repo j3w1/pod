@@ -31,7 +31,7 @@ owns workers, Git owns content, GitHub owns checks and merges. Never copy their 
 | `pod dispatch` | Starts one worker: `--role` or `--profile`, `--title`, `--spec` or `--spec-file`, `--paths` |
 | `pod accept aN` | Reads the worker's result and records your decision |
 | `pod record` | Adds what only you know: a criterion met, a check, the person's words, the note, a wait |
-| `pod status` | The derived picture and what delivery still needs |
+| `pod status` | The derived picture, the open findings and what delivery still needs |
 | `pod deliver` | Runs the gate and merges the exact candidate once; `--check` only prints the verdict |
 | `pod resume` | Continues an objective from a new conversation |
 | `pod drop --why "…"` | Stops an objective that will not be delivered |
