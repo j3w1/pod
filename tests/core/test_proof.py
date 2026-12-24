@@ -1,3 +1,6 @@
+import subprocess
+from unittest.mock import patch
+
 from pod import commands, gate, gitio, log, proof
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
@@ -914,6 +917,33 @@ class DeliveredFixTests(CoreCase):
         self.deliver()
         self.other_job({"src/a.py": "a fixed, and more\n"})
         self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_it_is_open_when_git_fails_on_one_question_about_the_history(self):
+        self.raised()
+        fault = self.head()
+        still_faulty = self.commit({"src/c.py": "c, other work\n"})
+        self.review("pass", paths_=["src/c.py"])
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass", paths_=["src/a.py"])
+        newest = self.commit({"src/b.py": "b, other work\n"})
+        self.review("pass", paths_=["src/b.py"])
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        base, real = self.git(self.repo, "merge-base", "HEAD", "origin/main"), gitio.git
+        for name, question in (("delivered", (newest, base)), ("holds the fault", (fault, newest)),
+                               ("undone, in the target", (still_faulty, base)), ("undone, before the fix", (still_faulty, newest))):
+            asked = []
+
+            def fails_once(cwd, *args, **options):
+                if args != ("merge-base", "--is-ancestor", *question):
+                    return real(cwd, *args, **options)
+                asked.append(args)
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: unreadable")
+
+            with self.subTest(question=name), patch.object(gitio, "git", side_effect=fails_once):
+                self.assertEqual(self.opened_ids(), ["a2.1"])
+                self.assertTrue(asked)
 
     def test_a_fix_of_the_file_mode_alone_stays_closed_until_the_old_mode_is_back(self):
         self.raised()
