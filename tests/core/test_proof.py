@@ -174,6 +174,8 @@ class ProofTests(CoreCase):
                 state = fold(self.entries("widget"))
                 state.of("review")[-1].update(changes)
                 self.assertIsNone(proof.finding_closed(self.repo, state, "a2.1", head))
+        self.commit({"src/b.py": "b again\n"})
+        self.assertEqual(self.opened_ids(), [])                             # the mark never held, so the file it named does not matter
         self.commit({"src/a.py": "a\n"})
         self.assertEqual(self.opened_ids(), ["a2.1"])                       # the candidate no longer holds what passed
 
@@ -208,6 +210,37 @@ class ProofTests(CoreCase):
         self.assertEqual(self.opened_ids(), ["a2.1"])                       # nothing changed at all
         self.commit({"src/b.py": "b fixed\n"})
         self.review("pass", marks=self.fixed("missing.py"))
+        self.assertEqual(self.opened_ids(), [])
+
+    def test_a_finding_reopens_when_the_file_a_mark_that_held_named_changes_again(self):
+        self.raised()
+        self.commit({"src/a.py": "a fixed\n", "src/b.py": "b fixed\n"})
+        self.review("pass", marks=self.fixed("src/b.py"))
+        self.assertEqual(self.opened_ids(), [])
+        for content in ("b\n", "b again\n"):
+            with self.subTest(content=content):
+                self.commit({"src/b.py": content})                          # a.py is still as it passed
+                self.assertEqual(self.opened_ids(), ["a2.1"])
+        self.commit({"src/b.py": "b fixed\n"})
+        self.assertEqual(self.opened_ids(), [])
+
+    def test_a_late_still_open_mark_does_not_turn_a_mark_that_held_into_one_that_never_did(self):
+        self.raised()
+        self.commit({"src/a.py": "a, half fixed\n", "src/b.py": "b fixed\n"})
+        slow = commands.dispatch(self.repo, None, role="review", title="slow", spec="Review it.", route="codex/sol/high", reason="t")
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass", marks=self.fixed("src/b.py"))
+        self.assertEqual(self.opened_ids(), [])
+        self.finish(slow["task"], {"outcome": "succeeded", "verdict": "pass", "findings": [], "marks": self.still_open()})
+        commands.accept(self.repo, None, slow["assignment"])
+        self.assertEqual(self.opened_ids(), ["a2.1"])                       # b.py, the named fix, was there when it was still open
+
+    def test_a_fixed_mark_that_does_not_hold_closes_a_finding_with_no_file_only_when_the_pass_covers_all_its_paths(self):
+        self.raised(None)
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass", paths_=["src/b.py"], marks=self.fixed("missing.py"))
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+        self.review("pass", paths_=["src/a.py", "src/b.py", "src/c.py"], marks=self.fixed("missing.py"))
         self.assertEqual(self.opened_ids(), [])
 
     def test_a_fixed_mark_from_a_review_that_does_not_count_closes_nothing(self):

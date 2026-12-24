@@ -137,8 +137,9 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     A correction review may mark the finding. Still open keeps it open for that review, and raises the finding
     on the content that review read as well, and whatever closes the finding must differ from every content
     it was raised on: once a review said still open, a change to some other file is no correction, even when
-    the finding's own file is gone. Fixed closes it through the files the mark names, wherever they are;
-    when they do not bear it out (`_unfixed`), the review counts as if it had no mark.
+    the finding's own file is gone. Fixed closes it through the files the mark names, wherever they are.
+    When they did not bear it out on the commit the review read (`_unfixed`), the review counts as if it had
+    no mark; when they did and no longer do, the review closes nothing.
     """
     reviews = state.of("review")
     trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
@@ -151,8 +152,8 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
             at = locations[review["n"]][finding["path"]] if finding.get("path") else None
             wanted = review["paths"] if at is None else [at]
             marks = {other["n"]: row for other in later for row in other.get("marks") or [] if row["finding"] == finding["id"]}
-            raised = [review["commit"], *(other["commit"] for other in later
-                                          if other["n"] in marks and not marks[other["n"]]["fixed"])]
+            still = {other["n"]: other["commit"] for other in later if other["n"] in marks and not marks[other["n"]]["fixed"]}
+            raised = [review["commit"], *still.values()]
             closed = f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived else None
             unfixed = None
             for other in later if closed is None else ():
@@ -164,6 +165,9 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
                     if unfixed is None:
                         closed = f"fixed in entry {other['n']}"
                         break
+                    known = [review["commit"], *(commit for n, commit in still.items() if n < other["n"])]
+                    if _unfixed(cwd, known, other, mark["files"], other["commit"], locations, trees) is None:
+                        continue             # it held on what the review read: the fix it named is gone since
                 if (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
                         and not _lowered_on(other, wanted, locations)
                         and _corrected(cwd, raised[0], other, wanted, candidate, trees)
