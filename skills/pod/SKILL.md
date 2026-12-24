@@ -84,6 +84,7 @@ every changed path needs a passing review by a worker that changed nothing.
   marks it fixed. A second opinion on unchanged content does not close it. A delivered fix stays
   closed while the job leaves the file alone. Pod compares whole files, so a fault that returns
   inside an otherwise new version of the file is for the review of the job that brings it back.
+  Pod also misses a fault this job put back when that commit's review was recorded before the finding.
   In a correction review a finding blocks only when it states a reason, and Pod tells the reviewer
   which reasons count.
 - `pod accept` lists under `no_file` a finding whose location names no single file: it counts
