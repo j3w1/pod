@@ -122,6 +122,19 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   absent-path case above no longer applies, and only a fixed mark or new content at its path
   closes it. A finding with no mark, and every record made before marks existed, follows the rule
   above.
+- A required finding the rules above leave open is still closed when its fix was delivered and the file is no
+  longer this job's to answer for, because other jobs change delivered files under their own reviews. All of
+  this must hold: the rules above closed it on a commit that a later completed, independent review read; Git
+  shows that commit in the merge base of the candidate and `origin/<target>`; the candidate has the files that
+  closed it (the finding's own path, or the files a fixed mark names) exactly as that merge base has them; and
+  in none of them is what the fix changed, content or file mode, again as it was where the finding was raised
+  or marked still open. For a file that stayed absent, the other changed files of the closing review count
+  too. The newest such commit decides. The finding stays open when Git cannot answer, when the commit is no
+  newer than the fault, or when a review recorded later marked it still open. The closing keeps its words
+  (`passed in entry N` or `fixed in entry N`). `pod status` of one objective lists these under
+  `findings_closed_earlier`, each with its review and that commit, only when there are any; `pod status --all`
+  does not. Limit: whole file contents are compared, so a fault that returns inside otherwise new content is
+  for the review of the job that brings it back.
 - A waiver always carries the person's words; `merge_authorization` does not cover it. Waivers
   recorded without words by earlier versions keep their effect.
 - `proof.finding_closed(cwd, state, finding, candidate)` answers for a host's own gate what closed
@@ -149,7 +162,8 @@ Nothing about applicability is declared (`skills/pod/proof.py`).
   commit, records any other location as written, and lists under `no_file` the findings whose
   location names no single file or a path that is not there. Locations already recorded are never rewritten.
 - Review dispatch includes required finding paths changed since their original review, within
-  the requested scope, even when their correction leaves no net diff against the target. While a
+  the requested scope, even when their correction leaves no net diff against the target. A finding closed
+  by a delivered fix adds none: what changed there since is other jobs' work. While a
   required finding is open, the same holds for every path its review's commit had changed.
 - A review Orca did not report as completed keeps its findings, covers nothing and closes
   nothing.

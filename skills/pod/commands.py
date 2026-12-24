@@ -607,7 +607,9 @@ def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, str
         raise PodError("target_unknown", f"The target branch {state.objective['target']} is not in this repository.",
                        fix="fetch it, then dispatch the review again")
     changed = set(gitio.changed(root, against, base))
-    unsettled = {row["review"] for row in proof.open_required(root, state, base, trees=trees)}
+    rows = proof.findings(root, state, base, trees=trees)
+    unsettled = {row["review"] for row in rows if row["open"] and row.get("required")}
+    delivered = {row["id"] for row in rows if row.get("delivered")}      # other jobs changed those files since
     for review in state.of("review"):
         if review["n"] in unsettled and gitio.known(root, review["commit"]):
             # The fix may be another file put back as the target has it, so it has no target diff either.
@@ -616,7 +618,7 @@ def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, str
                                & set(gitio.changed(root, review["commit"], base)))
         locations = proof.finding_paths(root, review)
         wanted = {locations[item["path"]] for item in review.get("findings", [])
-                  if item.get("required") and item.get("path")}
+                  if item.get("required") and item.get("path") and item["id"] not in delivered}
         if wanted - {None}:
             # A correction can have no net target diff, including an added file's removal.
             changed.update(wanted.intersection(gitio.changed(root, review["commit"], base)))
@@ -1507,7 +1509,7 @@ def _passed_last(state: State, target: Path, root: Path, candidate: str | None =
                                                    for one, two in ((began, asked), (review, last))):
             return False
     ordered = [{**row[3], "n": index} for index, row in enumerate(sorted(reviews, key=lambda row: row[:3]), 1)]
-    line, trees = State(facts=[*ordered, *waivers]), {}
+    line, trees = State(objective=state.objective, facts=[*ordered, *waivers]), {}
     return (not proof.open_required(root, line, last["commit"], trees=trees)
             or not proof.open_required(root, line, candidate or gitio.commit(root), trees=trees))
 
@@ -3195,12 +3197,17 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     if rows:
         result["assignments"] = rows
     trees: dict = {}                     # one command over one repository lists each commit's tree once
-    required = None if folder(state) else (gitio.commit(root),)
-    if required:
-        required += (proof.open_required(root, state, required[0], trees=trees),)
-    found = [_format_finding(row, kind=False) for row in required[1]] if required else []
-    if found:
-        result["open_required_findings"] = found
+    required = None
+    if not folder(state):
+        candidate = gitio.commit(root)
+        rows = proof.findings(root, state, candidate, trees=trees)
+        required = (candidate, [row for row in rows if row["open"] and row.get("required")])
+        if required[1]:
+            result["open_required_findings"] = [_format_finding(row, kind=False) for row in required[1]]
+        earlier = [f"{_format_finding(row, kind=False)} [{row['closed']} by review {row['delivered']['review']}, "
+                   f"delivered with {row['delivered']['commit'][:12]}]" for row in rows if row.get("delivered")]
+        if earlier:
+            result["findings_closed_earlier"] = earlier
     notes = _reviewer_note_lines(state)
     if notes:
         result["reviewer_notes"] = notes
