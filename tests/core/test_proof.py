@@ -783,6 +783,10 @@ class DeliveredFixTests(CoreCase):
         self.other_job({"src/b.py": "b fixed, and more\n"})
         self.commit({"src/c.py": "later work\n"})
         self.assertEqual(self.closing(), f"fixed in entry {fixed}")
+        self.commit({"src/b.py": "b changed by this job\n"})
+        self.assertIsNone(self.closing())
+        self.commit({"src/b.py": "b fixed, and more\n"})
+        self.assertEqual(self.closing(), f"fixed in entry {fixed}")
         self.other_job({"src/b.py": "b\n"})
         self.assertIsNone(self.closing())                       # the fix is undone, though a.py never changed
 
@@ -874,6 +878,64 @@ class DeliveredFixTests(CoreCase):
         self.deliver()
         self.other_job({"src/a.py": "a, now wrong, and more\n"})
         self.assertEqual(self.opened_ids(), ["a3.1"])
+
+    def test_a_late_review_of_a_commit_beside_the_fault_shows_no_fix(self):
+        """Neither commit has the other: the one that passed never held the fault, so it fixed nothing."""
+        base, _ = self.implement({"src/a.py": "a\n"})
+        beside = self.commit({"src/a.py": "a, version x\n"})
+        slow = [commands.dispatch(self.repo, None, role="review", title="x", spec="Review it.", route="codex/sol/high", reason="t")]
+        self.git(self.repo, "reset", "-q", "--hard", base)
+        self.commit({"src/a.py": "a, version y, wrong\n"})
+        slow.append(commands.dispatch(self.repo, None, role="review", title="y", spec="Review it.", route="codex/sol/high", reason="t"))
+        self.git(self.repo, "merge", "-q", "--no-edit", "-Xours", beside)
+        self.assertEqual((self.repo / "src/a.py").read_text(), "a, version y, wrong\n")
+        for started, verdict, findings in ((slow[1], "fail", [{"path": "src/a.py", "required": True, "text": "y is wrong"}]),
+                                           (slow[0], "pass", [])):
+            self.finish(started["task"], {"outcome": "succeeded", "verdict": verdict, "findings": findings})
+            commands.accept(self.repo, None, started["assignment"])
+        self.assertEqual(self.opened_ids(), ["a3.1"])
+        self.deliver()
+        self.other_job({"src/a.py": "a, version y, wrong, and more\n"})
+        self.assertEqual(self.opened_ids(), ["a3.1"])
+
+    def test_it_is_open_when_this_job_itself_delivered_the_faulty_content_again(self):
+        self.fixed()
+        self.commit({"src/a.py": "a\n"})
+        self.review("pass", paths_=["src/a.py"])
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+        self.deliver()
+        self.other_job({"src/a.py": "a, and more\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_only_a_commit_that_a_counting_review_read_shows_the_delivered_fix(self):
+        self.fixed()
+        self.git(self.repo, "commit", "-q", "--amend", "-m", "the same fix under another commit")
+        self.review("pass", paths_=["src/b.py"], outcome="failed")
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_a_fix_of_the_file_mode_alone_stays_closed_until_the_old_mode_is_back(self):
+        self.raised()
+        (self.repo / "src/a.py").chmod(0o755)
+        self.commit({})
+        self.review("pass", paths_=["src/a.py"])
+        self.deliver()
+        self.other_job({"src/a.py": "a, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        self.other_job({"src/a.py": "a, and still more\n"}, mode=0o644)
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_a_delivered_finding_that_names_no_file_answers_for_every_path_of_its_review(self):
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review("fail", [{"path": None, "required": True, "text": "the two disagree"}])
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass")
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        self.commit({"src/b.py": "b changed by this job\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
 
     def test_it_is_open_when_git_does_not_know_the_target(self):
         self.fixed()
