@@ -127,6 +127,9 @@ def parser() -> argparse.ArgumentParser:
                      help="with --carried: the reviewed paths (commas or spaces, repeatable)")
     one.add_argument("--verdict", choices=("pass", "fail"), help="with --carried")
     one.add_argument("--scope", metavar="TEXT", help="a change of scope")
+    one.add_argument("--nothing-to-cut", metavar="WHY",
+                     help="on its own, at the review cap: say why nothing can honestly be cut; it gives up the re-scope, clears "
+                          "no failed review and opens the review-cap decision")
     one.add_argument("--decision", metavar="TEXT")
     one.add_argument("--recommend", metavar="TEXT", help="propose an answer to the pending review-cap decision")
     one.add_argument("--delegated", metavar="KIND",

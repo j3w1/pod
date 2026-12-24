@@ -1476,7 +1476,8 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     the implementer's session or did not complete) never counts, and neither does one with no verdict, which
     has no review fact at all. A reset names the failed reviews it cleared, so the count never depends on the
     order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per line of
-    work (`_lineage`). Independently of it, before or after, an `auto_round` fact (when enabled by the person,
+    work (`_lineage`); a statement that nothing can be cut uses it up and clears none. Independently of it, before
+    or after, an `auto_round` fact (when enabled by the person,
     once per objective) allows one review assignment at the cap (re-usable only if void, discarded or a provider
     refusal; spent by any other recorded result), and only while one or two problems are open
     (`_problems_left`). A person's decision or a verified one-more-round clears the failures.
@@ -1552,7 +1553,11 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
                  '`pod record --auto-round --why "<why the fix is narrow and risk-free>"`')
     if rounds["rescope_left"]:
         fix = (f"{ways}, still meeting j3w1's words, and {rescope}; "
-               + (f"or {automatic}; " if rounds["auto_round_left"] else "") + f"or {decide}")
+               + (f"or {automatic}; " if rounds["auto_round_left"] else "") + f"or {decide}"
+               + ("" if rounds["auto_round_left"] else
+                  "; or, when nothing can honestly be cut, first record `pod record --nothing-to-cut \"<why>\"`, which gives up "
+                  "the re-scope and opens the decision, then ask j3w1 (a card already open does not pick it up: ask again "
+                  "with the next --revision)"))
     elif rounds["auto_round_left"]:
         fix = f"{ways}: the re-scope was used, so only j3w1 decides ({decide}); or {automatic}"
     elif pending and preferences.authorization_verifier:
@@ -2457,6 +2462,35 @@ def _record_delegated(writer, state: State, target: Path, root: Path, *, given: 
     return {"recorded": ["delegated recorded"], "entries": [written["n"]]}
 
 
+def _record_nothing_to_cut(writer, state: State, target: Path, root: Path, *, given: dict) -> dict:
+    """Give up the unused re-scope because nothing can honestly be cut, so the review-cap decision is pending.
+
+    It is a `scope` that uses the re-scope up and clears no failed review."""
+    if any(key != "nothing_to_cut" and value is not None and value is not False and value != []
+           for key, value in given.items()):
+        raise PodError("nothing_to_cut_exclusive", "--nothing-to-cut cannot be combined with other `pod record` actions.",
+                       fix='run `pod record --nothing-to-cut "<why>"` on its own')
+    why = given["nothing_to_cut"].strip()[:600].rstrip()
+    if not why:
+        raise PodError("reason_required", "Saying that nothing can be cut needs a reason.",
+                       fix='pass --nothing-to-cut "<why nothing can honestly be cut>"')
+    if state.closed:
+        raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
+    rounds, _, allowance = _review_point(state, target, routefile.load(), root)
+    if rounds["failed"] < rounds["cap"]:
+        problem, fix = f"reviews have failed {rounds['failed']} of {rounds['cap']} rounds", "dispatch the next review normally"
+    elif not rounds["rescope_left"]:
+        problem, fix = "the one re-scope is already used or given up", "check `pod status` for the pending decision"
+    elif rounds["auto_round_left"] or (allowance and allowance["status"] in ("free", "pending")):
+        problem = "the automatic extra round is still available or running"
+        fix = "use the automatic round and settle its review first; `pod status` names the next step"
+    else:
+        written = writer.append({"kind": "fact", "fact": "scope", "text": why, "review_reset": True, "cleared": []})[0]
+        return {"recorded": ["nothing to cut recorded (the re-scope is given up; no failed review is cleared)"],
+                "entries": [written["n"]]}
+    raise PodError("nothing_to_cut_unavailable", f"There is no re-scope to give up now: {problem}.", fix=fix)
+
+
 def _record_auto_round(writer, state: State, target: Path, root: Path, *, given: dict) -> dict:
     """Record the one automatic extra review round at the cap, whether or not the re-scope was used."""
     extra = [key for key, value in given.items()
@@ -2624,6 +2658,9 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         if given.get("auto_round"):
             _require_owner(state)
             return _record_auto_round(writer, state, target, root, given=given)
+        if given.get("nothing_to_cut") is not None:
+            _require_owner(state)
+            return _record_nothing_to_cut(writer, state, target, root, given=given)
         if given.get("delegated") is not None:
             owner = _run_binding_snapshot(_require_owner(state))
             return _record_delegated(writer, state, target, root, given=given, owner=owner)
