@@ -270,6 +270,8 @@ checks `orca orchestration run-show --id RUN`. These are the recovery paths:
   Supply the owner's words with `--words`, or run from a repository lead's conversation that
   the configured host verifier can verify. Pod rechecks the Run's generation, null handle and
   absent checkout before appending the drop. The Run and its resources are left in place.
+- With `close_out` on, landed work can stand in for the closed issue and the absent checkout
+  (see "What goes with an objective").
 
 For these unowned-Run paths, a present coordinator handle or incomplete Orca binding keeps the
 ownership refusal. An unreadable source issue also refuses the Git orphan drop. Seat objectives
@@ -583,15 +585,63 @@ worktree may be removed. Any other terminal kept open is never released.
 Nothing is forced. A worker without proof of completion or exit, a terminal that is not
 Orca's to release, a worktree with uncommitted, untracked or undelivered work or in use by
 anyone else, and anything Orca cannot be read about are left exactly as they are and named
-with the reason. The objective's own worktree and branch and everything belonging to another
-objective are never considered at all. A removal that fails says
+with the reason. This cleanup never considers the objective's own worktree and branch (see "What goes with an
+objective") or anything belonging to another objective. A removal that fails says
 what remains and never changes the delivery; `pod deliver` (or `pod drop` for a dropped
 objective) run again tries again. The only record is one cleanup effect, an intent and its
 outcome, saying what was released and removed. There is no cleanup command, plan, state or
 host dependency; a host that manages worktrees itself still reads `pod status --all --json`,
 in which a closed or dropped objective holds nothing.
 
+## What goes with an objective
+
+`skills/pod/ending.py` ties a folder, an issue and a GitHub branch to the objective they belong to. All that writes
+is behind the person's `close_out: true` in the preference file. With it off, commands do and say
+what they do without it; only a lock Pod took earlier is still given back.
+
+**While it is open.** After `open`, `resume`, `dispatch`, `accept` or `record`, Pod locks the objective's worktree with
+`git worktree lock --reason "Pod job open"`, and the worktree of the same repository that the coordinator's terminal
+sits in. The folders are recorded in the objective's `folders` field before they are locked. A lock with exactly that
+text is adopted, any other lock is never touched, a missing folder is named, and the main checkout, which Git cannot
+lock, is skipped. A lock that fails never fails the command; the reply's `lock` list says what happened.
+
+**Landed.** The commit is the tip of the objective's branch when the objective recorded work or proof for it, else the
+newest commit it recorded, and never its base. It has landed when the freshly fetched target contains it, or when
+merging it (`git merge-tree`) would give the target's own tree. A branch that went on since has not landed. When the
+target cannot be read, nothing is deleted, the locks stay and the reply says so.
+
+**At the end** (`deliver`, `drop`, or a `record` that closes the objective), after the workers are released:
+
+1. Landed work that Pod did not merge is recorded as delivered by another party. The proved criteria are ticked and
+   commented as at a delivery.
+2. The source issue is closed, unless a criterion is not met (a dropped one is not), its text changed since `open`, a
+   box anywhere in it is not ticked, it names no criteria but a title, it has a `wait:` or `on-hold:` label, another
+   open objective was opened from it or from text that names it, or somebody opened it again after Pod closed it. The
+   reply names each reason.
+3. When no other open objective uses the folder or the branch, Pod sets `branch.NAME.base` to the target, so that Orca
+   can prove the local branch merged, and deletes the GitHub branch with a push that GitHub refuses when the branch is
+   no longer at the landed commit. The target, the default branch and a branch an open pull request comes from or goes
+   into stay.
+4. The paths Git ignores in the folder are listed.
+5. Last, Pod removes its own lock from each recorded folder that no other open objective uses.
+
+Work that has not landed only loses its lock; the reply and the closing mail name its branch and folder. A log that
+cannot be read counts as an open objective that uses everything. When a read or a write fails on the way, the locks stay
+and `next` names the command to run again; it does only what is missing and never comments twice. Pod removes no folder
+and no local branch: those are Orca's.
+
+**From elsewhere.** `pod drop --objective ID` from another checkout of the repository also ends an objective whose work
+has landed and whose Run has no coordinator, under the same authority as an orphaned one (the `drop-orphan` request or
+the owner's `--words`). Git runs in the objective's own folder while it exists. When Orca shows a coordinator, the
+refusal names its terminal. Seat objectives are excluded.
+
 ## Interfaces other tools may use
+
+- **Landed but open.** `pod status --all --landed --json` returns `pod-landed/v1`: `objectives`, the open ones whose own
+  recorded work is on their target (`objective`, `repository`, `commit`, `open_criteria`, and exactly one of `waits`,
+  `held_by`, the coordinating terminal, or `command`, which ends it), and `unreadable` (`objective`, `repository`, the
+  log namespace, and `problem`). It fetches the targets, reads Orca and writes no record, whatever the preference.
+  `deliver` adds the other objectives of its repository as `landed_open` when `close_out` is on.
 
 - **The list read.** `pod status --all --json` returns `pod-objectives/v1`. Each open
   objective includes its repository, worktree, branch, Run, pull request and the assignments whose
@@ -800,7 +850,8 @@ says so and the command does not fail. `status`, `config` and `dispatch --dry-ru
 `<config home>/config.yaml` (`schema: pod/v2`) is the only authority for enabled routes,
 Preferred, Pin, `profiles`, `overlays`, `ended_overlays`, `default_profiles`, `review_agents`, `paused_agents`, `soft_drained_agents`,
 `role_holds`, `merge_authorization` (`person` by default, or `coordinator`), `review_cap` (1 to 20,
-default 2), `review_auto_round` (`false` by default), `max_active_workers`, `max_active_workers_by_role` and the verifier command. The
+default 2), `review_auto_round` (`false` by default), `close_out` (`false` by default; `pod config --json` shows it only while it is
+on), `max_active_workers`, `max_active_workers_by_role` and the verifier command. The
 person changes it through `pod models` or an editor and can name an
 owner to manage a pool or role hold, for example a quota monitor.
 Coordination reads it with `skills/pod/routefile.py` and loads nothing else about models.

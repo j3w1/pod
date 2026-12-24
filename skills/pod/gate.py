@@ -236,7 +236,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                 closed = result.get("state") == "closed"
     if closed:
         overlays.evaluate()
-    if routefile.load().close_out and (rows := ending.landed_open(root, only=target.parent.name)["objectives"]):
+    if routefile.load().close_out and (rows := ending.landed_open(root, beside=target)["objectives"]):
         result["landed_open"] = rows
     return result
 

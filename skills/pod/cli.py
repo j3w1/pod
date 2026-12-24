@@ -156,8 +156,7 @@ def parser() -> argparse.ArgumentParser:
     which.add_argument("--all", action="store_true", help="list every open objective on this host (reads no provider)")
     which.add_argument("--results", action="store_true",
                        help="first-pass rate, rounds and minutes per model, over every open and ended objective on this host")
-    one.add_argument("--landed", action="store_true",
-                     help="with --all: list the open objectives whose work is already on their target, and how each one ends")
+    one.add_argument("--landed", action="store_true", help="with --all: open objectives whose work is on their target, and what ends each")
     one.add_argument("--local", action="store_true", help="skip live worker status and GitHub reads")
 
     one = command("deliver", "Run the gate and merge the exact candidate, once.")
@@ -291,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ENDS_WITH_NOW and not getattr(args, "dry_run", False):
             from . import commands, ending
             if not getattr(args, "coordinator_refused", False):          # someone else records that
-                result.update(ending.hold(Path.cwd(), result.get("objective") or args.objective, arrived=args.command in ("open", "resume")))
+                result.update(ending.hold(Path.cwd(), result.get("objective") or args.objective, args.command in ("open", "resume")))
             result["now"] = commands.now(Path.cwd(), args.objective, result)
     except PodError as exc:
         if args.json:

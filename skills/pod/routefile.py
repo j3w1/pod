@@ -2037,9 +2037,7 @@ def load_raw(path: Path | None = None) -> Preferences:
             if isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= 20:
                 raise ValueError("review_cap must be a whole number from 1 to 20")
             result.review_cap = cap
-        for name in ("review_auto_round", "close_out"):
-            if name not in blocks:
-                continue
+        for name in [name for name in ("review_auto_round", "close_out") if name in blocks]:
             block = blocks[name]
             if block.lines:
                 raise ValueError(f"{name} must be true or false")

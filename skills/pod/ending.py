@@ -1,8 +1,8 @@
 """What goes with an objective: its folder is locked while it is open, and once its work has landed
 its issue is closed, its GitHub branch deleted and the folder released.
 
-All that writes is behind the person's `close_out` preference. What Git, GitHub, Orca or another
-log leaves in doubt stays as it is and is named; repeating a command does only what is missing.
+All that writes is behind the person's `close_out` preference. Whatever is in doubt stays as it is and is
+named; repeating a command does only what is missing.
 """
 
 from pathlib import Path
@@ -13,6 +13,7 @@ from .errors import PodError
 from .state import State, fold
 
 LOCK = "Pod job open"
+UNREADABLE = (PodError, OSError, KeyError, TypeError, ValueError)      # a log, or an answer, that is not what it should be
 
 
 def recorded(state: State) -> list[str]:
@@ -30,19 +31,21 @@ def home(state: State, root: Path) -> Path:
 
 
 def landed(root: Path, state: State, heads: dict | None = None) -> str | None:
-    """The recorded commit whose work is on the target now, or None; a branch that went on since has not landed.
-    `heads` is the caller's cache of the target branches one command fetched."""
+    """The recorded commit whose work is on the target now, or None; a branch that went on has not landed. `heads` caches fetches."""
     commits, info, heads = recorded(state), state.objective, {} if heads is None else heads
     if not commits or info.get("workspace_kind") == "folder":
         return None
     root, key = home(state, root), (info.get("repository"), info["target"])
-    if key not in heads:
-        heads[key] = gitio.fetch(root, "origin", info["target"])
-    if not heads[key]:
+    head = heads[key] = heads[key] if key in heads else gitio.fetch(root, "origin", info["target"])
+    if not head:
         raise PodError("target_unreadable", f"The target branch {info['target']} could not be read.", fix="retry when it can be fetched")
     tip = gitio.known(root, f"refs/heads/{info.get('branch') or ''}")
     commit = tip if tip in commits else commits[-1]
-    return commit if all(gitio.holds(root, heads[key], one) for one in {commit, tip or commit}) else None
+    return commit if all(gitio.holds(root, head, one) for one in {commit, tip or commit}) else None
+
+
+def _inside(folder: str):
+    return lambda info: folder in (info.get("worktree"), *(info.get("folders") or []))
 
 
 def _using(target: Path, uses) -> list[str]:
@@ -52,15 +55,14 @@ def _using(target: Path, uses) -> list[str]:
         try:
             state = fold(log.read(path)) if path != target else State()
             used = bool(state.entries) and not state.closed and uses(state.objective)
-        except (PodError, OSError, KeyError, TypeError):
+        except UNREADABLE:
             used = True
         found += [f"{path.parent.name}/{path.stem}"] if used else []
     return found
 
 
 def _names(info: dict, source: dict) -> bool:
-    """Whether an objective is about this issue: opened from it, or from text that names it. A bare number means the
-    objective's own repository, and may mean any when that is not on GitHub."""
+    """Whether an objective is opened from this issue or from text that names it. Without a GitHub home a bare number may be it."""
     own, repository, home_ = info["source"], source["repository"].lower(), str(info.get("repository") or "").lower()
     if own["kind"] == "issue":
         return (own["repository"].lower(), own["number"]) == (repository, source["number"])
@@ -77,14 +79,14 @@ def _lock(root: Path, folders: list[str], *, take: bool) -> list[str]:
         if take and not Path(folder).is_dir():
             said.append(f"{folder} is missing and was skipped")
         elif rows.get(folder) not in (None, LOCK):
-            said.append(f"{folder} has another lock ({rows[folder]}), left as it is")
+            said.append(f"{folder} has another lock ({rows[folder] or 'no reason given'}), left as it is")
         elif folder in rows and take == (rows[folder] is None):
             gitio.git(root, "worktree", *(("lock", "--reason", LOCK) if take else ("unlock",)), folder)
             said.append(f"{folder} {'locked' if take else 'unlocked'}")
     return said
 
 
-def hold(cwd: Path, objective: str | None, *, arrived: bool) -> dict:
+def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
     """Lock an open objective's worktree, and the one of this repository its coordinator's terminal sits in."""
     from .commands import _write_objective, locate
     if not routefile.load().close_out:
@@ -95,18 +97,17 @@ def hold(cwd: Path, objective: str | None, *, arrived: bool) -> dict:
         with _write_objective(target) as (writer, state):
             if state.closed or state.objective.get("workspace_kind") == "folder":
                 return {}
-            folders = state.objective.get("folders") or []
-            if arrived or not folders:
+            known = folders = state.objective.get("folders") or []
+            if arrived or not known:
                 try:
                     seat = orca.terminal_folder()
                 except PodError as exc:
                     seat = said.append(f"the folder of this terminal could not be read ({exc.code})")
-                wanted = list(dict.fromkeys([*folders, state.objective["worktree"], *([seat] if seat else [])]))
-                if wanted != folders:           # recorded first, so that a lock Pod took is one it can find again
-                    writer.append({"kind": "objective", "folders": wanted})
-                folders = wanted
+                folders = list(dict.fromkeys([*known, state.objective["worktree"], *([seat] if seat else [])]))
+            if folders != known:                # recorded first, so that a lock Pod took is one it can find again
+                writer.append({"kind": "objective", "folders": folders})
             said += _lock(root, folders, take=True)
-    except PodError as exc:                     # a lock that failed never fails the command
+    except UNREADABLE as exc:                   # a lock that failed never fails the command
         said.append(f"not locked: {exc}")
     return {"lock": said} if said else {}
 
@@ -121,19 +122,25 @@ def finish(writer, target: Path, root: Path, *, again: str) -> dict:
         if on:
             _settle(writer, target, root, said)
         for folder in folders:
-            def inside(info):
-                return folder in (info.get("worktree"), *(info.get("folders") or []))
-            if users := _using(target, inside):
-                locks.append(f"{folder} is still used by {', '.join(users)}")
-                continue
-            locks += _lock(root, [folder], take=False)
-            if _using(target, inside):          # one opened here meanwhile
+            users = _using(target, _inside(folder))
+            locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
+            if not users and _using(target, _inside(folder)):          # one opened here meanwhile
                 locks += _lock(root, [folder], take=True)
-    except PodError as exc:
+    except UNREADABLE as exc:                   # the merge or the drop stands
         return {"ended": {**said, "unfinished": f"{exc} The rest is left as it is, locks included."},
                 "next": f"run `{again}` again to finish"}
-    said.update({"lock": locks} if locks else {})
-    return {"ended": said} if said else {}
+    return {"ended": {**said, "lock": locks}}
+
+
+def left(root: Path, state: State) -> str | None:
+    """What an objective leaves behind when its work has not landed or that cannot be read; None when it has."""
+    info, why = state.objective, f"its work is not on {state.objective.get('target')}"
+    try:
+        if not routefile.load().close_out or info.get("workspace_kind") == "folder" or landed(root, state):
+            return None
+    except PodError as exc:
+        why = str(exc).rstrip(".")
+    return f"deleted nothing ({why}): branch {info.get('branch')} in {info.get('worktree')}"
 
 
 def _settle(writer, target: Path, root: Path, said: dict) -> None:
@@ -148,10 +155,10 @@ def _settle(writer, target: Path, root: Path, said: dict) -> None:
         said["issue"] = _close_issue(writer, target) if commit else "stays open: its work is not on the target"
     if commit:
         said["branch"] = _delete_branch(root, target, info, commit)
-        if ignored := gitio.ignored(root):
+        if str(root) == info["worktree"] and (ignored := gitio.ignored(root)):         # not the caller's own folder
             said["ignored"] = f"Git ignores in {root}: {', '.join(ignored)}. Delete only what you made yourself."
     elif info.get("workspace_kind") != "folder":
-        said["not_landed"] = f"nothing was deleted: branch {info.get('branch')} in {info.get('worktree')}"
+        said["not_landed"] = f"deleted nothing: branch {info.get('branch')} in {info.get('worktree')}"
 
 
 def _close_issue(writer, target: Path) -> str:
@@ -193,8 +200,8 @@ def _close_issue(writer, target: Path) -> str:
 def _delete_branch(root: Path, target: Path, info: dict, commit: str) -> str:
     """Delete the GitHub branch while it is at the landed commit and nothing else needs it, or say why it stays."""
     name, into, slug = info.get("branch"), info["target"], info.get("repository")
-    users = _using(target, lambda other: other.get("worktree") == info["worktree"] or info["worktree"] in (other.get("folders") or [])
-                   or (other.get("repository") == slug and name in (other.get("branch"), other.get("target"))))
+    users = _using(target, lambda other: _inside(info["worktree"])(other) or (
+        other.get("repository") == slug and name in (other.get("branch"), other.get("target"))))
     if not name or not slug or users:
         return f"{name} stays: " + (f"{', '.join(users)} still uses it or its folder" if users else "not a branch on GitHub")
     default, there = gitio.remote_branch(root, name)
@@ -207,17 +214,15 @@ def _delete_branch(root: Path, target: Path, info: dict, commit: str) -> str:
     if requests := github.requests_on(slug, name):
         return f"{name} stays on GitHub: open pull request {', '.join(map(str, requests))} uses it"
     done = gitio.git(root, "push", "--quiet", f"--force-with-lease=refs/heads/{name}:{commit}", "origin", f":refs/heads/{name}", check=False)
-    return f"{name} deleted on GitHub" if done.returncode == 0 else (
-        f"{name} stays: GitHub refused to delete it ({done.stderr.decode(errors='replace').strip()[:200]})")
+    refusal = done.stderr.decode(errors="replace").strip()[:200]
+    return f"{name} deleted on GitHub" if done.returncode == 0 else f"{name} stays: GitHub refused to delete it ({refusal})"
 
 
-def landed_open(cwd: Path, *, only: str | None = None) -> dict:
-    """Open objectives whose recorded work is on their target, and what ends each one. Reads only. `only` names one
-    repository's logs."""
+def landed_open(cwd: Path, *, beside: Path | None = None) -> dict:
+    """Open objectives whose recorded work is on their target, and what ends each one. Reads only. `beside` is one
+    objective's log: then only the others of its repository."""
     rows, unread, heads, on = [], [], {}, routefile.load().close_out
-    for path in log.every():
-        if only and path.parent.name != only:
-            continue
+    for path in [path for path in log.every() if not beside or (path.parent == beside.parent and path != beside)]:
         try:
             state = fold(log.read(path))
             if not state.entries or state.closed or state.seat or not recorded(state):
@@ -227,8 +232,8 @@ def landed_open(cwd: Path, *, only: str | None = None) -> dict:
             if commit := landed(cwd, state, heads):
                 rows.append({"objective": state.id, "repository": state.objective.get("repository") or path.parent.name,
                              "commit": commit, "open_criteria": len(state.open_criteria()), **_way(state, on)})
-        except PodError as exc:
-            unread.append({"objective": path.stem, "repository": path.parent.name, "problem": exc.code})
+        except UNREADABLE as exc:
+            unread.append({"objective": path.stem, "repository": path.parent.name, "problem": getattr(exc, "code", type(exc).__name__)})
     return {"schema": "pod-landed/v1", "objectives": rows, "unreadable": unread}
 
 

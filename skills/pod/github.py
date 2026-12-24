@@ -52,8 +52,7 @@ def requests_on(repository: str, branch: str) -> list[int]:
     for side in ("--head", "--base"):
         rows, problem = _json("pr", "list", "--repo", repository, "--state", "open", side, branch, "--json", "number")
         if rows is None:
-            raise PodError("pull_requests_unreadable", f"The open pull requests on {branch} could not be read: {problem}",
-                           fix="check `gh auth status` and retry")
+            raise PodError("pull_requests_unreadable", f"The open pull requests on {branch} could not be read: {problem}")
         found += [row["number"] for row in rows]
     return found
 
