@@ -280,7 +280,7 @@ and cleared with repeatable `pod record --clear-wait TYPE:VALUE` under the folde
 can be combined with each other and with a non-empty `--note`, all written in one append. Mixing a
 wait flag with any other `record` action refuses
 before anything is written, with `wait_exclusive` or the other action's own exclusivity code for
-`--coordinator-refused`, `--auto-round`, `--recommend` or `--delegated`. Closed or dropped
+`--coordinator-refused`, `--auto-round`, `--nothing-to-cut`, `--recommend` or `--delegated`. Closed or dropped
 objectives refuse with `objective_closed` while keeping their stored waits readable.
 `TYPE` must be one of `release`, `owner`, `designer`, `issue` or `parked`, and `VALUE`
 must be non-empty, at most 120 characters, with no whitespace, control characters or invalid UTF-8; anything else
@@ -450,7 +450,9 @@ each finding may carry an optional `"basis": "a" | "b" | "advisory"` (any other 
 normalised to absent, and `basis` is stored on the finding row only when given). `pod status`,
 `pod resume` and `pod accept` show the basis when present, mark required findings without one as
 `basis: none`, and add nothing to advisory findings without one. In a first review the basis is
-only shown.
+only shown. Only file content in the commit closes a finding, so the brief of a review of a commit
+says that a required finding is about a file of the commit, and that a remark on text outside it,
+such as the pull request description, is advisory.
 
 A review dispatched on a commit while a required finding from an earlier review of the objective
 is open is a **correction review**. Pod decides this at dispatch, records the open finding ids as
@@ -670,8 +672,16 @@ A missing verifier, unsuccessful exit, malformed verdict or mismatched request f
 refuses with `delegation_unverified` and appends nothing. Status never calls the hook.
 
 An open objective has a pending `review_cap` decision when the failed count has reached
-the cap, the line of work has used its re-scope, and no automatic round remains to be
+the cap, the line of work has used or given up its re-scope, and no automatic round remains to be
 granted, used or settled.
+
+When nothing can honestly be cut, `pod record --nothing-to-cut WHY` gives the unused re-scope up.
+It stands on its own, needs a reason (kept to 600 characters) and works only at the cap, with the
+re-scope unused and no automatic round available or running; otherwise it refuses with
+`nothing_to_cut_unavailable`. It records a `scope` fact with `review_reset: true` and an empty
+`cleared` list: the re-scope is used, every failed review still counts and no review is allowed by
+it. The decision is then pending as after a used re-scope. A host card asked before the statement
+names no failed reviews, so ask again after it.
 
 - `pod record --recommend TEXT` records a trimmed proposal (1–600 characters) for the exact
   set of pending failed review ids. Status shows the latest proposal for that set. A
@@ -681,7 +691,7 @@ granted, used or settled.
   leaves the count in place and the coordinator carries out the split separately.
 - `scope` requires the exact approved scope text (1–2000 trimmed characters) and can be
   recorded independently of a pending review cap. It records the scope answer and clears
-  the current counted failures just like `--decision TEXT --words WORDS`. The separate
+  the current counted failures, at the cap or below it. The separate
   one-time re-scope allowance follows its existing rules.
 - New records accept only those three kinds. Previously recorded `park` answers still
   resolve their original cap question while leaving the review count in place. A delegated answer
@@ -802,8 +812,10 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   is unused, counting facts recorded earlier in the same `pod record` call, carries
   `review_reset: true` and clears them, once per line of work; a `scope` recorded below the
   cap keeps that meaning even if the cap changes later. Before or after that a `decision` carrying the
-  person's nonblank `--words` or a [verified delegated round or scope answer](#delegated-decisions) clears
-  what is counted when it is recorded. A decision recorded
+  person's nonblank `--words`, recorded while the count is at the cap, or a
+  [verified delegated round or scope answer](#delegated-decisions) clears what is counted when it is
+  recorded. Below the cap a decision with words is recorded with an empty `cleared` list and clears
+  nothing; decisions already recorded keep what they cleared. A decision recorded
   before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
   strictly before it. When `review_auto_round: true` is set by the person, once per objective
   at the cap (`failed >= review_cap`, using lineage counting), whether or not the re-scope was
@@ -825,7 +837,9 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   assignment's result uses the allowance. The re-scope and the automatic round are independent:
   using one neither uses up nor renews the other, and either order allows the same number of
   rounds. A re-scope recorded while the bound review runs leaves that round as it was: its
-  failure belongs to the rounds before the cut and is not counted after it. `auto_round_left` is 1
+  failure belongs to the rounds before the cut and is not counted after it. When the re-scope is
+  recorded in a continuing objective while that review still runs in the earlier one, its failure does
+  count: that line of work gets one round fewer, never one more. `auto_round_left` is 1
   exactly when `--auto-round` would be accepted, so it is 0 below the cap and once the objective
   has ended. With no required finding open, or more than two,
   `auto_round_left` is 0, `--auto-round` is refused, a round already granted does not start, and
@@ -847,7 +861,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   refused with `review_cap`. Its fix names two ways on, to split the job or to cut it to the parts
   that passed, and lists those paths: the changed paths a review covers and no open required
   finding touches. While an open finding has a location that is no file of the change, none is
-  listed. It also names the re-scope when it is left and `--auto-round` when that is left;
+  listed. It also names the re-scope when it is left, `--auto-round` when that is left, and
+  `--nothing-to-cut` when the re-scope is left and no automatic round is;
   while the automatic round's review runs, it says so and names the re-scope if it is left. A review
   dispatched under a recorded reviewer exception gets `⚑ ` before the role in its tab title.
 
@@ -929,7 +944,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   - `closed:objective:ID` and `time:ISO` end without a daemon (`skills/pod/overlays.py`): every
     live preference read routes through the single loader `routefile.load()`, which runs
     `overlays.evaluate()` first — covering `dispatch` (fresh, `--dry-run`, `--follow-up`,
-    `--retry`), `accept`, `record` (`--scope`, `--waive`, `--authorize`, `--auto-round`, `--recommend`, `--delegated`),
+    `--retry`), `accept`, `record` (`--scope`, `--waive`, `--authorize`, `--auto-round`, `--nothing-to-cut`,
+    `--recommend`, `--delegated`),
     `status` (single objective), `open`, `resume`, `deliver` (authorization check), capacity wakes,
     `config` (read and `config edit`), `models` (view, TUI reload, `models status`), and
     `models overlay list` — alongside pre-edit evaluation in `models` edits and

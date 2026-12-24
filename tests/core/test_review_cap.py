@@ -160,6 +160,8 @@ class ReviewCapTests(CoreCase):
         self.change("c\n")
         self.failed_review()
         self.assertEqual(self.rounds()["failed"], 1)
+        self.change("d\n")
+        self.failed_review()
         commands.record(self.repo, None, decision="Again.", words=WORDS)
         self.assertEqual(self.rounds()["failed"], 0)
 
@@ -254,6 +256,19 @@ class ReviewCapTests(CoreCase):
         commands.record(self.repo, None, decision="Go on.", words="   ")
         self.assertEqual(self.rounds()["failed"], 2)
 
+    def test_j3w1s_decision_clears_failed_reviews_only_at_the_cap(self):
+        self.change("a\n")
+        self.failed_review()
+        commands.record(self.repo, None, decision="Use the blue icon.", words=WORDS)      # about something else
+        self.assertEqual(self.entries("widget")[-1]["cleared"], [])      # with no list it would read as an old record
+        self.assertEqual(self.rounds(), {"failed": 1, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
+        self.change("b\n")
+        self.failed_review()
+        self.assertEqual(self.rounds()["failed"], 2)
+        self.refused("review_cap", self.review)
+        commands.record(self.repo, None, decision="One more round.", words=WORDS)
+        self.assertEqual(self.rounds()["failed"], 0)
+
     def test_a_dropped_objective_still_shows_its_rounds(self):
         self.change("a\n")
         self.failed_review()
@@ -321,6 +336,7 @@ class LineageTests(CoreCase):
         for text in ("a\n", "b\n"):
             self.reviewed("item-a", "fail", text)
         self.reviewed("item-b", "fail", "c\n")
+        self.reviewed("item-b", "fail", "c2\n")
         commands.record(self.repo, "item-b", decision="Go on.", words=WORDS)
         self.assertEqual((self.rounds("item-a")["failed"], self.rounds("item-b")["failed"]), (2, 0))
         self.reviewed("item-b", "fail", "d\n")
@@ -480,7 +496,7 @@ class ExceptionMarkerTests(CoreCase):
 
 
 class AutoRoundTests(CoreCase):
-    """pod#417: one automatic extra review round at the first person-decides cap hit under a person-set preference."""
+    """pod#417: one automatic extra review round at the review cap, once per objective, under a person-set preference."""
 
     def setUp(self):
         super().setUp()
