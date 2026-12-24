@@ -492,7 +492,7 @@ class ExceptionMarkerTests(CoreCase):
 
 
 class AutoRoundTests(CoreCase):
-    """pod#417: one automatic extra review round at the first person-decides cap hit under a person-set preference."""
+    """pod#417: one automatic extra review round at the review cap, once per objective, under a person-set preference."""
 
     def setUp(self):
         super().setUp()

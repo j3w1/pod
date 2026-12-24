@@ -835,7 +835,9 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   assignment's result uses the allowance. The re-scope and the automatic round are independent:
   using one neither uses up nor renews the other, and either order allows the same number of
   rounds. A re-scope recorded while the bound review runs leaves that round as it was: its
-  failure belongs to the rounds before the cut and is not counted after it. `auto_round_left` is 1
+  failure belongs to the rounds before the cut and is not counted after it. When the re-scope is
+  recorded in a continuing objective while that review still runs in the earlier one, its failure does
+  count: that line of work gets one round fewer, never one more. `auto_round_left` is 1
   exactly when `--auto-round` would be accepted, so it is 0 below the cap and once the objective
   has ended. With no required finding open, or more than two,
   `auto_round_left` is 0, `--auto-round` is refused, a round already granted does not start, and
