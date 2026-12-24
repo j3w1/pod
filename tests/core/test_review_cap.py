@@ -496,7 +496,7 @@ class LineageTests(CoreCase):
 
     def test_too_many_or_no_problems_in_the_continued_objective_refuse_the_automatic_round_and_name_it(self):
         self.write_routes(ROUTES + "review_auto_round: true\n")
-        for problems, words in ((3, "3 are open"), (0, "none are open")):
+        for problems, words in ((3, "3 are open"), (0, "none is open")):
             with self.subTest(problems=problems):
                 self.job(f"old-{problems}", 1)
                 self.job(f"parent-{problems}", problems, continues=f"old-{problems}")
