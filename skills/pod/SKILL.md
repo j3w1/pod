@@ -81,8 +81,11 @@ every changed path needs a passing review by a worker that changed nothing.
   include that file. `pod status` lists what is uncovered.
 - Name `--context` paths when a review depends on something it does not cover.
 - A required finding closes when a later review of the corrected file passes, or the reviewer
-  marks it fixed. A second opinion on unchanged content does not close it. In a correction review a
-  finding blocks only when it states a reason, and Pod tells the reviewer which reasons count.
+  marks it fixed. A second opinion on unchanged content does not close it. A delivered fix stays
+  closed while the job leaves the file alone. Pod compares whole files, so a fault that returns
+  inside an otherwise new version of the file is for the review of the job that brings it back.
+  In a correction review a finding blocks only when it states a reason, and Pod tells the reviewer
+  which reasons count.
 - `pod accept` lists under `no_file` a finding whose location names no single file: it counts
   against every path of its review until a later review covers them all or marks it fixed. It also
   lists a path that is not in the commit: if mistyped, only a fixed mark or the person's waiver

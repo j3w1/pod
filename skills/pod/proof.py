@@ -125,8 +125,8 @@ def _lowered_on(review: dict, names: list[str], locations: dict) -> bool:
     return False
 
 
-def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = None) -> list[dict]:
-    """Every finding with whether it is open for this candidate.
+def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = None, only: str | None = None) -> list[dict]:
+    """Every finding, or `only` the one with this id, with whether it is open for this candidate.
 
     A finding is closed by a later completed review, from a worker that changed nothing, that
     raised nothing required on the finding's path, of content that differs from what the finding
@@ -140,6 +140,9 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     the finding's own file is gone. Fixed closes it through the files the mark names, wherever they are.
     When they did not bear it out on the commit the review read (`_unfixed`), the review counts as if it had
     no mark; when they did and no longer do, the review closes nothing.
+
+    A required finding still open by all that is closed when its fix was delivered and the file is no longer this
+    job's to answer for (`_delivered`); its row then names that review and commit under `delivered`.
     """
     reviews = state.of("review")
     trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
@@ -149,41 +152,142 @@ def findings(cwd: Path, state: State, candidate: str, *, trees: dict | None = No
     for review in reviews:
         later = [other for other in reviews if other["n"] > review["n"] and not other.get("carried")]
         for finding in review.get("findings", []):
-            at = locations[review["n"]][finding["path"]] if finding.get("path") else None
-            wanted = review["paths"] if at is None else [at]
-            marks = {other["n"]: row for other in later for row in other.get("marks") or [] if row["finding"] == finding["id"]}
-            still = {other["n"]: other["commit"] for other in later if other["n"] in marks and not marks[other["n"]]["fixed"]}
-            raised = [review["commit"], *still.values()]
-            closed = f"waived in entry {waived[finding['id']]['n']}" if finding["id"] in waived else None
-            unfixed = None
-            for other in later if closed is None else ():
-                mark = marks.get(other["n"])
-                if mark and not mark["fixed"]:
-                    continue
-                if mark:
-                    unfixed = _unfixed(cwd, raised, other, mark["files"], candidate, locations, trees)
-                    if unfixed is None:
-                        closed = f"fixed in entry {other['n']}"
-                        break
-                    known = [review["commit"], *(commit for n, commit in still.items() if n < other["n"])]
-                    if _unfixed(cwd, known, other, mark["files"], other["commit"], locations, trees) is None:
-                        continue             # it held on what the review read: the fix it named is gone since
-                if (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
-                        and not _lowered_on(other, wanted, locations)
-                        and _corrected(cwd, raised[0], other, wanted, candidate, trees)
-                        and all(_corrected(cwd, commit, other["commit"], wanted, candidate, trees) for commit in raised[1:])):
-                    closed = f"passed in entry {other['n']}"
-                    break
+            if only is not None and finding["id"] != only:
+                continue
+            closed, unfixed, delivered = None, None, None
+            if finding["id"] in waived:
+                closed = f"waived in entry {waived[finding['id']]['n']}"
+            else:
+                closed, _, _, unfixed = _closing(cwd, review, finding, later, candidate, locations, trees)
+                if closed is None and later and finding.get("required"):
+                    closed, delivered = _delivered(cwd, state, review, finding, later, candidate, locations, trees)
             rows.append({**finding, "review": review["n"], "open": closed is None, "closed": closed,
+                         **({"delivered": delivered} if delivered else {}),
                          **({"unfixed": unfixed} if unfixed and closed is None else {})})
     return rows
+
+
+def _still_open(finding: dict, later: list[dict]) -> dict:
+    """The commit of each later review that marked the finding still open, by that review's entry number."""
+    return {other["n"]: other["commit"] for other in later for row in other.get("marks") or []
+            if row["finding"] == finding["id"] and not row["fixed"]}
+
+
+def _closing(cwd: Path, review: dict, finding: dict, later: list[dict], candidate: str, locations: dict,
+             trees: dict) -> tuple[str | None, dict | None, list[str], str | None]:
+    """What closes a finding on content this candidate holds: the words for it, the review and the files that did.
+
+    When nothing does, all are empty but the last, which says why a fixed mark does not count."""
+    at = locations[review["n"]][finding["path"]] if finding.get("path") else None
+    wanted = review["paths"] if at is None else [at]
+    marks = {other["n"]: row for other in later for row in other.get("marks") or [] if row["finding"] == finding["id"]}
+    still = _still_open(finding, later)
+    raised = [review["commit"], *still.values()]
+    unfixed = None
+    for other in later:
+        mark = marks.get(other["n"])
+        if mark and not mark["fixed"]:
+            continue
+        if mark:
+            unfixed = _unfixed(cwd, raised, other, mark["files"], candidate, locations, trees)
+            if unfixed is None:
+                files = list(_resolve(cwd, other["commit"], other["paths"], mark["files"], trees).values())
+                return f"fixed in entry {other['n']}", other, files, None
+            known = [review["commit"], *(commit for n, commit in still.items() if n < other["n"])]
+            if _unfixed(cwd, known, other, mark["files"], other["commit"], locations, trees) is None:
+                continue             # it held on what the review read: the fix it named is gone since
+        if (set(wanted) <= set(other["paths"]) and all(_clean(other, name, locations) for name in wanted)
+                and not _lowered_on(other, wanted, locations)
+                and _corrected(cwd, raised[0], other, wanted, candidate, trees)
+                and all(_corrected(cwd, commit, other["commit"], wanted, candidate, trees) for commit in raised[1:])):
+            return f"passed in entry {other['n']}", other, wanted, None
+    return None, None, [], unfixed
+
+
+def _delivered(cwd: Path, state: State, review: dict, finding: dict, later: list[dict], candidate: str, locations: dict,
+               trees: dict) -> tuple[str | None, dict | None]:
+    """The closing a finding had when its fix reached the target, while it still speaks for this candidate.
+
+    Other jobs change a delivered file later, under their own reviews. The closing holds when the finding was
+    closed on a commit a later counting review read, Git shows that commit in the merge base of the candidate
+    and the target, the candidate changes none of the files that closed it against that merge base, and none
+    of them has the faulty content again. The newest such commit decides. It must have the commit the finding was
+    raised on in its history: one older than the fault or beside it never held the fault, so it fixed nothing.
+    Whatever Git cannot answer, a still-open mark recorded after that review, and a commit reviewed and
+    delivered after it that has the faulty content again leave the finding open."""
+    still = _still_open(finding, later)
+    raised = [review["commit"], *still.values()]
+    try:
+        base = _merge_base(cwd, state, candidate, trees)
+        if not base:
+            return None, None
+        tried = set()
+        for other in reversed(later):
+            fixed = other["commit"]
+            if fixed in tried or not other.get("completed", True) or other.get("wrote") or other.get("same_session"):
+                continue
+            tried.add(fixed)
+            closed, closer, files, _ = _closing(cwd, review, finding, later, fixed, locations, trees)
+            if closed is None or not _within(cwd, fixed, base, trees):      # Git's history is the slow question, so it comes last
+                continue
+            if not all(_within(cwd, commit, fixed, trees) for commit in raised):
+                continue                 # older than the fault or beside it, so it shows no fix
+            if any(n > other["n"] for n in still):
+                return None, None
+            before = gitio.blobs(cwd, review["commit"], closer["paths"], trees=trees)
+            passed = gitio.blobs(cwd, closer["commit"], closer["paths"], trees=trees)
+            if all(passed[name] == before[name] for name in files):      # a file that stayed absent: the others closed it
+                files = [*files, *(name for name in closer["paths"] if passed[name] != before[name])]
+            now, target, then = (gitio.blobs(cwd, commit, files, trees=trees) for commit in (candidate, base, fixed))
+            if now != target:
+                return None, None
+            wrong = [gitio.blobs(cwd, commit, files, trees=trees) for commit in raised]
+            if any(_returned(faulty[name], then[name], now[name]) for faulty in wrong for name in files):
+                return None, None
+            for later_read in {row["commit"] for row in later} - {fixed, *raised}:     # the job itself may have undone the fix
+                try:
+                    seen = gitio.blobs(cwd, later_read, files, trees=trees)
+                    undone = any(_returned(faulty[name], then[name], seen[name]) for faulty in wrong for name in files)
+                except PodError:         # not readable, so it counts as undone when it is in the target's history
+                    undone = True
+                if undone and _within(cwd, later_read, base, trees) and not _within(cwd, later_read, fixed, trees):
+                    return None, None
+            return closed, {"review": closer.get("reviewer"), "commit": fixed}
+    except PodError:
+        pass
+    return None, None
+
+
+def _returned(faulty: str | None, fixed: str | None, now: str | None) -> bool:
+    """Whether what a fix changed in a file, its content or its mode, is again as it was when the finding was raised."""
+    if faulty is None or fixed is None or now is None:
+        content = [value and value.split()[1] for value in (faulty, fixed, now)]
+        return content[0] != content[1] and content[0] == content[2]
+    return any(was != then and was == value for was, then, value in zip(faulty.split(), fixed.split(), now.split()))
+
+
+def _merge_base(cwd: Path, state: State, candidate: str, trees: dict) -> str | None:
+    """The candidate's merge base with the target as last fetched. Kept in the command's cache beside the listings."""
+    key = ("merge base", state.objective.get("target"), candidate)
+    if key not in trees:
+        head = gitio.known(cwd, f"origin/{key[1]}") if key[1] else None
+        trees[key] = gitio.merge_base(cwd, candidate, head) if head else None
+    return trees[key]
+
+
+def _within(cwd: Path, older: str, newer: str, trees: dict) -> bool:
+    """Whether a commit is the other or in its history, asked of Git once per command."""
+    key = ("within", older, newer)
+    if key not in trees:
+        trees[key] = gitio.is_ancestor(cwd, older, newer)
+    return trees[key]
 
 
 def finding_closed(cwd: Path, state: State, finding: str, candidate: str, *, trees: dict | None = None) -> str | None:
     """What closed this finding for this commit, or None while it is open. An unknown finding is not closed.
 
     For a host that runs its own merge gate: the one answer that also counts waivers and reviewers' marks."""
-    return next((row["closed"] for row in findings(cwd, state, candidate, trees=trees) if row["id"] == finding), None)
+    return next((row["closed"] for row in findings(cwd, state, candidate, trees=trees, only=finding)), None)
 
 
 def _unfixed(cwd: Path, raised: list[str], review: dict, files: list[str], candidate: str, locations: dict,
