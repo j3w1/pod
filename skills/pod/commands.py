@@ -1385,7 +1385,8 @@ def _person_decision(entry: dict) -> bool:
 def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> tuple[dict[str, str], bool]:
     """Failed reviews no reset cleared, as {identity: reviewed target}, and whether the re-scope was used.
 
-    `pending` are entries this call is about to append; they get the numbers the log will give them."""
+    `pending` are entries this call is about to append; they get the numbers the log will give them. An automatic
+    round started before a re-scope belongs to the rounds before the cut, so its later failure is not counted."""
     failures: dict[str, tuple[str, str, int, str]] = {}
     cleared: set[str] = set()
     unnamed: list[tuple[str, dict]] = []
@@ -1394,15 +1395,22 @@ def _uncounted(state: State, target: Path, pending: list[dict] | tuple = ()) -> 
         entries = list(one.entries)
         if one is state:
             entries += [{**entry, "n": len(one.entries) + offset, "at": "~"} for offset, entry in enumerate(pending)]
+        automatic: set[str] = set()          # this log's automatic-round reviews so far
+        before_cut: set[str] = set()         # those of them started before its re-scope
         for entry in entries:
+            if entry.get("kind") == "assignment" and entry.get("auto_round"):
+                automatic.add(entry["id"])
             if entry.get("kind") != "fact":
                 continue
             if _counts(entry) and entry["verdict"] == "fail":
+                if entry.get("reviewer") in before_cut:
+                    continue
                 plan = (one.assignments.get(entry.get("reviewer")) or {}).get("plan")
                 failures[f"{name}#{entry['n']}"] = (entry.get("commit") or plan or f"{name}:{entry.get('reviewer')}",
                                                     name, entry["n"], entry.get("at") or "")
             elif entry.get("fact") == "scope" and entry.get("review_reset"):
                 rescoped = True
+                before_cut |= automatic
                 cleared.update(entry.get("cleared") or ())
             elif entry.get("fact") == "delegated" and entry.get("answer") in ("one-more-round", "scope"):
                 cleared.update(entry["cleared"])
@@ -1468,23 +1476,25 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     the implementer's session or did not complete) never counts, and neither does one with no verdict, which
     has no review fact at all. A reset names the failed reviews it cleared, so the count never depends on the
     order facts replay in: a `scope` recorded at the cap carries `review_reset` and clears them, once per line of
-    work (`_lineage`); after that an `auto_round` fact (when enabled by the person, once per objective) allows
-    one review assignment at the cap (re-usable only if void, discarded or a provider refusal; spent by any
-    other recorded result), and only while one or two problems are open (`_problems_left`). A person's decision
-    or a verified one-more-round clears the failures.
+    work (`_lineage`). Independently of it, before or after, an `auto_round` fact (when enabled by the person,
+    once per objective) allows one review assignment at the cap (re-usable only if void, discarded or a provider
+    refusal; spent by any other recorded result), and only while one or two problems are open
+    (`_problems_left`). A person's decision or a verified one-more-round clears the failures.
     """
     uncounted, rescoped = _uncounted(state, target)
     allowance = _auto_round_allowance(state, target)
     ungranted = preferences.review_auto_round and allowance is None
-    narrow = ((ungranted or (allowance or {}).get("status") == "free")
+    failed = len(set(uncounted.values()))
+    at_cap = not state.closed and failed >= preferences.review_cap
+    narrow = (at_cap and (ungranted or (allowance or {}).get("status") == "free")
               and 1 <= _problems_left(root, state, target, candidate) <= 2)
     rounds = {
-        "failed": len(set(uncounted.values())),
+        "failed": failed,
         "cap": preferences.review_cap,
         "rescope_left": 0 if rescoped else 1,
         "auto_round_left": 1 if ungranted and narrow else 0,
     }
-    if state.closed or rounds["failed"] < rounds["cap"]:
+    if not at_cap:
         return rounds, [], None
     if allowance and allowance["status"] == "free" and not narrow:
         allowance = {**allowance, "status": "withheld"}
@@ -1520,6 +1530,7 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
     failed, cap = rounds["failed"], rounds["cap"]
     if failed < cap:
         return None
+    rescope = 'record `pod record --scope "<what was cut>"` (the one re-scope left)'
     if allowance is not None:
         if allowance["status"] == "free":
             return allowance["fact"]
@@ -1530,18 +1541,20 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
                 f"Reviews failed {failed} rounds on this work (cap {cap}); the automatic round's review "
                 f"({ident}) is still running.",
                 fix=f"the automatic round's review ({ident}) is still running; wait for it to finish and "
-                    f"accept it (`pod accept {ident}`), or settle it as void before retrying",
+                    f"accept it (`pod accept {ident}`), or settle it as void before retrying"
+                    + (f"; or cut the job, still meeting j3w1's words, and {rescope}" if rounds["rescope_left"] else ""),
             )
     passed = _passed_paths(root, state, candidate)
     ways = ("split the job into smaller ones, or cut it to the parts that passed ("
             + (", ".join(passed) if passed else "no path has passed in this objective yet") + ")")
     decide = "send it to j3w1 as a decision with options and record `pod record --decision \"…\" --words \"<j3w1's words>\"`"
+    automatic = ('for a narrow, risk-free fix use the one automatic extra round: '
+                 '`pod record --auto-round --why "<why the fix is narrow and risk-free>"`')
     if rounds["rescope_left"]:
-        fix = (f"{ways}, still meeting j3w1's words, and record `pod record --scope \"<what was cut>\"` "
-               f"(the one re-scope left); or {decide}")
+        fix = (f"{ways}, still meeting j3w1's words, and {rescope}; "
+               + (f"or {automatic}; " if rounds["auto_round_left"] else "") + f"or {decide}")
     elif rounds["auto_round_left"]:
-        fix = (f"{ways}: the re-scope was used, so only j3w1 decides ({decide}); or for a narrow, risk-free fix use the one "
-               'automatic extra round: `pod record --auto-round --why "<why the fix is narrow and risk-free>"`')
+        fix = f"{ways}: the re-scope was used, so only j3w1 decides ({decide}); or {automatic}"
     elif pending and preferences.authorization_verifier:
         fix = (f"{ways}: {decide}, or during a verified away window record the approved card with "
                "`pod record --delegated one-more-round --card REF` (or `split`)")
@@ -2445,7 +2458,7 @@ def _record_delegated(writer, state: State, target: Path, root: Path, *, given: 
 
 
 def _record_auto_round(writer, state: State, target: Path, root: Path, *, given: dict) -> dict:
-    """Record the one automatic extra review round at the person-decides cap hit."""
+    """Record the one automatic extra review round at the cap, whether or not the re-scope was used."""
     extra = [key for key, value in given.items()
              if key not in _AUTO_ROUND_KEYS and value is not None and value is not False and value != []]
     if extra:
@@ -2474,18 +2487,14 @@ def _record_auto_round(writer, state: State, target: Path, root: Path, *, given:
         raise PodError(
             "auto_round_unavailable",
             "The one automatic extra review round has already been used on this objective.",
-            fix='send it to j3w1 as a decision with options and record `pod record --decision "…" --words "<j3w1\'s words>"`',
+            fix="dispatch the next review; at the cap its refusal names each way that is still open",
         )
-    uncounted, rescoped = _uncounted(state, target)
-    failed = len(set(uncounted.values()))
-    if not rescoped or failed < preferences.review_cap:
-        reason = ("the one re-scope is still available" if not rescoped
-                  else f"reviews have failed {failed} of {preferences.review_cap} rounds")
+    failed = len(set(_uncounted(state, target)[0].values()))
+    if failed < preferences.review_cap:
         raise PodError(
             "auto_round_unavailable",
-            f"The objective is not at the person-decides review cap point ({reason}).",
-            fix=('cut the work and record `pod record --scope "<what was cut>"` once the cap is reached'
-                 if not rescoped else "dispatch the next review normally"),
+            f"The objective is not at the review cap (reviews have failed {failed} of {preferences.review_cap} rounds).",
+            fix="dispatch the next review normally",
         )
     if not 1 <= (left := _problems_left(root, state, target)) <= 2:
         raise PodError(

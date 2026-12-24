@@ -546,7 +546,7 @@ class AutoRoundTests(CoreCase):
         # No required finding is open yet, so no automatic round is on offer.
         self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
 
-        # Not at person-decides point yet: 0 failures, 1 failure, 2 failures before re-scope.
+        # Not at the cap yet: 0 failures, 1 failure.
         self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="too early")
         self.change("a\n")
         self.failed_review()
@@ -555,8 +555,7 @@ class AutoRoundTests(CoreCase):
         self.failed_review()
         first_hit = self.refused("review_cap", self.review)
         self.assertIn("--scope", first_hit.fix)
-        self.assertNotIn("--auto-round", first_hit.fix)
-        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="rescope left")
+        self.assertIn("--auto-round", first_hit.fix)
 
         # After re-scope, still below cap -> refused.
         commands.record(self.repo, None, scope="Cut it.")
@@ -1192,6 +1191,9 @@ class AfterTwoFailuresTests(CoreCase):
         commands.record(self.repo, None, decision="One more round.", words=WORDS)
         self.commit({"a.py": "4\n"})
         self.review("fail", self.findings(1))
+        self.assertEqual(self.rounds()["auto_round_left"], 0)
+        self.commit({"a.py": "5\n"})
+        self.review("fail", [{"path": "a.py", "required": True, "basis": "a1.1", "text": "still wrong"}])
         self.assertEqual(self.rounds()["auto_round_left"], 1)
 
     def fail_twice(self, count=1):
@@ -1247,6 +1249,8 @@ class AfterTwoFailuresTests(CoreCase):
                 {"path": "a.py", "required": True, "basis": "a1.1", "text": "still wrong"}]})
             commands.accept(self.repo, None, started["assignment"])
             self.assertEqual(self.rounds(), {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+            found = commands.status(self.repo, None, remote=False)["open_required_findings"]
+            self.assertTrue([row for row in found if row.startswith(started["assignment"] + ".")], found)
 
         # Each step is a way on, then the failed rounds it allows before the next refusal.
         for name, steps in (("auto first", ((auto, 1), (scope, 2))), ("re-scope first", ((scope, 2), (auto, 1))),
@@ -1294,3 +1298,16 @@ class AfterTwoFailuresTests(CoreCase):
         fix = self.refused("review_cap", self.review).fix
         self.assertIn("--scope", fix)
         self.assertNotIn("--auto-round", fix)
+
+    def test_an_ordinary_review_that_fails_after_the_re_scope_still_counts(self):
+        self.commit({"a.py": "early\n"})
+        late = commands.dispatch(self.repo, None, role="review", title="late", spec="Review.",
+                                 route="codex/sol/high", reason="r")
+        for text in ("0\n", "1\n"):
+            self.commit({"a.py": text})
+            self.review("fail", [{"path": "a.py", "required": True, "basis": "a", "text": "no"}])
+        commands.record(self.repo, None, scope="Cut it.")
+        self.assertEqual(self.rounds()["failed"], 0)
+        self.finish(late["task"], {"outcome": "succeeded", "verdict": "fail", "findings": self.findings(1)})
+        commands.accept(self.repo, None, late["assignment"])
+        self.assertEqual(self.rounds()["failed"], 1)

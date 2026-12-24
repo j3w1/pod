@@ -801,13 +801,13 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   on the order facts replay in. A `scope` recorded while the count is at the cap and the re-scope
   is unused, counting facts recorded earlier in the same `pod record` call, carries
   `review_reset: true` and clears them, once per line of work; a `scope` recorded below the
-  cap keeps that meaning even if the cap changes later. After that a `decision` carrying the
+  cap keeps that meaning even if the cap changes later. Before or after that a `decision` carrying the
   person's nonblank `--words` or a [verified delegated round or scope answer](#delegated-decisions) clears
   what is counted when it is recorded. A decision recorded
   before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
   strictly before it. When `review_auto_round: true` is set by the person, once per objective
-  at that person-decides cap hit (re-scope used and `failed >= review_cap`, using lineage counting)
-  while one or two required findings are open on the candidate, the coordinator may run
+  at the cap (`failed >= review_cap`, using lineage counting), whether or not the re-scope was
+  used, while one or two required findings are open on the candidate, the coordinator may run
   `pod record --auto-round --why "<why>"` on its own (`why` stripped,
   non-empty, ≤600 characters, appending an `auto_round` fact with
   `authority: "review_auto_round preference"`) to allow one review assignment at the cap.
@@ -821,16 +821,21 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   discarded, or same-session void), discarded (`--discarded`), or a provider refusal (`--refused`);
   any other recorded `result` fact for that assignment (even without a `review` fact) spends the
   allowance and normal counting applies with no automatic round left (a pass leaves the count
-  unchanged, a fail leaves the work at the person-decides point). Only that bound
-  assignment's result uses the allowance. With no required finding open, or more than two,
+  unchanged, a fail leaves the work at the cap). Only that bound
+  assignment's result uses the allowance. The re-scope and the automatic round are independent:
+  using one neither uses up nor renews the other, and either order allows the same number of
+  rounds. A re-scope recorded while the bound review runs leaves that round as it was: its
+  failure belongs to the rounds before the cut and is not counted after it. `auto_round_left` is 1
+  exactly when `--auto-round` would be accepted, so it is 0 below the cap and once the objective
+  has ended. With no required finding open, or more than two,
   `auto_round_left` is 0, `--auto-round` is refused, a round already granted does not start, and
-  the question goes to the person, whose decision for one more round works whatever the number. A
+  the way on is the re-scope if it is left, or the person, whose decision for one more round works whatever the number. A
   finding whose `basis` names another open finding is the same problem and counts once. An
   objective with no review of its own counts the open findings of its line of work; a folder
   objective has no candidate, so it never has an automatic round. A late
   failure from a review dispatched before `auto_round` counts as an ordinary failure without
   spending or blocking it. Any second `--auto-round` on the objective (or calling it when the
-  preference is false or outside that cap hit) is refused with `auto_round_unavailable`. Raising
+  preference is false or below the cap) is refused with `auto_round_unavailable`. Raising
   `review_cap` in `config.yaml` is the person's explicit edit and allows further rounds up to the
   new cap as usual. Before 0.23.18 the count followed the whole source issue. Known limit: two
   objectives open at once that continue the same line each fold under their own lock, so a
@@ -842,8 +847,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   refused with `review_cap`. Its fix names two ways on, to split the job or to cut it to the parts
   that passed, and lists those paths: the changed paths a review covers and no open required
   finding touches. While an open finding has a location that is no file of the change, none is
-  listed. It also says whether a re-scope or `--auto-round` is available (or only that the
-  automatic round's review is still running). A review
+  listed. It also names the re-scope when it is left and `--auto-round` when that is left;
+  while the automatic round's review runs, it says so and names the re-scope if it is left. A review
   dispatched under a recorded reviewer exception gets `⚑ ` before the role in its tab title.
 
 - **Profiles and role defaults.** An optional flat `profiles:` map defines one line per profile:
