@@ -157,6 +157,7 @@ class FolderWorkspaceTests(CoreCase):
                                    spec="Challenge this plan.")
         packet = self.orca()["tasks"][review["task"]]["spec"]
         self.assertIn("Review the plan in the task text above. There is no commit.", packet)
+        self.assertNotIn("a file of the commit", packet)
         self.finish(review["task"], {"outcome": "succeeded", "verdict": "pass", "findings": [], "summary": "sound"})
         accepted = commands.accept(self.folder, "layout", review["assignment"])
         self.assertEqual(accepted["verdict"], "pass")
