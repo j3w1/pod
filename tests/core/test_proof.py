@@ -1,4 +1,4 @@
-from pod import commands, gate, gitio, proof
+from pod import commands, gate, gitio, log, proof
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES
 
@@ -674,3 +674,218 @@ class ProofTests(CoreCase):
         self.assertEqual(self.uncovered(), ["vendor/sub"])
         self.review("pass")
         self.assertEqual(self.uncovered(), [])
+
+
+class DeliveredFixTests(CoreCase):
+    """A finding whose fix reached the target stays closed when other jobs change the file after it."""
+
+    def setUp(self):
+        super().setUp()
+        self.project(REQUIRED)
+        self.write_routes(ROUTES + "review_auto_round: true\nreview_cap: 20\n")
+        self.opened()
+
+    def head(self) -> str:
+        return self.git(self.repo, "rev-parse", "HEAD")
+
+    def opened_ids(self) -> list[str]:
+        return [row["id"] for row in proof.open_required(self.repo, fold(self.entries("widget")), self.head())]
+
+    def closing(self, finding: str = "a2.1") -> str | None:
+        return proof.finding_closed(self.repo, fold(self.entries("widget")), finding, self.head())
+
+    def last_review(self) -> int:
+        return fold(self.entries("widget")).of("review")[-1]["n"]
+
+    def on_target(self, act) -> None:
+        self.git(self.repo, "switch", "-q", "main")
+        act()
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+
+    def deliver(self) -> str:
+        """The target takes this job's head in a merge commit, as GitHub does."""
+        head = self.head()
+        self.on_target(lambda: self.git(self.repo, "merge", "-q", "--no-ff", "--no-edit", "work"))
+        return head
+
+    def other_job(self, files: dict, *, mode: int | None = None, take: str = "") -> None:
+        """Another job changes files on the target, and this job merges the target."""
+        def change():
+            if mode is not None:
+                for name in files:
+                    (self.repo / name).chmod(mode)
+            self.commit(files)
+        self.on_target(change)
+        self.git(self.repo, "merge", "-q", "--no-edit", *([f"-X{take}"] if take else []), "main")
+
+    def raised(self) -> None:
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n", "src/c.py": "c\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "a is wrong"}])
+
+    def fixed(self) -> None:
+        self.raised()
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass", paths_=["src/a.py"])
+        self.assertEqual(self.opened_ids(), [])
+
+    def test_findings_on_two_delivered_files_stay_closed_after_other_jobs_change_them_and_only_the_real_one_counts(self):
+        self.write_routes(ROUTES + "review_auto_round: true\nreview_cap: 2\n")
+        files = ("kit/controller.py", "kit/store.py")
+        self.implement({**{name: "wrong\n" for name in files}, "src/c.py": "c\n"})
+        self.review("fail", [{"path": f"{files[number % 2]}:{number + 1}", "required": True, "text": f"problem {number}"}
+                             for number in range(22)])
+        self.commit({name: "right\n" for name in files})
+        self.review("pass", paths_=list(files))
+        passed, fix = self.last_review(), self.deliver()
+        for release in ("one", "two"):                          # later releases of other jobs
+            self.other_job({name: f"right, and {release}\n" for name in files})
+        self.assertEqual(self.opened_ids(), [])
+        self.commit({"src/c.py": "c, changed by this job\n"})
+        self.review("fail", [{"path": "src/c.py", "required": True, "text": "the real one"}])
+        again = fold(self.entries("widget")).of("review")[-1]
+        self.assertEqual(again["paths"], ["src/c.py"])          # other jobs' files are not this job's to review
+        self.assertFalse(again["findings"][0].get("lowered"))   # and it was no correction review
+        self.assertEqual(self.opened_ids(), ["a4.1"])
+        self.assertEqual(self.closing("a2.22"), f"passed in entry {passed}")
+        for typed in (True, False):
+            status = commands.status(self.repo, None, remote=False, typed=typed)
+            self.assertEqual([row.split()[0] for row in status["open_required_findings"]], ["a4.1"])
+            earlier = status["findings_closed_earlier"]
+            self.assertEqual(len(earlier), 22)
+            self.assertTrue(earlier[0].startswith("a2.1 "), earlier[0])
+            self.assertTrue(earlier[0].endswith(f"[passed in entry {passed} by review a3, delivered with {fix[:12]}]"), earlier[0])
+            self.assertEqual(status["review_rounds"], {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
+        self.assertEqual([need for need in status["gate"] if need.startswith("finding ")],
+                         [need for need in status["gate"] if need.startswith("finding a4.1 ")])
+        commands.record(self.repo, None, auto_round=True, why="One narrow problem is left.")
+
+    def test_the_list_of_all_objectives_has_no_field_for_findings_closed_earlier(self):
+        self.fixed()
+        self.assertNotIn("findings_closed_earlier", commands.status(self.repo, None, remote=False, typed=True))
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        status = commands.status(self.repo, None, remote=False, typed=True)
+        self.assertEqual(len(status["findings_closed_earlier"]), 1)
+        self.assertNotIn("findings_closed_earlier", str(status.get("decisions")) + str(status.get("pending_decisions")))
+        listed = commands.listing(typed=True)
+        self.assertEqual(set(listed) - {"waits"}, {"schema", "objectives", "coordinator_refusals"})
+        self.assertEqual([set(row) for row in listed["objectives"]], [
+            {"objective", "repository", "worktree", "branch", "run", "pr", "target", "opened", "unaccepted",
+             "assignment_records", "events"}])
+
+    def test_a_finding_fixed_in_another_file_stays_closed_while_the_candidate_leaves_that_file_alone(self):
+        self.raised()
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass", paths_=["src/b.py"], marks=[{"finding": "a2.1", "fixed": True, "files": ["src/b.py"]}])
+        fixed = self.last_review()
+        self.deliver()
+        self.other_job({"src/b.py": "b fixed, and more\n"})
+        self.commit({"src/c.py": "later work\n"})
+        self.assertEqual(self.closing(), f"fixed in entry {fixed}")
+        self.other_job({"src/b.py": "b\n"})
+        self.assertIsNone(self.closing())                       # the fix is undone, though a.py never changed
+
+    def test_it_is_open_when_the_candidate_changes_the_file_itself(self):
+        self.fixed()
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        self.commit({"src/a.py": "a changed by this job\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_it_is_open_when_the_fix_was_not_delivered(self):
+        self.fixed()
+        self.other_job({"src/a.py": "a from another job\n"}, take="theirs")
+        self.assertEqual((self.repo / "src/a.py").read_text(), "a from another job\n")
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_it_is_open_when_no_review_ever_closed_it(self):
+        self.raised()
+        self.commit({"src/a.py": "a, said to be fixed\n"})
+        self.review("pass", paths_=["src/b.py"])
+        self.review("pass", paths_=["src/a.py"], outcome="failed")      # not completed, so it closes nothing
+        self.deliver()
+        self.other_job({"src/a.py": "a, changed again\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_it_is_open_when_the_faulty_content_is_back(self):
+        self.fixed()
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        self.other_job({"src/a.py": "a\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+        self.other_job({"src/a.py": "a\n"}, mode=0o755)         # the same content under another file mode
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_it_is_open_when_the_content_a_review_marked_still_open_is_back(self):
+        self.raised()
+        self.commit({"src/a.py": "a, half fixed\n"})
+        self.review("pass", paths_=["src/a.py"], marks=[{"finding": "a2.1", "fixed": False}])
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass", paths_=["src/a.py"])
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        self.other_job({"src/a.py": "a, half fixed\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_it_is_open_when_a_review_recorded_later_says_so(self):
+        self.raised()
+        slow = commands.dispatch(self.repo, None, role="review", title="slow", spec="Review it.", route="codex/sol/high", reason="t")
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass", paths_=["src/a.py"])
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        self.finish(slow["task"], {"outcome": "succeeded", "verdict": "pass", "findings": [],
+                                   "marks": [{"finding": "a2.1", "fixed": False}]})
+        commands.accept(self.repo, None, slow["assignment"])
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_a_late_review_of_a_commit_older_than_the_fault_shows_no_fix(self):
+        self.implement({"src/a.py": "a, still right\n"})
+        slow = commands.dispatch(self.repo, None, role="review", title="slow", spec="Review it.", route="codex/sol/high", reason="t")
+        self.commit({"src/a.py": "a, now wrong\n"})
+        self.review("fail", [{"path": "src/a.py", "required": True, "text": "a is wrong"}])
+        self.finish(slow["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, slow["assignment"])
+        self.deliver()
+        self.other_job({"src/a.py": "a, now wrong, and more\n"})
+        self.assertEqual(self.opened_ids(), ["a3.1"])
+
+    def test_it_is_open_when_git_does_not_know_the_target(self):
+        self.fixed()
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        self.git(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_a_finding_on_a_file_that_stays_deleted_follows_the_files_that_closed_it(self):
+        self.implement({"README.md": None, "src/b.py": "b\n"})
+        self.review("fail", [{"path": "README.md", "required": True, "text": "b must replace it"}])
+        self.commit({"src/b.py": "b fixed\n"})
+        self.review("pass")
+        self.assertEqual(self.opened_ids(), [])
+        self.deliver()
+        self.other_job({"src/b.py": "b fixed, and more\n"})
+        self.assertEqual(self.opened_ids(), [])
+        self.other_job({"src/b.py": "b\n"})
+        self.assertEqual(self.opened_ids(), ["a2.1"])
+
+    def test_the_way_after_a_pass_at_the_cap_counts_no_delivered_finding(self):
+        self.write_routes(ROUTES + "review_cap: 1\n")
+        self.raised()
+        self.refused("review_cap", self.review)
+        commands.record(self.repo, None, scope="Cut the optional part.")
+        self.commit({"src/a.py": "a fixed\n"})
+        self.review("pass", paths_=["src/a.py"])
+        self.deliver()
+        self.other_job({"src/a.py": "a fixed, and more\n"})
+        self.commit({"src/c.py": "c, changed by this job\n"})
+        self.review("pass")
+        state = fold(self.entries("widget"))
+        target = log.path("acme--widgets", "widget")
+        self.assertTrue(commands._passed_last(state, target, self.repo))
