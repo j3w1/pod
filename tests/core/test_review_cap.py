@@ -670,6 +670,8 @@ class AutoRoundTests(CoreCase):
         self.write_routes(ROUTES + "review_auto_round: false\n")
         self.assertEqual(self.review()["verdict"], "pass")
         # Once the bound assignment settles with a counting verdict (even pass), the allowance is spent.
+        self.change("f\n")
+        self.failed_review()
         after_pass = self.refused("review_cap", self.review)
         self.assertIn("only j3w1", after_pass.fix)
         self.assertNotIn("--auto-round", after_pass.fix)
@@ -724,6 +726,8 @@ class AutoRoundTests(CoreCase):
         self.finish(final_run["task"], {"outcome": "succeeded", "verdict": "pass", "findings": [], "summary": "clean"})
         commands.accept(self.repo, None, final_run["assignment"])
         self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        self.change("f\n")
+        self.failed_review()
         spent_refusal = self.refused("review_cap", commands.dispatch, self.repo, None, role="review",
                                      title="after pass", spec="Review.", route="codex/sol/high", reason="r")
         self.assertNotIn("still running", spent_refusal.fix)
@@ -862,6 +866,8 @@ class AutoRoundTests(CoreCase):
         # First post-grant dispatch is still allowed even though failed rose to 3.
         self.change("e\n")
         self.assertEqual(self.review("pass")["verdict"], "pass")
+        self.change("f\n")
+        self.failed_review()
         self.refused("review_cap", self.review)
 
     def test_auto_round_same_commit_failure_still_consumes_the_extra_round(self):
@@ -1042,9 +1048,7 @@ class AutoRoundTests(CoreCase):
         commands.record(self.repo, "child", auto_round=True, why="Narrow fix in child.")
         self.change("h\n")
         self.assertEqual(self.review("pass")["verdict"], "pass")
-        after_child = self.refused("review_cap", commands.dispatch, self.repo, "child", role="review", title="r",
-                                   spec="Review.", route="codex/sol/high", reason="r")
-        self.assertIn("only j3w1", after_child.fix)
+        self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="twice")
 
     def test_overlay_auto_end_preserves_review_auto_round(self):
         from pod import overlays, routefile
