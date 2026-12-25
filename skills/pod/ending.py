@@ -117,6 +117,18 @@ def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
     return {"lock": said} if said else {}
 
 
+def _unparent(folder: str) -> str | None:
+    """Take a landed folder out of its Orca nesting so Orca can remove it; never raises."""
+    selector = f"path:{folder}"
+    try:
+        if not orca.worktree_show(selector, timeout=5).get("parentWorktreeId"):
+            return None
+        orca.call("worktree", "set", "--worktree", selector, "--no-parent", timeout=5)
+    except UNREADABLE as exc:
+        return f"{folder} parent link not removed ({exc})"
+    return f"{folder} parent link removed"
+
+
 def finish(writer, target: Path, root: Path) -> dict:
     """Close the issue, delete the branch and, last, release the folders of an objective that ended. Never raises."""
     state, on, said, locks = fold(writer.entries), routefile.load().close_out, {}, []
@@ -124,11 +136,14 @@ def finish(writer, target: Path, root: Path) -> dict:
     if not on and not folders:
         return {}
     try:
-        if on:
-            _settle(writer, state, target, root, said)
+        commit = _settle(writer, state, target, root, said) if on else None
         for folder in folders:
             users = _using(target, _inside(folder))
-            locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
+            listed = None if users else gitio.worktrees(root)
+            if listed and commit and folder == state.objective.get("worktree") and any(
+                    row["worktree"] == folder and row.get("locked") == LOCK for row in listed[1:]):
+                said.update({"parent": note} if (note := _unparent(folder)) else {})
+            locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], listed, take=False)
             if not users and _using(target, _inside(folder)):          # one opened here meanwhile
                 locks += _lock(root, [folder], take=True)
     except UNREADABLE as exc:                   # the merge or the drop stands
@@ -138,7 +153,7 @@ def finish(writer, target: Path, root: Path) -> dict:
     return {"ended": {**said, "lock": locks}}
 
 
-def _settle(writer, state: State, target: Path, root: Path, said: dict) -> None:
+def _settle(writer, state: State, target: Path, root: Path, said: dict) -> str | None:
     """The issue and the branch, each only when the work has landed and nothing else needs it."""
     info, commit = state.objective, landed(root, state)
     if commit and not any(state.merged(effect) for effect in state.merges()):       # someone else delivered it
@@ -148,11 +163,12 @@ def _settle(writer, state: State, target: Path, root: Path, said: dict) -> None:
     if info["source"]["kind"] == "issue":
         said["issue"] = _close_issue(writer, target) if commit else "stays open: nothing shows its work on the target"
     if commit:
-        said["branch"] = _delete_branch(root, target, info, commit)
+        said["branch"] = _delete_branch(root, target, info, commit, said)
         if str(root) == info["worktree"] and (ignored := gitio.ignored(root)):         # not the caller's own folder
             said["ignored"] = f"Git ignores in {root}: {', '.join(ignored)}. Delete only what you made yourself."
     elif info.get("workspace_kind") != "folder":
         said["not_landed"] = f"Nothing was deleted: branch {info.get('branch')} in {info.get('worktree')}."
+    return commit
 
 
 def _close_issue(writer, target: Path) -> str:
@@ -191,7 +207,7 @@ def _close_issue(writer, target: Path) -> str:
     return "closed"
 
 
-def _delete_branch(root: Path, target: Path, info: dict, commit: str) -> str:
+def _delete_branch(root: Path, target: Path, info: dict, commit: str, said: dict) -> str:
     """Delete the GitHub branch while it is at the landed commit and nothing else needs it, or say why it stays."""
     name, into, slug = info.get("branch"), info["target"], info.get("repository")
     users = _using(target, lambda other: _inside(info["worktree"])(other) or (
@@ -202,7 +218,14 @@ def _delete_branch(root: Path, target: Path, info: dict, commit: str) -> str:
     if not default or name in (into, default):
         return f"{name} stays: it is the target or the default branch, or GitHub names no default"
     if gitio.known(root, f"refs/heads/{name}"):          # lets Orca prove that the local branch is merged
-        gitio.git(root, "config", f"branch.{name}.base", f"refs/remotes/origin/{into}")
+        base = f"refs/remotes/origin/{into}"
+        gitio.git(root, "config", f"branch.{name}.base", base)
+        try:
+            up = gitio.git(root, "rev-parse", "--symbolic-full-name", f"{name}@{{upstream}}", check=False)
+            if up.returncode == 0 and up.stdout.decode(errors="replace").strip() == base:
+                gitio.git(root, "branch", "--unset-upstream", name)
+        except UNREADABLE as exc:
+            said["upstream"] = f"{name} upstream not unset ({exc})"
     if there != commit:
         return f"{name} stays on GitHub: it moved to {there[:12]}" if there else f"{name} is not on GitHub"
     if requests := github.requests_on(slug, name):

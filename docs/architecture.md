@@ -622,11 +622,14 @@ target cannot be read, nothing is deleted, the locks stay and the reply says so.
    or `on-hold:` label, another open objective was opened from it or from text that names it, or Pod closed it before,
    or may have, and it is open. The reply names each reason.
 3. When no other open objective uses the folder or the branch, Pod sets `branch.NAME.base` to the target, so that Orca
-   can prove the local branch merged, and deletes the GitHub branch with a push that GitHub refuses when the branch is
+   can prove the local branch merged, unsets the branch's upstream when it is `refs/remotes/origin/TARGET` (reporting a
+   failure and continuing), and deletes the GitHub branch with a push that GitHub refuses when the branch is
    no longer at the landed commit. A push that failed is settled by reading the branch again. The target, the default
    branch and a branch an open pull request comes from or goes into stay.
 4. The paths Git ignores in the folder are listed.
-5. Last, Pod removes its own lock from each recorded folder that no other open objective uses.
+5. Last, for a landed objective whose own folder still holds Pod's lock and no other open objective uses it, Pod
+   clears any Orca parent link on that folder (`orca worktree set --worktree path:FOLDER --no-parent`), reporting a
+   failure and continuing, and removes its own lock from each recorded folder that no other open objective uses.
 
 Work that has not landed only loses its lock; the reply and the closing mail name its branch and folder. A log that
 cannot be read counts as an open objective that uses everything. When a read or a write fails on the way, the locks
