@@ -82,25 +82,90 @@ def dispatch(argv, env, read_stdin):
                 run.update(coordinator_handle=me, consumer_generation=run["consumer_generation"] + 1)
             state["bound"][me] = run["id"]
         return reply(True, {"run": run}, state)
-    if command == "worker-start":
+    if command == "task-create":
         run = state["runs"].get(option(args, "--run"))
         request = option(args, "--retry-request")
         spec = read_stdin() if option(args, "--spec-file") == "-" else option(args, "--spec", "")
+        task_title = option(args, "--task-title")
+        display_name = option(args, "--display-name")
+        task_requests = state.setdefault("task_requests", {})
+        payload = {"run": option(args, "--run"), "spec": spec, "task_title": task_title, "display_name": display_name}
+        if request and request in task_requests:
+            first = task_requests[request]
+            if first["input"] != payload:
+                return reply(False, {"code": "request_mismatch", "message": "already used with different input"})
+            return reply(True, {**first["receipt"], "mutation": {"requestId": request, "replayed": True}})
+        if not run or run["coordinator_handle"] != me:
+            return reply(False, {"code": "consumer_fenced", "message": "task-create needs the coordinator bound to the Run"})
+        if state.get("create_refuses"):
+            return reply(False, {"code": state["create_refuses"], "message": "task-create refused"})
+        number = len(state["tasks"]) + 1
+        task = f"task_{number}"
+        task_row = {"id": task, "run_id": run["id"], "task_title": task_title, "display_name": display_name,
+                    "status": "ready", "result": None, "spec": spec}
+        state["tasks"][task] = task_row
+        receipt = {"task": dict(task_row), "mutation": {"requestId": request, "replayed": False}}
+        if request:
+            task_requests[request] = {"input": payload, "receipt": receipt}
+        if state.get("lose_create_reply"):
+            state["lose_create_reply"] = False
+            with open(state_path, "w") as stream:
+                json.dump(state, stream)
+            return 1, "", ""
+        return reply(True, receipt, state)
+    if command == "task-update":
+        run = state["runs"].get(option(args, "--run"))
+        if not run or run["coordinator_handle"] != me:
+            return reply(False, {"code": "consumer_fenced", "message": "task-update needs the coordinator bound to the Run"})
+        task_id = option(args, "--id")
+        task_row = state["tasks"].get(task_id)
+        if not task_row or task_row["run_id"] != run["id"]:
+            return reply(False, {"code": "task_not_found", "message": f"no such Task {task_id}"})
+        status = option(args, "--status")
+        if status is not None:
+            task_row["status"] = status
+        if option(args, "--result") is not None:
+            task_row["result"] = option(args, "--result")
+        state.setdefault("task_updates", []).append({"id": task_id, "status": status, "run": run["id"]})
+        return reply(True, {"task": dict(task_row)}, state)
+    if command == "worker-start":
+        run = state["runs"].get(option(args, "--run"))
+        request = option(args, "--retry-request")
+        task_arg = option(args, "--task")
+        spec = read_stdin() if option(args, "--spec-file") == "-" else option(args, "--spec", "")
+        fingerprint = f"task:{task_arg}" if task_arg else spec
         if request in state["requests"]:
             first = state["requests"][request]
-            if first["spec"] != spec:
+            if first["spec"] != fingerprint:
                 return reply(False, {"code": "request_mismatch", "message": "already used with different input"})
             return reply(True, {**first["receipt"], "mutation": {"requestId": request, "replayed": True}})
         if not run or run["coordinator_handle"] != me:
             return reply(False, {"code": "consumer_fenced", "message": "worker-start needs the coordinator bound to the Run"})
+        if state.get("start_refuses"):
+            return reply(False, {"code": state["start_refuses"], "message": "worker-start refused"})
+        if task_arg:
+            task_row = state["tasks"].get(task_arg)
+            if not task_row or task_row["run_id"] != run["id"]:
+                return reply(False, {"code": "task_not_found", "message": f"no such Task {task_arg}"})
+            task = task_arg
+            suffix = task.partition("_")[2] or str(len(state["workers"]) + 1)
+            number = int(suffix) if suffix.isdigit() else len(state["workers"]) + 1
+            dispatch_id = f"ctx_{suffix}"
+            if dispatch_id in state["workers"]:
+                dispatch_id = f"ctx_{len(state['workers']) + 1}"
+            task_row.update(status="dispatched", worktree=option(args, "--worktree"),
+                            base_branch=option(args, "--base-branch"), repo=option(args, "--repo"),
+                            name=option(args, "--name"), worktree_display_name=option(args, "--display-name"))
+        else:
+            number = len(state["tasks"]) + 1
+            task, dispatch_id = f"task_{number}", f"ctx_{number}"
+            state["tasks"][task] = {"id": task, "run_id": run["id"], "task_title": option(args, "--task-title"),
+                                    "status": "dispatched", "result": None, "spec": spec,
+                                    "worktree": option(args, "--worktree"),
+                                    "base_branch": option(args, "--base-branch"), "repo": option(args, "--repo"),
+                                    "name": option(args, "--name"), "display_name": option(args, "--display-name"),
+                                    "worktree_display_name": option(args, "--display-name")}
         state["starts"] += 1
-        number = len(state["tasks"]) + 1
-        task, dispatch_id = f"task_{number}", f"ctx_{number}"
-        state["tasks"][task] = {"id": task, "run_id": run["id"], "task_title": option(args, "--task-title"),
-                                "status": "dispatched", "result": None, "spec": spec,
-                                "worktree": option(args, "--worktree"),
-                                "base_branch": option(args, "--base-branch"), "repo": option(args, "--repo"),
-                                "name": option(args, "--name"), "display_name": option(args, "--display-name")}
         where = option(args, "--worktree", "")
         if where.startswith("new-"):               # Orca makes a real worktree from the named repository and branch
             repo = option(args, "--repo", "")[len("path:"):]
@@ -131,14 +196,19 @@ def dispatch(argv, env, read_stdin):
                                                       **({"workspace": where} if where in folders else {})}}
         titles = state.setdefault("titles", {})
         if handle not in titles:
-            titles[handle] = state["initial_title"] if "initial_title" in state else f"worker-{task}"
+            if "initial_title" in state:
+                titles[handle] = state["initial_title"]
+            elif task_arg and state["tasks"][task].get("display_name"):
+                titles[handle] = state["tasks"][task]["display_name"]
+            else:
+                titles[handle] = f"worker-{task}"
         route = {"agent": option(args, "--agent"), "model": option(args, "--model"), "effort": option(args, "--effort")}
         receipt = {"taskId": task, "dispatchId": dispatch_id,
                    "launch": {"requested": route, "effective": state.get("effective") or route},
                    **({} if state.get("omit_start_worktree") else {
                        "effects": [{"kind": "worktree", "action": "created" if where.startswith("new-") else "reused",
                                     "id": f"repo::{place}"}]})}
-        state["requests"][request] = {"spec": spec, "receipt": receipt}
+        state["requests"][request] = {"spec": fingerprint, "receipt": receipt}
         if state.get("start_fails"):
             state["workers"][dispatch_id].update(workerState="failed", dispatchStatus="failed", lastFailure=state["start_fails"])
             state["tasks"][task]["status"] = "failed"
@@ -388,8 +458,8 @@ def dispatch(argv, env, read_stdin):
         return reply(True, payload)
     if command == "request-show":
         request = option(args, "--request")
-        known = state["requests"].get(request)
-        if request in state.get("pending_wakes", {}):
+        known = state["requests"].get(request) or state.get("task_requests", {}).get(request)
+        if request in state.get("pending_wakes", {}) or request in state.get("pending_requests", []):
             return reply(True, {"requestId": request, "state": "pending"})
         return reply(True, {"requestId": request, "state": "completed" if known else "absent",
                             **({"receipt": known["receipt"]} if known else {})})

@@ -579,22 +579,30 @@ def _task_title(profile: str | None, role: str, route: str, objective: str, iden
 
 def _rename_worker_tab(run: str, state: State, ident: str, started: dict, *, profile: str | None, role: str,
                        requested_route: str, effective_route: str, title: str,
-                       flagged: bool = False,
+                       flagged: bool = False, given: bool = True,
                        exclude_dispatch: str | None = None, tab_role: str | None = None) -> str | None:
-    """Apply the guarded tab rename for a started worker; returns a note string on failure, or None."""
+    """Verify the started worker tab carries the standard title, renaming as backstop; returns a note if not, or None."""
     in_folder = folder(state)
+    given_title = (_tab_title(profile, role, requested_route, title,
+                              in_folder=in_folder, flagged=flagged, tab_role=tab_role)
+                   if given else None)
     try:
         failed = orca.rename(
             run, started,
             _tab_title(profile, role, effective_route, title, requested_route,
                        in_folder=in_folder, flagged=flagged, tab_role=tab_role),
             task_title=_task_title(profile, role, requested_route, state.id, ident, title), marker=f"[{state.id}:{ident}]",
+            given_title=given_title,
             workspace=state.objective.get("workspace_id") if in_folder else None,
             exclude_dispatch=exclude_dispatch,
         )
     except Exception as exc:                     # cosmetic: never fail a started worker
         failed = type(exc).__name__
-    return f"the worker tab may keep Orca's title (rename: {failed})" if failed else None
+    if not failed:
+        return None
+    if failed.startswith("tab title is "):
+        return failed
+    return f"the worker tab may keep Orca's title (rename: {failed})"
 
 
 def _review_paths(root: Path, state: State, base: str, paths_: list[str], *, strict: bool = True,
@@ -1085,7 +1093,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         if state.closed:
             raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
         if retry:
-            settled = _settle_start(writer, state, retry, root=root)
+            settled = _settle_start(writer, state, retry, root=root, repository=target.parent.name)
             return settled if state.result(retry) else _submitted(settled)
         if follow_up:
             return _submitted(_follow_up(writer, target, root, state, follow_up, title=title, spec=spec, commit=commit))
@@ -1190,14 +1198,19 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         writer.append(assignment)
         selector = (state.objective["workspace_id"] if in_folder else f"path:{root}") if worktree == "current" else worktree
         task_title = _task_title(res.profile, role, route, state.id, ident, title)
+        tab_title = _tab_title(res.profile, role, route, title,
+                               in_folder=in_folder, flagged=bool(exception), tab_role=tab_role)
+        create_request = orca.task_request_id(target.parent.name, state.id, ident, 1)
         new_from = (str(gitio.main_checkout(root)), state.objective.get("branch") or gitio.branch(root) or base) if worktree.startswith("new-") else None
         display_name = ((name or "").strip() or _worktree_display_name(title, ident)) if new_from else name
         wt_name = _worktree_slug(display_name, ident) if new_from and display_name else None
         try:
             started = orca.start(run=run, spec=text,
                                  title=task_title,
+                                 tab_title=tab_title,
                                  worktree=selector,
                                  route=res.wire, request=assignment["request"],
+                                 create_request=create_request,
                                  name=display_name, worktree_name=wt_name,
                                  new_from=new_from)
         except PodError as exc:
@@ -1207,6 +1220,8 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
                 writer.append({"kind": "assignment", "id": ident, "void": True, "refused": exc.code})
             raise
         if not started.get("dispatch") or started.get("state") == "failed":
+            if not started.get("dispatch"):
+                orca.fail_unused_task(run, started["task"])
             reason = " ".join(orca.failure(started["dispatch"]).split())[:300] if started.get("dispatch") else ""
             writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "start failed",
                            "task": started["task"], "dispatch": started.get("dispatch")})
@@ -1774,6 +1789,7 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict, *, counts=Non
             requested_route=row["route"],
             effective_route=routefile.canonical_effective(started.get("effective")) or row["route"],
             title=row["title"],
+            given=False,
             exclude_dispatch=parent["dispatch"],
             tab_role=row.get("tab_role"),
         )
@@ -1983,7 +1999,37 @@ def _discard_unbound_start(writer, ident: str, candidates: dict, workers: list[d
     return {"assignment": ident, "void": True, "decision": "discarded"}
 
 
+def _created_task_id(answer: dict) -> str | None:
+    """Task id from a completed `task-create` request-show reply, or None."""
+    if answer.get("state") != "completed":
+        return None
+    receipt = answer.get("receipt")
+    task = receipt.get("task") if isinstance(receipt, dict) else None
+    task_id = task.get("id") if isinstance(task, dict) else None
+    return task_id.strip() if isinstance(task_id, str) and task_id.strip() else None
+
+
+def _unused_task_confirmed(task_id: str, row: dict, tasks: dict, workers: list[dict], *,
+                           candidates: dict | None = None) -> bool:
+    """Whether Orca proves `task_id` exists for `row` and never had a worker started on it."""
+    task = tasks.get(task_id)
+    if not isinstance(task, dict):
+        return False
+    if task.get("status") not in ("ready", "pending") or task.get("report") is not None:
+        return False
+    if task.get("request") != row["request"] or not task.get("packet") or row.get("packet") != task.get("packet"):
+        return False
+    if any(worker["task"] == task_id for worker in workers):
+        return False
+    if any(worker["task"] not in tasks and not orca.start_attempt_settled(worker) for worker in workers):
+        return False
+    if candidates is not None and any(key != task_id for key in candidates):
+        return False
+    return True
+
+
 def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
+                  repository: str | None = None,
                   discarded: bool = False, why: str | None = None) -> dict:
     """Read back a lost start reply, under the objective lock. Never start a worker here."""
     row = state.assignments.get(ident)
@@ -2012,23 +2058,54 @@ def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
     failed = receipt.get("state") == "failed"
     candidates = {}
     no_start = False
+    unused_task = None
     workers = None
-    if not in_folder and answer.get("state") == "absent":
-        tasks = orca.tasks(run)
-        workers = orca.workers(run)
-        if any(worker["task"] not in tasks and not orca.start_attempt_settled(worker) for worker in workers):
-            raise PodError("start_unknown", f"Orca lists an unsettled worker without a Task in {run}.",
-                           fix=f"inspect the Run in Orca, then repeat `pod dispatch --retry {ident}` once it "
-                               "can account for the worker")
-        candidates = _start_candidates(state, row, tasks)
-        if len(candidates) == 1:
-            key, task = next(iter(candidates.items()))
-            if task["request"] == row["request"] and row.get("packet") == task["packet"] and task["packet"]:
-                found = key
-        no_start = not candidates
+    if answer.get("state") == "absent":
+        created_task = None
+        if repository:
+            create_answer = orca.call("orchestration", "request-show", "--request",
+                                      orca.task_request_id(repository, state.id, ident, 1))
+            if create_answer.get("state") == "pending":
+                raise PodError("start_pending", f"Orca is still starting {ident}.",
+                               fix=f"run `pod dispatch --retry {ident}` again shortly")
+            created_task = _created_task_id(create_answer)
+        if not in_folder:
+            tasks = orca.tasks(run)
+            workers = orca.workers(run)
+            if any(worker["task"] not in tasks and not orca.start_attempt_settled(worker) for worker in workers):
+                raise PodError("start_unknown", f"Orca lists an unsettled worker without a Task in {run}.",
+                               fix=f"inspect the Run in Orca, then repeat `pod dispatch --retry {ident}` once it "
+                                   "can account for the worker")
+            candidates = _start_candidates(state, row, tasks)
+            probe_task = created_task
+            if probe_task is None and len(candidates) == 1:
+                probe_task = next(iter(candidates))
+            if probe_task and _unused_task_confirmed(probe_task, row, tasks, workers, candidates=candidates):
+                found = probe_task
+                unused_task = probe_task
+                no_start = True
+            else:
+                if len(candidates) == 1:
+                    key, task = next(iter(candidates.items()))
+                    if task["request"] == row["request"] and row.get("packet") == task["packet"] and task["packet"]:
+                        found = key
+                no_start = not candidates
+        elif created_task:
+            tasks = orca.tasks(run)
+            workers = orca.workers(run)
+            if _unused_task_confirmed(created_task, row, tasks, workers):
+                found = created_task
+                unused_task = created_task
+                no_start = True
+        elif discarded:
+            raise PodError("start_unknown", f"Whether {ident} started is not known yet.", fix=f"run `pod dispatch --retry {ident}`")
     elif discarded:
         raise PodError("start_unknown", f"Whether {ident} started is not known yet.", fix=f"run `pod dispatch --retry {ident}`")
     if not discarded and (failed or no_start):
+        if unused_task:
+            orca.fail_unused_task(run, unused_task)
+        elif failed and found and not dispatch_:
+            orca.fail_unused_task(run, found)
         writer.append({"kind": "assignment", "id": ident, "void": True, "task": found,
                        "refused": "start failed" if failed else "start_not_recorded"})
         if failed and dispatch_:
@@ -2041,7 +2118,7 @@ def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
         visible = {worker["dispatch"] for worker in workers if worker["task"] == found and worker["dispatch"]}
         dispatch_ = next(iter(visible)) if len(visible) == 1 and (not dispatch_ or dispatch_ in visible) else None
     if discarded:
-        if found and dispatch_:
+        if unused_task or (found and dispatch_):
             raise PodError("start_unknown", f"Whether {ident} started is not known yet.",
                            fix=f"run `pod dispatch --retry {ident}`")
         return _discard_unbound_start(writer, ident, candidates, workers, why)
@@ -2131,7 +2208,7 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             raise PodError("assignment_unknown", f"There is no started assignment {ident}.", fix="run `pod status` for the ids")
         if not row.get("task"):
             if discarded and not refused and not integrated and not folder(state) and not row.get("follows"):
-                return _settle_start(writer, state, ident, discarded=True, why=why)
+                return _settle_start(writer, state, ident, repository=target.parent.name, discarded=True, why=why)
             raise PodError("start_unknown", f"Whether {ident} started is not known yet.", fix=f"run `pod dispatch --retry {ident}`")
         run = state.objective["run"]
         task = orca.tasks(run).get(row["task"])

@@ -912,3 +912,66 @@ class FolderWorkspaceTests(CoreCase):
         git_shown = commands.status(self.repo, "layout", remote=False)
         self.assertEqual(git_shown["source"], "git layout")
         self.assertNotIn("workspace_id", git_shown)
+
+    def test_two_call_start_recovery_and_refusal_in_folder_workspace(self):
+        self.opened()
+        # 1. Refused task-create voids assignment with no Task or worker.
+        self.set_orca(create_refuses="invalid_argument")
+        self.refused("invalid_argument", commands.dispatch, self.folder, "layout",
+                     profile="ui-design", title="create refused", spec="Draw.", paths_=["map"])
+        self.assertEqual(self.orca()["tasks"], {})
+        self.assertEqual(self.orca()["starts"], 0)
+
+        # 2. Refused worker-start voids assignment and sets the unused Task to failed.
+        self.set_orca(create_refuses=None, start_refuses="worktree_not_found")
+        self.refused("worktree_not_found", commands.dispatch, self.folder, "layout",
+                     profile="ui-design", title="start refused", spec="Draw.", paths_=["map"])
+        self.assertEqual(self.orca()["tasks"]["task_1"]["status"], "failed")
+        self.assertEqual(self.orca()["starts"], 0)
+
+        # 3. Lost reply to task-create -> retry voids as start_not_recorded and fails the unused Task.
+        self.set_orca(start_refuses=None, lose_create_reply=True)
+        self.refused("orca_unknown", commands.dispatch, self.folder, "layout",
+                     profile="ui-design", title="lost create", spec="Draw.", paths_=["map"])
+        self.assertEqual(self.orca()["tasks"]["task_2"]["status"], "ready")
+        self.refused("paths_overlap", commands.dispatch, self.folder, "layout",
+                     profile="ui-design", title="blocked", spec="Draw.", paths_=["map"])
+        settled3 = commands.dispatch(self.folder, "layout", retry="a3")
+        self.assertTrue(settled3["void"])
+        self.assertEqual(self.orca()["tasks"]["task_2"]["status"], "failed")
+        self.assertEqual(self.orca()["starts"], 0)
+
+        # 4. Stop between task-create and worker-start -> retry voids as start_not_recorded and fails the unused Task.
+        self.set_orca(fail="worker-start")
+        self.refused("orca_unknown", commands.dispatch, self.folder, "layout",
+                     profile="ui-design", title="stopped between", spec="Draw.", paths_=["map"])
+        self.assertEqual(self.orca()["tasks"]["task_3"]["status"], "ready")
+        settled4 = commands.dispatch(self.folder, "layout", retry="a4")
+        self.assertTrue(settled4["void"])
+        self.assertEqual(self.orca()["tasks"]["task_3"]["status"], "failed")
+        self.assertEqual(self.orca()["starts"], 0)
+
+        # 5. Lost reply to worker-start -> retry recovers the exact one worker, no rename call, no note.
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", commands.dispatch, self.folder, "layout",
+                     profile="ui-design", title="lost start", spec="Draw.", paths_=["map"])
+        self.assertEqual(self.orca()["starts"], 1)
+        recovered = commands.dispatch(self.folder, "layout", retry="a5")
+        self.assertEqual((recovered["task"], recovered["dispatch"]), ("task_4", "ctx_4"))
+        self.assertEqual(self.orca()["starts"], 1)
+        self.assertEqual(self.orca()["titles"][f"term_{recovered['dispatch']}"], "Designer │ opus/high │ lost start")
+        self.assertEqual(self.orca().get("rename_calls", []), [])
+        self.assertNotIn("note", recovered)
+        self.finish("task_4", {"outcome": "succeeded"})
+        commands.accept(self.folder, "layout", "a5", discarded=True)
+
+        # 6. Doubt in folder workspace (Task already dispatched while start request absent) stays start_unknown.
+        self.set_orca(lose_create_reply=True)
+        self.refused("orca_unknown", commands.dispatch, self.folder, "layout",
+                     profile="ui-design", title="doubt", spec="Draw.", paths_=["map"])
+        native = self.orca()
+        native["tasks"]["task_5"]["status"] = "dispatched"
+        self.set_orca(tasks=native["tasks"])
+        self.refused("start_unknown", commands.dispatch, self.folder, "layout", retry="a6")
+        self.assertEqual(self.orca()["tasks"]["task_5"]["status"], "dispatched")
+

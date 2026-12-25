@@ -108,7 +108,7 @@ class DispatchTests(CoreCase):
         started = self.start(title="roles cards", route="codex/sol/high", reason="test route", paths_=["first/"])
         self.assertEqual(self.orca()["titles"], {f"term_{started['dispatch']}": "Builder │ sol/high │ roles cards"})
         self.assertNotIn("note", started)
-        self.set_orca(rename_fails=True)
+        self.set_orca(rename_fails=True, titles={"term_ctx_2": "worker-task_2"})
         later = self.start(title="x" * 80, paths_=["other/"], worktree="new-child")
         self.assertIn("terminal_not_found", later["note"])
         self.assertTrue(self.entries("widget")[-1]["dispatch"])
@@ -366,6 +366,7 @@ class DispatchTests(CoreCase):
         self.set_orca(titles={
             "term_ctx_1": "Coordinator · pod · sol/med",
             "term_ctx_2": "",
+            "term_ctx_3": "worker-task_3",
             "term_ctx_4": task_title_4,
             "term_ctx_5": coincidental_prefix_5,
             "term_ctx_6": "worker-task_notes",
@@ -374,7 +375,7 @@ class DispatchTests(CoreCase):
             "term_ctx_9": task_title_9,
         })
         preserved = commands.dispatch(self.repo, None, profile="build-fast", title="keep coordinator", spec="Do.", paths_=["a/"])
-        self.assertNotIn("note", preserved)
+        self.assertIn("Coordinator · pod · sol/med", preserved["note"])
         self.assertEqual(self.orca()["titles"]["term_ctx_1"], "Coordinator · pod · sol/med")
         self.assertEqual(self.orca().get("rename_calls", []), [])
         empty = commands.dispatch(self.repo, None, profile="build-fast", title="empty title", spec="Do.", paths_=["b/"], worktree="new-child")
@@ -491,7 +492,7 @@ class DispatchTests(CoreCase):
         for idx, expected_kept in kept.items():
             res = commands.dispatch(self.repo, None, profile="build-deep", title=long_title,
                                     spec="Do.", paths_=[f"p{idx}/"], worktree="new-child")
-            self.assertNotIn("note", res)
+            self.assertIn(expected_kept, res["note"])
             self.assertEqual(self.orca()["titles"][f"term_ctx_{idx}"], expected_kept)
         self.assertEqual(len(self.orca()["rename_calls"]), 3)
 
@@ -530,7 +531,7 @@ class DispatchTests(CoreCase):
         self.assertFalse(orca._is_default_tab_title(task[:77] + "...", "t", task, None))
 
     def test_unreadable_tab_title_returns_a_note_and_does_not_rename(self):
-        self.set_orca(list_fails=True)
+        self.set_orca(list_fails=True, titles={"term_ctx_1": "worker-task_1", "term_ctx_2": "worker-task_2"})
         failed_list = self.start(title="first", paths_=["a/"])
         self.assertIn("terminal_list_failed", failed_list["note"])
         self.assertEqual(self.orca()["titles"][f"term_{failed_list['dispatch']}"], f"worker-{failed_list['task']}")
@@ -952,10 +953,10 @@ class DispatchTests(CoreCase):
         self.assertEqual(tasks[here["task"]]["worktree"], f"path:{self.repo}")
         self.assertEqual(tasks[there["task"]]["worktree"], "new-child")
         self.assertEqual(tasks[custom["task"]]["worktree"], "new-child")
-        self.assertEqual((tasks[here["task"]]["name"], tasks[here["task"]]["display_name"]), (None, None))
-        self.assertEqual(tasks[there["task"]]["display_name"], "#520 lifecycle implementation")
+        self.assertEqual((tasks[here["task"]]["name"], tasks[here["task"]]["worktree_display_name"]), (None, None))
+        self.assertEqual(tasks[there["task"]]["worktree_display_name"], "#520 lifecycle implementation")
         self.assertEqual(tasks[there["task"]]["name"], "520-lifecycle-implementation")
-        self.assertEqual(tasks[custom["task"]]["display_name"], "Custom WT")
+        self.assertEqual(tasks[custom["task"]]["worktree_display_name"], "Custom WT")
         self.assertEqual(tasks[custom["task"]]["name"], "custom-wt")
 
     def test_a_new_worktree_from_a_linked_worktree_names_the_main_checkout_as_the_repository(self):
@@ -2169,7 +2170,7 @@ class RefusalRoutingTests(CoreCase):
             "assignment": first["assignment"], "task": first["task"], "dispatch": first["dispatch"],
         })
         # Refusal hop is not a manual exception, so its worker tab does not carry the exception flag.
-        self.assertFalse(self.orca()["rename_calls"][-1]["title"].startswith("⚑"))
+        self.assertFalse(self.orca()["titles"][f"term_{hop['dispatch']}"].startswith("⚑"))
         self.finish(hop["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         acc = commands.accept(self.repo, None, hop["assignment"])
         self.assertEqual((acc["verdict"], acc["review_independence"]), ("pass", "cross_provider_fallback"))
@@ -3307,3 +3308,181 @@ class RefusalRoutingTests(CoreCase):
         self.assertEqual(err.exception.code, "no_eligible_route")
         status_doc = commands.status(self.repo, None, remote=False, typed=True)
         self.assertFalse(any("claude_last_fallback" in rec for rec in status_doc["assignment_records"]))
+
+
+class TaskCreateDisplayNameTests(CoreCase):
+    """pod#534: task-create with --display-name before worker-start --task, two-call recovery, and tab-name note."""
+
+    def setUp(self):
+        super().setUp()
+        self.opened()
+
+    def start(self, **options):
+        return commands.dispatch(self.repo, None, **{"role": "implement", "title": "write", "spec": "Do it.", **options})
+
+    def test_start_creates_task_with_display_name_and_skips_rename_when_route_matches(self):
+        req_start = orca.request_id("acme--widgets", "widget", "a1", 1)
+        req_create = orca.task_request_id("acme--widgets", "widget", "a1", 1)
+        self.assertEqual(req_create, orca.task_request_id("acme--widgets", "widget", "a1", 1))
+        self.assertNotEqual(req_create, req_start)
+        self.assertNotEqual(req_create, orca.task_request_id("acme--widgets", "widget", "a2", 1))
+
+        short = self.start(title="short topic", route="codex/sol/high", reason="test route", paths_=["a/"])
+        self.assertNotIn("note", short)
+        self.assertEqual(self.orca().get("rename_calls", []), [])
+        short_task = self.orca()["tasks"][short["task"]]
+        self.assertTrue(short_task["task_title"].startswith(f"[widget:{short['assignment']}] "))
+        self.assertEqual(short_task["display_name"], "Builder │ sol/high │ short topic")
+        self.assertEqual(self.orca()["titles"][f"term_{short['dispatch']}"], "Builder │ sol/high │ short topic")
+        self.assertIn(req_create, self.orca()["task_requests"])
+        self.assertIn(req_start, self.orca()["requests"])
+
+        long_title = "Deep review: a task title that is intentionally well above eighty characters in total length"
+        long_res = self.start(title=long_title, route="codex/sol/high", reason="test route",
+                              paths_=["b/"], worktree="new-child")
+        self.assertNotIn("note", long_res)
+        self.assertEqual(self.orca().get("rename_calls", []), [])
+        long_task = self.orca()["tasks"][long_res["task"]]
+        self.assertGreater(len(long_task["task_title"]), 80)
+        self.assertTrue(long_task["task_title"].startswith(f"[widget:{long_res['assignment']}] "))
+        expected_long_tab = commands._tab_title(None, "implement", "codex/sol/high", long_title)
+        self.assertEqual(long_task["display_name"], expected_long_tab)
+        self.assertEqual(self.orca()["titles"][f"term_{long_res['dispatch']}"], expected_long_tab)
+        # worker-start --display-name keeps its new-workspace meaning alongside task-create --display-name.
+        expected_wt_name = commands._worktree_display_name(long_title, long_res["assignment"])
+        self.assertEqual(long_task["worktree_display_name"], expected_wt_name)
+        self.assertNotEqual(long_task["worktree_display_name"], long_task["display_name"])
+
+        # Repeating task-create with the same request replays the Task; different input refuses with request_mismatch.
+        run_id = state.fold(self.entries("widget")).objective["run"]
+        replayed = orca.call("orchestration", "task-create", "--spec-file", "-", "--task-title", short_task["task_title"],
+                             "--display-name", short_task["display_name"], "--run", run_id,
+                             "--retry-request", req_create, stdin=short_task["spec"])
+        self.assertEqual(replayed["task"]["id"], short["task"])
+        self.assertTrue(replayed["mutation"]["replayed"])
+        self.refused("request_mismatch", orca.call, "orchestration", "task-create", "--spec-file", "-",
+                     "--task-title", short_task["task_title"], "--display-name", "Different tab name",
+                     "--run", run_id, "--retry-request", req_create, stdin=short_task["spec"])
+
+        # When Orca starts a different route, Pod accepts the display name it gave by equality and renames once.
+        self.set_orca(effective={"agent": "codex", "model": "sol", "effort": "low"})
+        mismatched = self.start(title="route shift", route="codex/sol/high", reason="test route",
+                                paths_=["c/"], worktree="new-child")
+        self.assertNotIn("note", mismatched)
+        self.assertEqual(self.orca()["tasks"][mismatched["task"]]["display_name"], "Builder │ sol/high │ route shift")
+        self.assertEqual(self.orca()["titles"][f"term_{mismatched['dispatch']}"], "Builder │ sol/low │ route shift")
+        self.assertEqual(len(self.orca()["rename_calls"]), 1)
+
+        # Even on route mismatch, a person's custom title stays protected and yields one note naming it.
+        self.set_orca(titles={**self.orca()["titles"], "term_ctx_4": "Human custom tab"})
+        protected = self.start(title="keep mine", route="codex/sol/high", reason="test route",
+                               paths_=["d/"], worktree="new-child")
+        self.assertEqual(self.orca()["titles"][f"term_{protected['dispatch']}"], "Human custom tab")
+        self.assertEqual(len(self.orca()["rename_calls"]), 1)
+        self.assertIn("Human custom tab", protected["note"])
+        self.assertNotIn("\n", protected["note"])
+
+    def test_two_call_start_recovery_and_refusal_in_worktree(self):
+        # 1. Refused task-create voids the assignment and creates no Task or worker.
+        self.set_orca(create_refuses="invalid_argument")
+        self.refused("invalid_argument", self.start, paths_=["src/"])
+        a1 = state.fold(self.entries("widget")).assignments["a1"]
+        self.assertTrue(a1["void"])
+        self.assertEqual(a1["refused"], "invalid_argument")
+        self.assertEqual(self.orca()["tasks"], {})
+        self.assertEqual(self.orca()["starts"], 0)
+
+        # 2. Refused worker-start voids the assignment and sets the created unused Task to failed.
+        self.set_orca(create_refuses=None, start_refuses="worktree_not_found")
+        self.refused("worktree_not_found", self.start, paths_=["src/"])
+        a2 = state.fold(self.entries("widget")).assignments["a2"]
+        self.assertTrue(a2["void"])
+        self.assertEqual(a2["refused"], "worktree_not_found")
+        self.assertEqual(self.orca()["tasks"]["task_1"]["status"], "failed")
+        self.assertEqual(self.orca()["workers"], {})
+        self.assertEqual(self.orca()["starts"], 0)
+
+        # 3. Lost reply to task-create -> retry voids as start_not_recorded and fails the unused Task.
+        self.set_orca(start_refuses=None, lose_create_reply=True)
+        self.refused("orca_unknown", self.start, paths_=["src/"])
+        self.assertEqual(self.orca()["tasks"]["task_2"]["status"], "ready")
+        self.assertEqual(self.orca()["workers"], {})
+        self.refused("paths_overlap", self.start, paths_=["src/"])
+        # accept --discarded points to --retry rather than discarding an unconfirmed ready Task.
+        self.assertIn("--retry a3", self.refused("start_unknown", commands.accept, self.repo, None, "a3", discarded=True).fix)
+        settled = commands.dispatch(self.repo, None, retry="a3")
+        self.assertTrue(settled["void"])
+        a3 = state.fold(self.entries("widget")).assignments["a3"]
+        self.assertEqual((a3["refused"], a3["task"]), ("start_not_recorded", "task_2"))
+        self.assertEqual(self.orca()["tasks"]["task_2"]["status"], "failed")
+        self.assertEqual(self.orca()["starts"], 0)
+
+        # 4. Stop between task-create and worker-start (even if task_requests was pruned) -> retry voids and fails Task.
+        self.set_orca(fail="worker-start")
+        self.refused("orca_unknown", self.start, paths_=["src/"])
+        self.assertEqual(self.orca()["tasks"]["task_3"]["status"], "ready")
+        self.set_orca(task_requests={})
+        settled4 = commands.dispatch(self.repo, None, retry="a4")
+        self.assertTrue(settled4["void"])
+        self.assertEqual(self.orca()["tasks"]["task_3"]["status"], "failed")
+        self.assertEqual(self.orca()["starts"], 0)
+
+        # 5. Lost reply to worker-start -> retry recovers the exact one worker without starting a second.
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", self.start, paths_=["src/"])
+        self.assertEqual(self.orca()["starts"], 1)
+        recovered = commands.dispatch(self.repo, None, retry="a5")
+        self.assertEqual((recovered["task"], recovered["dispatch"]), ("task_4", "ctx_4"))
+        self.assertEqual(self.orca()["starts"], 1)
+        self.assertNotIn("note", recovered)
+        self.assertEqual(self.orca().get("rename_calls", []), [])
+        self.finish("task_4", {"outcome": "succeeded"})
+        commands.accept(self.repo, None, "a5", discarded=True)
+
+        # 6. Doubt cases stay start_unknown (or start_pending when task-create is still pending).
+        self.set_orca(lose_create_reply=True)
+        self.refused("orca_unknown", self.start, paths_=["src/"])
+        a6_create = orca.task_request_id("acme--widgets", "widget", "a6", 1)
+        self.set_orca(pending_requests=[a6_create])
+        self.refused("start_pending", commands.dispatch, self.repo, None, retry="a6")
+        # If the Task is already marked dispatched despite no listed worker, doubt keeps start_unknown.
+        native = self.orca()
+        native["pending_requests"] = []
+        native["tasks"]["task_5"]["status"] = "dispatched"
+        self.set_orca(pending_requests=[], tasks=native["tasks"])
+        self.refused("start_unknown", commands.dispatch, self.repo, None, retry="a6")
+        self.assertFalse(state.fold(self.entries("widget")).assignments["a6"].get("void"))
+        self.assertEqual(self.orca()["tasks"]["task_5"]["status"], "dispatched")
+
+    def test_tab_name_note_for_other_name_refused_rename_unreadable_and_none_when_correct(self):
+        # Correct name gives no note and no rename call.
+        ok = self.start(title="exact name", paths_=["a/"])
+        self.assertNotIn("note", ok)
+        self.assertEqual(self.orca().get("rename_calls", []), [])
+
+        # Tab with another name (including embedded newline) keeps the name and gives one single-line note naming it.
+        self.set_orca(titles={**self.orca()["titles"], "term_ctx_2": "Other Tab\nLine 2"})
+        other = self.start(title="kept tab", paths_=["b/"], worktree="new-child")
+        self.assertEqual(self.orca()["titles"][f"term_{other['dispatch']}"], "Other Tab\nLine 2")
+        self.assertEqual(self.orca().get("rename_calls", []), [])
+        self.assertIn("Other Tab\\nLine 2", other["note"])
+        self.assertNotIn("\n", other["note"])
+        self.assertFalse(state.fold(self.entries("widget")).assignments[other["assignment"]].get("void"))
+
+        # Refused backstop rename gives one note naming both the refusal and the title found.
+        self.set_orca(rename_fails=True, effective={"agent": "claude", "model": "opus", "effort": "low"})
+        refused_ren = self.start(title="refused backstop", paths_=["c/"], worktree="new-child")
+        self.assertIn("terminal_not_found", refused_ren["note"])
+        self.assertIn("Builder │ opus/high │ refused backstop", refused_ren["note"])
+        self.assertNotIn("\n", refused_ren["note"])
+        self.assertFalse(state.fold(self.entries("widget")).assignments[refused_ren["assignment"]].get("void"))
+
+        # Unreadable title gives one note and makes no rename call.
+        renames_before = len(self.orca()["rename_calls"])
+        self.set_orca(rename_fails=False, effective=None, omit_title=True)
+        unreadable = self.start(title="no title field", paths_=["d/"], worktree="new-child")
+        self.assertIn("could not be read", unreadable["note"])
+        self.assertNotIn("\n", unreadable["note"])
+        self.assertEqual(len(self.orca()["rename_calls"]), renames_before)
+        self.assertFalse(state.fold(self.entries("widget")).assignments[unreadable["assignment"]].get("void"))
+

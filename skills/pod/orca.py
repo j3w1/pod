@@ -150,6 +150,11 @@ def request_id(repository: str, objective: str, assignment: str, attempt: int) -
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:{repository}:{objective}:{assignment}:{attempt}"))
 
 
+def task_request_id(repository: str, objective: str, assignment: str, attempt: int) -> str:
+    """Stable request id for creating an assignment's Task, derived from the same inputs as `request_id`."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pod:{repository}:{objective}:{assignment}:{attempt}:task"))
+
+
 def _run_binding(result: object, *, expected: str | None = None) -> dict | None:
     if isinstance(result, dict) and "run" in result:
         run = result["run"]
@@ -261,16 +266,35 @@ def submit_withheld(dispatch: str | None) -> bool:
     return isinstance(worker, dict) and worker.get("dispatchId") == dispatch and worker.get("stage") == "submit_withheld"
 
 
-def start(*, run: str, spec: str, title: str, worktree: str, route: tuple[str, str, str | None], request: str,
+def fail_unused_task(run: str, task_id: str) -> None:
+    """Mark a created Task with no worker as failed. Best-effort: never masks a refusal or strands a void."""
+    if not run or not task_id:
+        return
+    try:
+        call("orchestration", "task-update", "--id", task_id, "--status", "failed", "--run", run, timeout=15)
+    except PodError:
+        pass
+
+
+def start(*, run: str, spec: str, title: str, tab_title: str, worktree: str,
+          route: tuple[str, str, str | None], request: str, create_request: str,
           name: str | None = None, worktree_name: str | None = None,
           new_from: tuple[str, str] | None = None) -> dict:
-    """Start one worker. Repeating the call with the same request returns the first outcome.
+    """Create the assignment's Task with its finished display name, then start one worker on it.
 
+    Repeating either call with its request replays Orca's recorded outcome instead of duplicating it.
     `new_from` is the repository and branch a new worktree is made from. Without it Orca would
     make the worktree in the coordinator's own repository, which need not be the objective's.
     """
+    created = call("orchestration", "task-create", "--spec-file", "-", "--task-title", title,
+                   "--display-name", tab_title, "--run", run, "--retry-request", create_request,
+                   stdin=spec, timeout=90)
+    task = created.get("task") if isinstance(created, dict) else None
+    task_id = task.get("id") if isinstance(task, dict) else None
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise PodError("orca_unknown", "Orca accepted task creation and did not return a Task id.", fix=REPEAT)
     agent, model, effort = route
-    args = ["orchestration", "worker-start", "--spec-file", "-", "--task-title", title, "--worktree", worktree,
+    args = ["orchestration", "worker-start", "--task", task_id, "--worktree", worktree,
             "--agent", agent, "--model", model]
     if effort:
         args += ["--effort", effort]
@@ -278,7 +302,12 @@ def start(*, run: str, spec: str, title: str, worktree: str, route: tuple[str, s
     args += (["--name", worktree_name] if (new_from and worktree_name) else []) + (
         ["--display-name", name] if name else []) + (
         ["--repo", f"path:{new_from[0]}", "--base-branch", new_from[1]] if new_from else [])
-    result = call(*args, stdin=spec, timeout=180)
+    try:
+        result = call(*args, timeout=180)
+    except PodError as exc:
+        if exc.code != "orca_unknown":
+            fail_unused_task(run, task_id)
+        raise
     launch = result.get("launch") or {}
     unknown = result.get("state") == "outcome_unknown"
     withheld = unknown and submit_withheld(result.get("dispatchId"))
@@ -407,9 +436,13 @@ def _is_default_tab_title(current: str, task_id: str | None = None, task_title: 
 
 
 def rename(run: str, started: dict, title: str, *, task_title: str | None = None,
-           marker: str | None = None, workspace: str | None = None,
+           marker: str | None = None, given_title: str | None = None,
+           workspace: str | None = None,
            exclude_dispatch: str | None = None) -> str | None:
-    """Give a default-titled worker tab a readable title. Returns why it could not, or None; never raises."""
+    """Ensure the worker tab carries `title`, renaming only when Pod gave its current title or Orca/a daemon did.
+
+    Returns a single-line reason when the tab does not carry `title` or cannot be read, or None; never raises.
+    """
     try:
         rows = workers(run, 15, started.get("dispatch"))
         worker = next((row for row in rows if row["dispatch"] == started.get("dispatch")), None)
@@ -431,13 +464,18 @@ def rename(run: str, started: dict, title: str, *, task_title: str | None = None
         current = terminal.get("title") if isinstance(terminal, dict) else None
         if not isinstance(current, str):
             return "terminal title could not be read"
-        task_id = started.get("task") or (worker.get("task") if isinstance(worker, dict) else None)
-        if not _is_default_tab_title(current, task_id, task_title, marker):
+        if current == title:
             return None
+        task_id = started.get("task") or (worker.get("task") if isinstance(worker, dict) else None)
+        may_rename = ((given_title is not None and current == given_title)
+                      or _is_default_tab_title(current, task_id, task_title, marker))
+        if not may_rename:
+            return f"tab title is {current!r}, not the standard name"
         try:
             call("terminal", "rename", "--terminal", handle, "--title", title, timeout=15)
         except PodError as exc:
-            return "outcome unknown, the title may have changed" if exc.code == "orca_unknown" else exc.code
+            err = "outcome unknown, the title may have changed" if exc.code == "orca_unknown" else exc.code
+            return f"{err}, title is {current!r}"
     except PodError as exc:
         return exc.code
     except Exception as exc:      # cosmetic: nothing here may fail a dispatch that already started a worker
