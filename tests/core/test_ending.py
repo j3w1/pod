@@ -573,6 +573,89 @@ class IssueTests(EndingCase):
         self.assert_open(said, "it has a box that is not ticked")
         self.assertNotIn("its text changed", said)
 
+    def test_a_box_ticked_by_hand_plus_trailing_line_breaks_closes_the_issue(self):
+        base = "## Proof of Done\n- [ ] it works"
+        cases = (
+            ("lf", "\n", "\n\n"),
+            ("many-lf", "", "\n\n\n"),
+            ("crlf", "\n", "\r\n"),
+            ("mixed-crlf", "\r\n", "\r\n\n\r\n"),
+        )
+        for name, initial_end, edited_end in cases:
+            with self.subTest(case=name):
+                self.issue(5, "Make the widget", base + initial_end)
+                self.pod("open", "--issue", "5", "--objective", name)
+                self.recorded(f"src/{name}.py", objective=name)
+                self.land()
+                self.change_issue(body=base.replace("[ ]", "[x]") + edited_end)
+                self.assertEqual(self.drop(name)["ended"]["issue"], "closed")
+                self.assertEqual(self.issue_state(), "CLOSED")
+
+    def test_earlier_raw_and_unticked_digests_are_recognised_after_trailing_line_breaks(self):
+        base_unchecked = "## Proof of Done\n- [ ] it works"
+        base_preticked = "## Proof of Done\n- [x] already done\n- [ ] it works"
+        for tag, orig_end in (("none", ""), ("lf", "\n"), ("crlf", "\r\n"), ("two-lf", "\n\n"), ("two-crlf", "\r\n\r\n")):
+            with self.subTest(kind="raw-unchecked", orig_end=orig_end):
+                name = f"raw-un-{tag}"
+                orig = base_unchecked + orig_end
+                self.issue(5, "Make the widget", orig)
+                self.pod("open", "--issue", "5", "--objective", name)
+                self.recorded(f"src/{name}.py", objective=name)
+                self.land()
+                entries = self.entries(name)
+                entries[0]["source"]["digest"] = hashlib.sha256(orig.encode()).hexdigest()
+                log.path("acme--widgets", name).write_text("".join(json.dumps(row) + "\n" for row in entries))
+                self.change_issue(body=base_unchecked.replace("[ ]", "[x]") + orig_end + "\n")
+                self.assertEqual(self.drop(name)["ended"]["issue"], "closed")
+                self.assertEqual(self.issue_state(), "CLOSED")
+            with self.subTest(kind="raw-preticked", orig_end=orig_end):
+                name = f"raw-pre-{tag}"
+                orig = base_preticked + orig_end
+                self.issue(5, "Make the widget", orig)
+                self.pod("open", "--issue", "5", "--objective", name)
+                self.recorded(f"src/{name}.py", objective=name)
+                self.land()
+                entries = self.entries(name)
+                entries[0]["source"]["digest"] = hashlib.sha256(orig.encode()).hexdigest()
+                log.path("acme--widgets", name).write_text("".join(json.dumps(row) + "\n" for row in entries))
+                self.change_issue(body=orig + "\r\n")
+                self.assertEqual(self.drop(name)["ended"]["issue"], "closed")
+                self.assertEqual(self.issue_state(), "CLOSED")
+            with self.subTest(kind="unticked-preticked", orig_end=orig_end):
+                name = f"unticked-{tag}"
+                orig = base_preticked + orig_end
+                self.issue(5, "Make the widget", orig)
+                self.pod("open", "--issue", "5", "--objective", name)
+                self.recorded(f"src/{name}.py", objective=name)
+                self.land()
+                entries = self.entries(name)
+                unticked_orig = base_preticked.replace("[x]", "[ ]") + orig_end
+                entries[0]["source"]["digest"] = hashlib.sha256(unticked_orig.encode()).hexdigest()
+                log.path("acme--widgets", name).write_text("".join(json.dumps(row) + "\n" for row in entries))
+                self.change_issue(body=base_preticked.replace("[ ]", "[x]") + orig_end + "\n\r\n")
+                self.assertEqual(self.drop(name)["ended"]["issue"], "closed")
+                self.assertEqual(self.issue_state(), "CLOSED")
+
+    def test_internal_empty_line_changed_word_or_trailing_space_with_trailing_break_keeps_issue_open(self):
+        body = "## Proof of Done\n- [ ] it works\n"
+        ticked = body.replace("[ ]", "[x]")
+        cases = (
+            ("internal-blank", "## Proof of Done\n\n- [x] it works\n"),
+            ("word-and-break", "## Proof of Done\n- [x] it mostly works\n\n"),
+            ("trailing-space-line", "## Proof of Done\n- [x] it works \n"),
+            ("trailing-space-end", ticked + " "),
+            ("trailing-space-before-break", ticked + " \n"),
+        )
+        for name, changed in cases:
+            with self.subTest(case=name):
+                obj = f"still-open-{name}"
+                self.issue(5, "Make the widget", body)
+                self.pod("open", "--issue", "5", "--objective", obj)
+                self.recorded(f"src/{name}.py", objective=obj)
+                self.land()
+                self.change_issue(body=changed)
+                self.assert_open(self.drop(obj)["ended"]["issue"], "its text changed after the objective opened")
+
     def test_only_a_title(self):
         self.issue(5, "Make the widget", "Please.")
         self.assert_open(self.ended(), "it names no criteria, only a title")
@@ -735,6 +818,20 @@ class DeliverTests(EndingCase):
         self.assertEqual((reply["issue"], reply["ended"]["issue"]), ("checklist ticked, evidence commented", "closed"))
         self.assertEqual((self.gh()["issues"]["5"]["body"], self.gh()["edits"]),
                          ("## Proof of Done\n- [x] first\n- [x] second\n", 1))
+
+    def test_with_one_box_ticked_and_trailing_line_breaks_a_delivery_ticks_the_other(self):
+        body = "## Proof of Done\n- [ ] first\n- [ ] second\n"
+        self.issue(5, "Make the widget", body)
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.pod("record", "-o", "issue-5", "--met", "c2", "--why", "seen")
+        self.pull_request()
+        self.set_gh(land=str(self.repo))
+        self.change_issue(body=body.replace("- [ ] first", "- [x] first") + "\n\r\n")
+        reply = self.pod("deliver")
+        self.assertEqual((reply["issue"], reply["ended"]["issue"]), ("checklist ticked, evidence commented", "closed"))
+        self.assertEqual((self.gh()["issues"]["5"]["body"], self.gh()["edits"]),
+                         ("## Proof of Done\n- [x] first\n- [x] second\n\n\r\n", 1))
 
     def test_a_box_unticked_after_delivery_keeps_the_issue_open(self):
         self.issue(5, "Make the widget", BODY + "- [ ] it runs\n")
