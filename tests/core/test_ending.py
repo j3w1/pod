@@ -1018,44 +1018,8 @@ class ParentTests(EndingCase):
         super().setUp()
         self.set_orca(worktree_parents={str(self.repo): "repo::/parent"})
 
-    def test_landed_takes_the_parent_off_before_the_lock_and_only_for_own_folder(self):
-        other = self.worktree("other")
-        self.sits_in(other)
-        self.set_orca(worktree_parents={str(self.repo): "repo::/parent", str(other): "repo::/parent"})
+    def test_landed_keeps_its_parent_with_no_worktree_set_call(self):
         self.pod("open", "--issue", "5")
-        self.recorded()
-        self.land()
-        seen_lock, real_call = [], orca.call
-
-        def spy(*args, **kwargs):
-            if args[:2] == ("worktree", "set") and "--no-parent" in args:
-                seen_lock.append(self.locked())
-            return real_call(*args, **kwargs)
-
-        with patch.object(orca, "call", side_effect=spy):
-            ended = self.drop()["ended"]
-        self.assertEqual(seen_lock, [LOCK])
-        self.assertEqual(self.orca()["worktree_set_calls"],
-                         [{"worktree": f"path:{self.repo}", "parent_worktree": None, "no_parent": True}])
-        self.assertIsNone(self.orca()["worktree_parents"][str(self.repo)])
-        self.assertEqual(self.orca()["worktree_parents"][str(other)], "repo::/parent")
-        self.assertIsNone(self.locked())
-        self.assertEqual(ended["parent"], f"{self.repo} parent link removed")
-        self.assertEqual(ended["lock"], [f"{self.repo} unlocked", f"{other} unlocked"])
-
-    def test_no_call_when_work_has_not_landed(self):
-        self.pod("open", "--issue", "5")
-        self.recorded()
-        ended = self.drop()["ended"]
-        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
-        self.assertEqual(self.orca().get("shows", 0), 0)
-        self.assertEqual(self.orca()["worktree_parents"][str(self.repo)], "repo::/parent")
-        self.assertNotIn("parent", ended)
-        self.assertIsNone(self.locked())
-
-    def test_no_call_while_another_open_objective_uses_the_folder(self):
-        self.pod("open", "--issue", "5")
-        self.pod("open", "--text", "other job", "--objective", "two")
         self.recorded()
         self.land()
         ended = self.drop()["ended"]
@@ -1063,85 +1027,8 @@ class ParentTests(EndingCase):
         self.assertEqual(self.orca().get("shows", 0), 0)
         self.assertEqual(self.orca()["worktree_parents"][str(self.repo)], "repo::/parent")
         self.assertNotIn("parent", ended)
-        self.assertEqual(self.locked(), LOCK)
-        self.recorded("src/b.py", met=False, objective="two")
-        self.land()
-        last = self.drop("two")["ended"]
-        self.assertEqual(self.orca()["worktree_set_calls"],
-                         [{"worktree": f"path:{self.repo}", "parent_worktree": None, "no_parent": True}])
-        self.assertIsNone(self.orca()["worktree_parents"][str(self.repo)])
-        self.assertEqual(last["parent"], f"{self.repo} parent link removed")
-        self.assertIsNone(self.locked())
-
-    def test_no_call_when_folder_has_another_lock(self):
-        self.pod("open", "--issue", "5")
-        self.recorded()
-        self.land()
-        self.git(self.main, "worktree", "unlock", str(self.repo))
-        self.git(self.main, "worktree", "lock", "--reason", "mine", str(self.repo))
-        ended = self.drop()["ended"]
-        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
-        self.assertEqual(self.orca().get("shows", 0), 0)
-        self.assertEqual(self.orca()["worktree_parents"][str(self.repo)], "repo::/parent")
-        self.assertNotIn("parent", ended)
-        self.assertEqual(self.locked(), "mine")
-
-    def test_no_call_when_preference_is_off(self):
-        self.pod("open", "--issue", "5")
-        self.recorded()
-        self.land()
-        self.write_routes(OFF)
-        ended = self.drop()["ended"]
-        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
-        self.assertEqual(self.orca().get("shows", 0), 0)
-        self.assertEqual(self.orca()["worktree_parents"][str(self.repo)], "repo::/parent")
-        self.assertNotIn("parent", ended)
-        self.assertIsNone(self.locked())
-
-    def test_no_set_call_when_folder_has_no_parent(self):
-        self.set_orca(worktree_parents={})
-        self.pod("open", "--issue", "5")
-        self.recorded()
-        self.land()
-        ended = self.drop()["ended"]
-        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
-        self.assertNotIn("parent", ended)
-        self.assertIsNone(self.locked())
-
-    def test_a_failed_set_call_is_reported_and_the_lock_still_goes(self):
-        self.pod("open", "--issue", "5")
-        self.recorded()
-        self.land()
-        self.set_orca(worktree_set_fails="worktree_set_failed")
-        ended = self.drop()["ended"]
-        self.assertIn("parent link not removed", ended["parent"])
-        self.assertIn("cannot set parent", ended["parent"])
         self.assertIsNone(self.locked())
         self.assertEqual(ended["lock"], [f"{self.repo} unlocked"])
-
-    def test_a_failed_show_call_is_reported_and_the_lock_still_goes(self):
-        self.pod("open", "--issue", "5")
-        self.recorded()
-        self.land()
-        self.set_orca(worktree_show_fails=True)
-        ended = self.drop()["ended"]
-        self.assertIn("parent link not removed", ended["parent"])
-        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
-        self.assertIsNone(self.locked())
-        self.assertEqual(ended["lock"], [f"{self.repo} unlocked"])
-
-    def test_the_step_is_not_repeated_when_the_command_runs_again(self):
-        self.pod("open", "--issue", "5")
-        self.recorded()
-        self.land()
-        self.drop()
-        self.assertEqual(len(self.orca()["worktree_set_calls"]), 1)
-        self.set_orca(shows=0, worktree_set_calls=[], worktree_parents={str(self.repo): "repo::/parent"})
-        again = self.drop()["ended"]
-        self.assertEqual(self.orca().get("shows", 0), 0)
-        self.assertEqual(self.orca().get("worktree_set_calls", []), [])
-        self.assertNotIn("parent", again)
-        self.assertEqual(self.orca()["worktree_parents"][str(self.repo)], "repo::/parent")
 
     def upstream(self, branch: str = "work") -> str | None:
         done = gitio.git(self.repo, "rev-parse", "--symbolic-full-name", f"{branch}@{{upstream}}", check=False)
