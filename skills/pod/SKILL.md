@@ -115,18 +115,22 @@ every changed path needs a passing review by a worker that changed nothing.
 
 ## Continuing and stopping
 
-- Keep `pod record --note "…"` current with what a fresh conversation needs: the plan, what is
-  waiting, what to do next. It replaces the previous note. Name what you wait
-  for in the same call: `--wait TYPE:VALUE`, later `--clear-wait TYPE:VALUE`.
-- A new conversation runs `pod resume` in the objective's worktree or folder workspace. Only the
-  current coordinator of its Orca Run can change an objective.
-- An objective closes by itself when its delivery is merged and no criterion is open. The command
-  that ends it releases its finished workers and removes the clean, delivered worktrees Orca made
-  for it. Deal with what it lists as kept and run it again, or leave it. Never force a removal.
-- With the person's `close_out` on, Pod locks the folder while the objective is open and, once its work is on the
-  target, closes the issue, deletes the GitHub branch and unlocks the folder. `ended` says what it did or why not. When `next`
-  names a command, run it again. Work that landed without `pod deliver` ends with `pod drop`;
-  `pod status --all --landed` lists what is still open.
+- Keep `pod record --note "…"` current for a fresh conversation: plan, waits and next step. It
+  replaces the previous note; name waits in the same call (`--wait TYPE:VALUE`, later
+  `--clear-wait TYPE:VALUE`).
+- A new conversation runs `pod resume` in the worktree or folder; only its Orca Run's current
+  coordinator can change the objective.
+- An objective closes once merged with no open criterion. Ending it releases finished workers and
+  removes clean, delivered worktrees Orca made; handle any listed as kept and rerun, or leave
+  them, never forcing removal.
+- Leave the issue's text and boxes alone while the objective is open: Pod ticks each proved
+  criterion and comments its evidence from `--why` or the facts. A box that is no criterion of
+  the objective may be ticked without adding a word; put notes in a comment, because words added
+  to the text keep the issue open.
+- With `close_out` on, Pod locks the folder while open and, once on the target, closes the issue,
+  deletes the GitHub branch and unlocks the folder. `ended` says what ran or why not; rerun if
+  `next` names a command. Work landed outside `pod deliver` ends with `pod drop`
+  (`pod status --all --landed` lists any still open).
 
 ## Routes and models
 
