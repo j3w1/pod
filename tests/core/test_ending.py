@@ -240,7 +240,7 @@ class LockTests(EndingCase):
         with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_f"):
             self.assertNotIn("lock", self.pod("open", "--issue", f"{SLUG}#5", "--no-delivery", cwd=folder))
             ended = self.pod("record", "--met", "c1", "--why", "seen", cwd=folder)["ended"]
-        self.assertEqual(ended, {"issue": "stays open: nothing shows its work on the target", "lock": []})
+        self.assertEqual(ended, {"issue": "not touched: nothing shows its work on the target", "lock": []})
 
     def test_a_folder_of_another_repository_is_neither_locked_nor_held_by_this_objective(self):
         self.pod("open", "--issue", "5")
