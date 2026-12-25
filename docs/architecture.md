@@ -327,12 +327,20 @@ when at least one listed objective has an active wait (`at` is epoch seconds of 
   after a complete `run-use` receipt. This also works on ended objectives that still need
   reporting or cleanup. Orca fences the earlier conversation and replays worker starts carrying
   a request id it has already seen.
-- `pod dispatch` derives its request id from the repository, objective and assignment, records the
-  assignment before calling Orca, and after a lost reply `--retry` reads Orca instead of
-  starting again. It returns a logged void as-is and checks Orca's request receipt for unsettled
-  starts. A pending request stays pending. A receipt that names only a Task requires one visible
-  Dispatch for that Task. An `outcome_unknown` receipt also requires that readback, even if it
-  names a Dispatch.
+- `pod dispatch` derives its start request id (`orca.request_id`) and Task-creation request id
+  (`orca.task_request_id`, distinct from the start request) from the repository, objective and
+  assignment, records the assignment before calling Orca, and starts a worker in two Orca calls:
+  `orchestration task-create` with `--spec-file`, `--task-title` (marker `[<objective>:<ident>]`
+  unchanged), `--display-name` carrying the finished tab name from `_tab_title`, `--run` and its
+  create `--retry-request`; then `orchestration worker-start --task <id>` with the assignment's
+  start `--retry-request` and all start options (`worker-start --display-name` keeps its new-workspace
+  name meaning). A refused `task-create` voids the assignment as a refused `worker-start` does; a
+  refused `worker-start` also sets the unused Task to `failed` via `orchestration task-update`.
+  After a lost reply `--retry` reads Orca instead of starting again: it never starts a worker.
+  It returns a logged void as-is and checks Orca's `request-show` receipt for the start request as
+  the proof of a start. A pending start or create request stays `start_pending`. A receipt that
+  names only a Task requires one visible Dispatch for that Task. An `outcome_unknown` receipt also
+  requires that readback, even if it names a Dispatch.
   While Orca's `worker-show` gives the worker stage `submit_withheld`, `pod dispatch`, `--retry`
   and `--follow-up` record the Task and Dispatch and refuse with `task_not_submitted`: Orca typed
   the task and did not submit it, so the worker has not begun. A `pod status` that
@@ -351,8 +359,15 @@ when at least one listed objective has an active wait (`at` is epoch seconds of 
   with an unavailable spec can also keep it held. Titles can quote other assignments or be
   truncated, so they are never used for recovery. Pod voids a start when the receipt reports
   failure or Orca reports the Git request absent and lists no candidate Task, even if the Run
-  has unrelated Tasks. An unsettled worker without a listed Task keeps the hold in place.
-  Folder starts and follow-ups require their receipt.
+  has unrelated Tasks. When the start request is `absent` and the assignment's Task already exists
+  (identified by the `task-create` receipt in a worktree or folder workspace, or as the sole
+  matching Git candidate with matching request id and packet digest), is still `ready` or `pending`
+  with no report, and Orca lists no worker for that Task and no unsettled worker without a Task
+  (and no other candidate Task in Git), that proves no worker started: Pod sets that unused Task to
+  `failed` and voids the assignment as `start_not_recorded`. Any doubt stays `start_unknown`.
+  An unsettled worker without a listed Task keeps the hold in place.
+  Folder starts and follow-ups require their receipt (for a folder start, a `task-create` receipt
+  can only prove an unused Task with no worker, never recover a worker start).
   An unresolved start keeps its paths and workspace held. For a fresh Git start with an
   absent receipt, `pod accept aN --discarded` can void the assignment without attributing any
   Task or result. Pod reads Orca again. Each candidate Task must have settled or have a
@@ -363,23 +378,37 @@ when at least one listed objective has an active wait (`at` is epoch seconds of 
   worker's resources, and leave its work unassigned until there is evidence it has stopped.
   For `new-*` worktrees it derives a human `--display-name` and `--name` slug from
   the assignment title (unless `--name` is given). After a successful start it reads the worker's
-  current tab title and, only when it is empty, matches `worker-<taskId>` for the observed task,
+  current tab title. When the tab already carries the standard name
+  `<Role> │ <model>/<effort> │ <description>` (U+2502 bar with one space each side, effort `medium`
+  shown as `med`, description cut to 34 characters with `…`, no marker, no assignment id, role first
+  and never the raw profile name: an explicit `--tab-role NAME` (trimmed, 1–24 characters, no `│` or
+  newline, kept across retries and follow-ups), else profile role labels such as `Builder`,
+  `Builder (deep)`, `Builder (UI)` for `ui-*` (`Designer` for `ui-design` in a folder workspace
+  objective), `Reviewer (fast)`, `Reviewer (deep)`, `Scout`, `Scout (deep)`, `Analyst` or
+  `Challenger` and short model names), no `terminal rename` call is made and no `note` is emitted.
+  Otherwise the rename runs as the backstop only: when the current title equals the display name Pod
+  gave `task-create` (accepted by equality, such as when the started route differs from the
+  requested one), or when it is empty, matches `worker-<taskId>` for the observed task,
   matches the exact `--task-title` Pod passed, is Orca's cut form of that Task title (a shorter
   prefix beginning with this assignment's `[<objective>:<ident>]` marker, a space and at least one
-  further character of the Task title, ending with three ASCII dots `...`), begins with the words of this assignment's marker without its brackets (the short form Orca makes of a Task title), or is a daemon's `<Role> · <task title>` rename that begins the task title with this assignment's own `[<objective>:<ident>]` marker, renames it to
-  `<Role> │ <model>/<effort> │ <description>` (U+2502 bar with one space each side, effort `medium` shown as `med`, description cut to 34 characters with `…`, no marker, no assignment id, role first and never the raw profile name: an explicit `--tab-role NAME` (trimmed, 1–24 characters, no `│` or newline, kept across retries and follow-ups), else profile role labels such
-  as `Builder`, `Builder (deep)`, `Builder (UI)` for `ui-*` (`Designer` for `ui-design` in a folder workspace objective), `Reviewer (fast)`, `Reviewer (deep)`,
-  `Scout`, `Scout (deep)`, `Analyst` or `Challenger` and short model names); an unreadable title
-  or failed rename is a `note`. Single-owner rule: Pod names only the workers it dispatches, once,
-  and only from a default title; it never touches role or coordinator tabs. Downstream daemons can
-  identify Pod dispatches by two stable markers: the `worker-start` `--task-title` begins with
-  `[<objective>:<ident>]` (objective id and assignment id, e.g. `[pod-…:a3]`), and request ids are
-  derived from the repository, objective and assignment (`orca.request_id`). Orca has no atomic conditional rename, so this read-then-rename
-  guard accepts a narrow concurrent-rename window. A custom title that begins with those same words
-  cannot be told apart, because Orca exposes no title provenance. Objective ids that humanize identically
-  (for example `issue-696`, `issue_696` and `issue--696`) produce the same title and cannot be told
-  apart by the guard; it is applied only to the worker's own new terminal. A start recovered by `--retry` also applies the
-  guarded rename when its effective route is known.
+  further character of the Task title, ending with three ASCII dots `...`), begins with the words of
+  this assignment's marker without its brackets (the short form Orca makes of a Task title), or is a
+  daemon's `<Role> · <task title>` rename that begins the task title with this assignment's own
+  `[<objective>:<ident>]` marker. A person's own title stays protected as before. Whenever the tab's
+  title is not the standard name (kept untouched or rename refused/unknown) or cannot be read, the
+  start receipt carries one `note` line naming the title found (or why it could not be read);
+  nothing about it fails a started worker. Single-owner rule: Pod names only the workers it
+  dispatches, once, and only from a title it gave or a default title; it never touches role or
+  coordinator tabs. Downstream daemons can identify Pod dispatches by two stable markers: the Task's
+  `--task-title` begins with `[<objective>:<ident>]` (objective id and assignment id, e.g.
+  `[pod-…:a3]`), and request ids are derived from the repository, objective and assignment
+  (`orca.request_id`, `orca.task_request_id`). Orca has no atomic conditional rename, so this
+  read-then-rename guard accepts a narrow concurrent-rename window. A custom title that begins with
+  those same words cannot be told apart, because Orca exposes no title provenance. Objective ids
+  that humanize identically (for example `issue-696`, `issue_696` and `issue--696`) produce the same
+  title and cannot be told apart by the guard; it is applied only to the worker's own new terminal.
+  A start recovered by `--retry` also applies the guarded backstop rename and `note` check when its
+  effective route is known.
   `pod status --json` keeps the formatted `assignments` strings and adds `assignment_records`:
   per assignment `requested_route` and `effective_route` (`{agent, model, effort, fallback_tag}`,
   plus `fallback_reason` when recorded) and `events` (`kind` is `dispatched`, `accepted` or

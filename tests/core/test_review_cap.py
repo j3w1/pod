@@ -673,9 +673,9 @@ class ExceptionMarkerTests(CoreCase):
         args = cli.parser().parse_args(["dispatch", "--role", "review", "--title", "review", "--spec", "Review.",
                                        "--words", "Please use Claude for this review."])
         cli.execute(args, self.repo)
-        self.assertTrue(self.orca()["rename_calls"][-1]["title"].startswith("⚑ Reviewer"))
-        commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.")
-        self.assertFalse(self.orca()["rename_calls"][-1]["title"].startswith("⚑"))
+        self.assertTrue(self.orca()["titles"]["term_ctx_1"].startswith("⚑ Reviewer"))
+        impl = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.")
+        self.assertFalse(self.orca()["titles"][f"term_{impl['dispatch']}"].startswith("⚑"))
 
 
 class AutoRoundTests(CoreCase):
