@@ -548,8 +548,8 @@ including a retry on repeated acceptance. Without a confirmed stop or proof, Pod
    preference file says `merge_authorization: coordinator`, or the host verifier's.
 
 Then it merges with the exact head, reads the outcome back, ticks the proved criteria on the
-source issue in one edit (or only comments when the issue text changed since `open`) and
-comments the evidence. Boxes are never unticked.
+source issue in one edit (or only comments when the issue text changed since `open`; ticking or
+unticking a checklist box does not count as a change) and comments the evidence. Boxes are never unticked.
 
 `pod deliver --check [--commit SHA]` prints the verdict and changes nothing: `pass` covers
 conditions 1 to 4 and `authorized` reports the fifth separately, because a host that performs
@@ -617,10 +617,10 @@ target cannot be read, nothing is deleted, the locks stay and the reply says so.
 
 1. Landed work that Pod did not merge is recorded as delivered by another party. The proved criteria are ticked and
    commented as at a delivery.
-2. The source issue is closed, unless a criterion is not met (a dropped one is not), its text changed since `open`, a
-   box anywhere in it is not ticked, it names no criteria but a title, it has a `wait:` or `on-hold:` label, another
-   open objective was opened from it or from text that names it, or Pod closed it before, or may have, and it is open.
-   The reply names each reason.
+2. The source issue is closed, unless a criterion is not met (a dropped one is not), its text changed since `open`
+   (checklist box marks aside), a box anywhere in it is not ticked, it names no criteria but a title, it has a `wait:`
+   or `on-hold:` label, another open objective was opened from it or from text that names it, or Pod closed it before,
+   or may have, and it is open. The reply names each reason.
 3. When no other open objective uses the folder or the branch, Pod sets `branch.NAME.base` to the target, so that Orca
    can prove the local branch merged, and deletes the GitHub branch with a push that GitHub refuses when the branch is
    no longer at the landed commit. A push that failed is settled by reading the branch again. The target, the default

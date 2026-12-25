@@ -11,6 +11,7 @@ from .errors import PodError
 
 BULLET = r"\s*(?:[-*+]|\d{1,9}[.)])\s+"
 BOX = re.compile(r"^(" + BULLET + r"\[)([ xX])(\]\s+)(.*?)\s*$")
+ANY_BOX = re.compile(r"^([\s>]*" + BULLET + r"\[)([ xX])(\]\s)")
 HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*$")
 REFERENCE = re.compile(r"^(?:(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#?(?P<number>\d+)$")
 URL = re.compile(r"^https://github\.com/(?P<repo>[^/\s]+/[^/\s]+)/issues/(?P<number>\d+)")
@@ -27,8 +28,21 @@ def reference(text: str, default_repository: str | None) -> tuple[str, int]:
     return repository, int(match["number"])
 
 
+def _plain(body: str) -> list[bool]:
+    """Per line, whether it is prose after stripping inline code so a backticked `<!--` opens no comment."""
+    return _prose(re.sub(r"(?<!`)`[^`\n]+`(?!`)", "", body).split("\n"))
+
+
 def digest(body: str) -> str:
-    return hashlib.sha256((body or "").encode()).hexdigest()
+    """Digest of the body with checklist boxes unticked, so ticking a box does not count as changing the text."""
+    text = body or ""
+    lines = [ANY_BOX.sub(r"\1 \3", line, count=1) if plain else line for line, plain in zip(text.split("\n"), _plain(text))]
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def unchanged(body: str, known) -> bool:
+    """Whether body matches a recorded digest, ignoring checklist box marks and accepting an exact old raw digest."""
+    return digest(body) in known or hashlib.sha256((body or "").encode()).hexdigest() in known
 
 
 def kind(title: str) -> str | None:
@@ -98,9 +112,9 @@ def criteria(body: str) -> list[dict]:
 
 def boxes(body: str) -> list[str]:
     """The mark of every checklist box anywhere in the body, a quoted one included: a space when it is not ticked."""
-    lines = re.sub(r"(?<!`)`[^`\n]+`(?!`)", "", body or "").split("\n")          # inline code opens no comment
-    found = [re.match(r"[\s>]*" + BULLET + r"\[([ xX])\]\s", line) for line, prose in zip(lines, _prose(lines)) if prose]
-    return [box[1] for box in found if box]
+    text = body or ""
+    found = [ANY_BOX.match(line) for line, plain in zip(text.split("\n"), _plain(text)) if plain]
+    return [box[2] for box in found if box]
 
 
 def tick(body: str, lines: list[int]) -> str:

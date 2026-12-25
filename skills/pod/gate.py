@@ -297,7 +297,7 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
     known = [source["digest"]] + [outcome["digest"] for outcome in _issue_updates(state) if outcome.get("digest")]
     ident = state.next_id("u", state.effects)
     document = github.issue(source["repository"], source["number"])
-    changed = bool(to_tick) and issue.digest(document["body"]) not in known
+    changed = bool(to_tick) and not issue.unchanged(document["body"], known)
     body = issue.tick(document["body"], [row["line"] for row in to_tick if not changed])
     wrote = {"digest": issue.digest(body)} if to_tick and not changed else {}      # kept first, so that Pod knows its own edit again
     writer.append({"kind": "effect", "effect": "issue_update", "phase": "intent", "id": ident, **wrote,

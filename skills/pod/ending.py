@@ -173,7 +173,7 @@ def _close_issue(writer, target: Path) -> str:
     users = _using(target, lambda info: _names(info, source))
     why = [text for wrong, text in (
         (unmet, f"{', '.join(unmet)} not met"),
-        (issue.digest(document["body"]) not in known, "its text changed after the objective opened"),
+        (not issue.unchanged(document["body"], known), "its text changed after the objective opened"),
         (" " in boxes, "it has a box that is not ticked"),
         (not boxes and all(row["text"] == source["title"] for row in state.criteria.values()), "it names no criteria, only a title"),
         (labels, f"it is labelled {', '.join(labels)}"),

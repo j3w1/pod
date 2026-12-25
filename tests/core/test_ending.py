@@ -1,6 +1,7 @@
 """What ends with an objective: the lock on its folder, its issue and its GitHub branch."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -504,6 +505,74 @@ class IssueTests(EndingCase):
         self.change_issue(body=BODY.replace("[ ]", "[x]") + "- [x] one more\n")
         self.assert_open(self.drop()["ended"]["issue"], "its text changed after the objective opened")
 
+    def test_a_box_ticked_by_hand_does_not_keep_the_issue_open(self):
+        for name, mark in (("tick-lower", "x"), ("tick-upper", "X")):
+            with self.subTest(mark=mark):
+                self.issue(5, "Make the widget", "> - [ ] ask first\n\n" + BODY)
+                self.pod("open", "--issue", "5", "--objective", name)
+                self.recorded(f"src/{name}.py", objective=name)
+                self.land()
+                self.change_issue(body=f"> - [{mark}] ask first\n\n" + BODY.replace("[ ]", f"[{mark}]"))
+                self.assertEqual(self.drop(name)["ended"]["issue"], "closed")
+                self.assertEqual((self.issue_state(), self.gh().get("edits", 0)), ("CLOSED", 0))
+
+    def test_a_word_or_line_change_still_keeps_it_open_even_when_boxes_were_ticked(self):
+        body = "## Proof of Done\n- [ ] it works\n- [ ] it passes\nNote [ ] here.\n```\n- [ ] example\n```\n"
+        ticked = body.replace("- [ ] it works", "- [x] it works").replace("- [ ] it passes", "- [x] it passes")
+        cases = (
+            ("word", ticked.replace("it works", "it mostly works")),
+            ("added_box", ticked + "- [x] one more\n"),
+            ("removed_box", ticked.replace("- [x] it passes\n", "")),
+            ("added_line", ticked + "Extra line.\n"),
+            ("removed_line", ticked.replace("Note [ ] here.\n", "")),
+            ("inline_box", ticked.replace("Note [ ] here.", "Note [x] here.")),
+            ("code", ticked.replace("- [ ] example", "- [x] example")),
+        )
+        for name, changed in cases:
+            with self.subTest(case=name):
+                obj = f"change-{name}"
+                self.issue(5, "Make the widget", body)
+                self.pod("open", "--issue", "5", "--objective", obj)
+                self.recorded(f"src/{name}.py", objective=obj)
+                self.pod("record", "-o", obj, "--met", "c2", "--why", "seen")
+                self.land()
+                self.change_issue(body=changed)
+                self.assert_open(self.drop(obj)["ended"]["issue"], "its text changed after the objective opened")
+
+    def test_an_objective_recorded_with_the_old_digest_is_recognised_after_a_tick_by_hand(self):
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        entries = self.entries("issue-5")
+        entries[0]["source"]["digest"] = hashlib.sha256(BODY.encode()).hexdigest()
+        log.path("acme--widgets", "issue-5").write_text("".join(json.dumps(row) + "\n" for row in entries))
+        self.change_issue(body=BODY.replace("[ ]", "[x]"))
+        self.assertEqual(self.drop()["ended"]["issue"], "closed")
+        self.assertEqual(self.issue_state(), "CLOSED")
+
+    def test_an_objective_recorded_with_an_old_raw_digest_of_a_pre_ticked_issue_still_closes_when_unchanged(self):
+        body = "## Proof of Done\n- [x] already done\n- [ ] it works\n"
+        self.issue(5, "Make the widget", body)
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        entries = self.entries("issue-5")
+        entries[0]["source"]["digest"] = hashlib.sha256(body.encode()).hexdigest()
+        log.path("acme--widgets", "issue-5").write_text("".join(json.dumps(row) + "\n" for row in entries))
+        self.assertEqual(self.drop()["ended"]["issue"], "closed")
+        self.assertEqual((self.issue_state(), self.gh()["issues"]["5"]["body"]), ("CLOSED", body.replace("[ ]", "[x]")))
+
+    def test_a_box_that_a_person_unticks_again_keeps_the_issue_open(self):
+        body = "## Proof of Done\n- [x] already done\n- [ ] it works\n"
+        self.issue(5, "Make the widget", body)
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        self.change_issue(body="## Proof of Done\n- [ ] already done\n- [x] it works\n")
+        said = self.drop()["ended"]["issue"]
+        self.assert_open(said, "it has a box that is not ticked")
+        self.assertNotIn("its text changed", said)
+
     def test_only_a_title(self):
         self.issue(5, "Make the widget", "Please.")
         self.assert_open(self.ended(), "it names no criteria, only a title")
@@ -652,6 +721,34 @@ class DeliverTests(EndingCase):
         self.assertEqual((self.locked(), self.issue_state()), (LOCK, "OPEN"))
         self.assertEqual(self.pod("record", "--met", "c2", "--why", "it runs")["ended"]["issue"], "closed")
         self.assertIsNone(self.locked())
+
+    def test_with_one_of_two_boxes_ticked_by_hand_a_delivery_ticks_the_other(self):
+        body = "## Proof of Done\n- [ ] first\n- [ ] second\n"
+        self.issue(5, "Make the widget", body)
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.pod("record", "-o", "issue-5", "--met", "c2", "--why", "seen")
+        self.pull_request()
+        self.set_gh(land=str(self.repo))
+        self.change_issue(body=body.replace("- [ ] first", "- [x] first"))
+        reply = self.pod("deliver")
+        self.assertEqual((reply["issue"], reply["ended"]["issue"]), ("checklist ticked, evidence commented", "closed"))
+        self.assertEqual((self.gh()["issues"]["5"]["body"], self.gh()["edits"]),
+                         ("## Proof of Done\n- [x] first\n- [x] second\n", 1))
+
+    def test_a_box_unticked_after_delivery_keeps_the_issue_open(self):
+        self.issue(5, "Make the widget", BODY + "- [ ] it runs\n")
+        self.pod("open", "--issue", "5")
+        self.pod("record", "--after-merge", "c2")
+        self.recorded()
+        self.pull_request()
+        self.set_gh(land=str(self.repo))
+        self.pod("deliver")
+        self.change_issue(body=self.gh()["issues"]["5"]["body"].replace("- [x] it works", "- [ ] it works"))
+        ended = self.pod("record", "--met", "c2", "--why", "it runs")["ended"]["issue"]
+        self.assertIn("it has a box that is not ticked", ended)
+        self.assertNotIn("its text changed", ended)
+        self.assertEqual(self.issue_state(), "OPEN")
 
     def test_a_delivery_names_the_other_landed_objectives_and_no_failure_there_undoes_it(self):
         other = self.worktree("other")
