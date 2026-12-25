@@ -658,16 +658,15 @@ target cannot be read, nothing is deleted, the locks stay and the reply says so.
    no longer at the landed commit. A push that failed is settled by reading the branch again. The target, the default
    branch and a branch an open pull request comes from or goes into stay.
 4. The paths Git ignores in the folder are listed.
-5. Last, for a landed objective whose own folder still holds Pod's lock and no other open objective uses it, Pod
-   clears any Orca parent link on that folder (`orca worktree set --worktree path:FOLDER --no-parent`), reporting a
-   failure and continuing, and removes its own lock from each recorded folder that no other open objective uses.
+5. Last, Pod removes its own lock from each recorded folder that no other open objective uses.
 
 Work that has not landed only loses its lock; the reply and the closing mail name its branch and folder. A log that
 cannot be read counts as an open objective that uses everything. When a read or a write fails on the way, the locks
 stay and `next` names the command, with its objective, that finishes the rest. It does only what is missing, and
 before it repeats a comment whose reply was lost it reads the issue's comments. The text an issue edit is about to
 write is recorded first, so that Pod's own tick is never taken for somebody's change. Pod removes no folder and no
-local branch: those are Orca's.
+local branch, and leaves each folder under its parent: the lead removes the folder right after the merge or install,
+and Orca's automatic cleanup helps again once the installed Orca has the fix of stablyai/orca#82016.
 
 **From elsewhere.** `pod drop --objective ID` from another checkout of the repository also ends an objective whose work
 has landed and whose Run has no coordinator, under the same authority as an orphaned one (the `drop-orphan` request or

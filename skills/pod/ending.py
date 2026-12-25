@@ -117,18 +117,6 @@ def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
     return {"lock": said} if said else {}
 
 
-def _unparent(folder: str) -> str | None:
-    """Take a landed folder out of its Orca nesting so Orca can remove it; never raises."""
-    selector = f"path:{folder}"
-    try:
-        if not orca.worktree_show(selector, timeout=5).get("parentWorktreeId"):
-            return None
-        orca.call("worktree", "set", "--worktree", selector, "--no-parent", timeout=5)
-    except UNREADABLE as exc:
-        return f"{folder} parent link not removed ({exc})"
-    return f"{folder} parent link removed"
-
-
 def finish(writer, target: Path, root: Path) -> dict:
     """Close the issue, delete the branch and, last, release the folders of an objective that ended. Never raises."""
     state, on, said, locks = fold(writer.entries), routefile.load().close_out, {}, []
@@ -136,14 +124,11 @@ def finish(writer, target: Path, root: Path) -> dict:
     if not on and not folders:
         return {}
     try:
-        commit = _settle(writer, state, target, root, said) if on else None
+        if on:
+            _settle(writer, state, target, root, said)
         for folder in folders:
             users = _using(target, _inside(folder))
-            listed = None if users else gitio.worktrees(root)
-            if listed and commit and folder == state.objective.get("worktree") and any(
-                    row["worktree"] == folder and row.get("locked") == LOCK for row in listed[1:]):
-                said.update({"parent": note} if (note := _unparent(folder)) else {})
-            locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], listed, take=False)
+            locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
             if not users and _using(target, _inside(folder)):          # one opened here meanwhile
                 locks += _lock(root, [folder], take=True)
     except UNREADABLE as exc:                   # the merge or the drop stands
@@ -153,7 +138,7 @@ def finish(writer, target: Path, root: Path) -> dict:
     return {"ended": {**said, "lock": locks}}
 
 
-def _settle(writer, state: State, target: Path, root: Path, said: dict) -> str | None:
+def _settle(writer, state: State, target: Path, root: Path, said: dict) -> None:
     """The issue and the branch, each only when the work has landed and nothing else needs it."""
     info, commit = state.objective, landed(root, state)
     if commit and not any(state.merged(effect) for effect in state.merges()):       # someone else delivered it
@@ -168,7 +153,6 @@ def _settle(writer, state: State, target: Path, root: Path, said: dict) -> str |
             said["ignored"] = f"Git ignores in {root}: {', '.join(ignored)}. Delete only what you made yourself."
     elif info.get("workspace_kind") != "folder":
         said["not_landed"] = f"Nothing was deleted: branch {info.get('branch')} in {info.get('worktree')}."
-    return commit
 
 
 def _close_issue(writer, target: Path) -> str:
