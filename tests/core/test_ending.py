@@ -506,10 +506,9 @@ class IssueTests(EndingCase):
         self.assert_open(self.drop()["ended"]["issue"], "its text changed after the objective opened")
 
     def test_a_box_ticked_by_hand_does_not_keep_the_issue_open(self):
-        for mark in ("x", "X"):
+        for name, mark in (("tick-lower", "x"), ("tick-upper", "X")):
             with self.subTest(mark=mark):
                 self.issue(5, "Make the widget", "> - [ ] ask first\n\n" + BODY)
-                name = f"tick-{mark}"
                 self.pod("open", "--issue", "5", "--objective", name)
                 self.recorded(f"src/{name}.py", objective=name)
                 self.land()
@@ -550,6 +549,18 @@ class IssueTests(EndingCase):
         self.change_issue(body=BODY.replace("[ ]", "[x]"))
         self.assertEqual(self.drop()["ended"]["issue"], "closed")
         self.assertEqual(self.issue_state(), "CLOSED")
+
+    def test_an_objective_recorded_with_an_old_raw_digest_of_a_pre_ticked_issue_still_closes_when_unchanged(self):
+        body = "## Proof of Done\n- [x] already done\n- [ ] it works\n"
+        self.issue(5, "Make the widget", body)
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        entries = self.entries("issue-5")
+        entries[0]["source"]["digest"] = hashlib.sha256(body.encode()).hexdigest()
+        log.path("acme--widgets", "issue-5").write_text("".join(json.dumps(row) + "\n" for row in entries))
+        self.assertEqual(self.drop()["ended"]["issue"], "closed")
+        self.assertEqual((self.issue_state(), self.gh()["issues"]["5"]["body"]), ("CLOSED", body.replace("[ ]", "[x]")))
 
     def test_a_box_that_a_person_unticks_again_keeps_the_issue_open(self):
         body = "## Proof of Done\n- [x] already done\n- [ ] it works\n"
