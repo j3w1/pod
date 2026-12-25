@@ -3453,6 +3453,11 @@ class TaskCreateDisplayNameTests(CoreCase):
         self.refused("start_unknown", commands.dispatch, self.repo, None, retry="a6")
         self.assertFalse(state.fold(self.entries("widget")).assignments["a6"].get("void"))
         self.assertEqual(self.orca()["tasks"]["task_5"]["status"], "dispatched")
+        # If task-create receipt names a Task that task-list omits, doubt keeps start_unknown (never voiding task=None).
+        missing = {key: value for key, value in self.orca()["tasks"].items() if key != "task_5"}
+        self.set_orca(tasks=missing)
+        self.refused("start_unknown", commands.dispatch, self.repo, None, retry="a6")
+        self.assertFalse(state.fold(self.entries("widget")).assignments["a6"].get("void"))
 
     def test_tab_name_note_for_other_name_refused_rename_unreadable_and_none_when_correct(self):
         # Correct name gives no note and no rename call.

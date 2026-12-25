@@ -974,4 +974,12 @@ class FolderWorkspaceTests(CoreCase):
         self.set_orca(tasks=native["tasks"])
         self.refused("start_unknown", commands.dispatch, self.folder, "layout", retry="a6")
         self.assertEqual(self.orca()["tasks"]["task_5"]["status"], "dispatched")
+        # Receipt-bound confirmation accepts missing request (None) only with matching digest;
+        # a different request line or a receiptless Git lookup still refuses.
+        a6 = commands.fold(self.folder_entries()).assignments["a6"]
+        fake_task = {"status": "ready", "report": None, "packet": a6["packet"], "request": None}
+        self.assertTrue(commands._unused_task_confirmed("task_5", a6, {"task_5": fake_task}, [], from_receipt=True))
+        self.assertFalse(commands._unused_task_confirmed("task_5", a6, {"task_5": fake_task}, [], from_receipt=False))
+        wrong_req = {**fake_task, "request": "00000000-0000-0000-0000-000000000000"}
+        self.assertFalse(commands._unused_task_confirmed("task_5", a6, {"task_5": wrong_req}, [], from_receipt=True))
 

@@ -2010,14 +2010,19 @@ def _created_task_id(answer: dict) -> str | None:
 
 
 def _unused_task_confirmed(task_id: str, row: dict, tasks: dict, workers: list[dict], *,
-                           candidates: dict | None = None) -> bool:
+                           from_receipt: bool = False, candidates: dict | None = None) -> bool:
     """Whether Orca proves `task_id` exists for `row` and never had a worker started on it."""
     task = tasks.get(task_id)
     if not isinstance(task, dict):
         return False
     if task.get("status") not in ("ready", "pending") or task.get("report") is not None:
         return False
-    if task.get("request") != row["request"] or not task.get("packet") or row.get("packet") != task.get("packet"):
+    if not task.get("packet") or row.get("packet") != task.get("packet"):
+        return False
+    if from_receipt:
+        if task.get("request") not in (None, row["request"]):
+            return False
+    elif task.get("request") != row["request"]:
         return False
     if any(worker["task"] == task_id for worker in workers):
         return False
@@ -2062,12 +2067,14 @@ def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
     workers = None
     if answer.get("state") == "absent":
         created_task = None
+        create_absent = True
         if repository:
             create_answer = orca.call("orchestration", "request-show", "--request",
                                       orca.task_request_id(repository, state.id, ident, 1))
             if create_answer.get("state") == "pending":
                 raise PodError("start_pending", f"Orca is still starting {ident}.",
                                fix=f"run `pod dispatch --retry {ident}` again shortly")
+            create_absent = create_answer.get("state") == "absent"
             created_task = _created_task_id(create_answer)
         if not in_folder:
             tasks = orca.tasks(run)
@@ -2078,9 +2085,11 @@ def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
                                    "can account for the worker")
             candidates = _start_candidates(state, row, tasks)
             probe_task = created_task
+            from_receipt = probe_task is not None
             if probe_task is None and len(candidates) == 1:
                 probe_task = next(iter(candidates))
-            if probe_task and _unused_task_confirmed(probe_task, row, tasks, workers, candidates=candidates):
+            if probe_task and _unused_task_confirmed(probe_task, row, tasks, workers,
+                                                     from_receipt=from_receipt, candidates=candidates):
                 found = probe_task
                 unused_task = probe_task
                 no_start = True
@@ -2089,11 +2098,11 @@ def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
                     key, task = next(iter(candidates.items()))
                     if task["request"] == row["request"] and row.get("packet") == task["packet"] and task["packet"]:
                         found = key
-                no_start = not candidates
+                no_start = not candidates and create_absent
         elif created_task:
             tasks = orca.tasks(run)
             workers = orca.workers(run)
-            if _unused_task_confirmed(created_task, row, tasks, workers):
+            if _unused_task_confirmed(created_task, row, tasks, workers, from_receipt=True):
                 found = created_task
                 unused_task = created_task
                 no_start = True
