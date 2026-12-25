@@ -364,7 +364,9 @@ when at least one listed objective has an active wait (`at` is epoch seconds of 
   For `new-*` worktrees it derives a human `--display-name` and `--name` slug from
   the assignment title (unless `--name` is given). After a successful start it reads the worker's
   current tab title and, only when it is empty, matches `worker-<taskId>` for the observed task,
-  matches the exact `--task-title` Pod passed, begins with the words of this assignment's marker without its brackets (the short form Orca makes of a Task title), or is a daemon's `<Role> · <task title>` rename that begins the task title with this assignment's own `[<objective>:<ident>]` marker, renames it to
+  matches the exact `--task-title` Pod passed, is Orca's cut form of that Task title (a shorter
+  prefix beginning with this assignment's `[<objective>:<ident>]` marker, a space and at least one
+  further character of the Task title, ending with three ASCII dots `...`), begins with the words of this assignment's marker without its brackets (the short form Orca makes of a Task title), or is a daemon's `<Role> · <task title>` rename that begins the task title with this assignment's own `[<objective>:<ident>]` marker, renames it to
   `<Role> │ <model>/<effort> │ <description>` (U+2502 bar with one space each side, effort `medium` shown as `med`, description cut to 34 characters with `…`, no marker, no assignment id, role first and never the raw profile name: an explicit `--tab-role NAME` (trimmed, 1–24 characters, no `│` or newline, kept across retries and follow-ups), else profile role labels such
   as `Builder`, `Builder (deep)`, `Builder (UI)` for `ui-*` (`Designer` for `ui-design` in a folder workspace objective), `Reviewer (fast)`, `Reviewer (deep)`,
   `Scout`, `Scout (deep)`, `Analyst` or `Challenger` and short model names); an unreadable title
