@@ -161,7 +161,7 @@ def _settle(writer, state: State, target: Path, root: Path, said: dict) -> str |
         writer.append({**both, "phase": "intent", "head": commit, "pr": None, "target": info["target"], "performed_by": "another party"},
                       {**both, "phase": "outcome", "merged": True, "observed": f"its work is on {info['target']}"})
     if info["source"]["kind"] == "issue":
-        said["issue"] = _close_issue(writer, target) if commit else "stays open: nothing shows its work on the target"
+        said["issue"] = _close_issue(writer, target) if commit else "not touched: nothing shows its work on the target"
     if commit:
         said["branch"] = _delete_branch(root, target, info, commit, said)
         if str(root) == info["worktree"] and (ignored := gitio.ignored(root)):         # not the caller's own folder

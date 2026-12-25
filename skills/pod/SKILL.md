@@ -121,15 +121,17 @@ every changed path needs a passing review by a worker that changed nothing.
 - A new conversation runs `pod resume` in the worktree or folder; only its Orca Run's current
   coordinator can change the objective.
 - An objective closes once merged with no open criterion. Ending it releases finished workers and
-  removes clean, delivered worktrees Orca made; handle any listed as kept and rerun, or leave
-  them, never forcing removal.
-- Leave the issue's text and boxes alone while the objective is open: Pod ticks each proved
-  criterion and comments its evidence from `--why` or the facts. A box that is no criterion of
-  the objective may be ticked without adding a word; put notes in a comment, because words added
-  to the text keep the issue open.
-- With `close_out` on, Pod locks the folder while open and, once on the target, closes the issue,
-  deletes the GitHub branch and unlocks the folder. `ended` says what ran or why not; rerun if
-  `next` names a command. Work landed outside `pod deliver` ends with `pod drop`
+  removes clean, delivered worktrees Orca made; handle any kept ones and rerun, or leave them,
+  never forcing removal.
+- Leave the issue's text and boxes alone while open: Pod ticks each proved criterion and comments
+  its evidence from `--why` or the facts. A box that is no criterion may be ticked without adding
+  words; put notes in a comment, because words added to the text keep the issue open.
+- With `close_out` on, Pod locks the folder while open; once on the target, it closes the issue
+  and, when no other objective is open there, deletes the GitHub branch and unlocks the folder.
+  With a next job for the same folder, open it before the last one ends: the folder stays locked
+  and its branch stays, and `--objective` names which one while both are open. Without a next job,
+  let it end; the folder may then be removed. `ended` says what ran or why not; rerun if `next`
+  names a command. Work landed outside `pod deliver` ends with `pod drop`
   (`pod status --all --landed` lists any still open).
 
 ## Routes and models
