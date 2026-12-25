@@ -33,16 +33,26 @@ def _plain(body: str) -> list[bool]:
     return _prose(re.sub(r"(?<!`)`[^`\n]+`(?!`)", "", body).split("\n"))
 
 
+TRAILING_BREAKS = re.compile(r"(?:\r?\n)+\Z")
+ENDINGS = ("", "\n", "\r\n", "\n\n", "\r\n\r\n", "\n\r\n", "\r\n\n")
+
+
+def _unticked(text: str) -> str:
+    return "\n".join(ANY_BOX.sub(r"\1 \3", line, count=1) if plain else line
+                     for line, plain in zip(text.split("\n"), _plain(text)))
+
+
 def digest(body: str) -> str:
-    """Digest of the body with checklist boxes unticked, so ticking a box does not count as changing the text."""
-    text = body or ""
-    lines = [ANY_BOX.sub(r"\1 \3", line, count=1) if plain else line for line, plain in zip(text.split("\n"), _plain(text))]
-    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+    """Digest of the body with checklist boxes unticked and trailing line breaks ignored."""
+    return hashlib.sha256(_unticked(TRAILING_BREAKS.sub("", body or "")).encode()).hexdigest()
 
 
 def unchanged(body: str, known) -> bool:
-    """Whether body matches a recorded digest, ignoring checklist box marks and accepting an exact old raw digest."""
-    return digest(body) in known or hashlib.sha256((body or "").encode()).hexdigest() in known
+    """Whether body matches a recorded digest, ignoring checklist box marks and trailing line breaks."""
+    seen, text = set(known), body or ""
+    raw = TRAILING_BREAKS.sub("", text)
+    forms = {base + end for base in (_unticked(raw), raw) for end in ENDINGS} | {text, _unticked(text)}
+    return any(hashlib.sha256(form.encode()).hexdigest() in seen for form in forms)
 
 
 def kind(title: str) -> str | None:
