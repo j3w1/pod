@@ -455,6 +455,80 @@ class DispatchTests(CoreCase):
         self.assertEqual(commands._tab_title("build-fast", "implement", "codex/gpt-6.2-sol/None", "x", "codex/gpt-6.2-sol/high"),
                          "Builder │ sol/high │ x")
 
+    def test_orca_cut_task_title_is_renamed_and_non_matching_dotted_titles_are_kept(self):
+        self.write_routes(
+            "schema: pod/v2\nroutes:\n  antigravity/gemini-4-neon/high: enabled\npreferred: null\npinned: null\n"
+            "profiles:\n  review-deep: review antigravity/gemini-4-neon/high\n  build-deep: implement antigravity/gemini-4-neon/high\n")
+        long_title = "Deep review: the real long topic here"
+        very_long_title = "Deep review: the real long topic here with extra detail past eighty"
+        task_1 = commands._task_title("build-deep", "implement", "antigravity/gemini-4-neon/high", "widget", "a1", long_title)
+        task_2 = commands._task_title("build-deep", "implement", "antigravity/gemini-4-neon/high", "widget", "a2", long_title)
+        task_3 = commands._task_title("build-deep", "implement", "antigravity/gemini-4-neon/high", "widget", "a3", very_long_title)
+        other_task = commands._task_title("build-deep", "implement", "antigravity/gemini-4-neon/high", "widget", "a99", long_title)
+        task_8 = commands._task_title("build-deep", "implement", "antigravity/gemini-4-neon/high", "widget", "a8", long_title)
+        task_10 = commands._task_title("build-deep", "implement", "antigravity/gemini-4-neon/high", "widget", "a10", long_title)
+        kept = {
+            4: other_task[:77] + "...",
+            5: "[widget:a5] build-deep · gemini-4-neon/high · Different topic...",
+            6: "[widget:a6]...",
+            7: "[widget:a7] ...",
+            8: task_8[:77] + "…",
+            9: "[widget:a9] my notes",
+            10: task_10 + "...",
+        }
+        self.set_orca(titles={
+            "term_ctx_1": task_1[:77] + "...",
+            "term_ctx_2": task_2[:35] + "...",
+            "term_ctx_3": task_3[:85] + "...",
+            **{f"term_ctx_{idx}": title for idx, title in kept.items()},
+        })
+        expected_renamed = "Builder (deep) │ neon/high │ Deep review: the real long topic…"
+        for idx, title in ((1, long_title), (2, long_title), (3, very_long_title)):
+            res = commands.dispatch(self.repo, None, profile="build-deep", title=title,
+                                    spec="Do.", paths_=[f"p{idx}/"], worktree="new-child")
+            self.assertNotIn("note", res)
+            self.assertEqual(self.orca()["titles"][f"term_ctx_{idx}"], expected_renamed)
+        for idx, expected_kept in kept.items():
+            res = commands.dispatch(self.repo, None, profile="build-deep", title=long_title,
+                                    spec="Do.", paths_=[f"p{idx}/"], worktree="new-child")
+            self.assertNotIn("note", res)
+            self.assertEqual(self.orca()["titles"][f"term_ctx_{idx}"], expected_kept)
+        self.assertEqual(len(self.orca()["rename_calls"]), 3)
+
+    def test_is_default_tab_title_cut_task_title_edges(self):
+        task = commands._task_title(
+            "review-deep", "review", "antigravity/gemini-4-neon/high", "widget", "a11",
+            "Deep review: the real long description that goes well past eighty characters in total",
+        )
+        other = commands._task_title(
+            "review-deep", "review", "antigravity/gemini-4-neon/high", "widget", "a12",
+            "Deep review: the real long description that goes well past eighty characters in total",
+        )
+        mark = "[widget:a11]"
+        for title in (
+            task[:77] + "...",
+            task[:30] + "...",
+            task[:95] + "...",
+            f"{mark} r...",
+        ):
+            self.assertTrue(orca._is_default_tab_title(title, "t", task, mark), title)
+        for title in (
+            other[:77] + "...",
+            f"{mark} review-deep · gemini-4-neon/high · Other...",
+            f"{mark} my notes...",
+            f"{mark}...",
+            f"{mark} ...",
+            task[:77] + "…",
+            f"{mark} my notes",
+            task + "...",
+            task[:77] + "..",
+            task[:76] + "....",
+            "Human notes...",
+        ):
+            self.assertFalse(orca._is_default_tab_title(title, "t", task, mark), title)
+        self.assertFalse(orca._is_default_tab_title(task[:77] + "...", "t", None, mark))
+        self.assertFalse(orca._is_default_tab_title(task[:77] + "...", "t", task, None))
+
     def test_unreadable_tab_title_returns_a_note_and_does_not_rename(self):
         self.set_orca(list_fails=True)
         failed_list = self.start(title="first", paths_=["a/"])

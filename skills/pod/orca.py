@@ -394,6 +394,11 @@ def _is_default_tab_title(current: str, task_id: str | None = None, task_title: 
         return True
     if not marker:
         return False
+    if task_title and current.endswith("..."):
+        prefix = current[:-3]
+        if (prefix.startswith(f"{marker} ") and len(marker) + 1 < len(prefix) < len(task_title)
+                and task_title.startswith(prefix)):
+            return True
     if re.match(rf"[A-Za-z][A-Za-z ()]{{0,23}} · {re.escape(marker)} ", current):       # a daemon's `<Role> · <Task title>`
         return True
     # Orca's own short title keeps the Task title's leading words, which are the marker's, without punctuation.
