@@ -489,3 +489,203 @@ else:
         self.delegate()
         self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], first_read[0]["failed_reviews"])
         self.assertEqual(self.status()["pending_decisions"], [])
+
+    def test_auto_round_not_allowed_opens_decision_when_rescope_used_and_keeps_json_shapes(self):
+        self.write_routes(self.routes + "review_auto_round: true\n")
+        second = self.capped()
+        status_keys = set(self.status().keys())
+        config_keys = set(self.run_cli("config", "--json").keys())
+        self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 1})
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.refused("decision_not_pending", self.delegate)
+        before_fix = self.refused("review_cap", self.review).fix
+        self.assertIn("pod record --auto-round", before_fix)
+        self.assertIn("pod record --auto-round-not-allowed", before_fix)
+
+        self.run_cli("record", "--auto-round-not-allowed", "  Project forbids the automatic round on auth paths.  ")
+        fact = self.entries("widget")[-1]
+        self.assertEqual((fact["fact"], fact["not_allowed"], fact["why"]),
+                         ("auto_round", True, "Project forbids the automatic round on auth paths."))
+        status = self.status()
+        self.assertEqual(set(status.keys()), status_keys)
+        self.assertEqual(set(self.run_cli("config", "--json").keys()), config_keys)
+        self.assertEqual(status["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        self.assertEqual(status["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [second]}])
+        plain = cli.render(self.run_cli("status", "--local"))
+        self.assertIn("auto_round: not allowed: Project forbids the automatic round on auth paths.", plain)
+        after_fix = self.refused("review_cap", self.review).fix
+        self.assertNotIn("--auto-round", after_fix)
+        self.assertIn("--delegated", after_fix)
+
+        # A verified delegated answer works.
+        self.verify("one-more-round")
+        self.delegate("one-more-round")
+        self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], [second])
+        self.assertEqual(self.status()["review_rounds"]["failed"], 0)
+        self.assertEqual(self.status()["pending_decisions"], [])
+
+        # After the count is cleared and the cap is reached again, auto_round stays unavailable and a person's decision works.
+        third = self.fail_review("third")
+        self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [third]}])
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Narrow fix.")
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round_not_allowed="Still forbidden.")
+        self.refused("review_cap", self.review)
+        commands.record(self.repo, None, decision="One more round.", words="Take one more round.")
+        self.assertEqual(self.status()["review_rounds"]["failed"], 0)
+        self.assertEqual(self.status()["pending_decisions"], [])
+
+        # Reaching the cap again after a person's decision still gives no automatic round.
+        fourth = self.fail_review("fourth")
+        self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [fourth]}])
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Still no.")
+        self.refused("review_cap", self.review)
+
+    def test_auto_round_not_allowed_with_rescope_left_waits_for_scope_or_nothing_to_cut(self):
+        self.write_routes(self.routes + "review_auto_round: true\n")
+        self.opened()
+        first = self.fail_review("first")
+        before_fix = self.refused("review_cap", self.review).fix
+        self.assertIn("pod record --auto-round", before_fix)
+        self.assertIn("pod record --auto-round-not-allowed", before_fix)
+        self.assertNotIn("--nothing-to-cut", before_fix)
+        self.refused("nothing_to_cut_unavailable", commands.record, self.repo, None, nothing_to_cut="All needed.")
+
+        commands.record(self.repo, None, auto_round_not_allowed="Touched a risk path.")
+        self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 1, "auto_round_left": 0})
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.refused("decision_not_pending", self.delegate)
+        self.refused("review_cap", self.review)
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Narrow fix.")
+        after_fix = self.refused("review_cap", self.review).fix
+        self.assertNotIn("--auto-round", after_fix)
+        self.assertIn("pod record --nothing-to-cut", after_fix)
+
+        commands.record(self.repo, None, nothing_to_cut="Every part is needed.")
+        self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [first]}])
+        self.verify()
+        self.delegate()
+        self.assertEqual(self.status()["review_rounds"]["failed"], 0)
+
+    def test_auto_round_not_allowed_then_rescope_and_cap_again_gives_no_automatic_round(self):
+        self.write_routes(self.routes + "review_auto_round: true\n")
+        self.opened()
+        self.fail_review("first")
+        commands.record(self.repo, None, auto_round_not_allowed="Touched a risk path.")
+        commands.record(self.repo, None, scope="Cut the optional part.")
+        self.assertEqual(self.status()["review_rounds"], {"failed": 0, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        second = self.fail_review("second")
+        self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [second]}])
+        self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Narrow fix.")
+        self.refused("review_cap", self.review)
+
+    def test_auto_round_not_allowed_refusals(self):
+        self.write_routes(self.routes + "review_auto_round: true\n")
+        self.opened()
+
+        def refused(code, why="Risk path.", **extra):
+            before = self.entries("widget")
+            self.refused(code, commands.record, self.repo, "widget", auto_round_not_allowed=why, **extra)
+            self.assertEqual(self.entries("widget"), before)
+
+        # Below the cap.
+        refused("auto_round_unavailable")
+
+        # At the cap with 0 open required findings.
+        self.commit({"a.py": "no-findings"})
+        self.review("fail", [])
+        refused("auto_round_unavailable")
+
+        # At the cap with >2 open required findings.
+        self.commit({"a.py": "three-findings"})
+        self.review("fail", [{"path": "a.py", "required": True, "text": f"Problem {n}."} for n in range(3)])
+        refused("auto_round_unavailable")
+
+        # Fresh objective with 1 open required finding at the cap.
+        commands.drop(self.repo, "widget", why="next")
+        commands.open_(self.repo, text="widget2", objective="widget2", criteria=["it works"])
+        self.commit({"a.py": "one-finding"})
+        self.review("fail", [{"path": "a.py", "required": True, "text": "Fix this."}])
+
+        def refused2(code, why="Risk path.", **extra):
+            before = self.entries("widget2")
+            self.refused(code, commands.record, self.repo, "widget2", auto_round_not_allowed=why, **extra)
+            self.assertEqual(self.entries("widget2"), before)
+
+        # Without a reason.
+        for blank in ("", "   "):
+            refused2("reason_required", why=blank)
+
+        # Combined with another action.
+        for extra in ({"note": "Also a note."}, {"why": "Extra why."}, {"wait": ["parked:here"]}, {"scope": "Cut."}):
+            refused2("auto_round_exclusive", **extra)
+        self.refused("auto_round_exclusive", commands.record, self.repo, "widget2",
+                     auto_round=True, auto_round_not_allowed="Both.")
+
+        # From a session that does not own it.
+        with patch.dict(os.environ, ORCA_TERMINAL_HANDLE="term_other"):
+            refused2("not_current_owner")
+
+        # With preference off.
+        self.write_routes(self.routes + "review_auto_round: false\n")
+        refused2("auto_round_unavailable")
+        self.write_routes(self.routes + "review_auto_round: true\n")
+
+        # When already granted, and when already used.
+        commands.record(self.repo, "widget2", auto_round=True, why="Narrow fix.")
+        refused2("auto_round_unavailable")
+        review = commands.dispatch(self.repo, "widget2", role="review", title="review", spec="Look.",
+                                   route="codex/sol/high", reason="test review")
+        self.finish(review["task"], {"outcome": "succeeded", "verdict": "fail", "findings": []})
+        commands.accept(self.repo, "widget2", review["assignment"])
+        refused2("auto_round_unavailable")
+
+        # On an ended objective.
+        commands.drop(self.repo, "widget2", why="Done.")
+        refused2("objective_closed")
+
+    def test_after_a_delegated_split_recording_scope_reopens_the_decision(self):
+        second = self.capped()
+        self.verify("split")
+        self.delegate("split")
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        self.refused("review_cap", self.review)
+        self.refused("decision_not_pending", self.delegate, "one-more-round", card="card-2")
+
+        # Carrying out the split via --scope reopens the decision with the same failed reviews, count unchanged, no review allowed.
+        self.run_cli("record", "--scope", "Split off part B into a follow-up issue.")
+        self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [second]}])
+        self.refused("review_cap", self.review)
+
+        # Repeating --scope after the split also clears nothing, renews no re-scope, and allows no review.
+        self.run_cli("record", "--scope", "Clarify the split boundary.")
+        self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 0, "auto_round_left": 0})
+        self.assertEqual(self.status()["pending_decisions"], [{"kind": "review_cap", "failed_reviews": [second]}])
+        self.refused("review_cap", self.review)
+
+        # A delegated one-more-round now works and clears the count.
+        self.verify("one-more-round")
+        self.delegate("one-more-round", card="card-2")
+        self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], [second])
+        self.assertEqual(self.status()["review_rounds"]["failed"], 0)
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.review()
+
+    def test_after_a_historical_park_recording_scope_does_not_reopen_the_decision(self):
+        self.capped()
+        self.verify("split")
+        self.delegate("split", card="card-3")
+        entries = self.entries("widget")
+        entries[-1]["answer"] = "park"
+        del entries[-1]["card"]
+        log.path("acme--widgets", "widget").write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+        self.assertEqual(self.status()["pending_decisions"], [])
+        commands.record(self.repo, None, scope="Tried to scope after park.")
+        self.assertEqual(self.status()["pending_decisions"], [])
+        self.assertEqual(self.status()["review_rounds"]["failed"], 1)
+        self.refused("review_cap", self.review)

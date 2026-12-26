@@ -1456,12 +1456,14 @@ def _uncounted(state: State, target: Path, pending: list[dict] | tuple = (),
 
 
 def _auto_round_allowance(state: State, target: Path) -> dict | None:
-    """This objective's own automatic allowance, if granted (free, pending or spent)."""
+    """This objective's own automatic allowance, if granted or given up (free, pending, spent or not_allowed)."""
     auto_rounds = state.of("auto_round")
     if not auto_rounds:
         return None
     grant = auto_rounds[-1]
     fact_key = f"{_log_name(target)}#{grant['n']}"
+    if grant.get("not_allowed"):
+        return {"status": "not_allowed", "fact": fact_key}
     pending_ident: str | None = None
     for row in state.assignments.values():
         if row.get("role") != "review" or row.get("auto_round") != fact_key:
@@ -1593,8 +1595,11 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     if not rescoped or rounds["auto_round_left"] or (allowance and allowance["status"] in ("free", "pending")):
         return rounds, [], allowance
     failures = sorted(uncounted)
-    # Split and historically recorded park answer without resetting the count.
-    if any(row.get("failed_reviews") == failures for row in state.of("delegated")):
+    # Split (until a later scope on this objective carries it out) and historically recorded park answer without resetting the count.
+    last_scope = max((row["n"] for row in state.of("scope")), default=-1)
+    if any(row.get("failed_reviews") == failures
+           and not (row.get("answer") == "split" and last_scope > row["n"])
+           for row in state.of("delegated")):
         return rounds, [], allowance
     return rounds, failures, allowance
 
@@ -1643,7 +1648,8 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
     decide = ("send it to j3w1 as a decision with options, record the wait with `pod record --wait owner:<card id>` and "
               "the answer with `pod record --decision \"…\" --words \"<j3w1's words>\"`")
     automatic = ('for a narrow, risk-free fix use the one automatic extra round: '
-                 '`pod record --auto-round --why "<why the fix is narrow and risk-free>"`')
+                 '`pod record --auto-round --why "<why the fix is narrow and risk-free>"`, '
+                 'or if the project forbids it here record `pod record --auto-round-not-allowed "<why>"`')
     if rounds["rescope_left"]:
         fix = (f"{ways}, still meeting j3w1's words, and {rescope}; "
                + (f"or {automatic}; " if rounds["auto_round_left"] else "") + f"or {decide}"
@@ -1658,7 +1664,9 @@ def _refuse_at_cap(state: State, target: Path, preferences: routefile.Preference
                "`pod record --delegated one-more-round --card REF` (or `split`)")
     elif allowance and allowance["status"] == "spent":
         fix = f"{ways}: the re-scope and automatic extra round were used, so only j3w1 decides: {decide}"
-    elif allowance:
+    elif allowance and allowance["status"] == "not_allowed":
+        fix = f"{ways}: the re-scope was used and the automatic extra round is not allowed here, so only j3w1 decides: {decide}"
+    elif allowance and allowance["status"] == "withheld":
         fix = (f"{ways}: the automatic extra round runs only while one or two required findings are open "
                f"and {allowance['open']}, so only j3w1 decides: {decide}")
     else:
@@ -2647,7 +2655,11 @@ def _record_nothing_to_cut(writer, state: State, target: Path, root: Path, *, gi
         problem, fix = "the newest review passed and nothing is open on its commit or on HEAD", "dispatch the next review normally"
     elif not rounds["rescope_left"]:
         problem, fix = "the one re-scope is already used or given up", "check `pod status` for the pending decision"
-    elif rounds["auto_round_left"] or (allowance and allowance["status"] in ("free", "pending")):
+    elif rounds["auto_round_left"]:
+        problem = "the automatic extra round is still available"
+        fix = ('use the automatic round and settle its review first, or record '
+               '`pod record --auto-round-not-allowed "<why>"` if the project forbids it here; `pod status` names the next step')
+    elif allowance and allowance["status"] in ("free", "pending"):
         problem = "the automatic extra round is still available or running"
         fix = "use the automatic round and settle its review first; `pod status` names the next step"
     else:
@@ -2655,6 +2667,42 @@ def _record_nothing_to_cut(writer, state: State, target: Path, root: Path, *, gi
         return {"recorded": ["nothing to cut recorded (the re-scope is given up; no failed review is cleared)"],
                 "entries": [written["n"]]}
     raise PodError("nothing_to_cut_unavailable", f"There is no re-scope to give up now: {problem}.", fix=fix)
+
+
+def _require_auto_round_available(state: State, target: Path, root: Path) -> None:
+    """Refuse with `auto_round_unavailable` unless this objective's automatic extra round is currently available."""
+    preferences = routefile.load()
+    if preferences.status != "ok" or not preferences.review_auto_round:
+        raise PodError(
+            "auto_round_unavailable",
+            "The automatic extra review round is disabled (review_auto_round is not true).",
+            fix='send it to j3w1 as a decision with options and record `pod record --decision "…" --words "<j3w1\'s words>"`',
+        )
+    auto_rounds = state.of("auto_round")
+    if auto_rounds:
+        given_up = bool(auto_rounds[-1].get("not_allowed"))
+        raise PodError(
+            "auto_round_unavailable",
+            "The automatic extra review round was already given up on this objective." if given_up else
+            "The one automatic extra review round has already been used on this objective.",
+            fix="dispatch the next review; at the cap its refusal names each way that is still open",
+        )
+    failed = len(set(_uncounted(state, target)[0].values()))
+    if failed < preferences.review_cap:
+        raise PodError(
+            "auto_round_unavailable",
+            f"The objective is not at the review cap (reviews have failed {failed} of {preferences.review_cap} rounds).",
+            fix="dispatch the next review normally",
+        )
+    left, source = _problems_left(root, state, target)
+    if not 1 <= left <= 2:
+        raise PodError(
+            "auto_round_unavailable",
+            f"An automatic extra round needs one or two open required findings; {left or 'none'} "
+            f"{'is' if left == 0 else 'are'} open{source}.",
+            fix="split the job or cut it to the parts that passed, or send it to j3w1 as a decision with options and record "
+                "`pod record --decision \"…\" --words \"<j3w1's words>\"`",
+        )
 
 
 def _record_auto_round(writer, state: State, target: Path, root: Path, *, given: dict) -> dict:
@@ -2676,35 +2724,7 @@ def _record_auto_round(writer, state: State, target: Path, root: Path, *, given:
         )
     if state.closed:
         raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
-    preferences = routefile.load()
-    if preferences.status != "ok" or not preferences.review_auto_round:
-        raise PodError(
-            "auto_round_unavailable",
-            "The automatic extra review round is disabled (review_auto_round is not true).",
-            fix='send it to j3w1 as a decision with options and record `pod record --decision "…" --words "<j3w1\'s words>"`',
-        )
-    if state.of("auto_round"):
-        raise PodError(
-            "auto_round_unavailable",
-            "The one automatic extra review round has already been used on this objective.",
-            fix="dispatch the next review; at the cap its refusal names each way that is still open",
-        )
-    failed = len(set(_uncounted(state, target)[0].values()))
-    if failed < preferences.review_cap:
-        raise PodError(
-            "auto_round_unavailable",
-            f"The objective is not at the review cap (reviews have failed {failed} of {preferences.review_cap} rounds).",
-            fix="dispatch the next review normally",
-        )
-    left, source = _problems_left(root, state, target)
-    if not 1 <= left <= 2:
-        raise PodError(
-            "auto_round_unavailable",
-            f"An automatic extra round needs one or two open required findings; {left or 'none'} "
-            f"{'is' if left == 0 else 'are'} open{source}.",
-            fix="split the job or cut it to the parts that passed, or send it to j3w1 as a decision with options and record "
-                "`pod record --decision \"…\" --words \"<j3w1's words>\"`",
-        )
+    _require_auto_round_available(state, target, root)
     written = writer.append({
         "kind": "fact",
         "fact": "auto_round",
@@ -2713,6 +2733,38 @@ def _record_auto_round(writer, state: State, target: Path, root: Path, *, given:
     })[0]
     return {
         "recorded": ["auto_round recorded (one extra review round allowed)"],
+        "entries": [written["n"]],
+    }
+
+
+def _record_auto_round_not_allowed(writer, state: State, target: Path, root: Path, *, given: dict) -> dict:
+    """Give up this objective's automatic extra review round because the project forbids it here."""
+    if any(key != "auto_round_not_allowed" and value is not None and value is not False and value != []
+           for key, value in given.items()):
+        raise PodError(
+            "auto_round_exclusive",
+            "--auto-round-not-allowed cannot be combined with other `pod record` actions.",
+            fix='run `pod record --auto-round-not-allowed "<why>"` on its own',
+        )
+    why = (given["auto_round_not_allowed"].strip()[:600].rstrip()
+           if isinstance(given.get("auto_round_not_allowed"), str) else "")
+    if not why:
+        raise PodError(
+            "reason_required",
+            "Saying that the automatic extra review round is not allowed needs a reason.",
+            fix='pass --auto-round-not-allowed "<why the project forbids the automatic round here>"',
+        )
+    if state.closed:
+        raise PodError("objective_closed", f"Objective {state.id} is closed or dropped.", fix="open a new objective")
+    _require_auto_round_available(state, target, root)
+    written = writer.append({
+        "kind": "fact",
+        "fact": "auto_round",
+        "why": why,
+        "not_allowed": True,
+    })[0]
+    return {
+        "recorded": ["auto_round_not_allowed recorded (automatic extra review round given up)"],
         "entries": [written["n"]],
     }
 
@@ -2825,6 +2877,9 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         if given.get("auto_round"):
             _require_owner(state)
             return _record_auto_round(writer, state, target, root, given=given)
+        if given.get("auto_round_not_allowed") is not None:
+            _require_owner(state)
+            return _record_auto_round_not_allowed(writer, state, target, root, given=given)
         if given.get("nothing_to_cut") is not None:
             _require_owner(state)
             return _record_nothing_to_cut(writer, state, target, root, given=given)
@@ -3477,10 +3532,13 @@ def status(cwd: Path, objective: str | None, *, remote: bool = True, typed: bool
         auto_rounds = folded.of("auto_round")
         if auto_rounds:
             used = auto_rounds[-1]
-            result["auto_round"] = (
-                f"used ({used.get('authority') or _AUTO_ROUND_AUTHORITY}): "
-                f"{_line(str(used.get('why') or ''), 600)}"
-            )
+            if used.get("not_allowed"):
+                result["auto_round"] = f"not allowed: {_line(str(used.get('why') or ''), 600)}"
+            else:
+                result["auto_round"] = (
+                    f"used ({used.get('authority') or _AUTO_ROUND_AUTHORITY}): "
+                    f"{_line(str(used.get('why') or ''), 600)}"
+                )
         if folded.seat:
             result["seat"] = True
     return result
