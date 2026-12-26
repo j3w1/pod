@@ -516,6 +516,10 @@ else:
         after_fix = self.refused("review_cap", self.review).fix
         self.assertNotIn("--auto-round", after_fix)
         self.assertIn("--delegated", after_fix)
+        self.write_routes(ROUTES + "review_cap: 1\nreview_auto_round: true\n")
+        no_verifier_fix = self.refused("review_cap", self.review).fix
+        self.assertIn("automatic extra round is not allowed here", no_verifier_fix)
+        self.write_routes(self.routes + "review_auto_round: true\n")
 
         # A verified delegated answer works.
         self.verify("one-more-round")
@@ -550,7 +554,8 @@ else:
         self.assertIn("pod record --auto-round", before_fix)
         self.assertIn("pod record --auto-round-not-allowed", before_fix)
         self.assertNotIn("--nothing-to-cut", before_fix)
-        self.refused("nothing_to_cut_unavailable", commands.record, self.repo, None, nothing_to_cut="All needed.")
+        ntc_fix = self.refused("nothing_to_cut_unavailable", commands.record, self.repo, None, nothing_to_cut="All needed.").fix
+        self.assertIn("pod record --auto-round-not-allowed", ntc_fix)
 
         commands.record(self.repo, None, auto_round_not_allowed="Touched a risk path.")
         self.assertEqual(self.status()["review_rounds"], {"failed": 1, "cap": 1, "rescope_left": 1, "auto_round_left": 0})
@@ -600,6 +605,7 @@ else:
         refused("auto_round_unavailable")
 
         # At the cap with >2 open required findings.
+        commands.record(self.repo, "widget", scope="Reset for >2 findings check.")
         self.commit({"a.py": "three-findings"})
         self.review("fail", [{"path": "a.py", "required": True, "text": f"Problem {n}."} for n in range(3)])
         refused("auto_round_unavailable")
