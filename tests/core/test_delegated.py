@@ -591,9 +591,9 @@ else:
         self.write_routes(self.routes + "review_auto_round: true\n")
         self.opened()
 
-        def refused(code, why="Risk path.", **extra):
+        def refused(code, reason="Risk path.", **extra):
             before = self.entries("widget")
-            self.refused(code, commands.record, self.repo, "widget", auto_round_not_allowed=why, **extra)
+            self.refused(code, commands.record, self.repo, "widget", auto_round_not_allowed=reason, **extra)
             self.assertEqual(self.entries("widget"), before)
 
         # Below the cap.
@@ -616,14 +616,14 @@ else:
         self.commit({"a.py": "one-finding"})
         self.review("fail", [{"path": "a.py", "required": True, "text": "Fix this."}])
 
-        def refused2(code, why="Risk path.", **extra):
+        def refused2(code, reason="Risk path.", **extra):
             before = self.entries("widget2")
-            self.refused(code, commands.record, self.repo, "widget2", auto_round_not_allowed=why, **extra)
+            self.refused(code, commands.record, self.repo, "widget2", auto_round_not_allowed=reason, **extra)
             self.assertEqual(self.entries("widget2"), before)
 
         # Without a reason.
         for blank in ("", "   "):
-            refused2("reason_required", why=blank)
+            refused2("reason_required", reason=blank)
 
         # Combined with another action.
         for extra in ({"note": "Also a note."}, {"why": "Extra why."}, {"wait": ["parked:here"]}, {"scope": "Cut."}):
