@@ -456,6 +456,21 @@ class LineageTests(CoreCase):
         if ends:
             commands.drop(self.repo, objective, why="reopen")
 
+    def test_an_auto_round_on_a_sibling_blocks_other_siblings_and_the_umbrella(self):
+        self.write_routes(ROUTES + "review_auto_round: true\n")
+        commands.open_(self.repo, text="Make the widget", objective="umbrella")
+        self.job("one", 1, continues="umbrella", ends=False)
+        self.job("two", 1, continues="umbrella", ends=False)
+        self.assertEqual(self.rounds("umbrella"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
+        self.assertEqual(self.rounds("two")["auto_round_left"], 1)
+        commands.record(self.repo, "one", auto_round=True, why="Corrected in one.")
+        self.assertEqual(self.rounds("two")["auto_round_left"], 0)
+        self.assertEqual(self.rounds("umbrella")["auto_round_left"], 0)
+        for other in ("two", "umbrella"):
+            refusal = self.refused("auto_round_unavailable", commands.record, self.repo, other,
+                                   auto_round=True, why="Try on another objective.")
+            self.assertIn("one", str(refusal))
+
     def test_a_named_objective_with_no_log_joins_nothing_and_nothing_is_inferred(self):
         commands.open_(self.repo, source="8", objective="failed-end")
         self.reviewed("failed-end", "fail", "a\n")
@@ -1074,6 +1089,17 @@ class AutoRoundTests(CoreCase):
         not_allowed = self.refused("auto_round_unavailable", commands.record, self.repo, "second",
                                    auto_round_not_allowed="Forbidden.")
         self.assertIn("first", str(not_allowed))
+
+        # Clearing the count with a person's decision and hitting the cap again still gives no second automatic round.
+        commands.record(self.repo, "second", decision="One more try.", words=WORDS)
+        self.assertEqual(self.rounds("second"), {"failed": 0, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        for text in ("d1\n", "d2\n"):
+            self.change(text)
+            self.failed_review()
+        self.assertEqual(self.rounds("second"), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
+        after_decision = self.refused("auto_round_unavailable", commands.record, self.repo, "second",
+                                      auto_round=True, why="After person decision.")
+        self.assertIn("first", str(after_decision))
         commands.drop(self.repo, "second", why="switch to continuation")
 
         # Dropped parent with a pending bound review spends the line's round without reporting "still running" in child.

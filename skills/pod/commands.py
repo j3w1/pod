@@ -2650,7 +2650,7 @@ def _require_auto_round_available(state: State, target: Path) -> None:
         raise PodError(
             "auto_round_unavailable",
             f"The automatic extra review round was already given up on {where}." if given_up else
-            f"The one automatic extra review round has already been used on {where}.",
+            f"The one automatic extra review round was already recorded on {where}.",
             fix="dispatch the next review; at the cap its refusal names each way that is still open",
         )
     failed = len(set(_uncounted(state, target, line=line)[0].values()))

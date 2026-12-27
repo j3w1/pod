@@ -980,7 +980,8 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   `review_cap` in `config.yaml` is the person's explicit edit and allows further rounds up to the
   new cap as usual. Before 0.23.18 the count followed the whole source issue. Known limit: two
   objectives open at once that continue the same line each fold under their own lock, so a
-  `scope` recorded in both at the same moment can each take the one re-scope (pod#364). A folder review's plan hash covers the text the reviewer
+  `scope` or `--auto-round` recorded in both at the same moment can each take the one re-scope or
+  automatic round (pod#364). A folder review's plan hash covers the text the reviewer
   receives; folder reviews recorded before 0.23.17 have no hash, so each failed one counts as its
   own round in the bootstrap count. `pod status` (open, closed or dropped) shows `review_rounds: {failed, cap,
   rescope_left, auto_round_left}` (plain-text status also prints the `auto_round` why when used
