@@ -85,15 +85,6 @@ def branch(cwd: Path) -> str | None:
     return value or None
 
 
-def worktree_identity(cwd: Path) -> dict:
-    """Bind cleanup to this checkout, including across removal and recreation at the same path."""
-    try:
-        marker = (cwd / ".git").lstat()
-    except OSError as exc:
-        raise PodError("worktree_unreadable", "the checkout's Git marker could not be read") from exc
-    return {"branch": branch(cwd), "head": commit(cwd), "marker": [marker.st_dev, marker.st_ino, marker.st_ctime_ns]}
-
-
 def dirty(cwd: Path, *, untracked: bool = True) -> list[str]:
     """Paths with uncommitted changes, and untracked files unless told to leave them out."""
     out = git(cwd, "status", "--porcelain=v1", "-z", f"--untracked-files={'normal' if untracked else 'no'}").stdout.decode(errors="replace")

@@ -25,20 +25,25 @@ _EXTENSION = r"[^/]\.[A-Za-z]\w*$"
 _ANCHOR = r"#L\d[\dLC-]*$|\.[A-Za-z]\w*#(?!.*\.[A-Za-z]\w*$)"   # a.py#L3 or a.md#usage, and not C#.md
 
 
-def worker_commit_safe(root: Path, branch: str | None, target_ref: str | None, head: str | None, result: dict,
-                       delivered: list[str], *, closing: bool) -> bool:
-    """Whether cleanup can prove this exact worktree commit is integrated or already delivered."""
-    if not head:
-        return False
-    target_head = gitio.known(root, target_ref) if target_ref else None
-    safe = [*delivered, target_head] if target_head else delivered
-    if closing and any(gitio.is_ancestor(root, head, commit) for commit in safe):
-        return True
-    if result.get("decision") != "integrated" or result.get("contained") is not True or head != result.get("commit"):
-        return False
+def integration_reachable(root: Path, state: State, result: dict, head: str, delivered: list[str]) -> bool:
+    """A copied result protects its checkout only while its recorded integration remains reachable."""
     at = result.get("integrated_at")
-    branch_head = gitio.known(root, f"refs/heads/{branch}") if branch else None
-    return bool(at and any(gitio.is_ancestor(root, at, commit) for commit in [*safe, branch_head] if commit))
+    if result.get("contained") is not True or result.get("decision") != "integrated" or head != result.get("commit") or not at:
+        return False
+    branch, target = state.objective.get("branch"), state.objective.get("target")
+    live = [gitio.known(root, ref) for name, ref in (
+        (branch, f"refs/heads/{branch}"), (target, f"refs/remotes/origin/{target}")) if name]
+    return any(gitio.is_ancestor(root, at, commit) for commit in [*delivered, *live] if commit)
+
+
+def cleanup_delivery_heads(root: Path, state: State, fetched: str | None) -> list[str]:
+    """The delivered commits and a fetched target still corroborated by Git."""
+    heads = [effect["intent"]["head"] for effect in state.merges() if state.merged(effect)]
+    if fetched and gitio.known(root, "FETCH_HEAD") == fetched:
+        tracking = gitio.known(root, f"refs/remotes/origin/{state.objective['target']}")
+        if tracking is None or tracking == fetched:
+            heads.append(fetched)
+    return heads
 
 
 def checks(state: State, tree: str) -> list[dict]:

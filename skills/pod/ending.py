@@ -50,22 +50,40 @@ def _inside(folder: str):
     return lambda info: folder in (info.get("worktree"), *(info.get("folders") or []))
 
 
-def worktree_claim(state: State, place: str, branch: str | None) -> str | None:
-    """Name another open objective that uses this checkout or its branch."""
+def worker_checkout_claim(repository: str, state: State, place: Path, branch: str | None) -> str | None:
+    """An open objective can claim a checkout, its branch, its target or an investigation workspace."""
     for path in log.every():
-        other = fold(log.read(path))
-        same_repo = other.objective.get("repository") == state.objective.get("repository")
-        if not other.entries or other.closed or (same_repo and other.id == state.id):
+        if path.parent.name == repository and path.stem == state.id:
             continue
-        if _inside(place)(other.objective):
+        other = fold(log.read(path))
+        if not other.entries or other.closed:
+            continue
+        if _inside(str(place))(other.objective):
             return f"objective {other.id} works in it"
-        if same_repo and branch and other.objective.get("branch") == branch:
+        if branch and path.parent.name == repository and branch in (other.objective.get("branch"), other.objective.get("target")):
             return f"objective {other.id} uses its branch"
+        if _investigates_in(other, place):
+            return f"objective {other.id} uses it for investigation follow-up"
     return None
 
 
-def check_worker_checkout(state: State, place: Path, branch: str | None, worker: dict) -> None:
-    if claim := worktree_claim(state, str(place), branch):
+def _investigates_in(state: State, place: Path) -> bool:
+    unresolved = set()
+    for row in state.assignments.values():
+        if row["role"] != "investigate" or row.get("void") or not row.get("dispatch"):
+            continue
+        selector = row.get("worktree", "current")
+        if selector.startswith("path:"):
+            if Path(selector[5:]).resolve() == place.resolve():
+                return True
+        elif selector != "current" and not selector.startswith("new-"):
+            unresolved.add(row["dispatch"])
+    return bool(unresolved and any(row["dispatch"] in unresolved and row.get("worktree") == str(place)
+                                   for row in orca.workers(state.objective["run"])))
+
+
+def check_worker_checkout(repository: str, state: State, place: Path, branch: str | None, worker: dict) -> None:
+    if claim := worker_checkout_claim(repository, state, place, branch):
         raise PodError("worktree_claimed", claim)
     if gitio.dirty(place):
         raise PodError("worktree_dirty", "it has uncommitted or untracked files")
@@ -74,6 +92,35 @@ def check_worker_checkout(state: State, place: Path, branch: str | None, worker:
         raise PodError("terminal_unreadable", "the terminals open in it could not be read")
     if any(item["handle"] != worker.get("handle") for item in terminals):
         raise PodError("terminal_shared", "a terminal other than its worker's is open in it")
+
+
+def check_cleanup_retry(state: State, place: str, started: int) -> None:
+    """Without a current worker terminal, only retry a known failed cleanup of this path."""
+    tried = False
+    for effect in state.effects.values():
+        intent, outcome = effect["intent"], effect["outcome"]
+        if intent["effect"] != "cleanup" or intent["n"] <= started or place not in intent["remove"]:
+            continue
+        if not outcome or place in outcome.get("removed", ()) or place in outcome.get("uncertain", ()):
+            raise PodError("worktree_unverified", "the original checkout could not be verified after earlier cleanup")
+        tried = True
+    if not tried:
+        raise PodError("worktree_unverified", "the worker was released without a recorded cleanup attempt")
+
+
+def delete_worker_branch(root: Path, repository: str, state: State, place: Path, branch: str, head: str) -> str | None:
+    """Keep a claimed or checked-out branch. Delete only the exact verified tip."""
+    try:
+        if claim := worker_checkout_claim(repository, state, place, branch):
+            return claim
+        ref = f"refs/heads/{branch}"
+        if any(tree.get("branch") == ref for tree in gitio.worktrees(root)):
+            return "it is checked out in a worktree"
+        if gitio.git(root, "update-ref", "-d", ref, head, check=False).returncode:
+            return "Git did not delete it at the verified tip"
+    except (OSError, PodError) as exc:
+        return f"its state could not be read ({getattr(exc, 'code', type(exc).__name__)})"
+    return None
 
 
 def _using(target: Path, uses) -> list[str]:

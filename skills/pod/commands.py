@@ -2467,9 +2467,9 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 settled_dispatch = False
         if settled_dispatch:
             capacity.wake(settled=(row["dispatch"],) if row.get("dispatch") else ())
-        if writes and fact["decision"] == "integrated" and integrated:
+        if writes and integrated and fact["decision"] == "integrated":
             try:
-                output.update(cleanup.tidy(writer, root, fold(writer.entries)))
+                output.update(cleanup.tidy(writer, root, fold(writer.entries), accepted=ident))
             except (PodError, OSError) as exc:
                 output["cleanup"] = {"kept": [f"cleanup could not finish ({getattr(exc, 'code', type(exc).__name__)})"]}
         return output
@@ -3061,8 +3061,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         closed = after.closed
         if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
             _notify_closed(writer, after)
-            _refresh_cleanup_target(root, after)
-            result.update(cleanup.tidy(writer, root, after,
+            result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
                                        again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
             result.update(ending.finish(writer, target, root))
     if closed:
@@ -3670,9 +3669,11 @@ def _notify_closed(writer, state: State, *, left: str | None = None) -> None:
         pass  # A failed or uncertain wake cannot undo closure.
 
 
-def _refresh_cleanup_target(root: Path, state: State) -> None:
-    if target := state.objective.get("target"):
-        gitio.fetch(root, "origin", target)
+def _target_head(root: Path, state: State) -> str | None:
+    if folder(state):
+        return None
+    target = state.objective["target"]
+    return gitio.fetch(root, "origin", target)
 
 
 def _folder_logs(objective: str, *, besides: Path | None = None) -> list[Path]:
@@ -3836,8 +3837,7 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
         elif "run_unowned" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_unowned']['run']} has no coordinator"]}
         else:
-            _refresh_cleanup_target(root, state)
-            result.update(cleanup.tidy(writer, root, state,
+            result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
                                        again=f"pod drop --objective {state.id} --why …"))
         result.update(ending.finish(writer, target, root))
         ended = result.get("ended", {})
