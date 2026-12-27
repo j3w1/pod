@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from pod import cleanup, cli, commands, gate, orca, proof
+from pod.errors import PodError
 from pod.state import fold
 from tests.core.test_gate import GateCase
 from tests.support import ROOT
@@ -62,6 +63,77 @@ class CleanupCase(GateCase):
 
 
 class AcceptanceCleanupTests(CleanupCase):
+    def test_accept_keeps_a_branch_claimed_by_another_objective(self):
+        place, assignment = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        branch = self.git(place, "branch", "--show-current")
+        elsewhere = self.tmp / "branch-claim"
+        self.git(self.repo, "worktree", "add", "-qb", "elsewhere", str(elsewhere), "main")
+        commands.open_(elsewhere, text="Use the builder branch", objective="branch-claim", branch=branch)
+        reply = self.accept_work(place, assignment)
+        self.assertIn(f"worktree {place}: objective branch-claim uses its branch", reply["cleanup"]["kept"])
+        self.assertTrue(place.exists())
+        self.assertEqual(self.git(place, "branch", "--show-current"), branch)
+        self.assertEqual(self.orca().get("releases", 0), 0)
+
+    def test_accept_rechecks_the_local_target_after_release(self):
+        place, assignment = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        before = self.git(self.repo, "rev-parse", "HEAD")
+        result = self.git(place, "rev-parse", "HEAD")
+        self.git(self.repo, "cherry-pick", "--no-commit", result)
+        self.git(self.repo, "commit", "-qm", "Copy worker change")
+        integrated = self.git(self.repo, "rev-parse", "HEAD")
+        self.git(self.repo, "update-ref", "refs/remotes/origin/main", integrated)
+        self.git(self.repo, "reset", "--hard", before)
+        release = cleanup._release
+
+        def release_then_rewind_target(dispatch):
+            problem = release(dispatch)
+            self.git(self.repo, "update-ref", "refs/remotes/origin/main", before)
+            return problem
+
+        with patch("pod.cleanup._release", side_effect=release_then_rewind_target):
+            reply = commands.accept(self.repo, None, assignment, integrated=integrated)
+        self.assertIn("its integration is no longer reachable", reply["cleanup"]["kept"][0])
+        self.assertTrue(place.exists())
+        self.assertEqual(self.orca().get("removal_attempts", 0), 0)
+
+    def test_lost_removal_reply_does_not_authorize_removing_a_recreated_checkout(self):
+        place, a1 = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        branch = self.git(place, "branch", "--show-current")
+        call = orca.call
+
+        def remove_then_lose_reply(*args, **kwargs):
+            response = call(*args, **kwargs)
+            if args[:2] == ("worktree", "rm"):
+                raise PodError("orca_unknown", "removal reply lost")
+            return response
+
+        with patch("pod.orca.call", side_effect=remove_then_lose_reply):
+            reply = self.accept_work(place, a1)
+        self.assertEqual(reply["decision"], "integrated")
+        self.assertFalse(place.exists())
+        self.assertIn("removal reply lost", reply["cleanup"]["kept"][0])
+        self.git(self.repo, "worktree", "add", "-q", str(place), branch)
+        fresh, a2 = self.worker({"two.py": "b\n"}, paths=["two.py"], integrate=False)
+        retry = self.accept_work(fresh, a2)
+        self.assertIn(f"worktree {place}: the original checkout could not be verified after a previous cleanup", retry["cleanup"]["kept"])
+        self.assertEqual(retry["cleanup"]["removed"], [str(fresh)])
+        self.assertTrue(place.exists())
+
+    def test_failed_branch_deletion_is_reported_after_checkout_removal(self):
+        place, assignment = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        branch = self.git(place, "branch", "--show-current")
+        lock = self.repo / ".git" / f"refs/heads/{branch}.lock"
+        lock.touch()
+        try:
+            reply = self.accept_work(place, assignment)
+        finally:
+            lock.unlink()
+        self.assertEqual(reply["decision"], "integrated")
+        self.assertEqual(reply["cleanup"]["removed"], [str(place)])
+        self.assertIn(f"branch {branch}: Git did not delete it after worktree removal", reply["cleanup"]["kept"])
+        self.assertEqual(self.git(self.repo, "branch", "--list", branch), branch)
+
     def test_cleanup_keeps_the_adopted_objective_branch(self):
         place, assignment = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
         branch = self.git(place, "branch", "--show-current")

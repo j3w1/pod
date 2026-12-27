@@ -615,7 +615,7 @@ An accepted builder's commits are safe when its HEAD is exactly the recorded res
 acceptance recorded that the integration contained the result, and the recorded integration
 commit remains reachable from the objective's branch, a delivered commit or the target.
 That proof applies to merged and copied work, including at closure and on retries.
-Pod reads the integration proof again immediately before removal.
+Pod reads both branch refs and checks reachability again immediately before removal.
 At closure a worktree whose HEAD is already reachable from a delivered commit or the
 target also passes the commit check.
 
@@ -627,9 +627,10 @@ Nothing is forced. A worker without proof of completion or exit, a terminal that
 Orca's to release, a worktree with uncommitted, untracked or undelivered work or in use by
 anyone else, and anything Orca cannot be read about are left exactly as they are and named
 with the reason. This cleanup never considers the objective's own worktree and branch (see "What goes with an
-objective"), a worktree on the objective's recorded branch, or anything belonging to another
-objective. An earlier cleanup receipt prevents a released worker from claiming a replacement
-checkout at the same path. A failed release, removal or
+objective"), a worktree on the objective's recorded branch, or a checkout or branch claimed
+by another open objective. An earlier cleanup receipt prevents a released worker from claiming
+a replacement checkout at the same path. After an uncertain removal, Pod retries only if the
+checkout's branch, HEAD and Git marker still match the cleanup intent. A failed release, removal or
 Orca read reports what remains and preserves the acceptance or delivery. The next integrated
 builder acceptance or a closure command tries again. If Git cannot delete a branch after
 removing its checkout, the branch stays and is named. The only record is a cleanup effect, an intent and its

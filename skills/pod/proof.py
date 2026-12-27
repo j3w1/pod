@@ -25,18 +25,20 @@ _EXTENSION = r"[^/]\.[A-Za-z]\w*$"
 _ANCHOR = r"#L\d[\dLC-]*$|\.[A-Za-z]\w*#(?!.*\.[A-Za-z]\w*$)"   # a.py#L3 or a.md#usage, and not C#.md
 
 
-def worker_commit_safe(root: Path, branch: str | None, head: str | None, result: dict,
+def worker_commit_safe(root: Path, branch: str | None, target_ref: str | None, head: str | None, result: dict,
                        delivered: list[str], *, closing: bool) -> bool:
     """Whether cleanup can prove this exact worktree commit is integrated or already delivered."""
     if not head:
         return False
-    if closing and any(gitio.is_ancestor(root, head, commit) for commit in delivered):
+    target_head = gitio.known(root, target_ref) if target_ref else None
+    safe = [*delivered, target_head] if target_head else delivered
+    if closing and any(gitio.is_ancestor(root, head, commit) for commit in safe):
         return True
     if result.get("decision") != "integrated" or result.get("contained") is not True or head != result.get("commit"):
         return False
     at = result.get("integrated_at")
     branch_head = gitio.known(root, f"refs/heads/{branch}") if branch else None
-    return bool(at and any(gitio.is_ancestor(root, at, commit) for commit in [*delivered, branch_head] if commit))
+    return bool(at and any(gitio.is_ancestor(root, at, commit) for commit in [*safe, branch_head] if commit))
 
 
 def checks(state: State, tree: str) -> list[dict]:

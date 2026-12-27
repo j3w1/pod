@@ -180,10 +180,11 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
         if state.dropped:
             raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
         if state.closed and state.objective.get("delivery") == "none":      # nothing to merge: only finish cleaning up
-            from .commands import _notify_closed, _target_head
+            from .commands import _notify_closed, _refresh_cleanup_target
             _notify_closed(writer, state)
+            _refresh_cleanup_target(root, state)
             result = {"objective": state.id, "state": "closed",
-                      **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver"),
+                      **cleanup.tidy(writer, root, state, again="pod deliver"),
                       **ending.finish(writer, target, root)}
             closed = True
         else:
@@ -203,7 +204,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                                            merge_commit=((request or {}).get("mergeCommit") or {}).get("oid") if landed else None))
                     delivered = True
             if delivered:
-                result = _report(writer, target, root, candidate, request, verdict["target_head"])
+                result = _report(writer, target, root, candidate, request)
                 closed = result.get("state") == "closed"
             else:
                 if not verdict["pass"]:
@@ -232,7 +233,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                                    fix="run `pod deliver` again; it reads GitHub first and never merges twice")
                 writer.append(_outcome(ident, True, "pull request merged", merge_commit=(after.get("mergeCommit") or {}).get("oid")))
                 result = {"merge_commit": (after.get("mergeCommit") or {}).get("oid"),
-                          **_report(writer, target, root, candidate, after, verdict["target_head"])}
+                          **_report(writer, target, root, candidate, after)}
                 closed = result.get("state") == "closed"
     if closed:
         overlays.evaluate()
@@ -241,7 +242,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
     return result
 
 
-def _report(writer, target: Path, root: Path, candidate: str, request: dict | None, target_head: str | None) -> dict:
+def _report(writer, target: Path, root: Path, candidate: str, request: dict | None) -> dict:
     """What a delivery left behind it: the issue updated, and, once the objective is closed, its workers and
     worktrees released. Neither can undo the merge; what could not be done is said and tried again next time."""
     state = fold(writer.entries)
@@ -252,7 +253,7 @@ def _report(writer, target: Path, root: Path, candidate: str, request: dict | No
     state = fold(writer.entries)
     result["state"] = "closed" if state.closed else "open"
     if state.closed:
-        tidied = cleanup.tidy(writer, root, state, target_head=target_head, again="pod deliver")
+        tidied = cleanup.tidy(writer, root, state, again="pod deliver")
         result.update({**tidied, **({"next": result.get("next") or tidied["next"]} if tidied.get("next") else {})})
         result.update(ending.finish(writer, target, root))
     return result

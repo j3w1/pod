@@ -36,6 +36,16 @@ class State:
     def merges(self) -> list[dict]:
         return [effect for effect in self.effects.values() if effect["intent"]["effect"] == "merge"]
 
+    def cleanup_paths(self) -> dict:
+        """The cleanup attempts per path, paired with their observed outcomes in journal order."""
+        paths = {}
+        for effect in self.effects.values():
+            intent = effect["intent"]
+            if intent["effect"] == "cleanup":
+                for place in intent["remove"]:
+                    paths.setdefault(place, []).append((intent, effect["outcome"] or {}))
+        return paths
+
     def merged(self, effect: dict) -> bool:
         return bool(effect["outcome"] and effect["outcome"].get("merged") is True)
 

@@ -50,6 +50,32 @@ def _inside(folder: str):
     return lambda info: folder in (info.get("worktree"), *(info.get("folders") or []))
 
 
+def worktree_claim(state: State, place: str, branch: str | None) -> str | None:
+    """Name another open objective that uses this checkout or its branch."""
+    for path in log.every():
+        other = fold(log.read(path))
+        same_repo = other.objective.get("repository") == state.objective.get("repository")
+        if not other.entries or other.closed or (same_repo and other.id == state.id):
+            continue
+        if _inside(place)(other.objective):
+            return f"objective {other.id} works in it"
+        if same_repo and branch and other.objective.get("branch") == branch:
+            return f"objective {other.id} uses its branch"
+    return None
+
+
+def check_worker_checkout(state: State, place: Path, branch: str | None, worker: dict) -> None:
+    if claim := worktree_claim(state, str(place), branch):
+        raise PodError("worktree_claimed", claim)
+    if gitio.dirty(place):
+        raise PodError("worktree_dirty", "it has uncommitted or untracked files")
+    terminals = orca.call("terminal", "list", "--worktree", f"path:{place}").get("terminals")
+    if not isinstance(terminals, list) or any(not isinstance(item, dict) or not item.get("handle") for item in terminals):
+        raise PodError("terminal_unreadable", "the terminals open in it could not be read")
+    if any(item["handle"] != worker.get("handle") for item in terminals):
+        raise PodError("terminal_shared", "a terminal other than its worker's is open in it")
+
+
 def _using(target: Path, uses) -> list[str]:
     """The other open objectives a test holds for. A log that cannot be read counts as open and as using everything."""
     found = []
