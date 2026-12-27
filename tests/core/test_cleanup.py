@@ -3,8 +3,9 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
-from pod import cli, commands, gate, proof
+from pod import cli, commands, gate, orca, proof
 from pod.state import fold
 from tests.core.test_gate import GateCase
 from tests.support import ROOT
@@ -100,6 +101,22 @@ class CleanupTests(CleanupCase):
         cleanup = commands.drop(self.repo, None, why="test closure")["cleanup"]
         self.assertIn(f"worktree {place}: it holds commits that were not delivered", cleanup["kept"])
         self.assertEqual(self.git(place, "rev-parse", "refs/worktree/result"), result)
+
+    def test_closure_keeps_a_copied_checkout_advanced_during_terminal_listing(self):
+        place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"], copied=True)
+        self.git(self.repo, "push", "-q", "origin", "HEAD:main")
+        call = orca.call
+
+        def advance_while_listing(*args, **kwargs):
+            if args == ("terminal", "list", "--worktree", f"path:{place}"):
+                self.git(place, "commit", "--allow-empty", "-qm", "New work after acceptance")
+            return call(*args, **kwargs)
+
+        with patch("pod.orca.call", side_effect=advance_while_listing):
+            cleanup = commands.drop(self.repo, None, why="test closure")["cleanup"]
+        self.assertIn("the checkout no longer matches the accepted result", cleanup["kept"][0])
+        self.assertNotIn("removed", cleanup)
+        self.assertEqual(self.git(place, "log", "-1", "--format=%s"), "New work after acceptance")
 
     def test_a_completed_objective_releases_its_workers_and_removes_their_worktrees_with_no_further_command(self):
         one, _ = self.worker({"src/a.py": "a\n"}, paths=["src"])
