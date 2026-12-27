@@ -542,9 +542,8 @@ def dispatch(argv, env, read_stdin):
     if args[:2] == ["worktree", "set"]:
         target = option(args, "--worktree")
         parent = option(args, "--parent-worktree")
-        no_parent = "--no-parent" in args
         state.setdefault("worktree_set_calls", []).append(
-            {"worktree": target, "parent_worktree": parent, **({"no_parent": True} if no_parent else {})}
+            {"worktree": target, "parent_worktree": parent}
         )
         fail_cfg = state.get("worktree_set_fails")
         if fail_cfg:

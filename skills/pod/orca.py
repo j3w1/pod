@@ -441,6 +441,15 @@ def rename(run: str, started: dict, title: str, *, task_title: str | None = None
            exclude_dispatch: str | None = None) -> str | None:
     """Ensure the worker tab carries `title`, renaming only when Pod gave its current title or Orca/a daemon did.
 
+    Kept even though Orca 1.4.322+ applies `task-create --display-name` (making no `terminal rename` call when
+    `current == title`), because:
+    - Follow-ups that open a new terminal (`reopened` / `started_fresh`) use `orchestration send`, which takes no
+      `--display-name`, so `terminal rename` is what names those tabs.
+    - When Orca launches a different effective route than the requested route passed to `task-create`, the tab
+      holds `given_title` and needs `terminal rename` to show the effective route.
+    - When a tab still carries a default/unexpected title or cannot be read, this guarded check either renames
+      it or returns a single-line reason for the start receipt's `note`.
+
     Returns a single-line reason when the tab does not carry `title` or cannot be read, or None; never raises.
     """
     try:

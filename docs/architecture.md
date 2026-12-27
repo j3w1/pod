@@ -666,7 +666,7 @@ stay and `next` names the command, with its objective, that finishes the rest. I
 before it repeats a comment whose reply was lost it reads the issue's comments. The text an issue edit is about to
 write is recorded first, so that Pod's own tick is never taken for somebody's change. Pod removes no folder and no
 local branch, and leaves each folder under its parent: the lead removes the folder right after the merge or install,
-and Orca's automatic cleanup helps again once the installed Orca has the fix of stablyai/orca#82016.
+and Orca 1.4.324+ (with the fix of stablyai/orca#82016) handles automatic cleanup of nested folders.
 
 **From elsewhere.** `pod drop --objective ID` from another checkout of the repository also ends an objective whose work
 has landed and whose Run has no coordinator, under the same authority as an orphaned one (the `drop-orphan` request or
