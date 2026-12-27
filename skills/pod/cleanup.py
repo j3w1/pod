@@ -8,7 +8,6 @@ from .state import State, fold
 
 
 def tidy(writer, root: Path, state: State, *, target_head: str | None, again: str) -> dict:
-    """Release and remove what this objective created and no longer needs. Never raises."""
     run = state.objective.get("run")
     rows = [row for row in state.assignments.values() if row.get("dispatch")]
     if not run or not rows:
@@ -37,8 +36,8 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
             reason = (None if worker["owned"] and worker["terminal"] in ("reclaimable", "retained", "released")
                       else "its worker's terminal is not Orca's to release" if not worker["owned"]
                       else f"its worker's terminal is {worker['terminal'] or 'in an unknown state'}")
-            head = gitio.known(Path(place), "HEAD") if not reason else None
-            reason = reason or _why_keep(Path(place), head, safe, state.result(row["id"]) or {}, worker, list(workers.values()), state.id)
+            if not reason:
+                reason, head = _why_keep(Path(place), safe, state.result(row["id"]) or {}, worker, list(workers.values()), state.id)
             if reason:
                 kept.append(f"worktree {place}: {reason}")
             else:               # its terminal goes with it: released first, and the worktree only if that succeeds
@@ -73,8 +72,10 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
                 raise PodError("release", f"its worker's terminal was not released: {problem}")
             released += [dispatch] if dispatch else []
             path = Path(place)
-            if copied and (gitio.known(path, "HEAD") != head or not _shared_branch(path, head) or gitio.dirty(path)):
-                raise PodError("worktree_changed", "the checkout no longer matches the accepted result on a clean shared branch")
+            if gitio.dirty(path) or (copied and not _shared_branch(path, head)) or gitio.known(path, "HEAD") != head:
+                detail = ("the checkout no longer matches the accepted result on a clean shared branch" if copied
+                          else "the checkout changed before removal")
+                raise PodError("worktree_changed", detail)
             orca.call("worktree", "rm", "--worktree", f"path:{place}")     # never forced: Orca and Git refuse what is not clean
             removed.append(place)
         except PodError as exc:
@@ -109,30 +110,29 @@ def _shared_branch(place: Path, head: str) -> bool:
     return ref.startswith("refs/heads/") and gitio.known(place, ref) == head
 
 
-def _why_keep(place: Path, head: str | None, safe: list[str], result: dict, worker: dict, workers: list, objective: str) -> str | None:
+def _why_keep(place: Path, safe: list[str], result: dict, worker: dict, workers: list, objective: str) -> tuple[str | None, str | None]:
     try:
         if any(other is not worker and other.get("worktree") == str(place) and not _finished(other) for other in workers):
-            return "another worker is using it"
+            return "another worker is using it", None
         for other in log.every():
             claim = fold(log.read(other))
             if claim.entries and not claim.closed and claim.id != objective and claim.objective.get("worktree") == str(place):
-                return f"objective {claim.id} works in it"
+                return f"objective {claim.id} works in it", None
         if gitio.dirty(place):
-            return "it has uncommitted or untracked files"
-        if head is None:
-            return "its HEAD could not be read"
+            return "it has uncommitted or untracked files", None
+        head = gitio.commit(place)
         if not any(gitio.is_ancestor(place, head, commit) for commit in safe):
             at = result.get("integrated_at")
             copied = (result.get("decision") == "integrated" and result.get("contained") is True
                       and result.get("commit") == head and at and _shared_branch(place, head)
                       and any(gitio.is_ancestor(place, at, commit) for commit in safe))
             if not copied:
-                return "it holds commits that were not delivered"
+                return "it holds commits that were not delivered", None
         open_ = orca.call("terminal", "list", "--worktree", f"path:{place}").get("terminals")
         if not isinstance(open_, list) or any(not isinstance(item, dict) or not item.get("handle") for item in open_):
-            return "the terminals open in it could not be read"
+            return "the terminals open in it could not be read", None
         if any(item["handle"] != worker.get("handle") for item in open_):
-            return "a terminal other than its worker's is open in it"
+            return "a terminal other than its worker's is open in it", None
     except (PodError, OSError) as exc:
-        return f"its state could not be read ({getattr(exc, 'code', type(exc).__name__)})"
-    return None
+        return f"its state could not be read ({getattr(exc, 'code', type(exc).__name__)})", None
+    return None, head

@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from pod import cli, commands, gate, orca, proof
+from pod import cleanup, cli, commands, gate, orca, proof
 from pod.state import fold
 from tests.core.test_gate import GateCase
 from tests.support import ROOT
@@ -53,6 +53,27 @@ class CleanupCase(GateCase):
 
 
 class CleanupTests(CleanupCase):
+    def test_closure_keeps_a_detached_checkout_committed_during_the_claim_scan(self):
+        place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"])
+        self.git(self.repo, "push", "-q", "origin", "HEAD:main")
+        self.git(place, "switch", "--detach")
+        (place / "one.py").write_text("unpublished\n")
+        self.git(place, "add", "one.py")
+        read_claim = cleanup.fold
+        advanced = False
+
+        def commit_while_scanning(entries):
+            nonlocal advanced
+            if not advanced:
+                self.git(place, "commit", "-qm", "Save detached work")
+                advanced = True
+            return read_claim(entries)
+
+        with patch("pod.cleanup.fold", side_effect=commit_while_scanning):
+            reply = commands.drop(self.repo, "issue-5", why="test closure")
+        self.assertIn(f"worktree {place}: it holds commits that were not delivered", reply["cleanup"]["kept"])
+        self.assertEqual(self.git(place, "log", "-1", "--format=%s"), "Save detached work")
+
     def test_closure_and_retry_remove_copied_checkouts_but_keep_their_branches(self):
         first, _ = self.worker({"first.py": "a\n"}, paths=["first.py"], copied=True)
         second, _ = self.worker({"second.py": "b\n"}, paths=["second.py"], copied=True)
