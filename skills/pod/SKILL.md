@@ -121,10 +121,9 @@ every changed path needs a passing review by a worker that changed nothing.
 - A new conversation runs `pod resume` in the worktree or folder; only its Orca Run's current
   coordinator can change the objective.
 - An objective closes once merged with no open criterion. Ending it releases finished workers and
-  removes eligible clean worktrees Orca made. A copied result qualifies when its branch still
-  holds the exact accepted commit and the recorded integration is reachable from a delivery or
-  the target. In that case Pod keeps the original branch. Handle any kept worktrees and rerun,
-  or leave them in place.
+  removes eligible clean worktrees Orca made. A copied result qualifies when a shared local branch
+  still holds the exact accepted commit, acceptance recorded containment, and the integration is
+  reachable from a delivery or the target. Pod keeps the branch when only the copied result qualifies.
 - Leave the issue's text and boxes alone while open: Pod ticks each proved criterion and comments
   its evidence from `--why` or the facts. A box that is no criterion may be ticked without adding
   words; put notes in a comment, because words added to the text keep the issue open.

@@ -80,7 +80,7 @@ class CleanupTests(CleanupCase):
         self.git(self.repo, "push", "-q", "origin", "HEAD:main")
         lost, _ = self.worker({"lost.py": "a\n"}, paths=["lost.py"], copied=True)
         rejected, assignment = self.worker({"rejected.py": "a\n"}, paths=["rejected.py"], integrate=False)
-        commands.accept(self.repo, None, assignment, integrated=self.git(self.repo, "rev-parse", "HEAD"))
+        commands.accept(self.repo, None, assignment, integrated=self.git(self.repo, "rev-parse", "origin/main"))
         self.git(self.repo, "reset", "--hard", "origin/main")
         kept = commands.drop(self.repo, None, why="test closure")["cleanup"]["kept"]
         for place in (detached, ahead, lost, rejected):
@@ -88,6 +88,18 @@ class CleanupTests(CleanupCase):
             self.assertTrue(place.exists())
         self.assertIn(f"worktree {dirty}: it has uncommitted or untracked files", kept)
         self.assertTrue(dirty.exists())
+
+    def test_closure_keeps_copied_work_referenced_only_by_its_worktree(self):
+        place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"], copied=True)
+        branch = self.git(place, "branch", "--show-current")
+        result = self.git(place, "rev-parse", "HEAD")
+        self.git(place, "update-ref", "refs/worktree/result", result)
+        self.git(place, "symbolic-ref", "HEAD", "refs/worktree/result")
+        self.git(self.repo, "branch", "-D", branch)
+        self.git(self.repo, "push", "-q", "origin", "HEAD:main")
+        cleanup = commands.drop(self.repo, None, why="test closure")["cleanup"]
+        self.assertIn(f"worktree {place}: it holds commits that were not delivered", cleanup["kept"])
+        self.assertEqual(self.git(place, "rev-parse", "refs/worktree/result"), result)
 
     def test_a_completed_objective_releases_its_workers_and_removes_their_worktrees_with_no_further_command(self):
         one, _ = self.worker({"src/a.py": "a\n"}, paths=["src"])

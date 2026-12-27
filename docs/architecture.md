@@ -609,7 +609,7 @@ closed, or `drop`) reads the objective's workers from Orca and:
   objective or terminal is using it, and Orca has confirmed the release of its worker's
   terminal; it then deletes that worktree's branch.
 
-An accepted builder's clean worktree also qualifies when its checked-out branch still
+An accepted builder's clean worktree also qualifies when its checked-out local branch still
 points to the exact recorded result, acceptance recorded containment, and the integration
 commit is reachable from a delivered commit or the target. When only that copied result
 proof qualifies the worktree, Pod keeps the branch holding the original commits.

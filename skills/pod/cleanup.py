@@ -1,9 +1,7 @@
 """Tidy finished workers when an objective ends, using Orca and Git.
 
-Release a retained worker terminal only with its eligible Orca-created checkout.
-An exact accepted result with a reachable copy can qualify for checkout removal
-while its branch keeps the original tip. Unsafe resources stay and are named.
-Failed cleanup preserves delivery and can be tried again at closure.
+An accepted copy can qualify its checkout for removal while the original branch stays.
+Unsafe resources are named. Failed cleanup preserves delivery and can be tried again.
 """
 
 from pathlib import Path
@@ -72,10 +70,13 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
         failed += bool(problem)
     for place, (branch, head, dispatch) in remove.items():
         try:
+            copied = not any(gitio.is_ancestor(root, head, commit) for commit in safe)
             problem = _release(dispatch) if dispatch else None
             if problem:
                 raise PodError("release", f"its worker's terminal was not released: {problem}")
             released += [dispatch] if dispatch else []
+            if copied and not _shared_branch(Path(place), head):
+                raise PodError("worktree_changed", "its original commit is no longer held by a shared local branch")
             orca.call("worktree", "rm", "--worktree", f"path:{place}")     # never forced: Orca and Git refuse what is not clean
             removed.append(place)
         except PodError as exc:
@@ -83,8 +84,7 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
                                                  else f"Orca did not remove it ({exc.code}: {str(exc)[:120]})"))
             failed += 1
             continue
-        if (branch and gitio.known(root, f"refs/heads/{branch}") == head
-                and any(gitio.is_ancestor(root, head, commit) for commit in safe)):
+        if not copied and branch and gitio.known(root, f"refs/heads/{branch}") == head:
             gitio.git(root, "branch", "-D", branch, check=False)
     writer.append({"kind": "effect", "effect": "cleanup", "phase": "outcome", "id": ident, "released": released,
                    "removed": removed, "kept": kept})
@@ -95,12 +95,10 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
 
 
 def _finished(worker: dict) -> bool:
-    """Whether Orca positively shows the worker reported and ended. A stopped or abandoned one proves nothing."""
     return worker["status"] == "completed" and worker["state"] in ("succeeded", "failed")
 
 
 def _release(dispatch: str) -> str | None:
-    """Ask Orca to release one worker's terminal. Returns why it is not released, read from Orca's own receipt."""
     try:
         state = orca.call("orchestration", "worker-release", "--dispatch", dispatch).get("state")
     except PodError as exc:
@@ -108,8 +106,12 @@ def _release(dispatch: str) -> str | None:
     return None if state == "released" else f"Orca reports it {state or 'in an unknown state'} after the release was asked"
 
 
+def _shared_branch(place: Path, head: str) -> bool:
+    ref = gitio.git(place, "symbolic-ref", "--quiet", "HEAD", check=False).stdout.decode().strip()
+    return ref.startswith("refs/heads/") and gitio.known(place, ref) == head
+
+
 def _why_keep(place: Path, safe: list[str], result: dict, worker: dict, workers: list, objective: str) -> str | None:
-    """Why a worker worktree must stay, or None when Git, Orca and Pod's own logs show nothing would be lost."""
     try:
         if any(other is not worker and other.get("worktree") == str(place) and not _finished(other) for other in workers):
             return "another worker is using it"
@@ -123,7 +125,7 @@ def _why_keep(place: Path, safe: list[str], result: dict, worker: dict, workers:
         if not any(gitio.is_ancestor(place, head, commit) for commit in safe):
             at = result.get("integrated_at")
             copied = (result.get("decision") == "integrated" and result.get("contained") is True
-                      and result.get("commit") == head and at and gitio.branch(place)
+                      and result.get("commit") == head and at and _shared_branch(place, head)
                       and any(gitio.is_ancestor(place, at, commit) for commit in safe))
             if not copied:
                 return "it holds commits that were not delivered"
