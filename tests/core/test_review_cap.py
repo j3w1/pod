@@ -469,7 +469,7 @@ class LineageTests(CoreCase):
         for other in ("two", "umbrella"):
             refusal = self.refused("auto_round_unavailable", commands.record, self.repo, other,
                                    auto_round=True, why="Try on another objective.")
-            self.assertIn("one", str(refusal))
+            self.assertIn("recorded on one (on the same line of work)", str(refusal))
 
     def test_a_named_objective_with_no_log_joins_nothing_and_nothing_is_inferred(self):
         commands.open_(self.repo, source="8", objective="failed-end")
