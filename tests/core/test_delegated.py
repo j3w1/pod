@@ -403,12 +403,15 @@ else:
         self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], expected)
         self.assertEqual(self.status()["review_rounds"]["failed"], 0)
 
-    def test_with_more_than_two_open_findings_the_statement_opens_the_decision(self):
+    def test_with_three_open_findings_nothing_to_cut_waits_for_auto_round_not_allowed(self):
         self.write_routes(self.routes + "review_auto_round: true\n")
         self.opened()
         self.commit({"a.py": "first"})
         self.review("fail", [{"path": "a.py", "required": True, "text": f"Problem {n}."} for n in range(3)])
         self.assertEqual(self.status()["pending_decisions"], [])
+        self.refused("nothing_to_cut_unavailable", commands.record, self.repo, None,
+                     nothing_to_cut="Every part is needed.")
+        commands.record(self.repo, None, auto_round_not_allowed="Project forbids it here.")
         commands.record(self.repo, None, nothing_to_cut="Every part is needed.")
         pending = self.status()["pending_decisions"]
         self.assertEqual([(row["kind"], len(row["failed_reviews"])) for row in pending], [("review_cap", 1)])

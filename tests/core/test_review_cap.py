@@ -463,9 +463,11 @@ class LineageTests(CoreCase):
         self.job("two", 1, continues="umbrella", ends=False)
         self.assertEqual(self.rounds("umbrella"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
         self.assertEqual(self.rounds("two")["auto_round_left"], 1)
+        commands.resume(self.repo, "one")
         commands.record(self.repo, "one", auto_round=True, why="Corrected in one.")
         self.assertEqual(self.rounds("two")["auto_round_left"], 0)
         self.assertEqual(self.rounds("umbrella")["auto_round_left"], 0)
+        commands.resume(self.repo, "two")
         for other in ("two", "umbrella"):
             refusal = self.refused("auto_round_unavailable", commands.record, self.repo, other,
                                    auto_round=True, why="Try on another objective.")
@@ -586,7 +588,7 @@ class ExceptionMarkerTests(CoreCase):
 
 
 class AutoRoundTests(CoreCase):
-    """pod#417: one automatic extra review round at the review cap, once per objective, under a person-set preference."""
+    """pod#417: one automatic extra review round at the review cap, once per line of work, under a person-set preference."""
 
     def setUp(self):
         super().setUp()
@@ -1448,7 +1450,7 @@ class AfterTwoFailuresTests(CoreCase):
         unavailable()
         self.write_routes(ROUTES + "review_auto_round: true\n")
         commands.drop(self.repo, None, why="done")
-        self.assertEqual(self.rounds("widget")["auto_round_left"], 0)
+        self.assertEqual(commands.status(self.repo, "widget", remote=False)["review_rounds"]["auto_round_left"], 0)
         self.refused("objective_closed", commands.record, self.repo, "widget", auto_round=True, why="After drop.")
 
     def test_an_ordinary_review_that_fails_after_the_re_scope_still_counts(self):
