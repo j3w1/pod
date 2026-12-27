@@ -91,6 +91,7 @@ class CleanupTests(CleanupCase):
 
     def test_closure_keeps_a_copied_checkout_another_run_can_follow_up_in(self):
         place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"], copied=True)
+        unused, _ = self.worker({"two.py": "b\n"}, paths=["two.py"], copied=True)
         self.git(self.repo, "push", "-q", "origin", "HEAD:main")
         elsewhere = self.tmp / "investigation"
         self.git(self.repo, "worktree", "add", "-qb", "investigation", str(elsewhere), "main")
@@ -100,7 +101,21 @@ class CleanupTests(CleanupCase):
             self.finish(look["task"], {"outcome": "succeeded"})
             commands.accept(elsewhere, "investigation", look["assignment"])
             orca.call("orchestration", "worker-release", "--dispatch", look["dispatch"])
-        reply = commands.drop(self.repo, "issue-5", why="test closure")
+        call = orca.call
+
+        def inventory_without_finished_resource(*args, **kwargs):
+            reply = call(*args, **kwargs)
+            if args[:2] == ("orchestration", "worker-list"):
+                for row in reply["workers"]:
+                    if row["dispatchId"] == look["dispatch"]:
+                        row["resource"] = None
+            elif args == ("orchestration", "worker-show", "--dispatch", look["dispatch"]):
+                reply["worker"]["worktreeId"] += "::workspace:folder"
+            return reply
+
+        with patch("pod.orca.call", side_effect=inventory_without_finished_resource):
+            reply = commands.drop(self.repo, "issue-5", why="test closure")
+        self.assertEqual(reply["cleanup"]["removed"], [str(unused)])
         self.assertIn(f"worktree {place}: objective investigation uses it for investigation follow-up", reply["cleanup"]["kept"])
         with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_other"}):
             follow = commands.dispatch(elsewhere, "investigation", follow_up=look["assignment"], spec="Look again.")

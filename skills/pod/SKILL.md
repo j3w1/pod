@@ -124,6 +124,7 @@ every changed path needs a passing review by a worker that changed nothing.
   removes eligible clean worktrees Orca made. A copied result qualifies when a shared local branch
   still holds the exact accepted commit, acceptance recorded containment, and the integration is
   reachable from a delivery or the target. Pod keeps the branch when only the copied result qualifies.
+  Resolve any reported keep reasons and rerun when eligible, or leave the checkout in place. Never force removal.
 - Leave the issue's text and boxes alone while open: Pod ticks each proved criterion and comments
   its evidence from `--why` or the facts. A box that is no criterion may be ticked without adding
   words; put notes in a comment, because words added to the text keep the issue open.

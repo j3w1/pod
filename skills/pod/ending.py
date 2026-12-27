@@ -63,10 +63,15 @@ def investigation_checkout_claim(place: Path) -> str | None:
             if not dispatches:
                 continue
             workers = {row["dispatch"]: row.get("worktree") for row in orca.workers(other.objective["run"])}
-            if any(not workers.get(item) for item in dispatches):
-                return f"objective {other.id}'s investigation worktrees could not be read"
-            if any(Path(workers[item]).resolve() == place.resolve() for item in dispatches):
-                return f"objective {other.id} uses it for investigation follow-up"
+            for dispatch in dispatches:
+                worktree = workers.get(dispatch)
+                if not worktree and dispatch in workers and dispatch:
+                    worktree = (orca.worker_worktree(dispatch) or "").partition("::")[2]
+                checkout = Path((worktree or "").partition("::workspace:")[0])
+                if not checkout.is_absolute():
+                    return f"objective {other.id}'s investigation worktrees could not be read"
+                if checkout.resolve() == place.resolve():
+                    return f"objective {other.id} uses it for investigation follow-up"
     except UNREADABLE:
         return "another objective's investigation worktrees could not be read"
     return None
