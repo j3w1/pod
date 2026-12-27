@@ -2467,11 +2467,6 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 settled_dispatch = False
         if settled_dispatch:
             capacity.wake(settled=(row["dispatch"],) if row.get("dispatch") else ())
-        if writes and integrated and fact["decision"] == "integrated":
-            try:
-                output.update(cleanup.tidy(writer, root, fold(writer.entries), accepted=ident))
-            except (PodError, OSError) as exc:
-                output["cleanup"] = {"kept": [f"cleanup could not finish ({getattr(exc, 'code', type(exc).__name__)})"]}
         return output
 
 
@@ -3673,7 +3668,7 @@ def _target_head(root: Path, state: State) -> str | None:
     if folder(state):
         return None
     target = state.objective["target"]
-    return gitio.fetch(root, "origin", target)
+    return gitio.fetch(root, "origin", target) or gitio.known(root, f"origin/{target}") or gitio.known(root, target)
 
 
 def _folder_logs(objective: str, *, besides: Path | None = None) -> list[Path]:

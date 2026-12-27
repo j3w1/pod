@@ -590,33 +590,29 @@ request shows merged into the target at the candidate, or, for a commit the obje
 work or proof for, Git shows it on the target. A withdrawal of authorization holds until the
 person authorizes again.
 
-## Worker cleanup
+## Cleanup when an objective ends
 
 Cleanup counts a worker as finished when Orca reports a completed dispatch with worker state
 `succeeded` or `failed`, or when the assignment's `result` fact contains a `runtime_ended`
 proof. Orca must still list the worker. If Orca shows it as live, cleanup keeps its terminal
 and worktree even with a recorded exit proof.
 
-After recording an integrated builder result, `accept` tidies that builder's terminal and
-eligible worktree while the objective stays open. Acceptance leaves the branch in place.
-When `deliver`, `record` or `drop` ends the objective, the same cleanup considers all of its
-workers (`skills/pod/cleanup.py`). It:
+Pod plans nothing and keeps no list of resources (`skills/pod/cleanup.py`). The command that
+ends an objective (`deliver`, a `record` after which no criterion is open and the objective is
+closed, or `drop`) reads the objective's workers from Orca and:
 
 - asks Orca to release each finished worker whose terminal it reports as
   reclaimable and still its own to release;
 - asks Orca to remove each worktree the objective itself asked Orca to create for an assignment
   (`pod dispatch --worktree new-…`), when its worker is finished, Git shows it is
-  clean and its commits are safe, no other worker,
+  clean and every commit it holds was delivered or is on the target, no other worker,
   objective or terminal is using it, and Orca has confirmed the release of its worker's
-  terminal. At closure it can also delete the branch of a checkout it just removed, by naming
-  the exact tip. That tip must itself be reachable from delivered work or the fetched target.
+  terminal; it then deletes that worktree's branch.
 
-An accepted result qualifies for checkout removal when acceptance recorded containment,
-the checkout still holds the exact result, and the integration commit remains reachable
-from the objective branch, a delivered commit or the known target. This protects merged
-and copied work. Closure also recognizes checkouts whose tips are themselves delivered.
-Cleanup reads the proof and open terminals again after release. It keeps checkouts and
-branches claimed by other objectives, including investigations that can still take follow-ups.
+An accepted builder's clean worktree also qualifies when its checked-out branch still
+points to the exact recorded result, acceptance recorded containment, and the integration
+commit is reachable from a delivered commit or the target. When only that copied result
+proof qualifies the worktree, Pod keeps the branch holding the original commits.
 
 Orca keeps the terminal of a worker that got its own worktree open and reports it exactly like
 one a person kept open, so that terminal goes with its worktree and is released only when the
@@ -626,10 +622,9 @@ Nothing is forced. A worker without proof of completion or exit, a terminal that
 Orca's to release, a worktree with uncommitted, untracked or undelivered work or in use by
 anyone else, and anything Orca cannot be read about are left exactly as they are and named
 with the reason. This cleanup never considers the objective's own worktree and branch (see "What goes with an
-objective") or anything belonging to another objective. A failure reports what remains and
-preserves the acceptance or delivery. Closure retries earlier cleanup failures. An uncertain
-removal does not grant ownership of a later checkout at the same path. The only record is a
-cleanup effect, an intent and its
+objective") or anything belonging to another objective. A removal that fails says
+what remains and never changes the delivery; `pod deliver` (or `pod drop` for a dropped
+objective) run again tries again. The only record is one cleanup effect, an intent and its
 outcome, saying what was released and removed. There is no cleanup command, plan, state or
 host dependency; a host that manages worktrees itself still reads `pod status --all --json`,
 in which a closed or dropped objective holds nothing.
