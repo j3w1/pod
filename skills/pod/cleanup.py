@@ -8,19 +8,19 @@ from .state import State, fold
 
 
 def tidy(writer, root: Path, state: State, *, target_head: str | None, again: str) -> dict:
-    run = state.objective.get("run")
     rows = [row for row in state.assignments.values() if row.get("dispatch")]
-    if not run or not rows:
+    if not state.objective.get("run") or not rows:
         return {}
     retry = f"run `{again}` again to finish cleaning up; the delivery itself is unaffected"
     try:
-        workers = {row["dispatch"]: row for row in orca.workers(run)}
+        workers = {row["dispatch"]: row for row in orca.workers(state.objective["run"])}
     except PodError as exc:
         return {"cleanup": {"kept": [f"everything: Orca could not be read ({exc.code})"]}, "next": retry}
     delivered = [effect["intent"]["head"] for effect in state.merges() if state.merged(effect)]
     safe = delivered + ([target_head] if target_head else [])
-    settled = []
-    release, remove, kept = [], {}, []
+    removed_at = {place: entry["n"] for entry in state.entries
+                  if entry.get("effect") == "cleanup" and entry.get("phase") == "outcome" for place in entry["removed"]}
+    settled, release, remove, kept = [], [], {}, []
     for row in rows:
         worker = workers.get(row["dispatch"])
         name = f"{row['id']} ({row['title'][:40]})"
@@ -31,7 +31,8 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
                                        else f"Orca does not show that it finished ({worker['status']}, {worker['state']})"))
             continue
         place = worker.get("worktree")
-        made = str(row.get("worktree", "")).startswith("new-") and place and Path(place) != root   # Orca made it for this assignment
+        made = (str(row.get("worktree", "")).startswith("new-") and place and Path(place) != root
+                and removed_at.get(place, -1) < row["n"])
         if made and Path(place).is_dir() and place not in remove:
             reason = (None if worker["owned"] and worker["terminal"] in ("reclaimable", "retained", "released")
                       else "its worker's terminal is not Orca's to release" if not worker["owned"]

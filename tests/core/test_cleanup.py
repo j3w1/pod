@@ -53,6 +53,23 @@ class CleanupCase(GateCase):
 
 
 class CleanupTests(CleanupCase):
+    def test_closure_keeps_a_delivered_detached_checkout_advanced_during_release(self):
+        place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"])
+        self.git(self.repo, "push", "-q", "origin", "HEAD:main")
+        self.git(place, "switch", "--detach")
+        release = cleanup._release
+
+        def advance_while_releasing(dispatch):
+            problem = release(dispatch)
+            self.git(place, "commit", "--allow-empty", "-qm", "New detached work")
+            return problem
+
+        with patch("pod.cleanup._release", side_effect=advance_while_releasing):
+            reply = commands.drop(self.repo, "issue-5", why="test closure")
+        self.assertIn("the checkout changed before removal", reply["cleanup"]["kept"][0])
+        self.assertNotIn("removed", reply["cleanup"])
+        self.assertEqual(self.git(place, "log", "-1", "--format=%s"), "New detached work")
+
     def test_closure_keeps_a_detached_checkout_committed_during_the_claim_scan(self):
         place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"])
         self.git(self.repo, "push", "-q", "origin", "HEAD:main")
@@ -79,6 +96,7 @@ class CleanupTests(CleanupCase):
         second, _ = self.worker({"second.py": "b\n"}, paths=["second.py"], copied=True)
         branches = {self.git(place, "branch", "--show-current"): self.git(place, "rev-parse", "HEAD")
                     for place in (first, second)}
+        first_result = self.git(first, "rev-parse", "HEAD")
         self.assertTrue(first.exists() and second.exists())
         self.finished()
         self.set_orca(open_terminals={str(second): [{"handle": "term_person"}]})
@@ -90,6 +108,9 @@ class CleanupTests(CleanupCase):
         self.assertFalse(first.exists() or second.exists())
         for branch, commit in branches.items():
             self.assertEqual(self.git(self.repo, "rev-parse", branch), commit)
+        self.git(self.repo, "worktree", "add", "-qb", "recovered", str(first), first_result)
+        self.assertNotIn("cleanup", gate.deliver(self.repo, None))
+        self.assertEqual(self.git(first, "branch", "--show-current"), "recovered")
 
     def test_closure_keeps_copied_work_without_the_exact_result_live_integration_and_branch(self):
         detached, _ = self.worker({"detached.py": "a\n"}, paths=["detached.py"], copied=True)
