@@ -175,7 +175,7 @@ class Preferences:
     pinned: str | None = None
     merge_authorization: str = "person"
     review_cap: int = 2                    # failed review rounds before a re-scope or the person's decision
-    review_auto_round: bool = False        # one automatic extra review round at the cap, once per objective
+    review_auto_round: bool = False        # one automatic extra review round at the cap, once per line of work
     close_out: bool = False                # lock an open objective's folder; close its issue and branch once landed
     max_active_workers: int | None = None
     max_active_workers_by_role: dict[str, int] = field(default_factory=dict)

@@ -346,6 +346,30 @@ class FolderWorkspaceTests(CoreCase):
         self.refused("review_cap", commands.dispatch, self.folder, "layout", role="review", title="plan",
                      spec="Review plan C.", route="codex/sol/high", reason="r")
 
+    def test_folder_objective_gets_one_automatic_extra_round_at_cap(self):
+        self.write_routes(ROUTES + PROFILES + "review_agents: [codex]\nreview_auto_round: true\n")
+        self.opened()
+
+        def review(plan, verdict="fail"):
+            started = commands.dispatch(self.folder, "layout", role="review", title="plan", spec=plan,
+                                        route="codex/sol/high", reason="r")
+            self.finish(started["task"], {"outcome": "succeeded", "verdict": verdict, "findings": []})
+            commands.accept(self.folder, "layout", started["assignment"])
+
+        review("Review plan A.")
+        review("Review plan B.")
+        self.assertEqual(commands.status(self.folder, "layout", remote=False)["review_rounds"],
+                         {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
+        self.refused("review_cap", commands.dispatch, self.folder, "layout", role="review", title="plan",
+                     spec="Review plan C.", route="codex/sol/high", reason="r")
+        commands.record(self.folder, "layout", auto_round=True, why="Corrected plan C.")
+        self.assertEqual(commands.status(self.folder, "layout", remote=False)["review_rounds"]["auto_round_left"], 0)
+        review("Review plan C.")
+        self.refused("auto_round_unavailable", commands.record, self.folder, "layout",
+                     auto_round=True, why="Second try.")
+        self.refused("review_cap", commands.dispatch, self.folder, "layout", role="review", title="plan",
+                     spec="Review plan D.", route="codex/sol/high", reason="r")
+
     def test_folder_plan_review_refusal_matches_exact_plan_digest_only(self):
         import json
         cfg = (

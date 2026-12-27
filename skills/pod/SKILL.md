@@ -97,8 +97,9 @@ every changed path needs a passing review by a worker that changed nothing.
   same work again, without `--route`: Pod passes over what refused, for any role. Never rephrase,
   narrow or split the work to get past a refusal.
 - After `review_cap` failed rounds (default 2) Pod refuses another review, unless the newest one
-  passed and left nothing open. Stop patching: split
-  the job, or cut it to the parts that passed. The `fix:` line lists those parts and each way on.
+  passed and left nothing open. With `review_auto_round` on, `pod record --auto-round --why "…"`
+  allows one extra round per line of work; otherwise stop patching and split the job, cut it to
+  the parts that passed, or ask the person. The `fix:` line lists those parts and each way on.
 - Reviewers come from the profile, in its order. Naming one the preferences do not allow, or an
   Anthropic route ahead of the others, takes the person's own `--words`.
 

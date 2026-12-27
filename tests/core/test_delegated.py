@@ -403,12 +403,15 @@ else:
         self.assertEqual(json.loads(self.seen.read_text())["failed_reviews"], expected)
         self.assertEqual(self.status()["review_rounds"]["failed"], 0)
 
-    def test_with_more_than_two_open_findings_the_statement_opens_the_decision(self):
+    def test_with_three_open_findings_nothing_to_cut_waits_for_auto_round_not_allowed(self):
         self.write_routes(self.routes + "review_auto_round: true\n")
         self.opened()
         self.commit({"a.py": "first"})
         self.review("fail", [{"path": "a.py", "required": True, "text": f"Problem {n}."} for n in range(3)])
         self.assertEqual(self.status()["pending_decisions"], [])
+        self.refused("nothing_to_cut_unavailable", commands.record, self.repo, None,
+                     nothing_to_cut="Every part is needed.")
+        commands.record(self.repo, None, auto_round_not_allowed="Project forbids it here.")
         commands.record(self.repo, None, nothing_to_cut="Every part is needed.")
         pending = self.status()["pending_decisions"]
         self.assertEqual([(row["kind"], len(row["failed_reviews"])) for row in pending], [("review_cap", 1)])
@@ -599,18 +602,7 @@ else:
         # Below the cap.
         refused("auto_round_unavailable")
 
-        # At the cap with 0 open required findings.
-        self.commit({"a.py": "no-findings"})
-        self.review("fail", [])
-        refused("auto_round_unavailable")
-
-        # At the cap with >2 open required findings.
-        commands.record(self.repo, "widget", scope="Reset for >2 findings check.")
-        self.commit({"a.py": "three-findings"})
-        self.review("fail", [{"path": "a.py", "required": True, "text": f"Problem {n}."} for n in range(3)])
-        refused("auto_round_unavailable")
-
-        # Fresh objective with 1 open required finding at the cap.
+        # At the cap with 1 open required finding.
         commands.drop(self.repo, "widget", why="next")
         commands.open_(self.repo, text="widget2", objective="widget2", criteria=["it works"])
         self.commit({"a.py": "one-finding"})

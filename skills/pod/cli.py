@@ -136,11 +136,11 @@ def parser() -> argparse.ArgumentParser:
                      help="record a host-verified answer (one-more-round, split or scope) with --card")
     one.add_argument("--card", metavar="REF", help="the host card reference for --delegated")
     one.add_argument("--auto-round", action="store_true",
-                     help="on its own, with --why: use the one automatic extra review round, for a narrow, risk-free fix, "
-                          "when the person enabled review_auto_round")
+                     help="on its own, at the review cap, with --why naming what was corrected: use the one automatic extra "
+                          "review round for this line of work when the person enabled review_auto_round")
     one.add_argument("--auto-round-not-allowed", metavar="WHY",
                      help="on its own, at the review cap: say why the project forbids the automatic extra review round; "
-                          "it gives up the automatic round, allows no review and clears no failed review")
+                          "it gives up the automatic round for this line of work, allows no review and clears no failed review")
     one.add_argument("--note", metavar="TEXT", help="the continuation note: what a fresh conversation needs to go on")
     one.add_argument("--wait", action="append", metavar="TYPE:VALUE",
                      help="record a structured wait (repeatable; types: release, owner, designer, issue, parked); --note may join it")
