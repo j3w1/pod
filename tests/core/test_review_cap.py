@@ -456,114 +456,6 @@ class LineageTests(CoreCase):
         if ends:
             commands.drop(self.repo, objective, why="reopen")
 
-    def test_a_continued_objective_counts_only_the_problems_of_the_one_it_continues(self):
-        self.write_routes(ROUTES + "review_auto_round: true\nreview_cap: 3\n")
-        self.job("oldest", 5)
-        self.job("older", 4, continues="oldest")
-        self.job("parent", 1, continues="older")
-        commands.open_(self.repo, text="Finish the widget", objective="child", continues="parent")
-        self.assertEqual(self.rounds("child"), {"failed": 3, "cap": 3, "rescope_left": 1, "auto_round_left": 1})
-        commands.record(self.repo, "child", auto_round=True, why="One narrow problem is left.")
-        self.assertEqual(self.rounds("child"), {"failed": 3, "cap": 3, "rescope_left": 1, "auto_round_left": 0})
-        self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="twice")
-
-    def test_an_objective_without_a_review_is_walked_past_to_the_nearest_reviewed_one(self):
-        self.write_routes(ROUTES + "review_auto_round: true\n")
-        self.job("oldest", 5)
-        self.job("parent", 2, continues="oldest")
-        self.job("between", None, continues="parent")
-        commands.open_(self.repo, text="Finish the widget", objective="child", continues="between")
-        self.assertEqual(self.rounds("child")["auto_round_left"], 1)
-        commands.record(self.repo, "child", auto_round=True, why="Two narrow problems are left.")
-
-    def test_a_review_that_does_not_count_leaves_the_answer_with_the_continued_objective(self):
-        routes = ROUTES + "review_auto_round: true\n"
-        self.write_routes(routes + "review_cap: 3\n")
-        self.job("oldest", 5)
-        self.job("parent", 1, continues="oldest")
-        commands.open_(self.repo, text="Finish the widget", objective="child", continues="parent")
-        started = commands.dispatch(self.repo, "child", role="review", title="r", spec="Review.", route="codex/sol/high",
-                                    reason="r")
-        self.finish(started["task"], {"outcome": "failed", "verdict": "fail", "summary": "stopped", "findings": []},
-                    outcome="failed")
-        commands.accept(self.repo, "child", started["assignment"])
-        self.write_routes(routes)
-        self.assertEqual(self.rounds("child"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
-
-    def test_what_a_review_that_does_not_count_left_open_is_counted_and_named(self):
-        routes = ROUTES + "review_auto_round: true\n"
-        self.write_routes(routes + "review_cap: 3\n")
-        self.job("oldest", 5)
-        self.job("parent", 1, continues="oldest")
-        self.job("between", 3, continues="parent", outcome="failed")
-        commands.open_(self.repo, text="Finish the widget", objective="child", continues="between")
-        self.write_routes(routes)
-        self.assertEqual(self.rounds("child"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
-        refusal = self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="x")
-        self.assertIn("4 are open (from between, parent, on the same line of work).", str(refusal))
-        commands.drop(self.repo, "child", why="next case")
-        self.write_routes(routes + "review_cap: 3\n")
-        self.job("own", 3, continues="parent", outcome="failed", ends=False)
-        self.write_routes(routes)
-        refusal = self.refused("auto_round_unavailable", commands.record, self.repo, "own", auto_round=True, why="x")
-        self.assertIn("4 are open (from own, parent, on the same line of work).", str(refusal))
-
-    def test_a_reopened_issue_counts_only_the_problems_of_its_latest_objective(self):
-        self.write_routes(ROUTES + "review_auto_round: true\n")
-        self.job("first", 5, issue="8")
-        self.job("second", 1, issue="8")
-        commands.open_(self.repo, source="8", objective="third")
-        self.assertEqual(self.rounds("third"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
-
-    def test_an_objective_that_continues_no_reviewed_one_still_answers_for_its_whole_line(self):
-        self.write_routes(ROUTES + "review_auto_round: true\n")
-        commands.open_(self.repo, text="Make the widget", objective="umbrella")
-        self.job("one", 1, continues="umbrella")
-        self.job("two", 1, continues="umbrella")
-        self.assertEqual(self.rounds("umbrella"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 1})
-
-    def test_too_many_or_no_problems_in_the_continued_objective_refuse_the_automatic_round_and_name_it(self):
-        self.write_routes(ROUTES + "review_auto_round: true\n")
-        for problems, words in ((3, "3 are open"), (0, "none is open")):
-            with self.subTest(problems=problems):
-                self.job(f"old-{problems}", 1)
-                self.job(f"parent-{problems}", problems, continues=f"old-{problems}")
-                child = f"child-{problems}"
-                commands.open_(self.repo, text="Finish the widget", objective=child, continues=f"parent-{problems}")
-                self.assertEqual(self.rounds(child)["auto_round_left"], 0)
-                refusal = self.refused("auto_round_unavailable", commands.record, self.repo, child, auto_round=True, why="x")
-                self.assertIn(f"{words} (from parent-{problems}, on the same line of work).", str(refusal))
-                commands.drop(self.repo, child, why="next case")
-
-    def test_the_problems_of_an_objective_with_its_own_review_name_no_other_objective(self):
-        self.write_routes(ROUTES + "review_auto_round: true\n")
-        self.job("parent", 1)
-        commands.open_(self.repo, text="Finish the widget", objective="child", continues="parent")
-        self.commit({"a.py": "child\n"})
-        started = commands.dispatch(self.repo, "child", role="review", title="r", spec="Review.", route="codex/sol/high",
-                                    reason="r")
-        self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "summary": "read", "findings": [
-            {"path": "a.py", "required": True, "text": f"problem {number}"} for number in range(3)]})
-        commands.accept(self.repo, "child", started["assignment"])
-        refusal = self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="x")
-        self.assertIn("3 are open.", str(refusal))
-
-    def test_a_granted_round_withheld_for_the_continued_objectives_problems_names_it(self):
-        from pod import log
-        self.write_routes(ROUTES + "review_auto_round: true\n")
-        self.job("oldest", 1)
-        self.job("parent", 1, continues="oldest")
-        commands.open_(self.repo, text="Finish the widget", objective="child", continues="parent")
-        commands.record(self.repo, "child", auto_round=True, why="One narrow problem is left.")
-        review = next(row for row in self.entries("parent") if row.get("fact") == "review")
-        with log.writer(log.path("acme--widgets", "parent")) as writer:         # a late review of the earlier objective
-            writer.append({**{key: value for key, value in review.items() if key not in ("n", "at")}, "reviewer": "a9",
-                           "findings": [{**review["findings"][0], "id": f"a9.{number}"} for number in (1, 2)]})
-        commands.record(self.repo, "child", nothing_to_cut="Every part is needed.")
-        refusal = self.refused("review_cap", commands.dispatch, self.repo, "child", role="review", title="r",
-                               spec="Review.", route="codex/sol/high", reason="r")
-        self.assertIn("3 are open (from parent, on the same line of work)", refusal.fix)
-
     def test_a_named_objective_with_no_log_joins_nothing_and_nothing_is_inferred(self):
         commands.open_(self.repo, source="8", objective="failed-end")
         self.reviewed("failed-end", "fail", "a\n")
@@ -1156,60 +1048,111 @@ class AutoRoundTests(CoreCase):
         commands.drop(self.repo, None, why="done")
         self.refused("objective_closed", commands.record, self.repo, "widget", auto_round=True, why="after drop")
 
-    def test_continuation_and_reopen_each_get_own_auto_round_and_dropped_pending_does_not_block(self):
+    def test_auto_round_is_once_per_line_of_work_across_reopen_continuation_and_not_allowed(self):
         self.write_routes(ROUTES + "review_auto_round: true\n")
         self.issue(12, "Make the widget", "## Done when\n- it works\n")
         commands.drop(self.repo, None, why="switch to issue")
         commands.open_(self.repo, source="12", objective="first")
         self.reach_person_decides()
-        commands.record(self.repo, "first", auto_round=True, why="Narrow fix in parent.")
+        commands.record(self.repo, "first", auto_round=True, why="Corrected error handling in first.")
         self.change("e\n")
         self.failed_review()
         commands.drop(self.repo, "first", why="reopen")
 
-        # Reopened objective keeps lineage failure/rescope counts, but gets its own automatic round.
+        # Reopened objective keeps lineage failure/rescope counts and gets no second automatic round.
         commands.open_(self.repo, source="12", objective="second")
-        self.assertEqual(self.rounds("second"), {"failed": 3, "cap": 2, "rescope_left": 0, "auto_round_left": 1})
+        self.assertEqual(self.rounds("second"), {"failed": 3, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
         plain_before = commands.status(self.repo, "second", remote=False, typed=False)
         self.assertNotIn("auto_round", plain_before)
         refusal = self.refused("review_cap", commands.dispatch, self.repo, "second", role="review", title="r",
                                spec="Review.", route="codex/sol/high", reason="r")
-        self.assertIn("pod record --auto-round", refusal.fix)
-
-        commands.record(self.repo, "second", auto_round=True, why="Narrow fix in second.")
-        self.assertEqual(self.rounds("second"), {"failed": 3, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
-        plain_after = commands.status(self.repo, "second", remote=False, typed=False)
-        self.assertIn("Narrow fix in second.", plain_after["auto_round"])
-        self.change("f\n")
-        self.failed_review()
-        self.assertEqual(self.rounds("second"), {"failed": 4, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
-        after_second = self.refused("review_cap", commands.dispatch, self.repo, "second", role="review", title="r",
-                                    spec="Review.", route="codex/sol/high", reason="r")
-        self.assertNotIn("--auto-round", after_second.fix)
-        self.assertIn("only j3w1", after_second.fix)
-        self.refused("auto_round_unavailable", commands.record, self.repo, "second", auto_round=True, why="twice")
+        self.assertNotIn("--auto-round", refusal.fix)
+        self.assertIn("only j3w1", refusal.fix)
+        again = self.refused("auto_round_unavailable", commands.record, self.repo, "second",
+                             auto_round=True, why="Second try.")
+        self.assertIn("first", str(again))
+        not_allowed = self.refused("auto_round_unavailable", commands.record, self.repo, "second",
+                                   auto_round_not_allowed="Forbidden.")
+        self.assertIn("first", str(not_allowed))
         commands.drop(self.repo, "second", why="switch to continuation")
 
-        # Dropped parent with a pending bound review does not block or spend a continuation's own automatic round.
+        # Dropped parent with a pending bound review spends the line's round without reporting "still running" in child.
         commands.open_(self.repo, text="Make widget", objective="parent", criteria=["it works"])
         self.reach_person_decides()
-        commands.record(self.repo, "parent", auto_round=True, why="Narrow fix before drop.")
+        commands.record(self.repo, "parent", auto_round=True, why="Corrected before drop.")
         self.change("g\n")
         commands.dispatch(self.repo, "parent", role="review", title="pending in parent", spec="Review.",
                           route="codex/sol/high", reason="r")
         commands.drop(self.repo, "parent", why="dropped with pending bound review")
 
         commands.open_(self.repo, text="Continue widget", objective="child", continues="parent", criteria=["it works"])
-        self.assertEqual(self.rounds("child"), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 1})
+        self.assertEqual(self.rounds("child"), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
         before_grant = self.refused("review_cap", commands.dispatch, self.repo, "child", role="review", title="r",
                                     spec="Review.", route="codex/sol/high", reason="r")
         self.assertNotIn("still running", before_grant.fix)
-        self.assertIn("pod record --auto-round", before_grant.fix)
+        self.assertNotIn("--auto-round", before_grant.fix)
+        self.assertIn("only j3w1", before_grant.fix)
+        child_refused = self.refused("auto_round_unavailable", commands.record, self.repo, "child",
+                                     auto_round=True, why="Second on line.")
+        self.assertIn("parent", str(child_refused))
+        commands.drop(self.repo, "child", why="next case")
 
-        commands.record(self.repo, "child", auto_round=True, why="Narrow fix in child.")
-        self.change("h\n")
-        self.assertEqual(self.review("pass")["verdict"], "pass")
-        self.refused("auto_round_unavailable", commands.record, self.repo, "child", auto_round=True, why="twice")
+        # Unused (free) auto_round on a dropped parent also blocks a continuation, never starts a review there,
+        # and leaves the re-scope as the way on when it is still left.
+        commands.open_(self.repo, text="Unused grant", objective="unused-parent", criteria=["it works"])
+        for text in ("u1\n", "u2\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, "unused-parent", auto_round=True, why="Granted but never dispatched.")
+        commands.drop(self.repo, "unused-parent", why="dropped unused")
+        commands.open_(self.repo, text="Continue unused", objective="unused-child", continues="unused-parent",
+                       criteria=["it works"])
+        self.assertEqual(self.rounds("unused-child"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
+        unused_cap = self.refused("review_cap", commands.dispatch, self.repo, "unused-child", role="review", title="r",
+                                  spec="Review.", route="codex/sol/high", reason="r")
+        self.assertIn("pod record --scope", unused_cap.fix)
+        self.assertNotIn("--auto-round", unused_cap.fix)
+        unused_refused = self.refused("auto_round_unavailable", commands.record, self.repo, "unused-child",
+                                      auto_round=True, why="Try again.")
+        self.assertIn("unused-parent", str(unused_refused))
+        commands.drop(self.repo, "unused-child", why="next case")
+
+        # Two open objectives on one line share the single automatic round.
+        commands.open_(self.repo, text="Open A", objective="open-a", criteria=["it works"])
+        for text in ("oa1\n", "oa2\n"):
+            self.change(text)
+            self.failed_review()
+        commands.open_(self.repo, text="Open B", objective="open-b", continues="open-a", criteria=["it works"])
+        self.assertEqual(self.rounds("open-b")["auto_round_left"], 1)
+        commands.record(self.repo, "open-a", auto_round=True, why="Corrected in open-a.")
+        self.assertEqual(self.rounds("open-b")["auto_round_left"], 0)
+        open_b_refused = self.refused("auto_round_unavailable", commands.record, self.repo, "open-b",
+                                      auto_round=True, why="Try in open-b.")
+        self.assertIn("open-a", str(open_b_refused))
+        commands.drop(self.repo, "open-b", why="next case")
+        commands.drop(self.repo, "open-a", why="next case")
+
+        # A round given up with --auto-round-not-allowed is not offered again on a reopened or continuing objective.
+        self.issue(13, "No auto round", "## Done when\n- it works\n")
+        commands.open_(self.repo, source="13", objective="forbid-first")
+        for text in ("f1\n", "f2\n"):
+            self.change(text)
+            self.failed_review()
+        commands.record(self.repo, "forbid-first", auto_round_not_allowed="Project forbids it here.")
+        commands.drop(self.repo, "forbid-first", why="reopen")
+        commands.open_(self.repo, source="13", objective="forbid-reopen")
+        self.assertEqual(self.rounds("forbid-reopen"), {"failed": 2, "cap": 2, "rescope_left": 1, "auto_round_left": 0})
+        forbid_again = self.refused("auto_round_unavailable", commands.record, self.repo, "forbid-reopen",
+                                    auto_round=True, why="Try after not-allowed.")
+        self.assertIn("forbid-first", str(forbid_again))
+        forbid_na = self.refused("auto_round_unavailable", commands.record, self.repo, "forbid-reopen",
+                                 auto_round_not_allowed="Again.")
+        self.assertIn("forbid-first", str(forbid_na))
+        commands.open_(self.repo, text="Continue forbid", objective="forbid-cont", continues="forbid-first",
+                       criteria=["it works"])
+        self.assertEqual(self.rounds("forbid-cont")["auto_round_left"], 0)
+        self.assertIn("forbid-first", str(self.refused("auto_round_unavailable", commands.record, self.repo,
+                                                       "forbid-cont", auto_round=True, why="Try in cont.")))
 
     def test_overlay_auto_end_preserves_review_auto_round(self):
         from pod import overlays, routefile
@@ -1238,7 +1181,7 @@ class AutoRoundTests(CoreCase):
 
 
 class AfterTwoFailuresTests(CoreCase):
-    """pod#476 R3: at the cap, split or cut; the automatic round is only for one or two open findings."""
+    """At the cap: automatic extra round (when enabled, once per line of work), split/cut, or ask the person."""
 
     def setUp(self):
         super().setUp()
@@ -1322,47 +1265,39 @@ class AfterTwoFailuresTests(CoreCase):
             self.review("fail", [{"path": None, "required": True, "basis": "b", "text": "no"}])
         self.assertIn("no path has passed in this objective yet", self.refused("review_cap", self.review).fix)
 
-    def test_one_or_two_open_problems_offer_the_automatic_round_however_often_they_were_repeated(self):
-        for count in (1, 2):
+    def test_auto_round_is_available_and_starts_for_zero_one_and_three_open_findings(self):
+        for count in (0, 1, 3):
             with self.subTest(count=count):
-                if count == 2:
+                if count != 0:
                     commands.drop(self.repo, None, why="next case")
-                    commands.open_(self.repo, text="Second", objective="second", criteria=["it works"])
-                self.at_person_decides(self.findings(count))
-                self.assertEqual(len(commands.status(self.repo, None, remote=False)["open_required_findings"]), count + 3)
-                self.assertEqual(self.rounds()["auto_round_left"], 1)
+                    commands.open_(self.repo, text=f"Case {count}", objective=f"case-{count}", criteria=["it works"])
+                if count == 0:
+                    self.at_person_decides(self.findings(1))
+                    for row in commands.status(self.repo, None, remote=False)["open_required_findings"]:
+                        commands.record(self.repo, None, waive=row.split()[0], why="accepted", words=WORDS)
+                    self.assertNotIn("open_required_findings", commands.status(self.repo, None, remote=False))
+                else:
+                    self.at_person_decides(self.findings(count))
+                    self.assertEqual(len(commands.status(self.repo, None, remote=False)["open_required_findings"]), count + 3)
+                self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 1})
                 fix = self.refused("review_cap", self.review).fix
-                self.assertIn("split the job", fix)
-                self.assertIn("--auto-round", fix)
-                commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+                self.assertTrue(fix.startswith("use the one automatic extra round:"), fix)
+                self.assertIn("pod record --auto-round", fix)
+                self.assertNotIn("narrow", fix.lower())
+                self.assertNotIn("risk-free", fix.lower())
+                self.assertLess(fix.index("--auto-round"), fix.index("split the job"))
+                commands.record(self.repo, None, auto_round=True, why=f"Corrected {count} findings.")
+                if count == 3:
+                    # Recording --auto-round waives or closes no finding; delivery stays refused while findings are open.
+                    from pod import gate
+                    self.assertEqual(len(commands.status(self.repo, None, remote=False)["open_required_findings"]), 6)
+                    verdict = gate.deliver(self.repo, None, check=True)
+                    self.assertFalse(verdict["pass"])
+                    self.assertTrue(any(item.startswith("finding ") for item in verdict["needs"]), verdict["needs"])
                 self.commit({"a.py": f"fixed {count}\n"})
                 self.assertEqual(self.review("pass")["verdict"], "pass")
 
-    def test_more_than_two_open_problems_go_to_the_person(self):
-        self.at_person_decides(self.findings(3))
-        self.assertEqual(self.rounds(), {"failed": 2, "cap": 2, "rescope_left": 0, "auto_round_left": 0})
-        fix = self.refused("review_cap", self.review).fix
-        self.assertIn("split the job", fix)
-        self.assertIn("only j3w1", fix)
-        self.assertNotIn("--auto-round", fix)
-        refusal = self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Narrow.")
-        self.assertIn("3 are open", str(refusal))
-        pending = commands.status(self.repo, None, remote=False, typed=True)["pending_decisions"]
-        self.assertEqual([row["kind"] for row in pending], ["review_cap"])
-        # The person's own word for one more round works whatever the number of findings.
-        commands.record(self.repo, None, decision="One more round.", words=WORDS)
-        self.assertEqual(self.review("pass")["verdict"], "pass")
-
-    def test_no_open_problem_goes_to_the_person(self):
-        self.at_person_decides(self.findings(1))
-        ids = [row.split()[0] for row in commands.status(self.repo, None, remote=False)["open_required_findings"]]
-        for ident in ids:
-            commands.record(self.repo, None, waive=ident, why="accepted", words=WORDS)
-        self.assertEqual(self.rounds()["auto_round_left"], 0)
-        refusal = self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Narrow.")
-        self.assertIn("none is open", str(refusal))
-
-    def test_a_granted_round_does_not_run_once_more_problems_are_open(self):
+    def test_a_granted_round_still_starts_when_more_findings_open_before_dispatch(self):
         self.commit({"a.py": "0\n"})
         self.review("fail", self.findings(1))
         self.commit({"a.py": "1\n"})
@@ -1376,28 +1311,21 @@ class AfterTwoFailuresTests(CoreCase):
         self.finish(last["task"], {"outcome": "succeeded", "verdict": "fail", "findings": [
             {"path": "a.py", "required": True, "basis": "a1.1", "text": "still"}]})
         commands.accept(self.repo, None, last["assignment"])
-        commands.record(self.repo, None, auto_round=True, why="Narrow fix.")
+        commands.record(self.repo, None, auto_round=True, why="Corrected the remaining issue.")
         self.finish(late["task"], {"outcome": "succeeded", "verdict": "fail", "findings": [
             {"path": "a.py", "required": True, "basis": "a", "text": f"new {index}"} for index in range(2)]})
         commands.accept(self.repo, None, late["assignment"])
-        fix = self.refused("review_cap", self.review).fix
-        self.assertIn("only while one or two required findings are open", fix)
-        self.assertIn("only j3w1", fix)
-        pending = commands.status(self.repo, None, remote=False, typed=True)["pending_decisions"]
-        self.assertEqual([row["kind"] for row in pending], ["review_cap"])
+        self.commit({"a.py": "4\n"})
+        self.assertEqual(self.review("pass")["verdict"], "pass")
 
-    def test_a_reopened_objective_counts_the_open_problems_of_its_line_until_it_has_its_own_review(self):
+    def test_a_continuing_objective_with_three_findings_and_no_prior_auto_round_gets_its_one_round(self):
         self.at_person_decides(self.findings(3))
         commands.drop(self.repo, None, why="reopen")
         commands.open_(self.repo, text="Continue", objective="child", continues="widget", criteria=["it works"])
-        self.assertEqual(self.rounds()["auto_round_left"], 0)
-        commands.record(self.repo, None, decision="One more round.", words=WORDS)
-        self.commit({"a.py": "4\n"})
-        self.review("fail", self.findings(1))
-        self.assertEqual(self.rounds()["auto_round_left"], 0)
-        self.commit({"a.py": "5\n"})
-        self.review("fail", [{"path": "a.py", "required": True, "basis": "a1.1", "text": "still wrong"}])
         self.assertEqual(self.rounds()["auto_round_left"], 1)
+        commands.record(self.repo, None, auto_round=True, why="Corrected all three findings.")
+        self.commit({"a.py": "4\n"})
+        self.assertEqual(self.review("pass")["verdict"], "pass")
 
     def fail_twice(self, count=1):
         """Fail two rounds with `count` open problems on a.py and the re-scope unused."""
@@ -1481,26 +1409,21 @@ class AfterTwoFailuresTests(CoreCase):
         def unavailable(rescope_left=1):
             rounds = self.rounds()
             self.assertEqual((rounds["rescope_left"], rounds["auto_round_left"]), (rescope_left, 0))
-            self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Narrow.")
+            self.refused("auto_round_unavailable", commands.record, self.repo, None, auto_round=True, why="Corrected.")
 
         self.commit({"a.py": "0\n"})
         self.review("fail", self.findings(1))
-        unavailable()                                                       # one finding, but below the cap
+        unavailable()                                                       # below the cap
         self.fail_again("1\n")
         self.assertEqual(self.rounds()["auto_round_left"], 1)
+        fix = self.refused("review_cap", self.review).fix
+        self.assertLess(fix.index("--auto-round"), fix.index("--scope"))
         self.write_routes(ROUTES + "review_auto_round: false\n")
         unavailable()
         self.write_routes(ROUTES + "review_auto_round: true\n")
-        for row in commands.status(self.repo, None, remote=False)["open_required_findings"]:
-            commands.record(self.repo, None, waive=row.split()[0], why="accepted", words=WORDS)
-        unavailable()                                                       # nothing is open
-        commands.drop(self.repo, None, why="next case")
-        commands.open_(self.repo, text="Three", objective="three", criteria=["it works"])
-        self.fail_twice(3)
-        unavailable()
-        fix = self.refused("review_cap", self.review).fix
-        self.assertIn("--scope", fix)
-        self.assertNotIn("--auto-round", fix)
+        commands.drop(self.repo, None, why="done")
+        self.assertEqual(self.rounds("widget")["auto_round_left"], 0)
+        self.refused("objective_closed", commands.record, self.repo, "widget", auto_round=True, why="After drop.")
 
     def test_an_ordinary_review_that_fails_after_the_re_scope_still_counts(self):
         self.commit({"a.py": "early\n"})

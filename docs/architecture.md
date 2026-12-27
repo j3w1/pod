@@ -786,7 +786,7 @@ granted, used or settled, and the next review may not start after a pass (see Re
 the preferences).
 
 When the project's own rules forbid the automatic extra round for this change while
-`auto_round_left` is 1, `pod record --auto-round-not-allowed WHY` gives up this objective's
+`auto_round_left` is 1, `pod record --auto-round-not-allowed WHY` gives up this line of work's
 automatic round without allowing a review or clearing any failed review (see Review rounds under
 the preferences). With the re-scope already used or given up, the `review_cap` decision is then
 pending with its failed reviews; with the re-scope left, `--scope` and `--nothing-to-cut` work as
@@ -941,23 +941,23 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   recorded. Below the cap a decision with words is recorded with an empty `cleared` list and clears
   nothing; decisions already recorded keep what they cleared. A decision recorded
   before 0.23.17 names nothing, so it clears the failed reviews of its line of work recorded
-  strictly before it. When `review_auto_round: true` is set by the person, once per objective
+  strictly before it. When `review_auto_round: true` is set by the person, once per line of work
   at the cap (`failed >= review_cap`, using lineage counting), whether or not the re-scope was
-  used, while one or two required findings are open on the candidate, the coordinator may run
+  used and whatever the number of open findings, the coordinator may run
   `pod record --auto-round --why "<why>"` on its own (`why` stripped,
-  non-empty, ≤600 characters, appending an `auto_round` fact with
+  non-empty, ≤600 characters, stating what was corrected, appending an `auto_round` fact with
   `authority: "review_auto_round preference"`) to allow one review assignment at the cap.
   Under the exact same eligibility (while `auto_round_left` is 1, on its own, by the owning
   coordinator, with a stripped non-empty reason ≤600 characters), when the project's own rules
   forbid the automatic round for this change, the coordinator may run
-  `pod record --auto-round-not-allowed "<why>"`. It appends the objective's `auto_round` fact
+  `pod record --auto-round-not-allowed "<why>"`. It appends an `auto_round` fact
   with `not_allowed: true`, never allows a review, clears no failed review and leaves the re-scope
-  unchanged; afterwards `auto_round_left` is 0 for that objective and both `--auto-round` and
-  `--auto-round-not-allowed` refuse with `auto_round_unavailable`.
-  Eligibility, the `auto_round` append and the binding read only that objective's own log under
-  that objective's own lock (plus the Run lock); a continuation is a new objective and may use its
-  own automatic round, and a dropped objective's pending bound review does not affect any other
-  objective. The next review dispatch at the cap on that objective is marked on its assignment
+  unchanged. An `auto_round` fact—used, unused or given up—in any objective of the same line of
+  work leaves `auto_round_left` at 0 across that line, and both `--auto-round` and
+  `--auto-round-not-allowed` refuse with `auto_round_unavailable` naming the objective that had it;
+  a dropped objective's unused or pending grant does not start a review on another objective or
+  report one as still running there.
+  The next review dispatch at the cap on the objective that recorded the grant is marked on its assignment
   record with `auto_round` naming that fact (`<log>#<n>`): while that assignment is pending, any
   other review dispatch at the cap is refused with `review_cap` (saying the automatic round's
   review is still running); it frees the allowance only when void (start failed, unresolved start
@@ -972,20 +972,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   recorded in a continuing objective while that review still runs in the earlier one, its failure does
   count: that line of work gets one round fewer, never one more. `auto_round_left` is 1
   exactly when `--auto-round` would be accepted, so it is 0 below the cap and once the objective
-  has ended. With no required finding open, or more than two,
-  `auto_round_left` is 0, `--auto-round` is refused, a round already granted does not start, and
-  the way on is the re-scope if it is left, or the person, whose decision for one more round works whatever the number. A
-  finding whose `basis` names another open finding is the same problem and counts once. An
-  objective with no counting review of its own counts the open findings of the nearest objective it
-  continues that has one, and of none further back, judged on the new objective's candidate. What a
-  review that does not count left open in the new objective, or in one between the two, counts with
-  them. The refusal names the objectives the problems come from, because `pod status` of the new one
-  lists only its own. When none it continues has a
-  counting review, it counts those of its whole line of work. A folder
-  objective has no candidate, so it never has an automatic round. A late
+  has ended. A late
   failure from a review dispatched before `auto_round` counts as an ordinary failure without
-  spending or blocking it. Any second `--auto-round` on the objective (or calling it when the
-  preference is false or below the cap) is refused with `auto_round_unavailable`. Raising
+  spending or blocking it. Any second `--auto-round` or `--auto-round-not-allowed` on the line of
+  work (or calling it when the preference is false or below the cap) is refused with
+  `auto_round_unavailable`. Raising
   `review_cap` in `config.yaml` is the person's explicit edit and allows further rounds up to the
   new cap as usual. Before 0.23.18 the count followed the whole source issue. Known limit: two
   objectives open at once that continue the same line each fold under their own lock, so a
@@ -1010,11 +1001,11 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
   Several reviews may start before the first of them is settled, as below the cap. A pass and a failure in the same second in two logs stay refused. A
   carried pass never opens this way. Neither does a folder review, which reads no commit.
   Otherwise a review dispatch at the cap is
-  refused with `review_cap`. Its fix names two ways on, to split the job or to cut it to the parts
+  refused with `review_cap`. While the automatic round is left, its fix names `--auto-round` and
+  `--auto-round-not-allowed` first. It also names two ways on, to split the job or to cut it to the parts
   that passed, and lists those paths: the changed paths a review covers and no open required
   finding touches. While an open finding has a location that is no file of the change, none is
-  listed. It also names the re-scope when it is left, `--auto-round` and
-  `--auto-round-not-allowed` when the automatic round is left, and
+  listed. It also names the re-scope when it is left, and
   `--nothing-to-cut` when the re-scope is left and no automatic round is; where it sends the
   question to the person, it also names the wait to record, `--wait owner:<card id>`;
   while the automatic round's review runs, it says so and names the re-scope if it is left. A review

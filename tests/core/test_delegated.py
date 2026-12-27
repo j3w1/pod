@@ -599,18 +599,7 @@ else:
         # Below the cap.
         refused("auto_round_unavailable")
 
-        # At the cap with 0 open required findings.
-        self.commit({"a.py": "no-findings"})
-        self.review("fail", [])
-        refused("auto_round_unavailable")
-
-        # At the cap with >2 open required findings.
-        commands.record(self.repo, "widget", scope="Reset for >2 findings check.")
-        self.commit({"a.py": "three-findings"})
-        self.review("fail", [{"path": "a.py", "required": True, "text": f"Problem {n}."} for n in range(3)])
-        refused("auto_round_unavailable")
-
-        # Fresh objective with 1 open required finding at the cap.
+        # At the cap with 1 open required finding.
         commands.drop(self.repo, "widget", why="next")
         commands.open_(self.repo, text="widget2", objective="widget2", criteria=["it works"])
         self.commit({"a.py": "one-finding"})
