@@ -7,9 +7,11 @@ covered by an applicable completed review, by a reviewer who changed nothing, th
 required finding on that path.
 """
 
+from datetime import datetime
 from pathlib import Path
 import posixpath
 import re
+import stat
 
 from . import gitio
 from .errors import PodError
@@ -23,6 +25,36 @@ LINES = rf"\s*{_SPAN}(?:(?:{_BETWEEN}){_SPAN})*\s*"   # 12, 12-18, 12,40 or 12-1
 LINE_COLUMN = rf"{_NUMBER}:{_NUMBER}"
 _EXTENSION = r"[^/]\.[A-Za-z]\w*$"
 _ANCHOR = r"#L\d[\dLC-]*$|\.[A-Za-z]\w*#(?!.*\.[A-Za-z]\w*$)"   # a.py#L3 or a.md#usage, and not C#.md
+
+
+def checkout_predates_acceptance(place: Path, accepted: str | None) -> bool:
+    try:
+        at = datetime.fromisoformat(accepted)
+        marker = (place / ".git").lstat()
+    except (TypeError, ValueError, OSError):
+        return False
+    if at.tzinfo is None or not stat.S_ISREG(marker.st_mode):
+        return False
+    second = int(at.timestamp()) * 1_000_000_000
+    return max(marker.st_mtime_ns, marker.st_ctime_ns) < second
+
+
+def shared_checkout_branch(place: Path, head: str) -> bool:
+    ref = gitio.git(place, "symbolic-ref", "--quiet", "HEAD", check=False).stdout.decode(errors="surrogateescape").rstrip("\n")
+    return ref.startswith("refs/heads/") and gitio.known(place, ref) == head
+
+
+def copied_checkout_reason(place: Path, head: str, result: dict, safe: list[str], terminal: str) -> str | None:
+    integrated_at = result.get("integrated_at")
+    if (result.get("decision") != "integrated" or result.get("contained") is not True
+            or result.get("commit") != head or not integrated_at or not shared_checkout_branch(place, head)
+            or not any(gitio.is_ancestor(place, integrated_at, commit) for commit in safe)):
+        return "it holds commits that were not delivered"
+    if terminal not in ("retained", "reclaimable"):
+        return "its worker's terminal is no longer held"
+    if not checkout_predates_acceptance(place, result.get("at")):
+        return "its Git marker could not be proved older than acceptance"
+    return None
 
 
 def checks(state: State, tree: str) -> list[dict]:

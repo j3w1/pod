@@ -50,6 +50,28 @@ def _inside(folder: str):
     return lambda info: folder in (info.get("worktree"), *(info.get("folders") or []))
 
 
+def investigation_checkout_claim(place: Path) -> str | None:
+    """Read the actual worktrees of investigations that can still take a follow-up."""
+    try:
+        for path in log.every():
+            other = fold(log.read(path))
+            if not other.entries or other.closed:
+                continue
+            dispatches = {row.get("dispatch") for row in other.assignments.values()
+                          if row["role"] == "investigate" and not row.get("void")
+                          and not (row.get("worktree") or "").startswith("new-")}
+            if not dispatches:
+                continue
+            workers = {row["dispatch"]: row.get("worktree") for row in orca.workers(other.objective["run"])}
+            if any(not workers.get(item) for item in dispatches):
+                return f"objective {other.id}'s investigation worktrees could not be read"
+            if any(Path(workers[item]).resolve() == place.resolve() for item in dispatches):
+                return f"objective {other.id} uses it for investigation follow-up"
+    except UNREADABLE:
+        return "another objective's investigation worktrees could not be read"
+    return None
+
+
 def _using(target: Path, uses) -> list[str]:
     """The other open objectives a test holds for. A log that cannot be read counts as open and as using everything."""
     found = []

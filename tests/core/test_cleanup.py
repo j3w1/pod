@@ -2,10 +2,11 @@
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from pod import cleanup, cli, commands, gate, orca, proof
+from pod import cli, commands, gate, orca, proof
 from pod.state import fold
 from tests.core.test_gate import GateCase
 from tests.support import ROOT
@@ -24,14 +25,22 @@ class CleanupCase(GateCase):
         self.git(place, "commit", "-q", "-m", "worker change")
         commit = self.git(place, "rev-parse", "HEAD")
         self.finish(started["task"], {"outcome": "succeeded", "commit": commit})
-        if integrate:
-            if copied:
-                self.git(self.repo, "cherry-pick", "--no-commit", commit)
-                self.git(self.repo, "commit", "-qm", "Copy worker change")
-            else:
-                self.git(self.repo, "merge", "-q", "--no-edit", commit)
+        if integrate and copied:
+            self.copy_and_accept(place, started["assignment"])
+        elif integrate:
+            self.git(self.repo, "merge", "-q", "--no-edit", commit)
             commands.accept(self.repo, None, started["assignment"], integrated=self.git(self.repo, "rev-parse", "HEAD"))
         return place, started["assignment"]
+
+    def copy_and_accept(self, place: Path, assignment: str, *, accepted_second: int | None = None):
+        self.git(self.repo, "cherry-pick", "--no-commit", self.git(place, "rev-parse", "HEAD"))
+        self.git(self.repo, "commit", "-qm", "Copy worker change")
+        if accepted_second is None:
+            marker = (place / ".git").stat()
+            accepted_second = max(marker.st_ctime_ns, marker.st_mtime_ns) // 1_000_000_000 + 1
+        accepted = datetime.fromtimestamp(accepted_second, timezone.utc).isoformat().replace("+00:00", "Z")
+        with patch("pod.log.now", return_value=accepted):
+            commands.accept(self.repo, None, assignment, integrated=self.git(self.repo, "rev-parse", "HEAD"))
 
     def finished(self):
         """Review, meet the criteria, push and authorize: everything but the delivery itself."""
@@ -53,50 +62,56 @@ class CleanupCase(GateCase):
 
 
 class CleanupTests(CleanupCase):
-    def test_closure_keeps_a_delivered_detached_checkout_advanced_during_release(self):
-        place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"])
+    def test_closure_keeps_a_copied_checkout_after_release_and_failed_removal(self):
+        place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"], copied=True)
         self.git(self.repo, "push", "-q", "origin", "HEAD:main")
-        self.git(place, "switch", "--detach")
-        release = cleanup._release
+        self.set_orca(removal_fails=True)
+        first = commands.drop(self.repo, "issue-5", why="test closure")
+        self.assertIn("Orca did not remove it", first["cleanup"]["kept"][0])
+        self.assertTrue(first["cleanup"]["released"])
+        self.set_orca(removal_fails=False)
+        again = commands.drop(self.repo, "issue-5", why="test closure")
+        self.assertIn(f"worktree {place}: its worker's terminal is no longer held", again["cleanup"]["kept"])
+        self.assertEqual(self.orca()["removal_attempts"], 1)
+        self.assertTrue(place.exists())
 
-        def advance_while_releasing(dispatch):
-            problem = release(dispatch)
-            self.git(place, "commit", "--allow-empty", "-qm", "New detached work")
-            return problem
-
-        with patch("pod.cleanup._release", side_effect=advance_while_releasing):
-            reply = commands.drop(self.repo, "issue-5", why="test closure")
-        self.assertIn("the checkout changed before removal", reply["cleanup"]["kept"][0])
-        self.assertNotIn("removed", reply["cleanup"])
-        self.assertEqual(self.git(place, "log", "-1", "--format=%s"), "New detached work")
-
-    def test_closure_keeps_a_detached_checkout_committed_during_the_claim_scan(self):
-        place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"])
+    def test_closure_keeps_a_recreated_checkout_with_a_marker_in_the_acceptance_second(self):
+        place, assignment = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        head = self.git(place, "rev-parse", "HEAD")
+        self.git(self.repo, "worktree", "remove", str(place))
+        self.git(self.repo, "worktree", "add", "-qb", "replacement", str(place), head)
+        marker = (place / ".git").stat()
+        second = max(marker.st_mtime_ns, marker.st_ctime_ns) // 1_000_000_000
+        self.copy_and_accept(place, assignment, accepted_second=second)
         self.git(self.repo, "push", "-q", "origin", "HEAD:main")
-        self.git(place, "switch", "--detach")
-        (place / "one.py").write_text("unpublished\n")
-        self.git(place, "add", "one.py")
-        read_claim = cleanup.fold
-        advanced = False
+        reply = commands.drop(self.repo, "issue-5", why="test closure")
+        self.assertIn(f"worktree {place}: its Git marker could not be proved older than acceptance", reply["cleanup"]["kept"])
+        self.assertEqual(self.git(place, "branch", "--show-current"), "replacement")
+        self.assertEqual(self.orca().get("releases", 0), 0)
 
-        def commit_while_scanning(entries):
-            nonlocal advanced
-            if not advanced:
-                self.git(place, "commit", "-qm", "Save detached work")
-                advanced = True
-            return read_claim(entries)
-
-        with patch("pod.cleanup.fold", side_effect=commit_while_scanning):
-            reply = commands.drop(self.repo, "issue-5", why="test closure")
-        self.assertIn(f"worktree {place}: it holds commits that were not delivered", reply["cleanup"]["kept"])
-        self.assertEqual(self.git(place, "log", "-1", "--format=%s"), "Save detached work")
+    def test_closure_keeps_a_copied_checkout_another_run_can_follow_up_in(self):
+        place, _ = self.worker({"one.py": "a\n"}, paths=["one.py"], copied=True)
+        self.git(self.repo, "push", "-q", "origin", "HEAD:main")
+        elsewhere = self.tmp / "investigation"
+        self.git(self.repo, "worktree", "add", "-qb", "investigation", str(elsewhere), "main")
+        with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_other"}):
+            commands.open_(elsewhere, text="Investigate", objective="investigation", delivery=False)
+            look = commands.dispatch(place, "investigation", role="investigate", title="look", spec="Read.")
+            self.finish(look["task"], {"outcome": "succeeded"})
+            commands.accept(elsewhere, "investigation", look["assignment"])
+            orca.call("orchestration", "worker-release", "--dispatch", look["dispatch"])
+        reply = commands.drop(self.repo, "issue-5", why="test closure")
+        self.assertIn(f"worktree {place}: objective investigation uses it for investigation follow-up", reply["cleanup"]["kept"])
+        with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_other"}):
+            follow = commands.dispatch(elsewhere, "investigation", follow_up=look["assignment"], spec="Look again.")
+        self.assertTrue(place.exists())
+        self.assertEqual(self.orca()["workers"][follow["dispatch"]]["resource"]["worktreeId"].partition("::")[2], str(place))
 
     def test_closure_and_retry_remove_copied_checkouts_but_keep_their_branches(self):
         first, _ = self.worker({"first.py": "a\n"}, paths=["first.py"], copied=True)
         second, _ = self.worker({"second.py": "b\n"}, paths=["second.py"], copied=True)
         branches = {self.git(place, "branch", "--show-current"): self.git(place, "rev-parse", "HEAD")
                     for place in (first, second)}
-        first_result = self.git(first, "rev-parse", "HEAD")
         self.assertTrue(first.exists() and second.exists())
         self.finished()
         self.set_orca(open_terminals={str(second): [{"handle": "term_person"}]})
@@ -108,9 +123,6 @@ class CleanupTests(CleanupCase):
         self.assertFalse(first.exists() or second.exists())
         for branch, commit in branches.items():
             self.assertEqual(self.git(self.repo, "rev-parse", branch), commit)
-        self.git(self.repo, "worktree", "add", "-qb", "recovered", str(first), first_result)
-        self.assertNotIn("cleanup", gate.deliver(self.repo, None))
-        self.assertEqual(self.git(first, "branch", "--show-current"), "recovered")
 
     def test_closure_keeps_copied_work_without_the_exact_result_live_integration_and_branch(self):
         detached, _ = self.worker({"detached.py": "a\n"}, paths=["detached.py"], copied=True)

@@ -613,6 +613,13 @@ An accepted builder's clean worktree also qualifies when its checked-out local b
 points to the exact recorded result, acceptance recorded containment, and the integration
 commit is reachable from a delivered commit or the target. When only that copied result
 proof qualifies the worktree, Pod keeps the branch holding the original commits.
+The builder's own terminal must still be open, and another open objective's investigation
+must not use the checkout. If Orca cannot verify an investigation's worktree, the checkout
+stays. The modification and metadata-change times on the checkout's `.git` file must predate the acceptance second,
+so Pod also keeps checkouts created in that same second. A clean checkout at the builder's
+path at acceptance, on a shared branch at the exact accepted commit, is treated as the
+accepted checkout. If removal fails after terminal release, Pod reports and keeps the
+copied checkout without retrying its removal.
 
 Orca keeps the terminal of a worker that got its own worktree open and reports it exactly like
 one a person kept open, so that terminal goes with its worktree and is released only when the
@@ -623,8 +630,8 @@ Orca's to release, a worktree with uncommitted, untracked or undelivered work or
 anyone else, and anything Orca cannot be read about are left exactly as they are and named
 with the reason. This cleanup never considers the objective's own worktree and branch (see "What goes with an
 objective") or anything belonging to another objective. A removal that fails says
-what remains and never changes the delivery; `pod deliver` (or `pod drop` for a dropped
-objective) run again tries again. The only record is one cleanup effect, an intent and its
+what remains and preserves the delivery. Rerunning `pod deliver` or `pod drop` retries
+eligible cleanup. The only record is one cleanup effect, an intent and its
 outcome, saying what was released and removed. There is no cleanup command, plan, state or
 host dependency; a host that manages worktrees itself still reads `pod status --all --json`,
 in which a closed or dropped objective holds nothing.
