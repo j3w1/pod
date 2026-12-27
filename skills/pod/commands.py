@@ -2467,6 +2467,11 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                 settled_dispatch = False
         if settled_dispatch:
             capacity.wake(settled=(row["dispatch"],) if row.get("dispatch") else ())
+        if writes and fact["decision"] == "integrated" and integrated:
+            try:
+                output.update(cleanup.tidy(writer, root, fold(writer.entries), target_head=_target_head(root, state)))
+            except (PodError, OSError) as exc:
+                output["cleanup"] = {"kept": [f"cleanup could not finish ({getattr(exc, 'code', type(exc).__name__)})"]}
         return output
 
 

@@ -121,8 +121,10 @@ every changed path needs a passing review by a worker that changed nothing.
 - A new conversation runs `pod resume` in the worktree or folder; only its Orca Run's current
   coordinator can change the objective.
 - An objective closes once merged with no open criterion. Ending it releases finished workers and
-  removes clean, delivered worktrees Orca made; handle any kept ones and rerun, or leave them,
-  never forcing removal.
+  removes safe, clean worktrees Orca made. Accepting an integrated builder also tidies accepted
+  builders while the objective stays open. Copied work qualifies when the worktree still holds
+  exactly the accepted result and its verified integration is reachable from the objective branch,
+  delivered work or the target. A later integrated acceptance or closure retries failed cleanup.
 - Leave the issue's text and boxes alone while open: Pod ticks each proved criterion and comments
   its evidence from `--why` or the facts. A box that is no criterion may be ticked without adding
   words; put notes in a comment, because words added to the text keep the issue open.

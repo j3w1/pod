@@ -1,17 +1,7 @@
-"""Leave the environment clean when an objective ends, using only what Orca and Git already do.
+"""Tidy integrated builders on acceptance and finished workers at closure.
 
-Pod keeps no list of resources and plans nothing. When an objective closes or is dropped it
-reads its workers from Orca and asks Orca to release each finished worker's terminal and to
-remove each worktree the objective itself asked Orca to create. Git decides whether a worktree
-is disposable: its tree is clean and every commit it holds was delivered or is on the target.
-Anything running, unproven, kept open, changed, unmerged, shared or unreadable is left exactly
-as it is and named with the reason. A removal that fails changes nothing about the delivery;
-running the same command again tries again.
-
-Orca keeps the terminal of a worker that got its own worktree open by default and reports it
-exactly as it reports one a person kept open. Such a terminal therefore goes with its worktree:
-it is released only when the worktree itself may be removed, and the worktree is removed only
-after Orca confirms the release. In any other worktree a kept terminal is never released.
+Orca proves ownership and release. Git checks cleanliness and a reachable delivery or integration.
+Unsafe work stays and is named. The next integrated acceptance or closure retries failures.
 """
 
 from pathlib import Path
@@ -21,19 +11,23 @@ from .errors import PodError
 from .state import State, fold
 
 
-def tidy(writer, root: Path, state: State, *, target_head: str | None, again: str) -> dict:
-    """Release and remove what this objective created and no longer needs. Never raises."""
+def tidy(writer, root: Path, state: State, *, target_head: str | None, again: str | None = None) -> dict:
     run = state.objective.get("run")
-    rows = [row for row in state.assignments.values() if row.get("dispatch")]
+    results = {row["id"]: state.result(row["id"]) or {} for row in state.assignments.values() if row.get("dispatch")}
+    rows = [row for ident, row in state.assignments.items() if ident in results
+            and (again or (row["role"] == "implement" and results[ident].get("decision") == "integrated"))]
     if not run or not rows:
         return {}
-    retry = f"run `{again}` again to finish cleaning up; the delivery itself is unaffected"
+    retry = {"next": f"run `{again}` again to finish cleaning up; the delivery itself is unaffected"} if again else {}
     try:
         workers = {row["dispatch"]: row for row in orca.workers(run)}
     except PodError as exc:
-        return {"cleanup": {"kept": [f"everything: Orca could not be read ({exc.code})"]}, "next": retry}
+        return {"cleanup": {"kept": [f"everything: Orca could not be read ({exc.code})"]}, **retry}
     delivered = [effect["intent"]["head"] for effect in state.merges() if state.merged(effect)]
     safe = delivered + ([target_head] if target_head else [])
+    branch = state.objective.get("branch")
+    branch_head = gitio.known(root, f"refs/heads/{branch}") if branch else None
+    integration_heads = safe + ([branch_head] if branch_head else [])
     settled = []
     release, remove, kept = [], {}, []
     for row in rows:
@@ -41,7 +35,8 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
         name = f"{row['id']} ({row['title'][:40]})"
         if worker and orca.start_attempt_settled(worker):
             settled.append(row["dispatch"])
-        if worker is None or orca.live(worker) or (not _finished(worker) and not (state.result(row["id"]) or {}).get("runtime_ended")):
+        result = results[row["id"]]
+        if worker is None or orca.live(worker) or (not _finished(worker) and not result.get("runtime_ended")):
             kept.append(f"{name}: " + ("Orca does not list it" if worker is None else "still running" if orca.live(worker)
                                        else f"Orca does not show that it finished ({worker['status']}, {worker['state']})"))
             continue
@@ -51,12 +46,13 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
             reason = (None if worker["owned"] and worker["terminal"] in ("reclaimable", "retained", "released")
                       else "its worker's terminal is not Orca's to release" if not worker["owned"]
                       else f"its worker's terminal is {worker['terminal'] or 'in an unknown state'}")
-            reason = reason or _why_keep(Path(place), safe, worker, list(workers.values()), state.id)
+            head = gitio.known(Path(place), "HEAD") if not reason else None
+            reason = reason or _why_keep(Path(place), head, safe if again else (), integration_heads,
+                                         result, worker, workers.values(), state.id)
             if reason:
                 kept.append(f"worktree {place}: {reason}")
             else:               # its terminal goes with it: released first, and the worktree only if that succeeds
-                remove[place] = (gitio.branch(Path(place)), gitio.commit(Path(place)),
-                                 row["dispatch"] if worker["terminal"] != "released" else None)
+                remove[place] = (gitio.branch(Path(place)), head, row["dispatch"] if worker["terminal"] != "released" else None)
             continue
         if worker["terminal"] == "reclaimable" and worker["owned"]:
             release.append(row["dispatch"])
@@ -84,6 +80,8 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
             if problem:
                 raise PodError("release", f"its worker's terminal was not released: {problem}")
             released += [dispatch] if dispatch else []
+            if gitio.known(Path(place), "HEAD") != head:
+                raise PodError("worktree_changed", "its HEAD changed during cleanup")
             orca.call("worktree", "rm", "--worktree", f"path:{place}")     # never forced: Orca and Git refuse what is not clean
             removed.append(place)
         except PodError as exc:
@@ -98,16 +96,14 @@ def tidy(writer, root: Path, state: State, *, target_head: str | None, again: st
     if settled:
         capacity.wake(settled=settled)
     result = {"cleanup": {key: value for key, value in (("released", released), ("removed", removed), ("kept", kept)) if value}}
-    return {**result, "next": retry} if failed else result
+    return {**result, **retry} if failed else result
 
 
 def _finished(worker: dict) -> bool:
-    """Whether Orca positively shows the worker reported and ended. A stopped or abandoned one proves nothing."""
     return worker["status"] == "completed" and worker["state"] in ("succeeded", "failed")
 
 
 def _release(dispatch: str) -> str | None:
-    """Ask Orca to release one worker's terminal. Returns why it is not released, read from Orca's own receipt."""
     try:
         state = orca.call("orchestration", "worker-release", "--dispatch", dispatch).get("state")
     except PodError as exc:
@@ -115,8 +111,8 @@ def _release(dispatch: str) -> str | None:
     return None if state == "released" else f"Orca reports it {state or 'in an unknown state'} after the release was asked"
 
 
-def _why_keep(place: Path, safe: list[str], worker: dict, workers: list, objective: str) -> str | None:
-    """Why a worker worktree must stay, or None when Git, Orca and Pod's own logs show nothing would be lost."""
+def _why_keep(place: Path, head: str | None, safe, integration_heads: list[str], result: dict,
+              worker: dict, workers, objective: str) -> str | None:
     try:
         if any(other is not worker and other.get("worktree") == str(place) and not _finished(other) for other in workers):
             return "another worker is using it"
@@ -126,8 +122,12 @@ def _why_keep(place: Path, safe: list[str], worker: dict, workers: list, objecti
                 return f"objective {claim.id} works in it"
         if gitio.dirty(place):
             return "it has uncommitted or untracked files"
-        head = gitio.commit(place)
-        if not any(gitio.is_ancestor(place, head, commit) for commit in safe):
+        if head is None:
+            return "its HEAD could not be read"
+        integrated = (result.get("decision") == "integrated" and result.get("contained") is True
+                      and head == result.get("commit") and (at := result.get("integrated_at"))
+                      and any(gitio.is_ancestor(place, at, commit) for commit in integration_heads))
+        if not integrated and not any(gitio.is_ancestor(place, head, commit) for commit in safe):
             return "it holds commits that were not delivered"
         open_ = orca.call("terminal", "list", "--worktree", f"path:{place}").get("terminals")
         if not isinstance(open_, list) or any(not isinstance(item, dict) or not item.get("handle") for item in open_):

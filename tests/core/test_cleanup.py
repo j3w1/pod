@@ -1,8 +1,9 @@
-"""Cleanup after an objective ends: only what it created, only when Git and Orca show it is safe."""
+"""Cleanup when accepting a builder or ending the objective."""
 
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 from pod import cli, commands, gate, proof
 from pod.state import fold
@@ -11,11 +12,15 @@ from tests.support import ROOT
 
 
 class CleanupCase(GateCase):
-    def worker(self, files: dict, *, paths: list[str], integrate: bool = True) -> tuple[Path, str]:
-        """An implementer in a worktree Orca made for it. Returns the worktree and its assignment."""
+    def start_builder(self, paths: list[str]) -> tuple[Path, dict]:
         started = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do.", paths_=paths,
                                     worktree="new-child")
         place = Path(self.orca()["workers"][started["dispatch"]]["resource"]["worktreeId"].partition("::")[2])
+        return place, started
+
+    def worker(self, files: dict, *, paths: list[str], integrate: bool = True) -> tuple[Path, str]:
+        """Write a result, optionally accepting it as an older Pod would, for closure tests."""
+        place, started = self.start_builder(paths)
         for name, text in files.items():
             (place / name).parent.mkdir(parents=True, exist_ok=True)
             (place / name).write_text(text)
@@ -24,9 +29,18 @@ class CleanupCase(GateCase):
         commit = self.git(place, "rev-parse", "HEAD")
         self.finish(started["task"], {"outcome": "succeeded", "commit": commit})
         if integrate:
-            self.git(self.repo, "merge", "-q", "--no-edit", commit)
-            commands.accept(self.repo, None, started["assignment"], integrated=self.git(self.repo, "rev-parse", "HEAD"))
+            with patch("pod.cleanup.tidy", return_value={}):
+                self.accept_work(place, started["assignment"])
         return place, started["assignment"]
+
+    def accept_work(self, place, assignment, *, copied=False):
+        commit = self.git(place, "rev-parse", "HEAD")
+        if copied:
+            self.git(self.repo, "cherry-pick", "--no-commit", commit)
+            self.git(self.repo, "commit", "-q", "-m", "Copy worker change")
+        else:
+            self.git(self.repo, "merge", "-q", "--no-edit", commit)
+        return commands.accept(self.repo, None, assignment, integrated=self.git(self.repo, "rev-parse", "HEAD"))
 
     def finished(self):
         """Review, meet the criteria, push and authorize: everything but the delivery itself."""
@@ -45,6 +59,128 @@ class CleanupCase(GateCase):
 
     def cleanups(self):
         return [entry for entry in self.entries("issue-5") if entry.get("effect") == "cleanup"]
+
+
+class AcceptanceCleanupTests(CleanupCase):
+    def test_accept_removes_merged_and_copied_builders_while_objective_stays_open(self):
+        for copied in (False, True):
+            with self.subTest(copied=copied):
+                place, assignment = self.worker({f"src/{copied}.py": "a\n"}, paths=["src"], integrate=False)
+                commit = self.git(place, "rev-parse", "HEAD")
+                branch = self.git(place, "branch", "--show-current")
+                reply = self.accept_work(place, assignment, copied=copied)
+                state = fold(self.entries("issue-5"))
+                self.assertFalse(state.closed)
+                self.assertTrue(state.result(assignment)["contained"])
+                self.assertEqual(reply["cleanup"], {"removed": [str(place)],
+                                                    "released": [state.assignments[assignment]["dispatch"]]})
+                self.assertFalse(place.exists())
+                self.assertEqual(self.git(self.repo, "branch", "--list", branch), "")
+                if copied:
+                    self.assertNotEqual(state.result(assignment)["integrated_at"], commit)
+
+    def test_end_and_repeat_recognize_copied_work_on_the_target(self):
+        one, a1 = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        two, a2 = self.worker({"two.py": "b\n"}, paths=["two.py"], integrate=False)
+        with patch("pod.cleanup.tidy", return_value={}):
+            self.accept_work(one, a1, copied=True)
+            self.accept_work(two, a2, copied=True)
+        self.git(self.repo, "push", "-q", "origin", "HEAD:main")
+        self.git(self.repo, "switch", "--detach", "HEAD")
+        self.git(self.repo, "branch", "-D", "work")
+        self.set_orca(open_terminals={str(two): [{"handle": "term_person"}]})
+        first = commands.drop(self.repo, "issue-5", why="already on target")
+        self.assertEqual(first["cleanup"]["removed"], [str(one)])
+        self.assertIn(f"worktree {two}: a terminal other than its worker's is open in it", first["cleanup"]["kept"])
+        self.set_orca(open_terminals={})
+        again = commands.drop(self.repo, "issue-5", why="already on target")
+        self.assertEqual(again["cleanup"]["removed"], [str(two)])
+
+    def test_accept_keeps_an_uncontained_result_and_an_integration_that_is_no_longer_reachable(self):
+        uncontained, a1 = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        before = self.git(self.repo, "rev-parse", "HEAD")
+        reply = commands.accept(self.repo, None, a1, integrated=before)
+        reason = "it holds commits that were not delivered"
+        self.assertIn(f"worktree {uncontained}: {reason}", reply["cleanup"]["kept"])
+        copied, a2 = self.worker({"two.py": "b\n"}, paths=["two.py"], integrate=False)
+        self.set_orca(release_stays="retained")
+        self.accept_work(copied, a2, copied=True)
+        self.git(self.repo, "reset", "--hard", before)
+        self.set_orca(release_stays=None)
+        fresh, a3 = self.worker({"three.py": "c\n"}, paths=["three.py"], integrate=False)
+        reply = self.accept_work(fresh, a3)
+        self.assertEqual(reply["cleanup"]["removed"], [str(fresh)])
+        self.assertIn(f"worktree {copied}: {reason}", reply["cleanup"]["kept"])
+        self.assertTrue(uncontained.exists() and copied.exists())
+
+    def test_accept_keeps_dirty_work_and_a_head_past_the_result(self):
+        dirty, a1 = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        (dirty / "notes.txt").write_text("untracked\n")
+        reply = self.accept_work(dirty, a1)
+        self.assertIn(f"worktree {dirty}: it has uncommitted or untracked files", reply["cleanup"]["kept"])
+        (dirty / "notes.txt").unlink()
+        (dirty / "one.py").write_text("uncommitted\n")
+        ahead, a2 = self.worker({"two.py": "b\n"}, paths=["two.py"], integrate=False)
+        result = self.git(ahead, "rev-parse", "HEAD")
+        self.git(self.repo, "merge", "-q", "--no-edit", result)
+        (ahead / "two.py").write_text("more\n")
+        self.git(ahead, "commit", "-qam", "More work")
+        reply = commands.accept(self.repo, None, a2, integrated=result)
+        self.assertIn(f"worktree {dirty}: it has uncommitted or untracked files", reply["cleanup"]["kept"])
+        self.assertIn(f"worktree {ahead}: it holds commits that were not delivered", reply["cleanup"]["kept"])
+        self.assertTrue(dirty.exists() and ahead.exists())
+
+    def test_accept_keeps_a_shared_worktree(self):
+        busy, a1 = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        claimed, a2 = self.worker({"two.py": "b\n"}, paths=["two.py"], integrate=False)
+        visited, a3 = self.worker({"three.py": "c\n"}, paths=["three.py"], integrate=False)
+        commands.dispatch(self.repo, None, role="investigate", title="read", spec="Read it.", worktree=f"path:{busy}")
+        commands.open_(claimed, text="Follow-up in that worktree", objective="follow-up", delivery=False)
+        self.set_orca(open_terminals={str(visited): [{"handle": "term_person"}]})
+        self.accept_work(busy, a1)
+        self.accept_work(claimed, a2)
+        reply = self.accept_work(visited, a3)
+        self.assertCountEqual(reply["cleanup"]["kept"], [
+            f"worktree {busy}: another worker is using it",
+            f"worktree {claimed}: objective follow-up works in it",
+            f"worktree {visited}: a terminal other than its worker's is open in it",
+        ])
+        self.assertTrue(busy.exists() and claimed.exists() and visited.exists())
+
+    def test_accept_skips_running_and_discarded_builders_and_keeps_investigate_available(self):
+        look = commands.dispatch(self.repo, None, role="investigate", title="look", spec="Look.")
+        self.finish(look["task"], {"outcome": "succeeded"})
+        commands.accept(self.repo, None, look["assignment"])
+        running, _ = self.start_builder(["running.py"])
+        discarded, discarded_id = self.worker({"discarded.py": "a\n"}, paths=["discarded.py"], integrate=False)
+        commands.accept(self.repo, None, discarded_id, discarded=True)
+        place, assignment = self.worker({"used.py": "b\n"}, paths=["used.py"], integrate=False)
+        reply = self.accept_work(place, assignment)
+        self.assertEqual(reply["cleanup"]["removed"], [str(place)])
+        self.assertNotIn("kept", reply["cleanup"])
+        self.assertTrue(running.exists() and discarded.exists())
+        self.assertEqual(self.orca()["workers"][look["dispatch"]]["terminalState"], "reclaimable")
+        follow = commands.dispatch(self.repo, None, follow_up=look["assignment"], spec="Look again.")
+        self.assertEqual(follow["follows"], look["assignment"])
+
+    def test_an_accept_retries_after_unreadable_orca_failed_release_and_failed_removal(self):
+        one, a1 = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        two, a2 = self.worker({"two.py": "b\n"}, paths=["two.py"], integrate=False)
+        three, a3 = self.worker({"three.py": "c\n"}, paths=["three.py"], integrate=False)
+        four, a4 = self.worker({"four.py": "d\n"}, paths=["four.py"], integrate=False)
+        for place, assignment, changes, reason in (
+            (one, a1, {"fail": "worker-list"}, "Orca could not be read"),
+            (two, a2, {"fail": None, "release_stays": "retained"}, "terminal was not released"),
+            (three, a3, {"release_stays": None, "removal_fails": True}, "Orca did not remove it"),
+        ):
+            self.set_orca(**changes)
+            reply = self.accept_work(place, assignment)
+            self.assertIn(reason, "\n".join(reply["cleanup"]["kept"]))
+            self.assertEqual(reply["decision"], "integrated")
+            self.assertTrue(fold(self.entries("issue-5")).result(assignment)["contained"])
+            self.assertTrue(place.exists())
+        self.set_orca(removal_fails=False)
+        self.assertCountEqual(self.accept_work(four, a4)["cleanup"]["removed"], map(str, (one, two, three, four)))
 
 
 class CleanupTests(CleanupCase):

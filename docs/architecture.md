@@ -590,24 +590,32 @@ request shows merged into the target at the candidate, or, for a commit the obje
 work or proof for, Git shows it on the target. A withdrawal of authorization holds until the
 person authorizes again.
 
-## Cleanup when an objective ends
+## Worker cleanup
 
 Cleanup counts a worker as finished when Orca reports a completed dispatch with worker state
 `succeeded` or `failed`, or when the assignment's `result` fact contains a `runtime_ended`
 proof. Orca must still list the worker. If Orca shows it as live, cleanup keeps its terminal
 and worktree even with a recorded exit proof.
 
-Pod plans nothing and keeps no list of resources (`skills/pod/cleanup.py`). The command that
-ends an objective (`deliver`, a `record` after which no criterion is open and the objective is
-closed, or `drop`) reads the objective's workers from Orca and:
+Pod plans nothing and keeps no list of resources (`skills/pod/cleanup.py`). After recording
+an integrated builder result, `accept` tidies accepted, integrated builders while the
+objective stays open. An accepted investigation remains available for follow-up. The same
+cleanup considers every worker when `deliver`, `record` or `drop` ends the objective. It:
 
 - asks Orca to release each finished worker whose terminal it reports as
   reclaimable and still its own to release;
 - asks Orca to remove each worktree the objective itself asked Orca to create for an assignment
   (`pod dispatch --worktree new-…`), when its worker is finished, Git shows it is
-  clean and every commit it holds was delivered or is on the target, no other worker,
+  clean and its commits are safe, no other worker,
   objective or terminal is using it, and Orca has confirmed the release of its worker's
   terminal; it then deletes that worktree's branch.
+
+An accepted builder's commits are safe when its HEAD is exactly the recorded result,
+acceptance recorded that the integration contained the result, and the recorded integration
+commit remains reachable from the objective's branch, a delivered commit or the target.
+That proof applies to merged and copied work, including at closure and on retries.
+At closure a worktree whose HEAD is already reachable from a delivered commit or the
+target also passes the commit check.
 
 Orca keeps the terminal of a worker that got its own worktree open and reports it exactly like
 one a person kept open, so that terminal goes with its worktree and is released only when the
@@ -617,9 +625,9 @@ Nothing is forced. A worker without proof of completion or exit, a terminal that
 Orca's to release, a worktree with uncommitted, untracked or undelivered work or in use by
 anyone else, and anything Orca cannot be read about are left exactly as they are and named
 with the reason. This cleanup never considers the objective's own worktree and branch (see "What goes with an
-objective") or anything belonging to another objective. A removal that fails says
-what remains and never changes the delivery; `pod deliver` (or `pod drop` for a dropped
-objective) run again tries again. The only record is one cleanup effect, an intent and its
+objective") or anything belonging to another objective. A failed release, removal or
+Orca read reports what remains and preserves the acceptance or delivery. The next integrated
+builder acceptance or a closure command tries again. The only record is a cleanup effect, an intent and its
 outcome, saying what was released and removed. There is no cleanup command, plan, state or
 host dependency; a host that manages worktrees itself still reads `pod status --all --json`,
 in which a closed or dropped objective holds nothing.
