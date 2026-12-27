@@ -38,7 +38,7 @@ class ProofTests(CoreCase):
         self.review("pass", paths_=["src/b.py"])
         self.assertEqual(self.uncovered(), [])
         self.assertEqual({entry["kind"] for entry in self.entries("widget")},
-                         {"objective", "criterion", "assignment", "fact"})
+                         {"objective", "criterion", "assignment", "fact", "effect"})
 
     def test_evidence_never_qualifies_different_content(self):
         self.implement({"src/a.py": "a\n"})

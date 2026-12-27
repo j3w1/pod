@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from pod import cli, commands, gate, proof
+from pod import cleanup, cli, commands, gate, orca, proof
 from pod.state import fold
 from tests.core.test_gate import GateCase
 from tests.support import ROOT
@@ -62,6 +62,59 @@ class CleanupCase(GateCase):
 
 
 class AcceptanceCleanupTests(CleanupCase):
+    def test_cleanup_keeps_the_adopted_objective_branch(self):
+        place, assignment = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        branch = self.git(place, "branch", "--show-current")
+        commit = self.git(place, "rev-parse", "HEAD")
+        commands.record(self.repo, None, branch=branch)
+        accepted = commands.accept(self.repo, None, assignment, integrated=commit)
+        self.assertIn(f"worktree {place}: it holds the objective branch", accepted["cleanup"]["kept"])
+        dropped = commands.drop(self.repo, None, why="stop")
+        self.assertIn(f"worktree {place}: it holds the objective branch", dropped["cleanup"]["kept"])
+        self.assertTrue(place.exists())
+        self.assertEqual(self.git(self.repo, "rev-parse", branch), commit)
+        self.assertEqual(self.orca().get("releases", 0), 0)
+
+    def test_reusing_a_removed_path_does_not_give_the_old_dispatch_ownership(self):
+        place, a1 = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        self.accept_work(place, a1)
+        self.assertFalse(place.exists())
+        self.git(self.repo, "worktree", "add", "-qb", "replacement", str(place))
+        fresh, a2 = self.worker({"two.py": "b\n"}, paths=["two.py"], integrate=False)
+        reply = self.accept_work(fresh, a2)
+        self.assertEqual(reply["cleanup"]["removed"], [str(fresh)])
+        self.assertTrue(place.exists())
+        self.assertEqual(self.git(place, "branch", "--show-current"), "replacement")
+
+    def test_accept_keeps_the_worktree_of_a_finished_investigation(self):
+        place, assignment = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        look = commands.dispatch(self.repo, None, role="investigate", title="read", spec="Look.", worktree=f"path:{place}")
+        self.finish(look["task"], {"outcome": "succeeded"})
+        commands.accept(self.repo, None, look["assignment"])
+        orca.call("orchestration", "worker-release", "--dispatch", look["dispatch"])
+        reply = self.accept_work(place, assignment)
+        self.assertIn(f"worktree {place}: another worker is using it", reply["cleanup"]["kept"])
+        follow = commands.dispatch(self.repo, None, follow_up=look["assignment"], spec="Look again.")
+        self.assertTrue(place.exists())
+        self.assertEqual(self.orca()["workers"][follow["dispatch"]]["resource"]["worktreeId"].partition("::")[2], str(place))
+
+    def test_accept_rechecks_integration_after_the_terminal_release(self):
+        place, assignment = self.worker({"one.py": "a\n"}, paths=["one.py"], integrate=False)
+        before = self.git(self.repo, "rev-parse", "HEAD")
+        release = cleanup._release
+
+        def release_then_reset(dispatch):
+            problem = release(dispatch)
+            self.git(self.repo, "reset", "--hard", before)
+            return problem
+
+        with patch("pod.cleanup._release", side_effect=release_then_reset):
+            reply = self.accept_work(place, assignment, copied=True)
+        self.assertIn("its integration is no longer reachable", reply["cleanup"]["kept"][0])
+        self.assertTrue(place.exists())
+        self.assertEqual(self.orca().get("removal_attempts", 0), 0)
+        self.assertTrue(fold(self.entries("issue-5")).result(assignment)["contained"])
+
     def test_accept_removes_merged_and_copied_builders_while_objective_stays_open(self):
         for copied in (False, True):
             with self.subTest(copied=copied):

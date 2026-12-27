@@ -2469,7 +2469,9 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
             capacity.wake(settled=(row["dispatch"],) if row.get("dispatch") else ())
         if writes and fact["decision"] == "integrated" and integrated:
             try:
-                output.update(cleanup.tidy(writer, root, fold(writer.entries), target_head=_target_head(root, state)))
+                target_branch = state.objective.get("target")
+                target_head = gitio.known(root, f"refs/remotes/origin/{target_branch}") if target_branch else None
+                output.update(cleanup.tidy(writer, root, fold(writer.entries), target_head=target_head))
             except (PodError, OSError) as exc:
                 output["cleanup"] = {"kept": [f"cleanup could not finish ({getattr(exc, 'code', type(exc).__name__)})"]}
         return output
