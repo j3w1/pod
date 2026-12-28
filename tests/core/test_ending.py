@@ -1246,10 +1246,10 @@ class DeliverTests(EndingCase):
         self.pod("open", "--text", "Next job", "--objective", "two")
         with patch.object(orca, "workers", side_effect=PodError("orca_unknown", "Orca unreachable")):
             reply = self.pod("record", "-o", "issue-5", "--met", "c2", "--why", "it runs")
+        self.assertEqual(reply["ended"]["issue"], "closed")
         self.assertIn("pod record --objective issue-5", reply["next"])
-        self.set_gh(fail=[])
         again = self.pod("record", "-o", "issue-5", "--note", "finish")
-        self.assertEqual(again["ended"]["issue"], "closed")
+        self.assertEqual(again["ended"]["issue"], "already closed")
         self.assertIn(started["dispatch"], again["cleanup"]["released"])
 
     def test_with_one_of_two_boxes_ticked_by_hand_a_delivery_ticks_the_other(self):
