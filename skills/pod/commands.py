@@ -163,13 +163,13 @@ def _run_locks(run: str | None):
 def _write_objective(target: Path, *, create: bool = False, run: str | None = None, checkout: Path | None = None):
     """Acquire the objective lock first so its Run cannot change while acquiring the Run lock.
 
-    With `checkout`, also hold that Git checkout's lock between the objective and Run locks,
+    With `checkout`, also hold the main and working checkout locks between the objective and Run locks,
     in Pod's global lock order (objective < checkout < rebind < Run).
     """
     with log.writer(target, create=create) as writer:
         state = fold(writer.entries)
         run = state.objective.get("run") if writer.entries else run
-        with log.checkout_lock(checkout), _run_locks(run):
+        with ending.branch_locks(checkout), _run_locks(run):
             yield writer, state
 
 
@@ -2876,22 +2876,25 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             return state.criteria[ident]
 
         observed = None
-        if given.get("check"):
+        claims_branch = here is None and (
+            (given.get("add_criterion") and state.closed) or (given.get("branch") is not None and not state.closed))
+        if given.get("check") or claims_branch:
             # Global lock order: objective < checkout < rebind < Run.
-            # Release rebind and Run before acquiring checkout so only the objective lock is held
-            # when taking checkout, then re-validate ownership and Run binding before running CMD
-            # (so a queued check whose Run moved while waiting refuses without executing CMD),
-            # release rebind and Run again while CMD runs, and hold checkout across commit/tree
-            # capture, CMD, post-CMD re-validation and append.
+            # Recheck ownership after waiting for the checkout locks. A queued check
+            # also needs the same Run binding before it can start its command.
             locks.close()
-            checkout_locks.enter_context(log.checkout_lock(root if here is None else None))
-            with _run_locks(run):
-                if _run_binding_snapshot(_require_owner(state)) != before_owner:
-                    raise PodError(
-                        "check_stale",
-                        f"Run binding for objective {state.id} changed before the check ran, so nothing was recorded.",
-                        fix="run `pod status` and repeat `pod record --check` on the current Run binding",
-                    )
+            checkout_locks.enter_context(ending.branch_locks(root) if claims_branch else log.checkout_lock(root))
+            locks.enter_context(_run_locks(run))
+            owner = _run_binding_snapshot(_require_owner(state))
+            if given.get("check") and owner != before_owner:
+                raise PodError(
+                    "check_stale",
+                    f"Run binding for objective {state.id} changed before the check ran, so nothing was recorded.",
+                    fix="run `pod status` and repeat `pod record --check` on the current Run binding",
+                )
+        if given.get("check"):
+            # Hold checkout through capture, command, re-validation and append.
+            locks.close()
             observed = _run_check(root, given["check"])
             locks.enter_context(_run_locks(run))
             after_owner = _run_binding_snapshot(_require_owner(state))

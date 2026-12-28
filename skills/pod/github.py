@@ -56,7 +56,7 @@ def classify(done: subprocess.CompletedProcess | Exception, *, git: bool = False
         return (WriteResult(False, code, "could_not_check") if UNCHECKED in message else
                 WriteResult(False, code, "write_guard", "write guard"))
     statuses = re.findall(r"\b(?:http(?:\s+status)?|status)\s*:?\s*(403|422|429|5\d\d)\b", message, re.I)
-    if "429" in statuses or re.search(r"rate limit|abuse", message, re.I):
+    if "429" in statuses or re.search(r"rate limit|abuse (?:detection|rate)", message, re.I):
         return WriteResult(False, code, "unavailable")
     if {"403", "422"}.intersection(statuses) or re.search(
             r"permission denied|forbidden|validation failed|unprocessable|resource not accessible by integration|\[remote rejected\]",

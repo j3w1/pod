@@ -282,14 +282,24 @@ def _on_target(root: Path, state: State, candidate: str, head: str | None) -> bo
 
 def issue_owed(state: State) -> tuple[list[dict], list[dict]]:
     """The proved criteria a delivery still has to tick on the source issue, and those it has to comment."""
+    to_tick, to_comment, _ = _issue_work(state)
+    return to_tick, to_comment
+
+
+def _issue_work(state: State):
+    """An added criterion only owes an edit once a matching box has been found."""
     if state.objective["source"]["kind"] != "issue" or not any(state.merged(effect) for effect in state.merges()):
-        return [], []
+        return [], [], []
     done = _issue_updates(state)
     ticked, commented = ({ident for outcome in done for ident in outcome.get(key, [])} for key in ("ticked", "commented"))
     met = [row for row in state.criteria.values() if row["state"] == "met"]
     attempted = {ident for effect in state.effects.values() for ident in effect["intent"].get("tick", [])}
-    return ([row for row in met if ("line" in row or row["id"] in attempted) and row["id"] not in ticked],
-            [row for row in met if row["id"] not in commented])
+    unticked = [row for row in met if row["id"] not in ticked]
+    first_end = next((e["n"] for e in state.entries if e.get("effect") == "ending"), len(state.entries))
+    added = {e["id"] for e in state.entries if e["kind"] == "criterion" and "text" in e and e["n"] > first_end}
+    return ([row for row in unticked if "line" in row or row["id"] in attempted],
+            [row for row in met if row["id"] not in commented],
+            [row for row in unticked if "line" not in row and row["id"] in added])
 
 
 def _issue_updates(state: State) -> list[dict]:
@@ -297,21 +307,16 @@ def _issue_updates(state: State) -> list[dict]:
             if effect["intent"]["effect"] == "issue_update"]           # one without an answer: only the text it may have written
 
 
-def _added_ticks(state, body, to_tick, to_comment):
+def _added_ticks(state, body, to_tick, added):
     """After reopening, match added criteria only to unique, still-unclaimed boxes."""
-    first_end = next((e["n"] for e in state.entries if e.get("effect") == "ending"), len(state.entries))
-    added = {e["id"] for e in state.entries if e["kind"] == "criterion" and "text" in e and e["n"] > first_end}
-    ticked = {ident for update in _issue_updates(state) for ident in update.get("ticked", [])}
     claimed = {row.get("line") for row in state.criteria.values()}
     boxes = issue.criteria(body)
     ticks = {row["id"]: row for row in to_tick}
-    for row in to_comment + to_tick:
-        ident = row["id"]
-        if ident in added and ident not in ticked and "line" not in row:
-            matches = [box["line"] for box in boxes if box["text"] == row["text"] and box["line"] not in claimed]
-            if len(matches) == 1:
-                claimed.add(matches[0])
-                ticks[ident] = {**row, "line": matches[0]}
+    for row in added:
+        matches = [box["line"] for box in boxes if box["text"] == row["text"] and box["line"] not in claimed]
+        if len(matches) == 1:
+            claimed.add(matches[0])
+            ticks[row["id"]] = {**row, "line": matches[0]}
     return list(ticks.values())
 
 
@@ -322,15 +327,17 @@ def _update_issue(writer, state: State, request: dict | None, *, closing: bool =
     call, and one that happened is never repeated.
     """
     source = state.objective["source"]
-    to_tick, to_comment = issue_owed(state)
-    if not to_tick and not to_comment:
+    to_tick, to_comment, added = _issue_work(state)
+    if not to_tick and not to_comment and not added:
         return {}
     known = [source["digest"]] + [outcome["digest"] for outcome in _issue_updates(state) if outcome.get("digest")]
     ident = state.next_id("u", state.effects)
     document = github.issue(source["repository"], source["number"])
     # A tick intent keeps an edit owed even when the comment succeeds first.
-    if closing and any("line" not in row for row in to_comment + to_tick):
-        to_tick = _added_ticks(state, document["body"], to_tick, to_comment)
+    if added:
+        to_tick = _added_ticks(state, document["body"], to_tick, added)
+        if not to_tick and not to_comment:
+            return {}
     changed = bool(to_tick) and not issue.unchanged(document["body"], known)
     body = issue.tick(document["body"], [row["line"] for row in to_tick if not changed and "line" in row])
     wrote = {"digest": issue.digest(body)} if to_tick and not changed else {}      # kept first, so that Pod knows its own edit again
