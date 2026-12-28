@@ -349,16 +349,15 @@ def summary(rows, done=()):
             "held": [r for r in rows if "reason" in r]}
 
 
-def _free_lock(target, root, state, due):
-    """A previous job in this pass may already have returned an older job's only lock."""
-    for index, folder in enumerate(state.objective.get("folders") or []):
-        if ("lock", index) in due:
-            with log.checkout_lock(folder):
-                listed = gitio.worktrees(home(state, root, target.parent.name))
-                if any(row["worktree"] == folder and row.get("locked") == LOCK for row in listed[1:]):
-                    if not _using(target, _inside(folder)):
-                        return True
-    return False
+def _free_lock(target, root, folder):
+    """A sibling may already have returned the lock or stopped using it."""
+    try:
+        with log.checkout_lock(folder):
+            listed = gitio.worktrees(root)
+            ours = any(row["worktree"] == folder and row.get("locked") == LOCK for row in listed[1:])
+            return ours and not _using(target, _inside(folder))
+    except UNREADABLE:
+        return False
 
 
 def retry(cwd: Path, objective: str | None) -> dict:
@@ -388,11 +387,9 @@ def retry(cwd: Path, objective: str | None) -> dict:
         if any(r["step"] == "target" for r in missing) and ("target", None) not in due:
             due.clear()
         if writing and due and not _history(state):
-            try:
-                free = _free_lock(target, root, state, due)
-            except UNREADABLE:
-                free = False
-            if not free:
+            folder_root = home(state, root, target.parent.name)
+            if not any(("lock", i) in due and _free_lock(target, folder_root, folder)
+                       for i, folder in enumerate(state.objective.get("folders") or [])):
                 if named:
                     note["note"] = "no free Pod lock could be confirmed"
                 return [], set()
@@ -416,13 +413,20 @@ def retry(cwd: Path, objective: str | None) -> dict:
                     remaining -= 1
                     before = len(writer.entries)
                     finish(writer, target, root, only=due)
-                    settled = [e for e in writer.entries[before:] if e.get("effect") == "ending"
-                               and e.get("status") in ("done", "skipped") and (e["step"], e.get("folder")) in due]
-                    done.extend(_row(target, state, e["step"], e.get("folder")) for e in settled)
-                    released = {state.objective["folders"][e["folder"]] for e in settled
-                                if e["step"] == "lock" and e["status"] == "done"}
-                    if released and (held := scan.listing(target, state, root)[1]):
-                        held.difference_update(released)
+                    for entry in writer.entries[before:]:
+                        if entry.get("effect") != "ending" or entry["phase"] != "outcome":
+                            continue
+                        step, index = entry["step"], entry.get("folder")
+                        if step == "lock":
+                            folder = state.objective["folders"][index]
+                            if entry["status"] != "skipped":
+                                scan.used.pop(folder, None)  # A sibling may have ended during the fetch.
+                            if entry["status"] == "done" and (held := scan.listing(target, state, root)[1]):
+                                held.discard(folder)
+                        elif (step, index) not in due:
+                            continue
+                        if entry["status"] in ("done", "skipped"):
+                            done.append(_row(target, state, step, index))
                     state = scan.states[target] = fold(writer.entries)
                     scan.update_holders(target, state)
                     missing = pending(target, root, state, scan=scan)
@@ -482,7 +486,7 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
         if history.get(("branch", None), [{}])[-1].get("status") == "done":
             said["branch"] = f"{info.get('branch')} is not on GitHub"
 
-    def available_locks():
+    def available_locks(*, fetched=False):
         locks, shared = [], []
         for index, folder in sorted(enumerate(folders), key=lambda item: Path(item[1]).resolve()):
             if wanted("lock", index):
@@ -490,10 +494,15 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
                     shared.append(f"{folder} is still used by {', '.join(users)}")
                 else:
                     locks.append((index, folder))
+            elif fetched and ("lock", index) not in history and _free_lock(target, root, folder):
+                locks.append((index, folder))
         return locks, shared
 
     locks, said["lock"] = available_locks()
-    if on and (do_issue or do_branch or locks or (("target", None) in history and wanted("target"))):
+    remote = do_issue or do_branch or (("target", None) in history and wanted("target"))
+    if on and not remote:
+        locks = [(i, folder) for i, folder in locks if ("lock", i) in history or _free_lock(target, root, folder)]
+    if on and (remote or locks):
         commit = None
         if info.get("workspace_kind") != "folder" and recorded(state):
             with attempt("target"):
@@ -501,8 +510,8 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
             if "failed" in said:
                 said["unfinished"] = f"The target branch {info['target']} could not be read."
                 return reply
-            if said["lock"]:  # A sibling may have ended during the fetch, leaving this job to return the lock.
-                locks, said["lock"] = available_locks()
+            if said["lock"] or only is not None:  # A sibling may have ended during the fetch.
+                locks, said["lock"] = available_locks(fetched=True)
         if commit and not any(state.merged(effect) for effect in state.merges()):
             both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
             writer.append({**both, "phase": "intent", "head": commit, "pr": None, "target": info["target"], "performed_by": "another party"},

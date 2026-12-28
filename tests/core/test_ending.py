@@ -480,6 +480,13 @@ class LandedTests(EndingCase):
         self.assertIn("acme--widgets/two still uses it or its folder", self.drop()["ended"]["branch"])
         self.assertTrue(self.on_github())
         self.assertEqual(self.drop("two")["ended"]["branch"], "work deleted on GitHub")
+        self.assertIsNone(self.locked())
+        before = self.entries("issue-5")
+        with patch.object(gitio, "fetch", return_value=None) as fetch:
+            self.drop()
+        fetch.assert_not_called()
+        self.assertEqual(self.entries("issue-5"), before)
+        self.assertEqual(self.pod("record", "--finish"), EMPTY)
 
     def test_a_landed_drop_with_an_open_or_dropped_criterion_leaves_the_issue_open(self):
         self.recorded(met=False)
@@ -1419,6 +1426,31 @@ class FinishTests(EndingCase):
         with patch.object(gitio, "fetch", side_effect=during_fetch):
             self.assertEqual(self.drop()["ended"]["lock"], [f"{self.repo} unlocked"])
         self.assertIsNone(self.locked())
+
+    def retry_during_sibling_drop(self, *selector):
+        self.landed_job()
+        self.pod("open", "--text", "second", "-o", "second")
+        with patch.object(gitio, "fetch", return_value=None):
+            self.failed(self.drop()["ended"], "target", "target_unreadable", None)
+        target, = self.pod("status", "-o", "issue-5")["endings"]["due"]
+        fetch = gitio.fetch
+
+        def during_fetch(*args, **kwargs):
+            commands.drop(self.repo, "second", why="finished")
+            self.assertEqual(self.locked(), LOCK)
+            return fetch(*args, **kwargs)
+
+        with patch.object(log, "now", return_value=target["next_at"]), patch.object(gitio, "fetch", side_effect=during_fetch):
+            result = self.pod("record", "--finish", *selector)
+        self.assertIsNone(self.locked())
+        self.assertIn({"objective": "issue-5", "repository": SLUG, "step": "lock", "folder": 0}, result["done"])
+        self.assertEqual((result["due"], result["held"]), ([], []))
+
+    def test_a_drop_during_a_named_target_retry_releases_the_shared_lock(self):
+        self.retry_during_sibling_drop("-o", "issue-5")
+
+    def test_a_drop_during_an_automatic_target_retry_releases_the_shared_lock(self):
+        self.retry_during_sibling_drop()
 
     def test_interrupted_target_fetch_keeps_the_lock_until_recovery(self):
         self.landed_job()
