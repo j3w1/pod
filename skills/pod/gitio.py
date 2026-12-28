@@ -184,8 +184,9 @@ def identities(cwd: Path, ref: str, names: list[str]) -> dict:
 
 def show(cwd: Path, ref: str, name: str) -> str | None:
     """A file's text at a commit, or None when it is not there."""
-    done = git(cwd, "show", f"{ref}:{name}", check=False)
-    return done.stdout.decode(errors="replace") if done.returncode == 0 else None
+    if not git(cwd, "ls-tree", "--full-tree", "-z", ref, "--", name).stdout:
+        return None
+    return git(cwd, "show", f"{ref}:{name}").stdout.decode(errors="replace")
 
 
 def declared(values: list[str] | None, *, keep_root: bool = False) -> list[str]:

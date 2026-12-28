@@ -7,6 +7,7 @@ a repeated call after a lost response settles what happened instead of doing it 
 """
 
 from pathlib import Path
+import shlex
 import time
 
 from . import cleanup, ending, github, gitio, issue, log, overlays, project, proof, routefile, verifier
@@ -17,7 +18,23 @@ from .state import State, fold
 SETTLE_READS, SETTLE_SECONDS = 5, 2
 
 
-def evaluate(root: Path, state: State, *, commit: str | None = None, remote: bool = True,
+def _request_need(request: dict, target: str, candidate: str, *, refreshed: bool = False) -> str | None:
+    number, head = request["number"], request["headRefOid"]
+    if request["baseRefName"] != target:
+        return f"pull request {number} targets {request['baseRefName']}, the objective targets {target}"
+    if request["state"] == "MERGED" and head != candidate:
+        return (f"a new pull request: {number} already merged at {head[:12]}, "
+                f"the candidate is {candidate[:12]} (then `pod record --pr N`)")
+    if request["state"] == "CLOSED" or (refreshed and request["state"] != "OPEN"):
+        return f"pull request {number} is {request['state'].lower()}"
+    if head != candidate:
+        return f"push: pull request {number} is at {head[:12]}, the candidate is {candidate[:12]}"
+    if request.get("isDraft"):
+        return f"pull request {number} is a draft; mark it ready"
+    return None
+
+
+def evaluate(root: Path, state: State, *, commit: str | None = None, remote: bool = True, run_risk: bool = True,
              open_required: tuple[str, list[dict]] | None = None, trees: dict | None = None) -> dict:
     """The verdict for one exact candidate. Unknown is never counted as satisfied.
 
@@ -43,17 +60,8 @@ def evaluate(root: Path, state: State, *, commit: str | None = None, remote: boo
         request = github.pull_request(slug, str(info.get("pr") or info.get("branch") or ""))
         if not request:
             needs.append("a pull request for this branch (push, open one, then `pod record --pr N` if it is not found)")
-        elif request["baseRefName"] != target:
-            needs.append(f"pull request {request['number']} targets {request['baseRefName']}, the objective targets {target}")
-        elif request["state"] == "MERGED" and request["headRefOid"] != candidate:
-            needs.append(f"a new pull request: {request['number']} already merged at {request['headRefOid'][:12]}, "
-                         f"the candidate is {candidate[:12]} (then `pod record --pr N`)")
-        elif request["state"] == "CLOSED":
-            needs.append(f"pull request {request['number']} is closed")
-        elif request["headRefOid"] != candidate:
-            needs.append(f"push: pull request {request['number']} is at {request['headRefOid'][:12]}, the candidate is {candidate[:12]}")
-        elif request.get("isDraft"):
-            needs.append(f"pull request {request['number']} is a draft; mark it ready")
+        elif need := _request_need(request, target, candidate):
+            needs.append(need)
     verdict["pr"] = request
     # The project's rules are those on the target branch now, never an older copy.
     head = gitio.fetch(root, "origin", target) if remote else gitio.known(root, f"origin/{target}")
@@ -65,13 +73,23 @@ def evaluate(root: Path, state: State, *, commit: str | None = None, remote: boo
         verdict["notes"].append(f"{project.FILE} on {target} is not readable ({rules['problem']}), so review is required")
     # 2. Required checks are green on that head.
     if request and request["state"] == "OPEN" and request["headRefOid"] == candidate:
-        verdict["checks"] = found = github.checks(slug, request["number"], rules["required_checks"])
+        number = request["number"]
+        verdict["checks"] = found = github.checks(slug, number, rules["required_checks"])
+        refresh_need = None
         for _ in range(SETTLE_READS):       # GitHub computes this shortly after a push; one more read is cheaper than a turn
             if found["state"] != "none" or request.get("mergeStateStatus") != "UNKNOWN":
                 break
             time.sleep(SETTLE_SECONDS)
-            request = verdict["pr"] = github.pull_request(slug, str(request["number"])) or request
-        if found["state"] == "none" and request.get("mergeStateStatus") in ("BLOCKED", "UNKNOWN", None):
+            refreshed = github.pull_request(slug, str(number))
+            if not refreshed or refreshed.get("number") != number:
+                refresh_need = f"GitHub to confirm pull request {number} after the push"
+                break
+            request = verdict["pr"] = refreshed
+            if refresh_need := _request_need(request, target, candidate, refreshed=True):
+                break
+        if refresh_need:
+            needs.append(refresh_need)
+        elif found["state"] == "none" and request.get("mergeStateStatus") in ("BLOCKED", "UNKNOWN", None):
             needs.append(f"GitHub to allow the merge: it reports the pull request {request.get('mergeStateStatus') or 'state unknown'} "
                          "and no check has reported on this head yet")
         elif found["state"] not in ("green", "none"):
@@ -82,12 +100,39 @@ def evaluate(root: Path, state: State, *, commit: str | None = None, remote: boo
     merge_base = gitio.merge_base(root, candidate, head) if head else None
     if head and not merge_base:
         needs.append(f"a candidate that shares history with {target}")
-    elif merge_base and rules["review"]:
-        cover = proof.coverage(root, state, candidate, merge_base, final_tree=rules["final_tree_review"], trees=trees)
-        verdict["uncovered"] = cover["uncovered"]
-        if cover["uncovered"]:
-            shown = ", ".join(cover["uncovered"][:8]) + (f" and {len(cover['uncovered']) - 8} more" if len(cover["uncovered"]) > 8 else "")
-            needs.append(f"an independent passing review of {len(cover['uncovered'])} changed paths: {shown}")
+    elif merge_base and (rules["review"] or rules["review_risk"] or rules.get("problem")):
+        deep_required = bool(rules.get("problem"))
+        options = {"final_tree": rules["final_tree_review"], "trees": trees}
+        deep_cover = None
+        if deep_required or rules["review_risk"]:
+            deep_cover = proof.coverage(root, state, candidate, merge_base, deep=True, **options)
+            if deep_cover["uncovered"] and not deep_required:
+                if remote and run_risk:
+                    depth, note = project.review_depth(root, rules, candidate, merge_base)
+                    deep_required = depth == "review-deep"
+                    if note:
+                        verdict["notes"].append(note)
+                else:
+                    verdict["notes"].append("Delivery runs review_risk to decide whether deep review is required.")
+        uncovered = []
+        if deep_required:
+            uncovered = deep_cover["uncovered"]
+        elif rules["review"] and (deep_cover is None or deep_cover["uncovered"]):
+            uncovered = proof.coverage(root, state, candidate, merge_base, **options)["uncovered"]
+        verdict["uncovered"] = uncovered
+        if uncovered and deep_required:
+            from .commands import SPLIT_ABOVE, first_review
+            next_cmd = (f'pod dispatch --profile review-deep --objective {shlex.quote(state.id)} '
+                        f'--commit {candidate} --title "deep review" '
+                        f'--spec "Review the changed paths." --paths {shlex.quote(",".join(uncovered))}')
+            if len(deep_cover["changed"]) > SPLIT_ABOVE and first_review(state):
+                next_cmd += ' --reason "<why these files belong together>"'
+            verdict["deep_next"] = next_cmd
+            needs.append(f"a deep independent passing review of {len(uncovered)} changed paths: "
+                         f"{', '.join(uncovered)} (next: `{next_cmd}`)")
+        elif uncovered:
+            shown = ", ".join(uncovered[:8]) + (f" and {len(uncovered) - 8} more" if len(uncovered) > 8 else "")
+            needs.append(f"an independent passing review of {len(uncovered)} changed paths: {shown}")
     known = open_required[1] if open_required and open_required[0] == candidate else None
     for finding in proof.open_required(root, state, candidate, trees=trees) if known is None else known:
         needs.append(f"finding {finding['id']} resolved by a review that raises nothing required on the corrected "
@@ -209,8 +254,15 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                 if not verdict["pass"]:
                     if any(state.merged(effect) for effect in state.merges()):
                         _update_issue(writer, state, request)        # an earlier delivery's proof is still owed to the issue
+                    deep_next = verdict.get("deep_next")
+                    if deep_next:
+                        fix = (f"run `{deep_next}`, accept it, then run `pod deliver` again"
+                               if len(verdict["needs"]) == 1
+                               else f"run `{deep_next}` and satisfy each remaining need, then run `pod deliver` again")
+                    else:
+                        fix = "satisfy each need, then run `pod deliver` again"
                     raise PodError("gate_closed", "The candidate cannot be delivered yet.", detail={"needs": verdict["needs"]},
-                                   fix="satisfy each need, then run `pod deliver` again")
+                                   fix=fix)
                 if not _authorize(writer, state, verdict):
                     raise PodError("authorization_required", f"No authorization covers merging {candidate[:12]} into {info['target']}.",
                                    fix="ask the person, then `pod record --authorize --words 'what they said'` and deliver again")
