@@ -33,19 +33,24 @@ def root(cwd: Path) -> Path:
     return Path(done.stdout.decode().strip())
 
 
+def _worktree_blocks(cwd: Path) -> list[str]:
+    # -z separates fields with NUL, so a path holding a newline is read whole.
+    out = git(cwd, "worktree", "list", "--porcelain", "-z").stdout.decode(errors="surrogateescape")
+    blocks = out.removesuffix("\0\0").split("\0\0")
+    if not out.endswith("\0\0") or any(not block.startswith("worktree /") for block in blocks):
+        raise PodError("git_unavailable", "Git returned an incomplete worktree listing.")
+    return blocks
+
+
 def main_checkout(cwd: Path) -> Path:
     """The repository's main checkout, which Orca registers; a linked worktree is not a repository to Orca."""
-    # -z separates fields with NUL, so a path holding a newline is read whole.
-    listing = git(cwd, "worktree", "list", "--porcelain", "-z").stdout.decode().split("\0")
-    first = listing[0] if listing else ""
-    bare = len(listing) > 1 and listing[1] == "bare"
-    return Path(first[len("worktree "):]) if first.startswith("worktree ") and not bare else root(cwd)
+    first, *fields = _worktree_blocks(cwd)[0].split("\0")
+    return root(cwd) if "bare" in fields else Path(first.removeprefix("worktree "))
 
 
 def worktrees(cwd: Path) -> list[dict]:
-    """Every worktree Git lists, the main checkout first, as Git's own fields; `locked` holds the reason."""
-    out = git(cwd, "worktree", "list", "--porcelain", "-z").stdout.decode(errors="surrogateescape")
-    return [dict(field.partition(" ")[::2] for field in block.split("\0")) for block in out.split("\0\0") if block]
+    """Every worktree Git lists, main first. The locked field holds the reason."""
+    return [dict(field.partition(" ")[::2] for field in block.split("\0")) for block in _worktree_blocks(cwd)]
 
 
 def repository(cwd: Path) -> tuple[str, str | None]:
@@ -76,6 +81,26 @@ def known(cwd: Path, ref: str) -> str | None:
         return None
 
 
+def branch_tip(cwd: Path, name: str | None) -> str | None:
+    """Only a confirmed absent branch permits landing without a tip."""
+    if not name:
+        return None
+    ref = f"refs/heads/{name}"
+    done = git(cwd, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+    if done.returncode == 0:
+        value = done.stdout.decode(errors="replace").strip()
+        if SHA.fullmatch(value):
+            return value
+        raise PodError("git_unavailable", "Git returned an unreadable branch tip.")
+    if done.returncode == 1 and not done.stderr:
+        exists = git(cwd, "show-ref", "--exists", ref, check=False)
+        if exists.returncode == 2:
+            return None
+        if exists.returncode:
+            done = exists
+    raise PodError("git_failed", "The local branch tip is unreadable.", {"exit_code": done.returncode})
+
+
 def tree(cwd: Path, ref: str = "HEAD") -> str:
     return _text(cwd, "rev-parse", "--verify", f"{ref}^{{tree}}")
 
@@ -104,16 +129,31 @@ def merge_base(cwd: Path, one: str, other: str) -> str | None:
     return done.stdout.decode().strip() or None
 
 
-def is_ancestor(cwd: Path, older: str, newer: str) -> bool:
-    return git(cwd, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+def _decision(done, strict):
+    if strict and done.returncode not in (0, 1):
+        raise PodError("git_failed", "Git could not decide containment.", {"exit_code": done.returncode})
+    return done.returncode == 0
 
 
-def holds(cwd: Path, head: str, work: str) -> bool:
+def is_ancestor(cwd: Path, older: str, newer: str, *, strict=False) -> bool:
+    return _decision(git(cwd, "merge-base", "--is-ancestor", older, newer, check=False), strict)
+
+
+def holds(cwd: Path, head: str, work: str, *, strict=False) -> bool:
     """Whether a commit's work is in another: contained, or merging it would leave the other's tree as it is."""
-    if is_ancestor(cwd, work, head):
+    if is_ancestor(cwd, work, head, strict=strict):
         return True
     done = git(cwd, "merge-tree", "--write-tree", head, work, check=False)
-    return done.returncode == 0 and done.stdout.decode(errors="replace").split("\n")[0] == tree(cwd, head)
+    clean = _decision(done, strict)
+    merged = done.stdout.decode(errors="replace").split("\n")[0]
+    if strict and not SHA.fullmatch(merged):
+        raise PodError("git_failed", "Git returned no merge tree.", {"exit_code": done.returncode or None})
+    if not clean:
+        return False
+    target = tree(cwd, head)
+    if strict and not SHA.fullmatch(target):
+        raise PodError("git_unavailable", "Git returned an unreadable tree.")
+    return merged == target
 
 
 def remote_branch(cwd: Path, name: str) -> tuple[str | None, str | None]:

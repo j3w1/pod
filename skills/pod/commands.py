@@ -2877,7 +2877,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
 
         observed = None
         claims_branch = here is None and (
-            (given.get("add_criterion") and state.closed) or (given.get("branch") is not None and not state.closed))
+            ((given.get("add_criterion") or given.get("carried")) and state.closed) or given.get("branch") is not None)
         if given.get("check") or claims_branch:
             # Global lock order: objective < checkout < rebind < Run.
             # Recheck ownership after waiting for the checkout locks. A queued check
@@ -2920,6 +2920,17 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             entries.append(observed)
             done.append(f"check exit {observed['exit']}" + (
                 "" if observed.get("tree") else " (the tree was not one clean commit throughout: binds to no commit)"))
+        # Publish carried work before any criterion that can close over it.
+        if given.get("carried"):
+            commit = gitio.commit(root, given.get("commit") or "HEAD")
+            given["paths"] = gitio.declared(given.get("paths"))
+            if not given["paths"] or given.get("verdict") not in ("pass", "fail"):
+                raise PodError("carried_review_incomplete", "A carried review names its commit, paths, verdict and source.",
+                               fix="pass --carried REFERENCE --commit SHA --paths a,b --verdict pass")
+            entries.append({"kind": "fact", "fact": "review", "commit": commit, "tree": gitio.tree(root, commit),
+                            "paths": given["paths"], "context": [], "verdict": given["verdict"], "reviewer": "carried",
+                            "carried": given["carried"], "wrote": False, "findings": []})
+            done.append(f"review carried from {given['carried']}")
         for text in given.get("add_criterion") or []:
             ident = state.next_id("c", list(state.criteria) + [row["id"] for row in entries if row["kind"] == "criterion"])
             entries.append({"kind": "criterion", "id": ident, "text": text, "state": "open"})
@@ -2970,16 +2981,6 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                                {"standing": True} if given.get("standing") else {"candidate": head}), **_words(given)})
             done.append("authorization withdrawn" if given.get("withdraw") else
                         "merge authorized for this objective" if given.get("standing") else f"merge authorized for {head[:12]}")
-        if given.get("carried"):
-            commit = gitio.commit(root, given.get("commit") or "HEAD")
-            given["paths"] = gitio.declared(given.get("paths"))
-            if not given["paths"] or given.get("verdict") not in ("pass", "fail"):
-                raise PodError("carried_review_incomplete", "A carried review names its commit, paths, verdict and source.",
-                               fix="pass --carried REFERENCE --commit SHA --paths a,b --verdict pass")
-            entries.append({"kind": "fact", "fact": "review", "commit": commit, "tree": gitio.tree(root, commit),
-                            "paths": given["paths"], "context": [], "verdict": given["verdict"], "reviewer": "carried",
-                            "carried": given["carried"], "wrote": False, "findings": []})
-            done.append(f"review carried from {given['carried']}")
         for kind in ("scope", "decision"):
             if given.get(kind):
                 reset = {}

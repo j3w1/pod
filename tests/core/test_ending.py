@@ -175,13 +175,16 @@ class LockTests(EndingCase):
 
     def test_an_objective_that_opens_while_another_ends_keeps_the_lock(self):
         self.pod("open", "--issue", "5")
-        real, seen = ending._using, []
+        checkout_lock = log.checkout_lock
 
-        def using(target, uses):
-            seen.append(target)
-            return real(target, uses) if len(seen) == 1 else ["acme--widgets/two"]      # it appears after the first look
+        @contextlib.contextmanager
+        def before_release(folder):
+            with patch.object(log, "checkout_lock", checkout_lock):
+                commands.open_(self.repo, text="second", objective="two")
+            with checkout_lock(folder):
+                yield
 
-        with patch.object(ending, "_using", side_effect=using):
+        with patch.object(log, "checkout_lock", side_effect=before_release):
             self.drop()
         self.assertEqual(self.locked(), LOCK)
 
@@ -830,7 +833,7 @@ class DeliverTests(EndingCase):
         self.assertEqual((state["merges"], state["edits"], len(state["comments"]), state["closes"]), (1, 1, 1, 1))
         self.assertIsNone(self.locked())
 
-    def test_deliver_retries_evidence_after_a_lock_only_ending(self):
+    def test_deliver_retries_evidence_after_closing_with_the_preference_off(self):
         head = self.ready()
         self.write_routes(OFF)
         self.set_gh(fail=["issue comment"])
@@ -842,6 +845,48 @@ class DeliverTests(EndingCase):
         comment, = self.gh()["comments"]
         self.assertIn("- it works (seen)", comment)
         self.assertEqual((self.gh()["edits"], self.issue_state(), self.on_github()), (1, "OPEN", head))
+
+    def test_only_real_closures_capture_the_preference(self):
+        self.ready()
+        self.write_routes(OFF)
+        self.pod("deliver")
+        self.write_routes(ON)
+        self.recorded("src/next.py")
+        self.pull_request()
+        self.set_gh(fail=["pr merge"])
+        self.assertEqual(self.pod("deliver", code=2)["code"], "merge_refused")
+        self.pod("record", "--note", "still closed")
+        self.assertEqual([e["close_out"] for e in self.entries("issue-5") if "close_out" in e], [False])
+        self.set_gh(fail=[])
+        self.pod("deliver")
+        self.write_routes(OFF)
+        self.pod("record", "--add-criterion", "again")
+        self.pod("record", "--drop-criterion", "c2", "--why", "not needed")
+        self.write_routes(ON)
+        self.pod("record", "--met", "c2", "--why", "seen")
+        self.drop()
+        state = fold(self.entries("issue-5"))
+        self.assertEqual([(state.entries[n]["kind"], state.entries[n]["close_out"]) for n in ending.closures(state)],
+                         [("effect", False), ("effect", True), ("criterion", False)])
+        self.assertEqual(sum("close_out" in e for e in state.entries), 3)
+
+    def test_observing_a_merge_after_a_closing_criterion_keeps_the_first_decision(self):
+        self.pod("open", "--issue", "5", "--no-delivery")
+        head = self.commit({"file": "work"})
+        self.land()
+        self.pod("record", "--met", "c1", "--why", "seen", "--carried", "review", "--commit", head,
+                 "--paths", "file", "--verdict", "pass")
+        state = fold(self.entries("issue-5"))
+        n, = ending.closures(state)
+        self.assertIs(state.entries[n]["close_out"], True)
+        self.assertTrue(state.merges())
+        self.assertIsNone(self.locked())
+        self.assertEqual(self.pod("record", "--finish"), EMPTY)
+        self.write_routes(OFF)
+        self.pod("record", "--add-criterion", "more evidence")
+        self.pod("record", "--met", "c2", "--why", "confirmed")
+        self.pod("deliver")
+        self.assertIn("- more evidence (confirmed)", self.gh()["comments"][-1])
 
     def test_turning_off_close_out_hides_a_failed_close_until_enabled_again(self):
         self.ready()
@@ -1233,6 +1278,135 @@ class FinishTests(EndingCase):
               patch.object(orca, "call", side_effect=AssertionError("orca"))):
             yield
 
+    def test_unmarked_job_checks_only_a_free_lock_and_never_ends_remote_work(self):
+        head = self.landed_job()
+        with log.writer(log.path("acme--widgets", "issue-5")) as writer:
+            writer.append({"kind": "objective", "dropped": True})
+        with patch.object(gitio, "fetch", return_value=None):
+            result = self.pod("record", "--finish")
+        self.assertEqual((result["due"][0]["step"], self.locked()), ("target", LOCK))
+        with (patch.object(github, "gh", side_effect=AssertionError("gh")),
+              patch.object(gitio, "remote_branch", side_effect=AssertionError("branch"))):
+            self.assert_released(self.pod("record", "--finish", "-o", "issue-5"))
+        with self.local_only():
+            self.assertEqual(self.pod("record", "--finish"), EMPTY)
+            self.assertEqual(self.pod("record", "--finish", "-o", "issue-5")["done"], [])
+        self.assertEqual((self.issue_state(), self.on_github()), ("OPEN", head))
+        self.assertFalse(any(e.get("step") in ("branch", "issue") for e in self.entries("issue-5")))
+
+    def test_unreadable_listing_on_repeat_drop_cannot_create_target_debt(self):
+        self.landed_job()
+        self.pod("open", "--text", "second", "-o", "second")
+        self.drop()
+        self.drop("second")
+        before = self.entries("issue-5")
+        with self.local_only(), patch.object(gitio, "worktrees", return_value=None):
+            self.drop()
+            self.assertEqual(self.pod("record", "--finish")["held"][0]["reason"], "lock state unknown")
+        self.assertEqual(self.entries("issue-5"), before)
+        self.assertEqual(self.pod("record", "--finish"), EMPTY)
+
+    def test_interrupted_release_reports_unknown_without_authorizing_an_unlock(self):
+        self.landed_job()
+        with patch.object(ending, "release", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.drop()
+        with self.local_only(), patch.object(gitio, "worktrees", side_effect=PodError("git_unavailable", "timeout")):
+            status = self.pod("status", "--all", "--landed")["endings"]
+            self.assertEqual(status["held"][0]["reason"], "lock state unknown")
+            self.assertEqual(self.pod("record", "--finish", "-o", "issue-5"), status)
+        self.assertEqual(self.locked(), LOCK)
+        with self.local_only():
+            self.assert_released(self.pod("record", "--finish"))
+
+    def test_off_closure_shared_with_another_job_stays_local_even_after_unlock_failure(self):
+        head = self.landed_job()
+        self.pod("open", "--text", "second", "-o", "second")
+        self.write_routes(OFF)
+        self.drop()
+        self.assertEqual(self.locked(), LOCK)
+        self.write_routes(ON)
+        with patch.object(ending, "_lock", side_effect=OSError()):
+            self.failed(self.drop("second")["ended"], "lock", "unavailable", None)
+        with self.local_only():
+            self.assertEqual(self.pod("record", "--finish")["done"], [])
+            self.assert_released(self.pod("record", "--finish", "-o", "issue-5"))
+        self.assertEqual((self.issue_state(), self.on_github()), ("OPEN", head))
+
+    def test_first_decision_holds_from_the_closing_line_even_when_disabled_later(self):
+        self.landed_job()
+        self.pod("open", "--text", "second", "-o", "second")
+        with patch.object(ending, "finish", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.drop()
+        path = log.path("acme--widgets", "issue-5")
+        entries = log.read(path)
+        closing, = [e for e in entries if e.get("dropped")]
+        self.assertIs(closing["close_out"], True)
+        path.write_bytes(b"".join(path.read_bytes().splitlines(keepends=True)[:closing["n"] + 1]) + b'{"kind":')
+        self.drop("second")
+        self.assertEqual(self.locked(), LOCK)
+        with patch.object(gitio, "fetch", return_value=None):
+            self.pod("record", "--finish", "-o", "issue-5")
+        self.write_routes(OFF)
+        with self.local_only():
+            self.assertEqual(self.pod("record", "--finish"), EMPTY)
+            self.assertEqual(self.pod("record", "--finish", "-o", "issue-5"), EMPTY)
+            self.assertNotIn("next", self.pod("status", "-o", "issue-5"))
+            self.assertEqual(commands.now(self.repo, "issue-5", {}), "dropped")
+        self.assertEqual(self.locked(), LOCK)
+        self.write_routes(ON)
+        self.assert_released(self.pod("record", "--finish", "-o", "issue-5"))
+
+    def test_tip_timeout_cannot_use_a_recorded_merge_as_if_the_branch_were_absent(self):
+        head = self.landed_job()
+        self.pull_request(state="MERGED")
+        git = gitio.git
+
+        def timeout(root, *args, **kwargs):
+            if args[0] == "rev-parse" and args[-1].startswith("refs/heads/work"):
+                raise PodError("git_unavailable", "timeout")
+            return git(root, *args, **kwargs)
+
+        with patch.object(gitio, "git", side_effect=timeout):
+            result = self.pod("deliver")
+        failure, = result["ended"]["failed"]
+        self.assertEqual((failure["step"], failure["exit_code"], self.locked()), ("target", None, LOCK))
+        self.assertEqual((self.on_github(), self.issue_state()), (head, "OPEN"))
+        self.git(self.repo, "switch", "--detach")
+        self.git(self.repo, "branch", "-D", "work")
+        self.assert_released(self.pod("record", "--finish", "-o", "issue-5"))
+
+    def test_truncated_worktree_listing_cannot_settle_an_unlock(self):
+        self.pod("open", "--text", "work", "-o", "folder")
+        git = gitio.git
+
+        def truncate(root, *args, **kwargs):
+            done = git(root, *args, **kwargs)
+            if args[:2] == ("worktree", "list"):
+                done.stdout = done.stdout[:-1]
+            return done
+
+        with patch.object(gitio, "git", side_effect=truncate):
+            self.drop("folder")
+            row, = self.pod("record", "--finish")["held"]
+            self.assertEqual(row["reason"], "lock state unknown")
+        self.assertEqual(self.locked(), LOCK)
+
+    def test_fatal_ancestry_or_merge_tree_read_keeps_the_lock_and_the_exit(self):
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        git = gitio.git
+
+        def fatal(root, *args, **kwargs):
+            if args[0] == operation:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal")
+            return git(root, *args, **kwargs)
+
+        for operation in ("merge-base", "merge-tree"):
+            with patch.object(gitio, "git", side_effect=fatal):
+                result = self.drop()
+            failure, = result["ended"]["failed"]
+            self.assertEqual((failure["step"], failure["exit_code"], self.locked()), ("target", 128, LOCK))
+
     def test_a_write_guard_is_held_while_local_tracking_deletion_and_unlock_finish(self):
         self.landed_job()
         self.git(self.repo, "branch", "--set-upstream-to=origin/main", "work")
@@ -1429,18 +1603,11 @@ class FinishTests(EndingCase):
             self.assertEqual(self.drop()["ended"]["lock"], [f"{self.repo} unlocked"])
         self.assertIsNone(self.locked())
 
-    def retry_during_sibling_drop(self, *selector, failures=0):
+    def retry_during_sibling_drop(self, *selector):
         self.landed_job()
-        if failures:
-            with patch.object(ending, "_lock", side_effect=PodError("git_failed", "unlock failed")):
-                for _ in range(failures):
-                    self.failed(self.drop()["ended"], "lock", "other", None)
-        else:
-            self.pod("open", "--text", "second", "-o", "second")
+        self.pod("open", "--text", "second", "-o", "second")
         with patch.object(gitio, "fetch", return_value=None):
             self.failed(self.drop()["ended"], "target", "target_unreadable", None)
-        if failures:
-            self.pod("open", "--text", "second", "-o", "second")
         target, = self.pod("status", "-o", "issue-5")["endings"]["due"]
         fetch = gitio.fetch
 
@@ -1485,57 +1652,57 @@ class FinishTests(EndingCase):
             result = self.pod("record", "--finish")
         self.assertEqual(result, {**EMPTY, "done": [{"objective": "issue-5", "repository": SLUG, "step": "issue"}]})
         self.assertEqual((self.issue_state(), self.locked()), ("CLOSED", None))
-        self.assertEqual([e["phase"] for e in self.entries("issue-5") if e.get("step") == "lock"], ["intent", "outcome"])
+        self.assertFalse(any(e.get("step") == "lock" and "status" in e for e in self.entries("issue-5")))
 
-    def test_shared_folder_across_lock_and_target_attempts(self):
+    def test_shared_folder_across_target_attempts(self):
         for name in ("first", "second"):
             self.pod("open", "--text", name, "-o", name)
-        self.reviewed(self.commit({"work.txt": "change"}), "first")
+        work = self.commit({"work.txt": "change"})
         first, second = (log.path("acme--widgets", name) for name in ("first", "second"))
         opened = {path: path.read_bytes() for path in (first, second)}
         head = self.git(self.main, "rev-parse", "main")
 
-        def attempt(ident, step, status, **fields):
+        def attempt(ident, status):
             if status == "none":
                 return []
-            effect = {"kind": "effect", "effect": "ending", "step": step, "id": ident, **fields}
+            effect = {"kind": "effect", "effect": "ending", "step": "target", "id": ident}
             rows = [{**effect, "phase": "intent"}]
             if status != "intent":
                 rows.append({**effect, "phase": "outcome", "status": status,
                              **({"error_class": "other"} if status == "failed" else {})})
             return rows
 
-        def assert_after_drop(protected):
+        def assert_after_drop():
             self.assertEqual(self.locked(), LOCK if protected else None)
             if protected:
-                rows = ending.pending(first, self.repo, fold(log.read(first)))
+                rows = ending.pending(primary, self.repo, fold(log.read(primary)))
                 self.assertIn("target", [row["step"] for row in rows])
 
         def during_fetch(*args, **kwargs):
-            if timing == "ended during fetch":
-                commands.drop(self.repo, "second", why="finished")
-                assert_after_drop(lock != "done")
+            if timing == "during":
+                commands.drop(self.repo, sibling.stem, why="finished")
+                assert_after_drop()
             return head
 
-        cases = product(("none", "failed", "skipped", "done"), ("none", "intent", "failed", "done"),
-                        ("open", "ended before", "ended during fetch"))
-        for lock, target, timing in cases:
-            with self.subTest(lock=lock, target=target, timing=timing):
+        for primary, prior, last, timing in product((first, second), (True, False), ("none", "intent", "failed", "done"),
+                                                   ("open", "before", "during")):
+            sibling = second if primary == first else first
+            with self.subTest(primary=primary.stem, prior=prior, last=last, timing=timing):
                 for path, data in opened.items():
                     path.write_bytes(data)
                 ending._lock(self.repo, [str(self.repo)], take=True)
-                with log.writer(first) as writer:
-                    # A failed branch read makes the retry fetch even with a settled lock and target.
-                    writer.append({"kind": "objective", "dropped": True}, *attempt("e1", "branch", "failed"),
-                                  *attempt("e2", "lock", lock, folder=0, close_out=True), *attempt("e3", "target", target))
-                if timing == "ended before":
-                    protected = target in ("intent", "failed") and lock != "done"
-                    with log.writer(second) as writer:
+                self.reviewed(work, primary.stem)
+                with log.writer(primary) as writer:
+                    writer.append({"kind": "objective", "dropped": True, "close_out": True},
+                                  *attempt("e1", "done" if prior else "none"), *attempt("e2", last))
+                protected = not prior and last != "done"
+                if timing == "before":
+                    with log.writer(sibling) as writer:
                         ending.append_closing(writer, {"kind": "objective", "dropped": True})
-                        planned = ending.pending(second, self.repo, fold(writer.entries))
+                        planned = ending.pending(sibling, self.repo, fold(writer.entries))
                         self.assertEqual(any(row["step"] == "lock" for row in planned), not protected)
-                        ending.finish(writer, second, self.repo)
-                    assert_after_drop(protected)
+                        ending.finish(writer, sibling, self.repo)
+                    assert_after_drop()
                 due = (datetime.fromisoformat(log.now()) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
                 with patch.object(log, "now", return_value=due), patch.object(gitio, "fetch", side_effect=during_fetch) as fetch:
                     result = ending.retry(self.repo, None)
@@ -1543,28 +1710,60 @@ class FinishTests(EndingCase):
                 self.assertEqual((result["due"], result["held"]), ([], []))
                 self.assertEqual(self.locked(), LOCK if timing == "open" else None)
 
-    def test_named_target_retry_releases_a_shared_lock_after_five_unlock_failures(self):
-        self.assert_released(self.retry_during_sibling_drop("-o", "issue-5", failures=5))
+    def test_unlock_retries_never_fetch_and_share_one_failure_streak(self):
+        self.landed_job()
+        self.pod("open", "--text", "second", "-o", "second")
+        self.drop("second")
+        with patch.object(ending, "_lock", side_effect=PodError("git_failed", "unlock failed")):
+            self.failed(self.drop()["ended"], "lock", "other", None)
+            with self.local_only():
+                first, = self.pod("record", "--finish")["due"]
+                with patch.object(log, "now", return_value=first["next_at"]):
+                    second, = self.pod("record", "--finish")["due"]
+                self.assertEqual(datetime.fromisoformat(second["next_at"]), datetime.fromisoformat(first["next_at"]) + timedelta(hours=1))
+                for name in ("second", "issue-5", "second"):
+                    result = self.pod("record", "--finish", "-o", name)
+                self.assertEqual(result["held"][0]["reason"], "five failures")
+        with self.local_only():
+            self.assertEqual(self.pod("record", "--finish")["held"][0]["reason"], "five failures")
+            self.assert_released(self.pod("record", "--finish", "-o", "issue-5"))
 
-    def test_automatic_target_retry_releases_a_shared_lock_when_the_unlock_is_due(self):
-        self.assert_released(self.retry_during_sibling_drop(failures=1))
+    def test_automatic_retry_honors_a_new_unlock_pause_from_a_sibling_ending_during_fetch(self):
+        self.landed_job()
+        self.set_gh(fail=["issue close"])
+        self.failed(self.drop()["ended"])
+        self.set_gh(fail=[])
+        self.pod("open", "--text", "next", "-o", "next")
+        issue, = self.pod("status", "-o", "issue-5")["endings"]["due"]
+        fetch = gitio.fetch
 
-    def test_automatic_target_retry_preserves_the_unlock_pause_when_the_sibling_drops(self):
-        result = self.retry_during_sibling_drop(failures=2)
-        self.assertEqual([row["step"] for row in result["done"]], ["target"])
+        def during_fetch(*args, **kwargs):
+            with patch.object(ending, "_lock", side_effect=OSError()):
+                self.failed(self.drop("next")["ended"], "lock", "unavailable", None)
+            return fetch(*args, **kwargs)
+
+        with patch.object(log, "now", return_value=issue["next_at"]), patch.object(gitio, "fetch", side_effect=during_fetch):
+            result = self.pod("record", "--finish")
+        self.assertEqual([row["step"] for row in result["done"]], ["issue"])
         lock, = result["due"]
-        self.assertEqual((lock["step"], lock["folder"], result["held"], self.locked()), ("lock", 0, [], LOCK))
-        _, second = [e for e in self.entries("issue-5") if e.get("step") == "lock" and e.get("status") == "failed"]
-        self.assertEqual(datetime.fromisoformat(lock["next_at"]), datetime.fromisoformat(second["at"]) + timedelta(hours=1))
-        with patch.object(log, "now", return_value=lock["next_at"]):
+        self.assertEqual((lock["step"], self.locked()), ("lock", LOCK))
+        with self.local_only(), patch.object(log, "now", return_value=lock["next_at"]):
             self.assert_released(self.pod("record", "--finish"))
 
-    def test_automatic_target_retry_keeps_the_unlock_held_when_the_sibling_drops(self):
-        result = self.retry_during_sibling_drop(failures=5)
-        self.assertEqual([row["step"] for row in result["done"]], ["target"])
-        lock, = result["held"]
-        self.assertEqual((lock["step"], lock["reason"], result["due"], self.locked()), ("lock", "five failures", [], LOCK))
-        self.assert_released(self.pod("record", "--finish", "-o", "issue-5"))
+    def test_reacquisition_after_confirmed_absence_starts_a_new_failure_streak(self):
+        self.pod("open", "--text", "first", "-o", "first")
+        with patch.object(ending, "_lock", side_effect=PodError("git_failed", "unlock failed")):
+            for _ in range(5):
+                self.drop("first")
+        self.assertEqual(self.pod("record", "--finish")["held"][0]["reason"], "five failures")
+        self.git(self.main, "worktree", "unlock", str(self.repo))
+        self.assertEqual(self.pod("record", "--finish"), EMPTY)
+        self.pod("open", "--text", "second", "-o", "second")
+        with patch.object(ending, "_lock", side_effect=PodError("git_failed", "unlock failed")):
+            self.drop("second")
+        row, = self.pod("record", "--finish")["due"]
+        failure, = [e for e in self.entries("second") if e.get("status") == "failed"]
+        self.assertEqual(datetime.fromisoformat(row["next_at"]), datetime.fromisoformat(failure["at"]) + timedelta(minutes=10))
 
     def test_interrupted_target_fetch_keeps_the_lock_until_recovery(self):
         self.landed_job()
@@ -1659,6 +1858,14 @@ class FinishTests(EndingCase):
         self.assertIn({"objective": "second", "repository": SLUG, "step": "lock", "folder": 0}, finished["done"])
         self.assertIsNone(self.locked())
 
+    def test_named_primary_only_recovery_can_release_a_recorded_siblings_lock(self):
+        self.target_holding_unrecorded_folder("a")
+        before = self.entries("a")
+        result = self.pod("record", "--finish", "-o", "issue-5")
+        self.assertIn({"objective": "issue-5", "repository": SLUG, "step": "lock"}, result["done"])
+        self.assertEqual(self.entries("a"), before)
+        self.assertIsNone(self.locked())
+
     def test_target_recovery_revisits_a_sibling_that_sorted_first(self):
         target = self.target_holding_unrecorded_folder("a")
         with patch.object(log, "now", return_value=target["next_at"]):
@@ -1690,62 +1897,41 @@ class FinishTests(EndingCase):
         fetch = gitio.fetch
 
         def during_fetch(*args, **kwargs):
-            commands.drop(self.repo, sibling, why="finished")
-            self.assertEqual(self.locked(), LOCK)
+            dropped = commands.drop(self.repo, sibling, why="finished")
+            self.assertEqual(dropped["ended"]["lock"], [f"{self.repo} unlocked"])
+            self.assertIsNone(self.locked())
             return fetch(*args, **kwargs)
 
         with patch.object(log, "now", return_value=issue["next_at"]), patch.object(gitio, "fetch", side_effect=during_fetch):
             result = self.pod("record", "--finish")
-        self.assertIn({"objective": sibling, "repository": SLUG, "step": "lock", "folder": 0}, result["done"])
+        self.assertEqual([row["step"] for row in result["done"]], ["issue"])
         self.assertEqual((self.issue_state(), self.locked(), result["due"], result["held"]), ("CLOSED", None, [], []))
 
-    def test_issue_retry_releases_the_lock_of_a_sibling_that_drops_during_fetch(self):
+    def test_a_sibling_can_unlock_during_an_issue_retry(self):
         self.issue_retry_during_drop("second")
 
-    def test_issue_retry_revisits_a_sibling_that_sorted_first_and_dropped_during_fetch(self):
+    def test_a_sibling_that_sorts_first_can_unlock_during_an_issue_retry(self):
         self.issue_retry_during_drop("a")
 
-    def test_target_retry_between_folder_reads_defers_unlock_without_recording_an_attempt(self):
-        self.write_routes(OFF)
+    def test_failed_issue_retry_does_not_reclaim_even_a_continuously_shared_lock(self):
         self.landed_job()
-        self.write_routes(ON)
+        self.pod("open", "--text", "second", "-o", "second")
         self.set_gh(fail=["issue close"])
         self.failed(self.drop()["ended"])
-        self.set_gh(fail=[])
-        self.assertFalse(fold(self.entries("issue-5")).objective.get("folders"))
-        self.pod("open", "--text", "second", "-o", "second")
-        using, retries = ending._using, []
-
-        def after_read(target, uses):
-            users = using(target, uses)
-            if target.stem == "second" and not retries:
-                self.assertEqual(users, [])
-                with patch.object(gitio, "fetch", return_value=None):
-                    retries.append(self.pod("record", "--finish", "-o", "issue-5"))
-            return users
-
-        with patch.object(ending, "_using", side_effect=after_read):
-            self.assertIn("issue-5", self.drop("second")["ended"]["lock"][0])
-        self.assertIn("target", [row["step"] for row in retries[0]["due"]])
-        self.assertFalse(any(e.get("step") == "lock" for e in self.entries("second")))
-        self.pod("record", "--finish", "-o", "issue-5")
-        self.assertEqual((self.issue_state(), self.locked()), ("CLOSED", LOCK))
-        with self.local_only():
-            lock, = self.pod("status", "-o", "second")["endings"]["due"]
-            self.assertEqual((lock["step"], lock["folder"]), ("lock", 0))
-            result = self.pod("record", "--finish")
-        self.assertEqual(result, {**EMPTY, "done": [{"objective": "second", "repository": SLUG, "step": "lock", "folder": 0}]})
+        with patch.object(gitio, "fetch", return_value=None):
+            result = self.pod("record", "--finish", "-o", "issue-5")
+        self.assertIn("target", [row["step"] for row in result["due"]])
+        self.assertEqual(self.drop("second")["ended"]["lock"], [f"{self.repo} unlocked"])
         self.assertIsNone(self.locked())
+        self.set_gh(fail=[])
+        self.pod("record", "--finish", "-o", "issue-5")
+        self.assertEqual(self.issue_state(), "CLOSED")
 
-    def test_a_recorded_skip_does_not_hide_a_free_pod_lock(self):
-        self.pod("open", "--text", "first", "-o", "first")
-        self.pod("open", "--text", "second", "-o", "second")
+    def test_a_shared_deferral_does_not_hide_a_free_pod_lock(self):
+        for name in ("first", "second"):
+            self.pod("open", "--text", name, "-o", name)
         self.drop("first")
-        with log.writer(log.path("acme--widgets", "first")) as writer:
-            state = fold(writer.entries)
-            step = {"kind": "effect", "effect": "ending", "step": "lock", "folder": 0, "close_out": True,
-                    "id": state.next_id("e", state.effects)}
-            writer.append({**step, "phase": "intent"}, {**step, "phase": "outcome", "status": "skipped"})
+        self.assertFalse(any(e.get("step") == "lock" for e in self.entries("first")))
         with log.writer(log.path("acme--widgets", "second")) as writer:
             writer.append({"kind": "objective", "dropped": True})
         with self.local_only():
@@ -1765,8 +1951,7 @@ class FinishTests(EndingCase):
             self.assertEqual(self.pod("record", "--finish"), pending)
         with patch.object(gitio, "worktrees", side_effect=PodError("git_unavailable", "timeout")):
             result = self.pod("record", "--finish", "-o", "issue-5")
-        failure, = result["due"]
-        self.assertEqual((failure["step"], failure["error_class"], self.locked()), ("lock", "unavailable", LOCK))
+        self.assertEqual((result, self.locked()), (pending, LOCK))
         self.assertEqual(self.pod("status", "-o", "issue-5")["endings"], result)
         self.git(self.main, "worktree", "unlock", str(self.repo))
         with self.local_only():
@@ -1793,7 +1978,8 @@ class FinishTests(EndingCase):
                 with self.local_only():
                     with patch.object(gitio, "worktrees", side_effect=PodError("git_unavailable", "timeout")):
                         self.assertEqual(self.pod("record", "--finish"), {**EMPTY, key: [lock]})
-                    result = self.pod("record", "--finish")
+                    self.assertEqual(self.pod("record", "--finish"), {**EMPTY, key: [lock]})
+                    result = self.pod("record", "--finish", "-o", "z")
                 self.assertEqual(result, {**EMPTY, "done": [{"objective": "z", "repository": SLUG, "step": "lock", "folder": 0}]})
                 self.assertIsNone(self.locked())
 
@@ -1812,7 +1998,7 @@ class FinishTests(EndingCase):
                 self.assertCountEqual([call.args[0] for call in read.call_args_list], log.every())
                 self.assertEqual(listed.call_count, 1)
 
-    def test_one_free_lock_cannot_start_two_legacy_endings_in_one_pass(self):
+    def test_one_free_lock_cannot_start_two_unmarked_endings_in_one_pass(self):
         for name in ("first", "second"):
             self.pod("open", "--text", name, "-o", name)
             with log.writer(log.path("acme--widgets", name)) as writer:
@@ -1886,8 +2072,9 @@ class FinishTests(EndingCase):
         self.change_issue(labels=[{"name": "wait:release"}])
         self.drop()
         before = self.entries("issue-5")
-        self.assertEqual({e["step"]: e["status"] for e in before if e.get("effect") == "ending" and e["phase"] == "outcome"},
-                         {"target": "done", "issue": "skipped", "branch": "done", "lock": "done"})
+        self.assertEqual({e["step"]: e["status"] for e in before if e.get("effect") == "ending" and "status" in e},
+                         {"target": "done", "issue": "skipped", "branch": "done"})
+        self.assertIsNone(self.locked())
         with self.local_only():
             self.drop()
             self.pod("record", "--note", "finished")
@@ -1979,7 +2166,7 @@ class FinishTests(EndingCase):
     def test_preference_off_recovers_only_pods_lock_with_no_worker_or_network_activity(self):
         self.landed_job()
         with log.writer(log.path("acme--widgets", "issue-5")) as writer:
-            writer.append({"kind": "objective", "dropped": True})
+            writer.append({"kind": "objective", "dropped": True, "close_out": False})
         self.write_routes(OFF)
         with self.local_only():
             self.assertEqual([r["step"] for r in self.pod("record", "--finish")["done"]], ["lock"])
@@ -2082,7 +2269,7 @@ class FinishTests(EndingCase):
     def test_crash_before_finish_and_again_after_branch_intent(self):
         self.landed_job()
         with log.writer(log.path("acme--widgets", "issue-5")) as writer:
-            writer.append({"kind": "objective", "dropped": True})
+            ending.append_closing(writer, {"kind": "objective", "dropped": True})
         with patch.object(gitio, "remote_branch", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.pod("record", "--finish", cwd=self.main)
         self.assertEqual(self.locked(), LOCK)
@@ -2150,8 +2337,9 @@ class FinishTests(EndingCase):
         self.failed(reply["ended"], "lock", "unavailable", None)
         self.assertEqual((self.locked(), self.locked(seat)), (LOCK, None))
         rows = [e for e in self.entries("both") if e.get("step") == "lock"]
-        self.assertEqual([(e["folder"], e["phase"], e.get("status")) for e in rows],
-                         [(0, "intent", None), (0, "outcome", "failed"), (1, "intent", None), (1, "outcome", "done")])
+        self.assertEqual([(e["path"], e["phase"], e.get("status")) for e in rows if e["path"] == str(self.repo)],
+                         [(str(self.repo), "intent", None), (str(self.repo), "outcome", "failed")])
+        self.assertFalse(any("folder" in e or "close_out" in e or e.get("status") in ("done", "skipped") for e in rows))
         self.assertEqual((rows[0]["id"], rows[1]["error_class"]), (rows[1]["id"], "unavailable"))
         self.assertNotIn("private diagnostic", json.dumps([reply, rows]))
         lock, = self.pod("status", "-o", "both")["endings"]["due"]
@@ -2189,11 +2377,24 @@ class FinishTests(EndingCase):
         self.pod("open", "--text", "next", "-o", "next")
         self.assertEqual(self.locked(), LOCK)
 
+    def test_lock_only_jobs_count_toward_the_automatic_limit(self):
+        for n in range(6):
+            root = self.worktree(f"job-{n}")
+            self.sits_in(root)
+            self.pod("open", "--text", "stop", "-o", root.name, cwd=root)
+            with log.writer(log.path("acme--widgets", root.name)) as writer:
+                writer.append({"kind": "objective", "dropped": True, "close_out": False})
+        with self.local_only():
+            result = self.pod("record", "--finish")
+            self.assertEqual([row["step"] for row in result["done"]], ["lock"] * 5)
+            self.assertEqual([row["objective"] for row in result["due"]], ["job-5"])
+            self.assertEqual(len(self.pod("record", "--finish")["done"]), 1)
+
     def test_a_pass_is_scoped_to_one_repository_five_jobs_and_sixty_seconds(self):
         for i in range(7):
             with log.writer(log.path("acme--widgets", f"job-{i}"), create=True) as writer:
                 writer.append({"kind": "objective", "id": f"job-{i}", "worktree": str(self.repo), "repository": SLUG,
-                               "target": "main", "source": {"kind": "text", "text": "stop"}, "dropped": True},
+                               "target": "main", "source": {"kind": "text", "text": "stop"}, "dropped": True, "close_out": True},
                               {"kind": "effect", "effect": "ending", "phase": "intent", "step": "branch", "id": "e1"})
         foreign = log.path("acme--other", "foreign")
         foreign.parent.mkdir(parents=True)

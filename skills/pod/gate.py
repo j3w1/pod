@@ -156,8 +156,8 @@ def _settle(writer, state: State, request: dict | None, candidate: str) -> dict 
                        fix="run `pod deliver` again when GitHub answers; it never merges twice")
     if asked["state"] == "OPEN" and asked["headRefOid"] == pending["head"] == candidate:
         return pending                 # it did not happen and nothing moved: the same intent may be tried again
-    writer.append(_outcome(pending["id"], False, f"not merged: pull request {asked['number']} is {asked['state']} at "
-                                                 f"{asked['headRefOid'][:12]}"))
+    observed = f"not merged: pull request {asked['number']} is {asked['state']} at {asked['headRefOid'][:12]}"
+    ending.append_closing(writer, _outcome(pending["id"], False, observed))
     return None
 
 
@@ -179,15 +179,21 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
     closed = False
     with log.writer(target) as writer, ExitStack() as locks:
         state = fold(writer.entries)
+        # A delivery of another head can publish a new branch claim at its merge intent.
+        if not state.dropped and state.objective.get("delivery") != "none" and (state.closed or any(
+                effect["outcome"] is None for effect in state.merges())):
+            locks.enter_context(ending.branch_locks(root, *ending._uses(state)))
         locks.enter_context(_run_locks(state.objective.get("run")))
         _require_owner(state)
         if state.dropped:
             raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
-        if state.closed and state.objective.get("delivery") == "none":      # nothing to merge: only finish cleaning up
+        if state.closed and state.objective.get("delivery") == "none":
             from .commands import _notify_closed, _target_head
             _notify_closed(writer, state)
             result = {"objective": state.id, "state": "closed",
                       **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver")}
+            if not ending.closes_issue(state):
+                result.update(_update_issue(writer, state, None))
             closed = True
         elif state.closed and routefile.load().close_out and (candidate := gitio.commit(root)) in {
                 effect["intent"]["head"] for effect in state.merges() if state.merged(effect)}:
@@ -235,7 +241,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                 after = github.pull_request(info["repository"], str(request["number"]))
                 if not _merged_at(after, candidate, info["target"]):
                     if after and after["state"] == "OPEN":
-                        writer.append(_outcome(ident, False, f"GitHub did not merge: {problem}"))
+                        ending.append_closing(writer, _outcome(ident, False, f"GitHub did not merge: {problem}"))
                         raise PodError("merge_refused", f"GitHub did not merge pull request {request['number']}: {problem}",
                                        fix="resolve what GitHub reported, then run `pod deliver` again")
                     raise PodError("merge_unknown", "The merge was requested and its outcome could not be read.",
@@ -386,3 +392,159 @@ def _update_issue(writer, state: State, request: dict | None, *, closing: bool =
             "checklist already ticked" if not to_tick else "checklist not ticked")
     said += ", evidence commented" if outcome["commented"] else "" if not to_comment else ", comment failed"
     return {"issue": said, **({"issue_owed": owed, "next": "run `pod deliver` again to finish the issue update"} if owed else {})}
+
+
+def finish_remote(writer, target, root, state, history, only, attempt, reply):
+    """Each remote retry needs fresh landing proof, even after a complete earlier decision."""
+    info, said = state.objective, reply["ended"]
+
+    def wanted(step):
+        return step in only if only is not None else not ending._complete(state, history.get(step))
+
+    do_issue = info["source"]["kind"] == "issue" and wanted("issue")
+    do_branch = wanted("branch")
+    if only is None:
+        if not do_issue and history.get("issue", [{}])[-1].get("status") == "done":
+            said["issue"] = "already closed"
+        if history.get("branch", [{}])[-1].get("status") == "done":
+            said["branch"] = f"{info.get('branch')} is not on GitHub"
+    work = info.get("workspace_kind") != "folder" and ending.recorded(state)
+    if do_issue or do_branch or (work and wanted("target")):
+        commit = None
+        if work:
+            with attempt("target"):
+                commit = ending.landed(root, state)
+            if "failed" in said:
+                said["unfinished"] = f"The target branch {info['target']} could not be read."
+                return
+        if commit and not any(state.merged(effect) for effect in state.merges()):
+            both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
+            writer.append({**both, "phase": "intent", "head": commit, "pr": None, "target": info["target"], "performed_by": "another party"},
+                          {**both, "phase": "outcome", "merged": True, "observed": f"its work is on {info['target']}"})
+        if do_issue:
+            with attempt("issue") as outcome:
+                if commit:
+                    said["issue"] = _close_issue(writer, target, reply, outcome)
+                else:
+                    outcome["status"] = "skipped"
+                    said["issue"] = "not touched: nothing shows its work on the target"
+        if do_branch:
+            with attempt("branch") as outcome:
+                if commit:
+                    said["branch"] = _branch(root, target, info, commit, said, outcome)
+                else:
+                    outcome["status"] = "skipped"
+                    if info.get("workspace_kind") != "folder":
+                        said["not_landed"] = f"Nothing was deleted: branch {info.get('branch')} in {info.get('worktree')}."
+        if commit and str(root) == info["worktree"]:
+            try:
+                if ignored := gitio.ignored(root):
+                    said["ignored"] = f"Git ignores in {root}: {', '.join(ignored)}. Delete only what you made yourself."
+            except ending.UNREADABLE:
+                said["ignored"] = "Ignored files could not be listed."
+
+
+def _using(target: Path, uses) -> list[str]:
+    """The other objectives a test holds for. An unreadable log counts as using everything."""
+    found = []
+    for path in log.every():
+        try:
+            state = fold(log.read(path)) if path != target else State()
+            used = bool(state.entries) and uses(state)
+        except ending.UNREADABLE:
+            used = True
+        found += [f"{path.parent.name}/{path.stem}"] if used else []
+    return found
+
+
+def _close_issue(writer, target: Path, reply: dict, outcome: dict) -> str:
+    """Tick, comment and close the source issue of landed work, or the reasons it stays open."""
+    state = fold(writer.entries)
+    source = state.objective["source"]
+    pr = next(effect["intent"].get("pr") for effect in reversed(state.merges()) if state.merged(effect))
+    reply.update(_update_issue(writer, state, pr and {"number": pr}, closing=True))
+    state, document = fold(writer.entries), github.issue(source["repository"], source["number"])
+    if any(issue_owed(state)):
+        raise PodError("issue_owed", "GitHub did not take the issue's tick or comment.")
+    if document["state"] != "OPEN":
+        return "already closed"
+    known, boxes = [source["digest"], *(row.get("digest") for row in _issue_updates(state))], issue.boxes(document["body"])
+    unmet = [row["id"] for row in state.criteria.values() if row["state"] != "met"]
+    labels = [row["name"] for row in document.get("labels") or [] if row["name"].lower().startswith(("wait:", "on-hold:"))]
+    users = _using(target, lambda other: not other.closed and ending._names(other.objective, source))
+    why = [text for wrong, text in (
+        (unmet, f"{', '.join(unmet)} not met"),
+        (not issue.unchanged(document["body"], known), "its text changed after the objective opened"),
+        (" " in boxes, "it has a box that is not ticked"),
+        (not boxes and all(row["text"] == source["title"] for row in state.criteria.values()), "it names no criteria, only a title"),
+        (labels, f"it is labelled {', '.join(labels)}"),
+        (users, f"{', '.join(users)} still uses it"),
+        (any(effect["intent"].get("close") and (effect["outcome"] or {"closed": True})["closed"] for effect in state.effects.values()),
+         "Pod closed it before, or may have, and it is open")) if wrong]
+    if why:
+        outcome["status"] = "skipped"
+        return "stays open: " + "; ".join(why)
+    both = {"kind": "effect", "effect": "issue_update", "id": state.next_id("u", state.effects)}
+    writer.append({**both, "phase": "intent", "close": True})
+    closed = github.close_issue(source["repository"], source["number"])
+    if closed.exit_code is not None:   # a timeout may have closed it before somebody reopened it
+        writer.append({**both, "phase": "outcome", "closed": bool(closed)})
+    if not closed:
+        raise closed.failure("issue_not_closed")
+    return "closed"
+
+
+def _branch(root: Path, target: Path, info: dict, commit: str, said: dict, outcome: dict) -> str:
+    """Set local tracking before any remote read, only when nobody else needs this branch."""
+    name, into, slug = info.get("branch"), info["target"], info.get("repository")
+
+    def uses(state):
+        other = state.objective
+        return info["worktree"] in ending._held_folders(state) or (
+            not state.closed and slug and ending._same_repo(other, slug) and name in (other.get("branch"), other.get("target")))
+
+    outcome["status"] = "skipped"
+    users = _using(target, uses)
+    if not name or not slug or users:
+        return f"{name} stays: " + (f"{', '.join(users)} still uses it or its folder" if users else "not a branch on GitHub")
+    if name != into and gitio.known(root, f"refs/heads/{name}"):
+        base = f"refs/remotes/origin/{into}"
+        gitio.git(root, "config", f"branch.{name}.base", base)
+        try:
+            up = gitio.git(root, "rev-parse", "--symbolic-full-name", f"{name}@{{upstream}}", check=False)
+            if up.returncode == 0 and up.stdout.decode(errors="replace").strip() == base:
+                gitio.git(root, "branch", "--unset-upstream", name)
+        except ending.UNREADABLE:
+            said["upstream"] = f"{name} upstream not unset (Git cannot unset upstream for this branch)"
+    default, there = gitio.remote_branch(root, name)
+    if not default or name in (into, default):
+        return f"{name} stays: it is the target or the default branch, or GitHub names no default"
+    if not there:
+        outcome["status"] = "done"
+        return f"{name} is not on GitHub"
+    if there != commit:
+        return f"{name} stays on GitHub: it moved to {there[:12]}"
+    if requests := github.requests_on(slug, name):
+        return f"{name} stays on GitHub: open pull request {', '.join(map(str, requests))} uses it"
+    with ending.branch_locks(root, info["worktree"]):
+        for row in gitio.worktrees(root):
+            if row.get("branch") == f"refs/heads/{name}" and row.get("worktree") != info["worktree"]:
+                return f"{name} stays: checked out in another folder"
+        if users := _using(target, uses):
+            return f"{name} stays: {', '.join(users)} still uses it or its folder"
+        done = gitio.git(root, "push", "--quiet", f"--force-with-lease=refs/heads/{name}:{commit}",
+                         "origin", f":refs/heads/{name}", check=False)
+    if done.returncode:
+        failure = github.classify(done, git=True)
+        try:
+            there = gitio.remote_branch(root, name)[1]
+        except ending.UNREADABLE:
+            raise failure.failure("branch_not_deleted") from None
+        if there and (there != commit or failure.held_reason):
+            said["branch"] = f"{name} stays: GitHub refused to delete it"
+        if there == commit:
+            raise failure.failure("branch_not_deleted")
+        if there:
+            return said["branch"]
+    outcome["status"] = "done"
+    return f"{name} deleted on GitHub"

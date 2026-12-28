@@ -627,9 +627,16 @@ in which a closed or dropped objective holds nothing.
 
 ## What goes with an objective
 
-`skills/pod/ending.py` ties a folder, an issue and a GitHub branch to the objective they belong to. All that writes
-is behind the person's `close_out: true` in the preference file. With it off, commands do and say
-what they do without it; only a lock Pod took earlier is still given back.
+The criterion, drop or merge outcome that closes an objective carries the person's current
+`close_out` preference. Even a log cut short immediately after that line identifies the decision.
+A new criterion that reopens the job starts a new ending when it closes again, as does a new
+delivery of a different head. Observing a merge on a closed job, a refused merge, another drop
+or more proof without reopening preserves the first decision.
+
+Pod fetches the ending target, closes the issue and deletes the remote branch only when
+`close_out` was enabled at closure and is still enabled. Turning it off pauses outstanding
+remote steps and their retry suggestions. Explicit delivery still updates ordinary checklist
+ticks and evidence comments. Pod can always return a free lock it took earlier.
 
 **While it is open.** After `open`, `resume`, `dispatch`, `accept` or `record`, Pod locks the objective's worktree
 with `git worktree lock --reason "Pod job open"`, and the worktree of the same repository that the coordinator's
@@ -643,9 +650,11 @@ changed paths, or delivered. A commit it only read, discarded, authorized or was
 of them and the tip of the objective's branch must both be on the freshly fetched target: contained in it, or merging
 them (`git merge-tree`) would give the target's own tree. A recorded merge of that newest commit into the
 same target also counts, even after a squash and a later edit to the same lines. The local branch must
-be absent, at or behind that commit, or held by the target. An unreadable target blocks every ending
-step, including local tracking changes and unlocks. If the earlier fetch for worker cleanup times out,
-cleanup proceeds without that proof and the ending still gets its own target check.
+be confirmed absent, at or behind that commit, or held by the target. A failed fetch, unreadable
+tip or fatal containment error leaves the decision unanswered. A complete decision includes
+a readable finding that the work has yet to land. Pod records the first target intent before
+worker cleanup. If cleanup's own fetch times out, the ending still gets its target check.
+Every remote retry requires fresh landing proof, including before local tracking changes.
 
 **At the end** (`deliver`, `drop`, or a `record` that closes the objective), after the workers are released:
 
@@ -660,18 +669,30 @@ cleanup proceeds without that proof and the ending still gets its own target che
    can prove the local branch merged, unsets the branch's upstream when it is `refs/remotes/origin/TARGET` (reporting a
    failure and continuing), and deletes the GitHub branch with a push that GitHub refuses when the branch is
    no longer at the landed commit. After the remote reads Pod takes the checkout lock, checks Git's
-   worktrees and open objectives again, and holds the lock through the push. A push that failed is
+   worktrees and open objectives again, and holds the lock through the push. Branch claims
+   and deletion share the main checkout lock across linked worktrees. Separate clones of
+   the same repository are outside this cross-checkout lock's scope. A push that failed is
    settled by reading the branch again. The target, the default
    branch and a branch an open pull request comes from or goes into stay.
 4. The paths Git ignores in the folder are listed.
-5. Last, Pod removes its own lock from each recorded folder that no other open objective uses.
+5. Pod tries to release its own folder locks independently, including when an issue or branch step fails.
 
-Work that has not landed only loses its lock. The reply and the closing mail name its branch and folder. A log that
-cannot be read counts as an open objective that uses everything. The issue, branch and each folder release
-proceed independently. Pod checks folder use and the lock text again under the checkout lock. The last
-user releases a shared lock. Only that folder's step waits for the last user. Issue and branch failures
-remain visible. On failure `next`
-names `pod record --finish --objective ID`. Pod attempts each edit and comment once per pass, and
+**Folder release.** An objective uses its primary worktree and every folder it recorded.
+Every open objective holds those folders. A closed or dropped job that enabled ending actions
+and has recorded work holds them from the closing line through its first complete target decision,
+even while the preference is off. A later failed target read delays its GitHub steps only.
+An unreadable log holds every folder.
+
+Pod considers only folders the job uses that some objective recorded in `folders`. It checks
+Git's exact lock text and all holders again under each folder's checkout lock. Release never
+fetches. A shared lock waits for its last holder. A failed checkout lock or unlock is recorded
+in the acting job's log and leaves other folders independent. Git decides whether a lock
+remains. An unreadable listing preserves outstanding failures and reports an otherwise unknown
+lock as held. No unlock proceeds on that reading.
+
+Work that has yet to land only loses its lock. The reply and the closing mail name its
+branch and folder. On failure `next` names `pod record --finish --objective ID`.
+Pod attempts each edit and comment once per pass, and
 before it repeats a comment whose reply was lost it reads the issue's comments. Pod records the digest of a
 proposed edit first so it can recognize its own tick. Pod removes no folder and no
 local branch, and leaves each folder under its parent: the lead removes the folder right after the merge or install,
@@ -679,22 +700,27 @@ and Orca's automatic cleanup (1.4.324 or later) removes it otherwise.
 
 **Retrying an ending.** From any checkout of the repository, `pod record --finish` works only on
 closed or dropped objectives. It requires no Run owner and performs no handoff, worker cleanup, drop or
-merge. It derives missing steps from `ending` effects, each with an intent before the outcome. An
-unanswered intent remains unfinished. Both retry modes require an ending effect since the objective
-last closed or an unshared Pod lock on a recorded folder. Naming an older job without either returns
-empty lists and a short `note`. Turning `close_out` back on leaves a lock-only ending made with it off
-settled.
+merge. An `ending` effect has an intent before its outcome. An unanswered remote intent
+remains unfinished. An older closure without a recorded preference can only release a
+positively observed free Pod lock in its own recorded folders. With recorded work it first
+needs a complete target decision, so recovery waits while the preference is off. Without
+that lock neither retry mode fetches for this job. It never closes the issue or deletes
+the branch. Naming an older job with no outstanding work returns a short `note`.
 
-Pod records a completed action as `done` and a decision to leave work alone as `skipped`. Work that
-has yet to land, a wait label and a branch another job needs are examples of skips. Ordinary commands
-and automatic retries leave both outcomes alone. A named retry also revisits skips. Reopening the
-objective starts a new ending when it closes again. Earlier ticks and comments still count. A new
+Pod records a completed remote step as `done` and a decision to leave it alone as `skipped`.
+Work that has yet to land, a wait label and a branch another job needs are examples of skips.
+Ordinary commands and automatic retries leave both outcomes alone. A named retry can revisit
+skips. Earlier ticks and comments still count. A new
 criterion can tick an unclaimed checklist box when its text matches exactly one such box and the
 issue text is unchanged.
 
-Without an id, the pass starts at most five jobs and starts none after 60 seconds. Each failed step
+Without an id, the pass starts at most five jobs, including jobs with only locks to release,
+and starts none after 60 seconds. It plans afresh after every job and reports what remains
+from the last scan. Each failed step
 waits 10 minutes, one hour, six hours and then a day from its failure time. The fifth failure holds
-it. A write guard refusal or a GitHub rejection holds it immediately. Rate limits remain retryable,
+it. A live folder lock has one such schedule across all its users. The newest failure
+since Git last showed the folder free sets its pause or hold. An immediate ending or named
+retry can try at once. A write guard refusal or a GitHub rejection holds it immediately. Rate limits remain retryable,
 including those reported with HTTP 403. While the target is unreadable, its row stands for the steps
 that have yet to start. Pod retains the error class and
 available exit code, never diagnostic text or input. Nothing schedules a retry. Naming `--objective ID`
@@ -717,7 +743,7 @@ refusal names its terminal. Seat objectives are excluded.
   `deliver` adds the other objectives of its repository as `landed_open` when `close_out` is on.
 - **Endings.** `pod-endings/v1` lists steps settled this pass in `done` (including skips), `due` (with `next_at` and `error_class`) and
   `held` (with `reason`). Each row names the objective, repository and step. Folder steps also give
-  the zero-based index in `folders`. A pass exits 0 even with work remaining. A refusal exits 2.
+  the zero-based index in the reporting objective's `folders` when present. A pass exits 0 even with work remaining. A refusal exits 2.
   Single-objective status shows unfinished endings and names the retry command in `next`.
 
 - **The list read.** `pod status --all --json` returns `pod-objectives/v1`. Each open
