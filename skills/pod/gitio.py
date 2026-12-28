@@ -93,12 +93,9 @@ def dirty(cwd: Path, *, untracked: bool = True) -> list[str]:
 
 def fetch(cwd: Path, remote: str, name: str) -> str | None:
     """Bring the remote branch up to date and return its commit; None when it cannot be read."""
-    try:
-        if git(cwd, "fetch", "--quiet", "--no-tags", remote, name, check=False).returncode != 0:
-            return None
-        done = git(cwd, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}", check=False)
-    except PodError:
+    if git(cwd, "fetch", "--quiet", "--no-tags", remote, name, check=False).returncode != 0:
         return None
+    done = git(cwd, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}", check=False)
     return done.stdout.decode().strip() or None
 
 

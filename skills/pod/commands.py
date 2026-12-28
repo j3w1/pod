@@ -3013,9 +3013,8 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         closed = after.closed
         if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
             _notify_closed(writer, after)
-            result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
+            result.update(_end_cleanup(writer, target, root, after,
                                        again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
-            result.update(ending.finish(writer, target, root))
     if closed:
         overlays.evaluate()
     return result
@@ -3628,6 +3627,18 @@ def _target_head(root: Path, state: State) -> str | None:
     return gitio.fetch(root, "origin", target) or gitio.known(root, f"origin/{target}") or gitio.known(root, target)
 
 
+def _end_cleanup(writer, target: Path, root: Path, state: State, *, again: str) -> dict:
+    """Fetch the target, tidy workers, and finish ending steps; a fetch timeout skips all releases and names next."""
+    try:
+        head = _target_head(root, state)
+    except PodError as exc:
+        return {"ended": {"unfinished": f"target: {exc} The rest is left as it is, locks included."},
+                "next": ending._retry(state)}
+    tidied = cleanup.tidy(writer, root, state, target_head=head, again=again)
+    finished = ending.finish(writer, target, root)
+    return {**tidied, **finished, **({"next": tidied.get("next") or finished["next"]} if finished.get("next") else {})}
+
+
 def _folder_logs(objective: str, *, besides: Path | None = None) -> list[Path]:
     """Every other log whose folded objective has this id and is bound to an Orca folder workspace."""
     found = []
@@ -3791,12 +3802,12 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
             result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_gone']['run']} is gone"]}
+            result.update(ending.finish(writer, target, root))
         elif "run_unowned" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_unowned']['run']} has no coordinator"]}
+            result.update(ending.finish(writer, target, root))
         else:
-            result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
-                                       again=f"pod drop --objective {state.id} --why …"))
-        result.update(ending.finish(writer, target, root))
+            result.update(_end_cleanup(writer, target, root, state, again=f"pod drop --objective {state.id} --why …"))
         ended = result.get("ended", {})
         _notify_closed(writer, state, left=ended.get("not_landed") or ended.get("unfinished"))
     overlays.evaluate()

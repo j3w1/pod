@@ -367,11 +367,10 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                 return result
             raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
         if state.closed and state.objective.get("delivery") == "none":      # nothing to merge: only finish cleaning up
-            from .commands import _notify_closed, _target_head
+            from .commands import _end_cleanup, _notify_closed
             _notify_closed(writer, state)
             result = {"objective": state.id, "state": "closed",
-                      **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver"),
-                      **ending.finish(writer, target, root)}
+                      **_end_cleanup(writer, target, root, state, again="pod deliver")}
             closed = True
         else:
             _settle(writer, state)
@@ -454,7 +453,7 @@ def _report(writer, target: Path, root: Path, candidate: str, request: dict | No
         to_tick, to_comment = issue_owed(fold(writer.entries))
         owed = [name for name, wanted in (("the checklist edit", to_tick), ("the evidence comment", to_comment)) if wanted]
         updated = {"issue": f"could not be read ({exc.code})" if exc.code == "issue_unreadable" else f"not updated ({exc.code})",
-                   "issue_owed": owed, "next": "run `pod deliver` again to finish the issue update"} if owed else {}
+                   "issue_owed": owed, "next": f"run `pod deliver --objective {state.id}` again to finish the issue update"} if owed else {}
     result = {"objective": state.id, "merged": candidate, **updated}
     state = fold(writer.entries)
     result["state"] = "closed" if state.closed else "open"
@@ -462,6 +461,13 @@ def _report(writer, target: Path, root: Path, candidate: str, request: dict | No
         tidied = cleanup.tidy(writer, root, state, target_head=target_head, again="pod deliver")
         result.update({**tidied, **({"next": result.get("next") or tidied["next"]} if tidied.get("next") else {})})
         finished = ending.finish(writer, target, root)
+        if result.get("issue_owed") and not any(issue_owed(fold(writer.entries))):
+            result.pop("issue_owed", None)
+            result["issue"] = "checklist ticked, evidence commented"
+            if tidied.get("next"):
+                result["next"] = tidied["next"]
+            else:
+                result.pop("next", None)
         result.update({**finished, **({"next": result.get("next") or finished["next"]} if finished.get("next") else {})})
     return result
 
@@ -533,4 +539,4 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
     said = ("checklist left unchanged" if changed else "checklist ticked" if outcome["ticked"] else
             "checklist already ticked" if not to_tick else "checklist not ticked")
     said += ", evidence commented" if outcome["commented"] else "" if not to_comment else ", comment failed"
-    return {"issue": said, **({"issue_owed": owed, "next": "run `pod deliver` again to finish the issue update"} if owed else {})}
+    return {"issue": said, **({"issue_owed": owed, "next": f"run `pod deliver --objective {state.id}` again to finish the issue update"} if owed else {})}

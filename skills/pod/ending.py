@@ -63,6 +63,27 @@ def _using(target: Path, uses) -> list[str]:
     return found
 
 
+def _ended_using(target: Path, uses, folder: str | None) -> list[str]:
+    """Ended objectives matching `uses` that still have a running worker in `folder`."""
+    if not folder:
+        return []
+    found = []
+    for path in log.every():
+        if path == target:
+            continue
+        try:
+            state = fold(log.read(path))
+            if not state.entries or not state.closed or not uses(state.objective):
+                continue
+            if any(not row.get("void") and (row.get("dispatch") or row.get("request")) and not state.result(row["id"])
+                   for row in state.assignments.values()):
+                if workers := _running(state).get(str(Path(folder))):
+                    found.append(f"{path.parent.name}/{path.stem} ({', '.join(workers)})")
+        except UNREADABLE:
+            continue
+    return found
+
+
 def _names(info: dict, source: dict) -> bool:
     """Whether an objective is opened from this issue, or from text that may name it: `#5`, `issue 5`, `gh-5`, a link."""
     own, repository, home_ = info["source"], source["repository"].lower(), str(info.get("repository") or "").lower()
@@ -117,34 +138,58 @@ def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
     return {"lock": said} if said else {}
 
 
+def _worker_folders(state: State, row: dict, worker: dict | None) -> list[str]:
+    """The folder(s) an active worker may be using."""
+    if (worker or {}).get("worktree"):
+        return [str(Path(worker["worktree"]))]
+    where = str(row.get("worktree") or "")
+    if where.startswith("new-"):
+        return []
+    if where.startswith("path:"):
+        return [str(Path(where[5:]))]
+    if where.startswith("/"):
+        return [str(Path(where))]
+    if not where or where == "current":
+        own = state.objective.get("worktree")
+        return [str(Path(own))] if own else []
+    return list(dict.fromkeys(str(Path(folder)) for folder in (state.objective.get("worktree"), *(state.objective.get("folders") or [])) if folder))
+
+
 def _running(state: State) -> dict[str, list[str]]:
     """Folders where a worker of this objective is still running, or cannot be ruled out, keyed by folder path."""
     run = state.objective.get("run")
-    rows = [row for row in state.assignments.values() if row.get("dispatch")]
-    if not run or not rows:
+    rows = [row for row in state.assignments.values() if row.get("dispatch") or (row.get("request") and not row.get("void"))]
+    if not rows:
         return {}
-    try:
-        workers: dict[str, dict] | None = {row["dispatch"]: row for row in orca.workers(run)}
-    except PodError as exc:
-        if exc.code == "run_not_found":
-            return {}
-        workers = None
+    workers: dict[str, dict] | None = {}
+    if run and any(row.get("dispatch") for row in rows):
+        try:
+            workers = {row["dispatch"]: row for row in orca.workers(run)}
+        except PodError as exc:
+            if exc.code == "run_not_found":
+                return {}
+            workers = None
     found: dict[str, list[str]] = {}
     for row in rows:
-        if workers is None:
-            worker, active = None, True
+        dispatch = row.get("dispatch")
+        if not dispatch:
+            worker, active = None, not state.result(row["id"])
+        elif workers is None:
+            worker, active = None, not row.get("void")
         else:
-            worker = workers.get(row["dispatch"])
-            finished = bool(worker and worker["status"] == "completed" and worker["state"] in ("succeeded", "failed"))
-            active = bool(worker and orca.live(worker)) or (not finished and not state.result(row["id"]))
+            worker = workers.get(dispatch)
+            if worker and orca.live(worker):
+                active = True
+            elif row.get("void"):
+                active = False
+            elif worker and orca.start_attempt_settled(worker):
+                active = False
+            else:
+                active = not state.result(row["id"])
         if not active:
             continue
-        where = str(row.get("worktree") or "")
-        place = (worker or {}).get("worktree") or (
-            None if where.startswith("new-") else (where if where.startswith("/") else state.objective.get("worktree"))
-        )
-        if place:
-            found.setdefault(str(Path(place)), []).append(f"worker {row['id']}")
+        for place in _worker_folders(state, row, worker):
+            found.setdefault(place, []).append(f"worker {row['id']}")
     return found
 
 
@@ -164,7 +209,7 @@ def finish(writer, target: Path, root: Path) -> dict:
         if on:
             _settle(writer, state, target, root, said, running)
         for folder in folders:
-            users = _using(target, _inside(folder)) + running.get(str(Path(folder)), [])
+            users = _using(target, _inside(folder)) + _ended_using(target, _inside(folder), folder) + running.get(str(Path(folder)), [])
             locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
             if not users and _using(target, _inside(folder)):          # one opened here meanwhile
                 locks += _lock(root, [folder], take=True)
@@ -234,8 +279,9 @@ def _close_issue(writer, target: Path) -> str:
 def _delete_branch(root: Path, target: Path, info: dict, commit: str, said: dict, active: list[str] = ()) -> str:
     """Delete the GitHub branch while it is at the landed commit and nothing else needs it, or say why it stays."""
     name, into, slug = info.get("branch"), info["target"], info.get("repository")
-    users = _using(target, lambda other: _inside(info["worktree"])(other) or (
-        other.get("repository") == slug and name in (other.get("branch"), other.get("target")))) + list(active)
+    uses = lambda other: _inside(info["worktree"])(other) or (
+        other.get("repository") == slug and name in (other.get("branch"), other.get("target")))
+    users = _using(target, uses) + _ended_using(target, uses, info.get("worktree")) + list(active)
     if not name or not slug or users:
         return f"{name} stays: " + (f"{', '.join(users)} still uses it or its folder" if users else "not a branch on GitHub")
     default, there = gitio.remote_branch(root, name)
