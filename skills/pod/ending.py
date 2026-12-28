@@ -195,11 +195,16 @@ def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
 PAUSES = (10, 60, 360, 1440)
 
 
+def _pod_locks(listed):
+    return {row["worktree"] for row in listed[1:] if row.get("locked") == LOCK}
+
+
 class _Scan:
     """One local planning pass. Never use its observations to authorize a push or unlock."""
 
-    def __init__(self, repository=None, *, beside=None):
+    def __init__(self, repository=None, *, beside=None, tried=()):
         self.states, self.unreadable, self.used = {}, {}, {}
+        self.deferred = set()
         self.checkouts = {}
         self.on = routefile.load().close_out
         for path in log.every():
@@ -207,21 +212,19 @@ class _Scan:
                 continue
             try:
                 state = fold(log.read(path))
-                self.update_holders(path, state)
+                if state.entries:
+                    for folder in _held_folders(state):
+                        self.used.setdefault(folder, set()).add(path)
+                if path in tried and state.closed:
+                    # A sibling dropping during a fetch must not bypass this pass's unlock pause.
+                    history = _history(state)
+                    for i, folder in enumerate(state.objective.get("folders") or []):
+                        if history.get(("lock", i), [{}])[-1].get("status") == "failed":
+                            self.deferred.add(folder)
                 if repository is None or path.parent.name == repository:
                     self.states[path] = state
             except UNREADABLE as exc:
                 self.unreadable[path] = exc
-
-    def update_holders(self, path, state):
-        if state.entries:
-            held = _held_folders(state)
-            for folder in (state.objective.get("worktree"), *(state.objective.get("folders") or [])):
-                users = self.used.setdefault(folder, set())
-                if folder in held:
-                    users.add(path)
-                else:
-                    users.discard(path)
 
     def listing(self, target, state, root):
         """Share one Git listing among all linked worktrees of the same checkout."""
@@ -233,7 +236,7 @@ class _Scan:
         if (namespace, folder) not in self.checkouts:
             try:
                 listed = gitio.worktrees(folder)
-                held = {row["worktree"] for row in listed[1:] if row.get("locked") == LOCK}
+                held = _pod_locks(listed)
                 main = Path(listed[0]["worktree"]) if listed else folder
                 for row in listed:
                     self.checkouts[namespace, Path(row["worktree"])] = main, held
@@ -331,7 +334,8 @@ def pending(target: Path, root: Path, state: State, *, named=False, scan=None, b
     if locks:
         scan = scan or _Scan(target.parent.name)
         _, held = scan.listing(target, state, root)
-        locks = [key for key in locks if held and folders[key[1]] in held
+        locks = [key for key in locks if (key in history if held is None else folders[key[1]] in held)
+                 and (key in history or folders[key[1]] not in scan.deferred)
                  and not scan.unreadable and scan.used.get(folders[key[1]], set()) <= {target}]
     if not locks and not history:
         return []
@@ -366,14 +370,12 @@ def summary(rows, done=()):
 
 
 def _free_lock(target, root, folder):
-    """A sibling may already have returned the lock or stopped using it."""
+    """True for a free Pod lock, False for absence or sharing, None if unreadable."""
     try:
         with log.checkout_lock(folder):
-            listed = gitio.worktrees(root)
-            ours = any(row["worktree"] == folder and row.get("locked") == LOCK for row in listed[1:])
-            return ours and not _using(target, _inside(folder))
+            return folder in _pod_locks(gitio.worktrees(root)) and not _using(target, _inside(folder))
     except UNREADABLE:
-        return False
+        return None
 
 
 def retry(cwd: Path, objective: str | None) -> dict:
@@ -381,23 +383,8 @@ def retry(cwd: Path, objective: str | None) -> dict:
     deadline, root = time.monotonic() + 60, gitio.root(cwd)
     repository, slug = gitio.repository(root)
     named = objective is not None
-    scan = _Scan(repository)
-    note = {}
-
-    def targets():
-        if named:
-            yield log.path(repository, objective)
-            return
-        shared = {}
-        for path in scan.states:
-            yield path
-            for folder in scan.states[path].objective.get("folders") or []:
-                if scan.used.get(folder, set()) - {path}:
-                    shared.setdefault(path, []).append(folder)
-        # A later target recovery may have released a folder we passed over.
-        for path, folders in shared.items():
-            if any(scan.used.get(folder, set()) <= {path} for folder in folders):
-                yield path
+    selected = log.path(repository, objective) if named else None
+    tried, done, note = set(), [], {}
 
     def plan(target, state, *, writing=False):
         if not state.entries or not _same_repo(state.objective, slug) or state.id != target.stem:
@@ -406,7 +393,7 @@ def retry(cwd: Path, objective: str | None) -> dict:
             return [], set()
         if named and not state.closed:
             raise PodError("objective_open", f"Objective {objective} is still open.")
-        missing = pending(target, root, state, named=named, scan=scan, behind_target=writing)
+        missing = pending(target, root, state, named=named and target not in tried, scan=scan, behind_target=writing)
         if named and not missing and not _history(state):
             folders = state.objective.get("folders") or []
             held = scan.listing(target, state, root)[1] if folders else set()
@@ -425,42 +412,44 @@ def retry(cwd: Path, objective: str | None) -> dict:
                 return [], set()
         return missing, due
 
-    rows, done, remaining = {}, [], 5
-    for target in targets():
-        try:
-            if target in scan.unreadable:
-                raise scan.unreadable[target]
-            missing, due = plan(target, scan.states.get(target, State()))
-        except UNREADABLE:
-            if named:
-                raise
-            continue
-        if due and remaining:
-            with log.writer(target) as writer:
-                state = fold(writer.entries)
-                planned, due = plan(target, state, writing=True)
-                if due and (named or time.monotonic() < deadline):
-                    remaining -= 1
-                    before = len(writer.entries)
-                    finish(writer, target, root, only=due, named=named, scan=scan)
-                    for entry in writer.entries[before:]:
-                        if entry.get("effect") != "ending" or entry.get("status") not in ("done", "skipped"):
-                            continue
-                        step, index = entry["step"], entry.get("folder")
-                        if step == "lock" or (step, index) in due:
-                            done.append(_row(target, state, step, index))
-                    state = scan.states[target] = fold(writer.entries)
-                    scan.update_holders(target, state)
-                    missing = pending(target, root, state, scan=scan)
-                elif due:
-                    remaining = 0
-                else:
-                    missing = planned
-        rows[target] = missing
-    return {**summary([row for group in rows.values() for row in group], done), **note}
+    # Each pass through the loop plans from scratch. The last plan is also the reply.
+    while True:
+        scan = _Scan(repository, tried=tried)
+        rows, candidate = [], None
+        for target in ([selected] if named else scan.states):
+            try:
+                if target in scan.unreadable:
+                    raise scan.unreadable[target]
+                missing, due = plan(target, scan.states.get(target, State()))
+            except UNREADABLE:
+                if named:
+                    raise
+                continue
+            rows.extend(missing)
+            if candidate is None and due and target not in tried:
+                candidate = target
+        if candidate is None or len(tried) >= 5:
+            break
+        with log.writer(candidate) as writer:
+            state = fold(writer.entries)
+            _, due = plan(candidate, state, writing=True)
+            if not named and time.monotonic() >= deadline:
+                break
+            tried.add(candidate)
+            if not due:
+                continue
+            before = len(writer.entries)
+            finish(writer, candidate, root, only=due, named=named)
+            for entry in writer.entries[before:]:
+                if entry.get("effect") != "ending" or entry.get("status") not in ("done", "skipped"):
+                    continue
+                step, index = entry["step"], entry.get("folder")
+                if step == "lock" or (step, index) in due:
+                    done.append(_row(candidate, state, step, index))
+    return {**summary(rows, done), **note}
 
 
-def finish(writer, target: Path, root: Path, *, only=None, named=False, scan=None) -> dict:
+def finish(writer, target: Path, root: Path, *, only=None, named=False) -> dict:
     """The target gates all work. An issue, branch or individual unlock failure gates nothing else."""
     state, on = fold(writer.entries), routefile.load().close_out
     info, history = state.objective, _history(state)
@@ -519,7 +508,7 @@ def finish(writer, target: Path, root: Path, *, only=None, named=False, scan=Non
     locks = [(i, folder) for i, folder in candidates if wanted("lock", i) and not shared(folder)]
     remote = do_issue or do_branch or (("target", None) in history and wanted("target"))
     if on and not remote:
-        locks = [(i, folder) for i, folder in locks if _free_lock(target, root, folder)]
+        locks = [(i, folder) for i, folder in locks if _free_lock(target, root, folder) is not False]
     if on and (remote or locks):
         commit = None
         if info.get("workspace_kind") != "folder" and recorded(state):
@@ -529,8 +518,6 @@ def finish(writer, target: Path, root: Path, *, only=None, named=False, scan=Non
                 said["unfinished"] = f"The target branch {info['target']} could not be read."
                 return reply
             locks, said["lock"] = candidates, []  # A sibling may have ended during the fetch.
-            if scan:
-                scan.checkouts.clear()
         if commit and not any(state.merged(effect) for effect in state.merges()):
             both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
             writer.append({**both, "phase": "intent", "head": commit, "pr": None, "target": info["target"], "performed_by": "another party"},
@@ -557,19 +544,24 @@ def finish(writer, target: Path, root: Path, *, only=None, named=False, scan=Non
             except UNREADABLE:
                 said["ignored"] = "Ignored files could not be listed."
     for index, folder in locks:
-        with log.checkout_lock(folder):
-            if shared(folder):
+        if only is not None and not named and not _due(_schedule(state, history.get(("lock", index), []))):
+            continue
+        with ExitStack() as guard:
+            try:
+                guard.enter_context(log.checkout_lock(folder))
+                if shared(folder):
+                    continue
+                listed = gitio.worktrees(root)
+                if only is not None and folder not in _pod_locks(listed):
+                    continue
+            except UNREADABLE as exc:
+                if not shared(folder):
+                    with attempt("lock", index):
+                        unavailable = github.WriteResult(False, github.classify(exc).exit_code, "unavailable")
+                        raise unavailable.failure("lock_unreadable") from exc
                 continue
-            if scan:
-                scan.used.pop(folder, None)
-                if not (held := scan.listing(target, state, root)[1]) or folder not in held:
-                    continue
-                if not named and not _due(_schedule(state, history.get(("lock", index), []))):
-                    continue
             with attempt("lock", index):
-                said["lock"] += _lock(root, [folder], take=False)
-                if scan:
-                    held.discard(folder)
+                said["lock"] += _lock(root, [folder], listed, take=False)
     return reply
 
 
