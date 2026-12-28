@@ -139,8 +139,9 @@ def _running(state: State) -> dict[str, list[str]]:
             active = bool(worker and orca.live(worker)) or (not finished and not state.result(row["id"]))
         if not active:
             continue
+        where = str(row.get("worktree") or "")
         place = (worker or {}).get("worktree") or (
-            None if str(row.get("worktree") or "").startswith("new-") else (row.get("worktree") or state.objective.get("worktree"))
+            None if where.startswith("new-") else (where if where.startswith("/") else state.objective.get("worktree"))
         )
         if place:
             found.setdefault(str(Path(place)), []).append(f"worker {row['id']}")
