@@ -18,7 +18,7 @@ def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProces
         raise PodError("git_unavailable", f"git {args[0]} did not complete: {exc}", fix="check the repository and retry") from exc
     if check and done.returncode != 0:
         raise PodError("git_failed", f"git {' '.join(args)}: {done.stderr.decode(errors='replace').strip()[:300]}",
-                       detail={"exit_code": done.returncode}, fix="resolve the Git error and retry")
+                       fix="resolve the Git error and retry")
     return done
 
 
@@ -116,19 +116,16 @@ def dirty(cwd: Path, *, untracked: bool = True) -> list[str]:
     return [item[3:] for item in out.split("\0") if item]
 
 
-def fetch(cwd: Path, remote: str, name: str, *, check: bool = False) -> str | None:
+def fetch(cwd: Path, remote: str, name: str) -> str | None:
     """Read the object id from this fetch, even if another reader fetches before we return."""
     source, dest = f"refs/heads/{name}", f"refs/remotes/{remote}/{name}"
-    if git(cwd, "check-ref-format", source, check=check).returncode:
+    if git(cwd, "check-ref-format", source, check=False).returncode:
         return None
     # Ignore configured refspecs and never follow a symbolic destination into a local branch.
-    symbolic = git(cwd, "symbolic-ref", "--quiet", dest, check=False)
-    if symbolic.returncode != 1:
-        if check and symbolic.returncode:
-            raise PodError("git_failed", "The tracking ref could not be read.", {"exit_code": symbolic.returncode})
+    if git(cwd, "symbolic-ref", "--quiet", dest, check=False).returncode != 1:
         return None
     done = git(cwd, "fetch", "--porcelain", "--verbose", "--no-tags", "--no-prune", "--no-write-fetch-head",
-               "--refmap=", remote, f"+{source}:{dest}", check=check)
+               "--refmap=", remote, f"+{source}:{dest}", check=False)
     if done.returncode:
         return None
     # Porcelain gives flag, old id, new id and destination. The fast-forward flag is a space.
@@ -250,8 +247,9 @@ def identities(cwd: Path, ref: str, names: list[str]) -> dict:
 
 def show(cwd: Path, ref: str, name: str) -> str | None:
     """A file's text at a commit, or None when it is not there."""
-    done = git(cwd, "show", f"{ref}:{name}", check=False)
-    return done.stdout.decode(errors="replace") if done.returncode == 0 else None
+    if not git(cwd, "ls-tree", "--full-tree", "-z", ref, "--", name).stdout:
+        return None
+    return git(cwd, "show", f"{ref}:{name}").stdout.decode(errors="replace")
 
 
 def declared(values: list[str] | None, *, keep_root: bool = False) -> list[str]:

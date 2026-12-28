@@ -1,10 +1,12 @@
 import json
 import os
+import shlex
+import subprocess
 import sys
 
 from unittest.mock import patch
 
-from pod import commands, gate, gitio, log, orca, proof
+from pod import cli, commands, gate, gitio, log, orca, project, proof
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES, SLUG
 
@@ -64,6 +66,25 @@ class GateTests(GateCase):
         self.ready()
         self.pull_request(head="f" * 40)
         self.assertTrue(any(need.startswith("push: pull request 7 is at ffffffffffff") for need in self.needs()))
+
+    def test_a_clean_merge_state_must_still_describe_the_same_open_pull_request(self):
+        self.ready()
+        self.pull_request(checks=None)
+        request = self.gh()["prs"]["7"]
+        unknown = {**request, "mergeStateStatus": "UNKNOWN"}
+        with patch.object(gate.github, "pull_request", side_effect=[unknown, request]):
+            self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+        for change, need in (({"baseRefName": "other"}, "targets other"),
+                             ({"headRefOid": "f" * 40}, "is at ffffffffffff"),
+                             ({"isDraft": True}, "is a draft"),
+                             ({"state": "CLOSED"}, "is closed"),
+                             ({"state": "MERGED"}, "is merged"),
+                             ({"number": 8}, "pull request 7")):
+            reads = [unknown, {**request, **change}]
+            with self.subTest(change), patch.object(gate.github, "pull_request", side_effect=reads):
+                verdict = gate.deliver(self.repo, None, check=True)
+                self.assertFalse(verdict["pass"])
+                self.assertIn(need, verdict["needs"][0])
 
     def test_uncommitted_changes_are_refused(self):
         self.ready()
@@ -556,6 +577,27 @@ class ProjectRulesTests(GateCase):
         self.pull_request(checks=None)
         self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
 
+    def test_git_read_failure_is_not_absent_rules_and_demands_deep_review(self):
+        self.project(REQUIRED)
+        self.ready()
+        head = gitio.commit(self.repo, "origin/main")
+        subfolder = self.repo / "src"
+        subfolder.mkdir(exist_ok=True)
+        self.assertEqual(gitio.show(subfolder, head, project.FILE), REQUIRED)
+        run = subprocess.run
+        for operation in (["ls-tree", "--full-tree", "-z", head, "--", project.FILE], ["show", f"{head}:{project.FILE}"]):
+            def unreadable(args, **kwargs):
+                if args == ["git", *operation]:
+                    return subprocess.CompletedProcess(args, 128, b"", b"cannot read rules")
+                return run(args, **kwargs)
+
+            with self.subTest(operation), patch.object(subprocess, "run", side_effect=unreadable):
+                self.refused("git_failed", gitio.show, self.repo, head, project.FILE)
+                rules = project.rules(self.repo, head)
+                self.assertIn("cannot read rules", rules["problem"])
+                self.assertEqual(rules["source"], f"{project.FILE} at {head[:12]}")
+                self.assertIn("--profile review-deep", self.needs()[0])
+
     def test_a_change_cannot_relax_the_gate_it_passes_through(self):
         self.project(REQUIRED)
         self.implement({".pod/config.yaml": "schema: pod-project/v1\nreview: none\n", "src/a.py": "a\n"})
@@ -567,10 +609,13 @@ class ProjectRulesTests(GateCase):
         self.project("schema: pod/v1\nwaste_governor:\n  preflight: [a, b]\n")
         self.ready(review=False)
         needs = self.needs()
-        self.assertEqual([need.split(":")[0] for need in needs], ["an independent passing review of 1 changed paths"])
+        self.assertEqual([need.split(":")[0] for need in needs], ["a deep independent passing review of 1 changed paths"])
         verdict = gate.deliver(self.repo, None, check=True)
         self.assertIn("expected pod-project/v1), so review is required", verdict["notes"][0])
-        self.review("pass")                           # the change that replaces the file is itself deliverable once reviewed
+        self.review("pass")
+        self.assertIn("review-deep", self.needs()[0])
+        self.write_routes(ROUTES + DEEP_PROFILES)
+        self.review("pass", profile="review-deep")
         self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
 
     def test_a_project_can_name_its_own_required_checks_and_ask_for_a_final_tree_review(self):
@@ -678,3 +723,374 @@ class TreeReadTests(CoreCase):
         other.mkdir()
         self.git(other, "init", "-q")
         self.refused("git_failed", gitio.blobs, other, head, ["a.py"])
+
+
+DEEP_PROFILES = (
+    "profiles:\n"
+    "  review-fast: review claude/opus/high\n"
+    "  review-deep: review codex/sol/high\n"
+    "default_profiles:\n"
+    "  review: review-fast\n"
+    "review_agents: [codex, claude]\n"
+)
+
+
+class DeepReviewGateTests(GateCase):
+    """Part A: the gate runs review_risk itself and demands deep coverage when required."""
+
+    rules = REQUIRED + "review_risk: echo review-deep\n"
+
+    def setUp(self):
+        super().setUp()
+        self.write_routes(ROUTES + DEEP_PROFILES)
+
+    def review_with(self, *, objective: str | None = None, profile: str | None = None,
+                    route: str | None = None, reason: str | None = None, words: str | None = None,
+                    paths_: list[str] | None = None, verdict: str = "pass", findings: list | None = None) -> dict:
+        started = commands.dispatch(
+            self.repo, objective, role="review", title="review", spec="Review it.",
+            profile=profile, route=route, reason=reason, words=words, paths_=paths_,
+        )
+        self.finish(started["task"], {"outcome": "succeeded", "verdict": verdict, "findings": findings or []})
+        return commands.accept(self.repo, objective, started["assignment"])
+
+    def test_fast_review_is_refused_with_paths_and_full_next_command_when_risk_is_deep(self):
+        self.implement({"src/a.py": "a\n", "src/b.py": "b\n"})
+        self.review_with(profile="review-fast")
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        self.pull_request()
+        problem = self.refused("gate_closed", gate.deliver, self.repo, None)
+        needs = problem.detail["needs"]
+        self.assertEqual(len(needs), 1)
+        self.assertIn("src/a.py, src/b.py", needs[0])
+        self.assertIn("pod dispatch --profile review-deep", needs[0])
+        self.assertIn("--paths src/a.py,src/b.py", needs[0])
+        self.assertIn("pod dispatch --profile review-deep", problem.fix)
+        self.assertIn("--paths src/a.py,src/b.py", problem.fix)
+
+    def test_first_large_review_command_runs_for_the_right_objective_and_commit(self):
+        files = {f"src/{i}.py": "a\n" for i in range(6)}
+        candidate = self.commit(files)
+        self.pull_request()
+        commands.open_(self.repo, text="other task", objective="other", criteria=["done"])
+        problem = self.refused("gate_closed", gate.deliver, self.repo, "issue-5")
+        command = problem.fix.split("`")[1]
+        self.assertIn(f"`{command}`", problem.detail["needs"][0])
+        self.assertIn("--objective issue-5", command)
+        self.assertIn(f"--commit {candidate}", command)
+        self.assertIn('--reason "<why these files belong together>"', command)
+
+        self.commit({"later": "not in the pull request\n"})
+        verdict = gate.deliver(self.repo, "issue-5", check=True, commit=candidate)
+        suggested = verdict["needs"][0].split("`")[1]
+        self.assertEqual(suggested, command)
+        args = cli.parser().parse_args(shlex.split(suggested)[1:])
+        args.reason = "The six modules implement the same interface."
+        started = cli.execute(args, self.repo)
+        row = fold(self.entries("issue-5")).assignments[started["assignment"]]
+        self.assertEqual((row["base"], row["paths"], row["size_reason"]), (candidate, sorted(files), args.reason))
+        for pending in (True, False):
+            if not pending:
+                self.finish(started["task"], {"outcome": "succeeded", "verdict": "fail", "findings": []})
+                commands.accept(self.repo, "issue-5", started["assignment"])
+            again = gate.deliver(self.repo, "issue-5", check=True, commit=candidate)
+            self.assertIn("--profile review-deep", again["needs"][0])
+            self.assertNotIn("--reason", again["needs"][0])
+
+    def test_small_review_command_runs_without_a_size_reason(self):
+        candidate = self.ready(review=False)
+        problem = self.refused("gate_closed", gate.deliver, self.repo, None)
+        command = problem.fix.split("`")[1]
+        self.assertIn(f"`{command}`", problem.detail["needs"][0])
+        self.assertIn("--objective issue-5", command)
+        self.assertIn(f"--commit {candidate}", command)
+        self.assertNotIn("--reason", command)
+        started = cli.execute(cli.parser().parse_args(shlex.split(command)[1:]), self.repo)
+        self.assertEqual(started["profile"], "review-deep")
+
+    def test_deep_profile_requires_the_actual_route_to_belong_to_it(self):
+        self.ready(review=False)
+        self.write_routes(ROUTES.replace("low: disabled", "low: enabled")
+                          + DEEP_PROFILES.replace("review-fast: review claude/opus/high", "review-fast: review codex/sol/low"))
+        self.review_with(profile="review-deep", route="codex/sol/low")
+        self.assertIn("--profile review-deep", self.needs()[0])
+        self.set_orca(effective={"agent": "codex", "model": "sol", "effort": "low"})
+        self.review_with(profile="review-deep")
+        self.assertIn("--profile review-deep", self.needs()[0])
+        self.set_orca(effective=None)
+        self.review_with(profile="review-deep", route="codex/sol/high")
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+
+    def test_deep_profile_automatic_fallback_counts(self):
+        self.ready(review=False)
+        self.write_routes(ROUTES + DEEP_PROFILES.replace("review codex/sol/high", "review codex/sol/low codex/sol/high"))
+        self.review_with(profile="review-deep")
+        row = list(fold(self.entries("issue-5")).assignments.values())[-1]
+        self.assertEqual(row["route"], "codex/sol/high")
+        self.assertNotIn("explicit_route", row)
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+
+    def test_deep_profile_on_refusal_route_counts(self):
+        self.ready(review=False)
+        self.write_routes(ROUTES + DEEP_PROFILES.replace("review codex/sol/high",
+                                                         "review codex/sol/high on-refusal claude/opus/high"))
+        first = commands.dispatch(self.repo, None, profile="review-deep", title="first", spec="Review.")
+        native = self.orca()
+        native["tasks"][first["task"]]["status"] = "blocked"
+        native["workers"][first["dispatch"]].update(workerState="stopped", dispatchStatus="failed")
+        self.orca_file.write_text(json.dumps(native))
+        commands.accept(self.repo, None, first["assignment"], refused=True)
+        self.review_with(profile="review-deep")
+        row = list(fold(self.entries("issue-5")).assignments.values())[-1]
+        self.assertEqual(row["refusal_of"]["assignment"], first["assignment"])
+        self.assertEqual(row["route"], "claude/opus/high")
+        self.write_routes(ROUTES)  # Proof depends on the dispatch, even after a preference change.
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+
+    def test_words_for_preferred_are_not_a_person_named_route_even_when_carried(self):
+        self.project(REQUIRED)
+        self.write_routes(ROUTES)
+        head = self.ready(review=False)
+        self.review_with(words="Allow the preferred reviewer.")
+        row = list(fold(self.entries("issue-5")).assignments.values())[-1]
+        self.assertEqual(row["review_exception"]["kind"], "words")
+        self.assertNotIn("explicit_route", row)
+        self.project(self.rules)
+        self.commit({"src/a.py": "a\n"})
+        self.pull_request()
+        commands.open_(self.repo, text="carry review", objective="dest", criteria=["done"])
+        commands.record(self.repo, "dest", carried="issue-5", commit=head, paths=["src/a.py"], verdict="pass")
+        for objective in ("issue-5", "dest"):
+            verdict = gate.deliver(self.repo, objective, check=True)
+            self.assertIn("--profile review-deep", verdict["needs"][0])
+
+    def test_person_named_route_needs_explicit_provenance_but_old_deep_profiles_still_count(self):
+        self.ready(review=False)
+        self.review_with(route="codex/sol/high", words="Use sol high for this review.")
+        entries = self.entries("issue-5")
+        row = next(item for item in entries if item.get("role") == "review" and item["kind"] == "assignment")
+        self.assertIs(row.pop("explicit_route"), True)
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+        for view in (commands.status(self.repo, None, remote=False, typed=True), commands.listing(typed=True)):
+            self.assertNotIn("explicit_route", json.dumps(view))
+        path = log.path("acme--widgets", "issue-5")
+        path.write_text("".join(json.dumps(item) + "\n" for item in entries))
+        self.assertIn("--profile review-deep", self.needs()[0])
+        self.review_with(profile="review-deep")
+        entries = self.entries("issue-5")
+        next(item for item in entries if item.get("profile") == "review-deep").pop("profile_routes")
+        path.write_text("".join(json.dumps(item) + "\n" for item in entries))
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+
+    def test_person_named_route_requires_matching_effective_launch(self):
+        self.ready(review=False)
+        self.write_routes(ROUTES.replace("low: disabled", "low: enabled")
+                          + DEEP_PROFILES.replace("review-fast: review claude/opus/high", "review-fast: review codex/sol/low"))
+        self.set_orca(effective={"agent": "codex", "model": "sol", "effort": "low"})
+        self.review_with(route="codex/sol/high", words="Use sol high for this review.")
+        self.assertIn("--profile review-deep", self.needs()[0])
+        self.set_orca(effective={"agent": "codex", "model": "sol", "effort": "high"})
+        self.review_with(route="codex/sol/high", words="Use sol high for this review.")
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+
+    def test_retry_and_investigation_follow_up_keep_the_explicit_route_in_the_log(self):
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", commands.dispatch, self.repo, None, role="investigate",
+                     route="codex/sol/high", title="trace", spec="Trace the route.")
+        parent = commands.dispatch(self.repo, None, retry="a1")
+        self.finish(parent["task"], {"outcome": "succeeded", "summary": "traced"})
+        child = commands.dispatch(self.repo, None, follow_up=parent["assignment"], spec="Trace the fallback.")
+        rows = fold(self.entries("issue-5")).assignments
+        for started in (parent, child):
+            self.assertIs(rows[started["assignment"]]["explicit_route"], True)
+
+    def test_deep_profile_review_passes_and_keeps_depth_while_content_is_unchanged(self):
+        self.implement({"src/a.py": "a\n"})
+        self.review_with(profile="review-deep")
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        # Another commit changes a different file; src/a.py keeps its deep coverage.
+        self.commit({"src/b.py": "b\n"})
+        self.pull_request()
+        problem = self.refused("gate_closed", gate.deliver, self.repo, None)
+        self.assertIn("--paths src/b.py", problem.fix)
+        self.assertNotIn("src/a.py", problem.detail["needs"][0])
+        self.review_with(profile="review-deep", paths_=["src/b.py"])
+        commands.record(self.repo, None, authorize=True, words="merge the second commit")
+        self.pull_request()
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+    def test_person_worded_route_counts_as_deep_while_unworded_route_does_not(self):
+        self.implement({"src/a.py": "a\n"})
+        self.review_with(route="codex/sol/high", reason="manual pick")
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        self.pull_request()
+        self.refused("gate_closed", gate.deliver, self.repo, None)
+        # Explicit route with the person's own --words satisfies the deep requirement.
+        self.review_with(route="codex/sol/high", reason="person pick", words="Use sol high for this review.")
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+    def test_review_risk_error_invalid_output_or_timeout_counts_as_deep(self):
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed")
+        for label, command in (("nonzero", "echo review-fast; exit 2"), ("invalid", "echo maybe")):
+            with self.subTest(label):
+                self.project(REQUIRED + f"review_risk: {command}\n")
+                self.git(self.repo, "switch", "-q", "-C", "work", "main")
+                self.commit({"src/a.py": f"{label}\n"})
+                self.review_with(profile="review-fast")
+                self.pull_request()
+                verdict = gate.deliver(self.repo, None, check=True)
+                self.assertFalse(verdict["pass"])
+                self.assertTrue(any("review-deep is used" in note for note in verdict["notes"]))
+                self.assertIn("--paths src/a.py", verdict["needs"][0])
+        with self.subTest("timeout"):
+            self.project(REQUIRED + "review_risk: sleep 600\n")
+            self.git(self.repo, "switch", "-q", "-C", "work", "main")
+            self.commit({"src/a.py": "timeout\n"})
+            self.review_with(profile="review-fast")
+            self.pull_request()
+            real = gate.project.subprocess.run
+
+            def cut(*args, **options):
+                if args[0] == "sleep 600":
+                    raise gate.project.subprocess.TimeoutExpired(args[0], options["timeout"])
+                return real(*args, **options)
+
+            with patch.object(gate.project.subprocess, "run", side_effect=cut):
+                verdict = gate.deliver(self.repo, None, check=True)
+            self.assertFalse(verdict["pass"])
+            self.assertTrue(any("did not finish" in note for note in verdict["notes"]))
+            self.assertIn("--paths src/a.py", verdict["needs"][0])
+
+    def test_fast_answer_from_review_risk_allows_fast_review(self):
+        self.project(REQUIRED + "review_risk: echo review-fast\n")
+        self.git(self.repo, "switch", "-q", "-C", "work", "main")
+        self.commit({"src/a.py": "a\n"})
+        self.review_with(profile="review-fast")
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        self.pull_request()
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+    def test_carried_review_counts_as_deep_only_when_source_objective_log_proves_deep(self):
+        # Source objective 1: deep review of src/a.py.
+        commands.open_(self.repo, text="deep source", objective="src-deep", criteria=["x"])
+        c_deep = self.commit({"src/a.py": "deep-content\n"})
+        self.review_with(objective="src-deep", profile="review-deep")
+        # Source objective 2: fast review of src/b.py.
+        self.git(self.repo, "switch", "-q", "-C", "work", "main")
+        commands.open_(self.repo, text="fast source", objective="src-fast", criteria=["x"])
+        c_fast = self.commit({"src/b.py": "fast-content\n"})
+        self.review_with(objective="src-fast", profile="review-fast")
+        # Delivery objective on issue-5 carries both plus an external reference.
+        self.git(self.repo, "switch", "-q", "-C", "work", "main")
+        self.commit({"src/a.py": "deep-content\n", "src/b.py": "fast-content\n", "src/c.py": "ext\n"})
+        commands.record(self.repo, "issue-5", carried="src-deep", commit=c_deep, paths=["src/a.py"], verdict="pass")
+        commands.record(self.repo, "issue-5", carried="src-fast", commit=c_fast, paths=["src/b.py"], verdict="pass")
+        commands.record(self.repo, "issue-5", carried="external-pr#9", commit="HEAD", paths=["src/c.py"], verdict="pass")
+        commands.record(self.repo, "issue-5", met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        self.pull_request()
+        problem = self.refused("gate_closed", gate.deliver, self.repo, "issue-5")
+        # src/a.py is covered (deep proved in src-deep); src/b.py (only fast) and src/c.py (no objective log) are refused.
+        self.assertNotIn("src/a.py", problem.detail["needs"][0])
+        self.assertIn("src/b.py", problem.detail["needs"][0])
+        self.assertIn("src/c.py", problem.detail["needs"][0])
+
+    def test_correction_reviewer_prompt_warns_about_test_files_in_fixed_marks(self):
+        self.implement({"src/a.py": "bad\n", "tests/test_a.py": "t1\n"})
+        self.review_with(profile="review-deep", verdict="fail",
+                         findings=[{"path": "src/a.py", "required": True, "text": "broken"}])
+        self.commit({"src/a.py": "good\n", "tests/test_a.py": "t2\n"})
+        started = commands.dispatch(self.repo, None, role="review", profile="review-deep",
+                                    title="correction", spec="Check fix.", paths_=["src/a.py", "tests/test_a.py"])
+        spec = self.orca()["tasks"][started["task"]]["spec"]
+        spec = " ".join(spec.split())
+        self.assertIn("name only the files that hold the fix", spec)
+        self.assertIn("add a test file only when the finding is about that test", spec)
+        self.assertIn("new test in that file opens the", spec)
+
+    def test_review_none_still_demands_deep_when_risky_or_undecided(self):
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed")
+        for command in ("echo review-deep", "exit 1", "echo unknown", "echo review-fast"):
+            with self.subTest(command):
+                self.project(f"schema: pod-project/v1\nreview: none\nreview_risk: {command}\n")
+                self.commit({"src/a.py": "a\n"})
+                self.pull_request()
+                verdict = gate.deliver(self.repo, None, check=True)
+                if command == "echo review-fast":
+                    self.assertTrue(verdict["pass"], verdict)
+                else:
+                    self.assertIn("--profile review-deep", verdict["needs"][0])
+
+    def test_status_never_runs_risk_and_complete_deep_coverage_skips_it_at_delivery(self):
+        self.ready(review=False)
+        with patch.object(gate.project, "review_depth", side_effect=AssertionError("unexpected risk command")):
+            for remote in (False, True):
+                status = commands.status(self.repo, None, remote=remote)
+                self.assertTrue(any("review_risk" in note for note in status["notes"]))
+                self.assertTrue(any("an independent passing review" in need for need in status["gate"]))
+            commands.now(self.repo, None, {})
+            self.review_with(profile="review-deep")
+            self.assertNotIn("notes", gate.deliver(self.repo, None, check=True))
+            self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+    def test_words_alone_do_not_make_an_ordinary_profile_an_exception(self):
+        self.commit({"src/a.py": "a\n"})
+        for route in (None, "codex/sol/high"):
+            self.refused("review_exception_invalid", self.review_with, profile="review-deep", route=route,
+                         words="Use this profile.")
+
+    def test_a_damaged_source_cannot_prove_carried_depth(self):
+        self.ready(review=False)
+        commands.open_(self.repo, text="source", objective="source", criteria=["done"])
+        self.review_with(objective="source", profile="review-deep", paths_=["src/a.py"])
+        commands.resume(self.repo, "issue-5")
+        commands.record(self.repo, "issue-5", carried="source", commit="HEAD", paths=["src/a.py"], verdict="pass")
+        source = log.path("acme--widgets", "source")
+        original = source.read_bytes()
+        self.assertTrue(gate.deliver(self.repo, "issue-5", check=True)["pass"])
+        for line in (b'{broken\n', b'{"kind":"assignment"}\n', b'{"kind":"fact","fact":"review"}\n'):
+            source.write_bytes(original + line)
+            verdict = gate.deliver(self.repo, "issue-5", check=True)
+            self.assertIn("--paths src/a.py", verdict["needs"][0])
+
+    def test_a_cycle_of_carried_reviews_proves_no_depth(self):
+        self.ready(review=False)
+        commands.open_(self.repo, text="source", objective="source", criteria=["done"])
+        for dest, source in (("issue-5", "source"), ("source", "issue-5")):
+            commands.record(self.repo, dest, carried=source, commit="HEAD", paths=["src/a.py"], verdict="pass")
+        verdict = gate.deliver(self.repo, "issue-5", check=True)
+        self.assertIn("--paths src/a.py", verdict["needs"][0])
+
+    def test_non_object_finding_in_a_carried_source_proves_no_depth(self):
+        self.ready(review=False)
+        commands.open_(self.repo, text="source", objective="source", criteria=["done"])
+        self.review_with(objective="source", profile="review-deep")
+        commands.resume(self.repo, "issue-5")
+        commands.record(self.repo, "issue-5", carried="source", commit="HEAD", paths=["src/a.py"], verdict="pass")
+        entries = self.entries("source")
+        next(row for row in entries if row.get("fact") == "review")["findings"] = [None]
+        log.path("acme--widgets", "source").write_text("".join(json.dumps(row) + "\n" for row in entries))
+        verdict = gate.deliver(self.repo, "issue-5", check=True)
+        self.assertIn("--paths src/a.py", verdict["needs"][0])
+
+    def test_a_carried_source_must_satisfy_the_same_final_tree_and_independence_rules(self):
+        commands.open_(self.repo, text="source", objective="source", criteria=["done"])
+        self.commit({"src/a.py": "a\n"})
+        self.review_with(objective="source", profile="review-deep")
+        head = self.commit({"other": "unrelated\n"})
+        commands.record(self.repo, "issue-5", carried="source", commit=head, paths=["src/a.py"], verdict="pass")
+        state = fold(self.entries("issue-5"))
+        base = self.git(self.repo, "rev-parse", "origin/main")
+
+        def covered(**options):
+            return proof.coverage(self.repo, state, head, base, deep=True, **options)["covered"]
+
+        self.assertIn("src/a.py", covered())
+        self.assertNotIn("src/a.py", covered(final_tree=True))
+        entries = self.entries("source")
+        review = next(entry for entry in entries if entry.get("fact") == "review")
+        original = review.copy()
+        for change in ({"wrote": True}, {"same_session": True}, {"completed": False}, {"context": ["other"]}):
+            review.clear()
+            review.update(original, **change)
+            log.path("acme--widgets", "source").write_text("".join(json.dumps(row) + "\n" for row in entries))
+            self.assertNotIn("src/a.py", covered(), change)

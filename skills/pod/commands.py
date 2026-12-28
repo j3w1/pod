@@ -163,13 +163,13 @@ def _run_locks(run: str | None):
 def _write_objective(target: Path, *, create: bool = False, run: str | None = None, checkout: Path | None = None):
     """Acquire the objective lock first so its Run cannot change while acquiring the Run lock.
 
-    With `checkout`, also hold the main and working checkout locks between the objective and Run locks,
+    With `checkout`, also hold that Git checkout's lock between the objective and Run locks,
     in Pod's global lock order (objective < checkout < rebind < Run).
     """
     with log.writer(target, create=create) as writer:
         state = fold(writer.entries)
         run = state.objective.get("run") if writer.entries else run
-        with ending.branch_locks(checkout), _run_locks(run):
+        with log.checkout_lock(checkout), _run_locks(run):
             yield writer, state
 
 
@@ -412,9 +412,10 @@ def packet(state: State, assignment: dict, spec: str) -> str:
                       *("- " + _format_finding(row, kind=False) for review in state.of("review")
                         for row in review["findings"] if row["id"] in corrects), "",
                       "Check each one against this commit and add your answers to the result object:", "", MARKS_FORMAT, "",
-                      "- Fixed: name every file whose change fixed it, even when that is not the file the finding names. Name only",
-                      "  paths you review here that changed since the finding was raised; with any other name the mark does not",
-                      "  count, and the review then speaks for the finding as if you had left it out.",
+                      "- Fixed: name only the files that hold the fix (even when that is not the file the finding names); add a",
+                      "  test file only when the finding is about that test, because otherwise a new test in that file opens the",
+                      "  finding again. Name only paths you review here that changed since the finding was raised; with any other",
+                      "  name the mark does not count, and the review then speaks for the finding as if you had left it out.",
                       "- Still open: also report what remains as a required finding, on the file that must change, with the",
                       "  earlier finding's id as its `basis`.",
                       "- Leave out a finding you could not check, and say so in `notes`.", ""]
@@ -652,32 +653,23 @@ def _review_depth(root: Path, state: State, rules: dict, commit: str) -> tuple[s
     """The review profile the project's own risk command picks for this commit, and why when it did not decide.
 
     None leaves the role's default profile. Only a clean exit with a known answer can pick the lighter review."""
-    command, target = rules["review_risk"], state.objective["target"]
-    if rules.get("problem"):         # which command the file names is unknown
-        return "review-deep", f"review-deep is used because {project.FILE} could not be read"
-    if not command:
-        return None, None
-    base = gitio.merge_base(root, commit, f"origin/{target}") or gitio.merge_base(root, commit, target)
-    try:
-        done = subprocess.run(command, shell=True, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
-                              env={**os.environ, "POD_BASE": base or "", "POD_COMMIT": commit})
-        answer = done.stdout.decode(errors="replace").strip()
-        if done.returncode == 0 and answer in ("review-deep", "review-fast"):
-            return answer, None
-        ended = f"exited {done.returncode}" if done.returncode else f"answered {answer[:40]!r}"
-    except subprocess.TimeoutExpired:
-        ended = "did not finish within 60 seconds"
-    return "review-deep", f"review-deep is used because this project's review_risk command {ended}"
+    base = None
+    if rules.get("review_risk"):
+        target = state.objective["target"]
+        base = gitio.merge_base(root, commit, f"origin/{target}") or gitio.merge_base(root, commit, target)
+    return project.review_depth(root, rules, commit, base, runner=subprocess.run)
+
+
+def first_review(state: State) -> bool:
+    """An attempt that ended without a recorded review leaves the next review the first."""
+    recorded = {review["reviewer"] for review in state.of("review")}
+    return not any(row["role"] == "review" and not row.get("void") and (row["id"] in recorded or not state.result(row["id"]))
+                   for row in state.assignments.values())
 
 
 def _first_review_size(root: Path, state: State, commit: str, reason: str | None, *, trees: dict | None = None) -> int | None:
-    """How many files the objective changes, when this is its first review; many need a reason to stay one job.
-
-    The whole change counts, also when the review is limited to some paths. An attempt that ended without a
-    recorded review reviewed nothing, so the next one is still the first."""
-    recorded = {review["reviewer"] for review in state.of("review")}
-    if any(row["role"] == "review" and not row.get("void") and (row["id"] in recorded or not state.result(row["id"]))
-           for row in state.assignments.values()):
+    """The whole change counts for a first review, even when the review is limited to some paths."""
+    if not first_review(state):
         return None
     count = len(_review_paths(root, state, commit, [], strict=False, trees=trees))
     if count > SPLIT_ABOVE and not (reason or "").strip():
@@ -889,6 +881,10 @@ def _resolve_review_dispatch(
 
     exceptional = res.review_fallback_reason or any(step.code == "claude_last_deferred" for step in res.trace)
     if res.ok and not exceptional:
+        if res.role == "review" and route is not None and profile is None:
+            if not words.strip():
+                return invalid("The review exception is empty.", "pass the person's own --words")
+            return res, {"kind": "words", "words": words}, None, None
         return invalid("This dispatch needs no reviewer exception.", "omit --words")
     if not (exceptional or any(step.code == "reviewer_agent_not_allowed" for step in res.trace)
             or res.error_code == "reviewer_agent_not_allowed"):
@@ -1141,6 +1137,7 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
             raise PodError(res.error_code or "no_eligible_route", res.error_message or "No route is eligible.",
                            fix=res.error_fix)
         role = res.role
+        explicit_route = route is not None
         route = res.route
         counts = _check_worker_cap(preferences, role, target, state, writer=writer, new_run_lock=new_run_lock)
         auto_round_claim, corrects, ready_note = None, [], None
@@ -1171,15 +1168,17 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
         ident = state.next_id("a", state.assignments)
         route_skips = _route_skips(res.trace)
         coordinator = results.observed_coordinator()
+        resolved_profile = routefile.effective_profiles(preferences, objective=state.id).get(res.profile) if res.profile else None
         assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                       "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
+                      **({"explicit_route": True} if explicit_route else {}),
                       **({"profile": res.profile, "mcp": res.mcp, "profile_routes": list(res.profile_routes)} if res.profile else {}),
+                      **({"refusal_routes": list(resolved_profile.refusal_routes)}
+                         if refusal_of and resolved_profile and resolved_profile.refusal_routes else {}),
                       **({"pinned": res.pinned} if res.pinned else {}),
                       **({"tab_role": tab_role} if tab_role else {}),
                       **({"coordinator": coordinator} if coordinator else {}),
-                      "browser_scope": routefile.browser_scope(
-                          routefile.effective_profiles(preferences, objective=state.id).get(res.profile)
-                          if res.profile else None),
+                      "browser_scope": routefile.browser_scope(resolved_profile),
                       "route_skips": route_skips,
                       **_reason_fields(res, size),
                       **({"context": context} if context else {}),
@@ -1702,6 +1701,7 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
     assignment = {"kind": "assignment", "id": ident, "role": role, "title": title, "paths": paths_, "base": base,
                   "route": route, "request": orca.request_id(target.parent.name, state.id, ident, 1), "worktree": worktree,
                   "follows": parent_id,
+                  **({"explicit_route": True} if parent.get("explicit_route") is True else {}),
                   **({"profile": parent["profile"], "mcp": parent.get("mcp")} if parent.get("profile") else {}),
                   **({"profile_routes": list(parent["profile_routes"])}
                      if isinstance(parent.get("profile_routes"), list) else {}),
@@ -2789,10 +2789,9 @@ def _run_binding_snapshot(binding: dict | None) -> tuple | None:
 
 def record(cwd: Path, objective: str | None, **given) -> dict:
     """Add what only the coordinator knows: a criterion met, a decision, a person's words, the note."""
-    if given.pop("finish", False):
-        if any(value is not None and value is not False for value in given.values()):
-            raise PodError("finish_exclusive", "--finish takes only --objective and --json.", fix="run `pod record --finish` alone")
-        return ending.retry(cwd, objective)
+    finish = given.pop("finish", False)
+    if finish and (not objective or any(v is not None and v is not False for v in given.values())):
+        raise PodError("finish_objective", "Use --finish alone with --objective ID.", fix="pod status --all --landed")
     if given.get("coordinator_refused"):
         extra = [key for key, value in given.items()
                  if key not in _COORDINATOR_REFUSED_KEYS and value is not None and value is not False]
@@ -2829,6 +2828,11 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
     target, root, slug, here = locate(cwd, objective)
     with log.writer(target) as writer, ExitStack() as checkout_locks, ExitStack() as locks:
         state = fold(writer.entries)
+        if finish:
+            guard(state, here)
+            if not state.closed:
+                raise PodError("objective_open", f"Objective {objective} is still open.", fix=f"pod status --objective {objective}")
+            return {"objective": objective, "state": "dropped" if state.dropped else "closed", **ending.finish(writer, target, root)}
         run = state.objective.get("run")
         locks.enter_context(_run_locks(run))
         guard(state, here)
@@ -2876,30 +2880,22 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             return state.criteria[ident]
 
         observed = None
-        claims_branch = here is None and (
-            ((given.get("add_criterion") or given.get("carried")) and state.closed) or given.get("branch") is not None)
-        if given.get("check") or claims_branch:
-            # Global lock order: objective < checkout < rebind < Run.
-            # Recheck ownership after waiting for the checkout locks. A queued check
-            # also needs the same Run binding before it can start its command.
-            locks.close()
-            if claims_branch:
-                info = state.objective
-                folders = [info.get("worktree"), *(info.get("folders") or [])] if state.closed else []
-                checkout_locks.enter_context(ending.branch_locks(root, *folders))
-            else:
-                checkout_locks.enter_context(log.checkout_lock(root))
-            locks.enter_context(_run_locks(run))
-            owner = _run_binding_snapshot(_require_owner(state))
-            if given.get("check") and owner != before_owner:
-                raise PodError(
-                    "check_stale",
-                    f"Run binding for objective {state.id} changed before the check ran, so nothing was recorded.",
-                    fix="run `pod status` and repeat `pod record --check` on the current Run binding",
-                )
         if given.get("check"):
-            # Hold checkout through capture, command, re-validation and append.
+            # Global lock order: objective < checkout < rebind < Run.
+            # Release rebind and Run before acquiring checkout so only the objective lock is held
+            # when taking checkout, then re-validate ownership and Run binding before running CMD
+            # (so a queued check whose Run moved while waiting refuses without executing CMD),
+            # release rebind and Run again while CMD runs, and hold checkout across commit/tree
+            # capture, CMD, post-CMD re-validation and append.
             locks.close()
+            checkout_locks.enter_context(log.checkout_lock(root if here is None else None))
+            with _run_locks(run):
+                if _run_binding_snapshot(_require_owner(state)) != before_owner:
+                    raise PodError(
+                        "check_stale",
+                        f"Run binding for objective {state.id} changed before the check ran, so nothing was recorded.",
+                        fix="run `pod status` and repeat `pod record --check` on the current Run binding",
+                    )
             observed = _run_check(root, given["check"])
             locks.enter_context(_run_locks(run))
             after_owner = _run_binding_snapshot(_require_owner(state))
@@ -2920,17 +2916,6 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             entries.append(observed)
             done.append(f"check exit {observed['exit']}" + (
                 "" if observed.get("tree") else " (the tree was not one clean commit throughout: binds to no commit)"))
-        # Publish carried work before any criterion that can close over it.
-        if given.get("carried"):
-            commit = gitio.commit(root, given.get("commit") or "HEAD")
-            given["paths"] = gitio.declared(given.get("paths"))
-            if not given["paths"] or given.get("verdict") not in ("pass", "fail"):
-                raise PodError("carried_review_incomplete", "A carried review names its commit, paths, verdict and source.",
-                               fix="pass --carried REFERENCE --commit SHA --paths a,b --verdict pass")
-            entries.append({"kind": "fact", "fact": "review", "commit": commit, "tree": gitio.tree(root, commit),
-                            "paths": given["paths"], "context": [], "verdict": given["verdict"], "reviewer": "carried",
-                            "carried": given["carried"], "wrote": False, "findings": []})
-            done.append(f"review carried from {given['carried']}")
         for text in given.get("add_criterion") or []:
             ident = state.next_id("c", list(state.criteria) + [row["id"] for row in entries if row["kind"] == "criterion"])
             entries.append({"kind": "criterion", "id": ident, "text": text, "state": "open"})
@@ -2981,6 +2966,16 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                                {"standing": True} if given.get("standing") else {"candidate": head}), **_words(given)})
             done.append("authorization withdrawn" if given.get("withdraw") else
                         "merge authorized for this objective" if given.get("standing") else f"merge authorized for {head[:12]}")
+        if given.get("carried"):
+            commit = gitio.commit(root, given.get("commit") or "HEAD")
+            given["paths"] = gitio.declared(given.get("paths"))
+            if not given["paths"] or given.get("verdict") not in ("pass", "fail"):
+                raise PodError("carried_review_incomplete", "A carried review names its commit, paths, verdict and source.",
+                               fix="pass --carried REFERENCE --commit SHA --paths a,b --verdict pass")
+            entries.append({"kind": "fact", "fact": "review", "commit": commit, "tree": gitio.tree(root, commit),
+                            "paths": given["paths"], "context": [], "verdict": given["verdict"], "reviewer": "carried",
+                            "carried": given["carried"], "wrote": False, "findings": []})
+            done.append(f"review carried from {given['carried']}")
         for kind in ("scope", "decision"):
             if given.get(kind):
                 reset = {}
@@ -3020,8 +3015,8 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                                 fix=f'ask j3w1 or the Director, then repeat `pod record --objective {state.id} … --words "<j3w1\'s or the Director\'s words>"`',
                             )
                         entry.update(seat_words)
-        written = ending.append_closing(writer, *entries)
-        result = {"recorded": done, "entries": [row["n"] for row in written]}
+        writer.append(*entries)
+        result = {"recorded": done, "entries": [row["n"] for row in writer.entries[-len(entries):]]}
         after = fold(writer.entries)
         closed = after.closed
         if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
@@ -3296,8 +3291,6 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     if preferences.role_holds:
         result["role_holds"] = routefile.role_holds_view(preferences)
     if state.closed:
-        if status_format and (pending := ending.pending(target, root, state)):
-            result.update(endings=ending.summary(pending), next=f"pod record --finish --objective {state.id}")
         return result
     live, live_workers = _live_workers(state) if remote else ({}, {})
     idle_unreported: set[str] = set()
@@ -3360,7 +3353,7 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     if folder(state):
         result["gate"] = "nothing to deliver: a folder workspace objective closes when no criterion is open"
         return result
-    verdict = gates.evaluate(root, state, remote=remote, open_required=required, trees=trees)
+    verdict = gates.evaluate(root, state, remote=remote, run_risk=False, open_required=required, trees=trees)
     result["candidate"] = f"{verdict['candidate'][:12]} tree {verdict['tree'][:12]}" + (
         "" if not verdict.get("dirty") else f", {len(verdict['dirty'])} uncommitted paths")
     if verdict["notes"]:
@@ -3383,11 +3376,9 @@ def now(cwd: Path, objective: str | None, reply: dict) -> str:
         return f"state not read ({exc.code}); next: run `pod status`"
     if state.closed:
         from . import gate as gates
-        if ending.pending(target, root, state):
-            return f"{'dropped' if state.dropped else 'closed'}; next: `pod record --finish --objective {state.id}`"
+        if reply.get("next", "").startswith("pod record --finish"):
+            return ("dropped" if state.dropped else "closed") + f"; next: {reply['next']}"
         owed = not state.dropped and any(gates.issue_owed(state))
-        if owed and any(row["step"] == "issue" for row in ending.pending(target, root, state, named=True)):
-            return f"closed. Once the work lands, run `pod record --finish --objective {state.id}`"
         return "dropped" if state.dropped else "closed" + (
             "; next: `pod deliver`, which updates the issue with what was proved since" if owed else "")
     waits = _format_waits(_waits(state))
@@ -3643,15 +3634,10 @@ def _notify_closed(writer, state: State, *, left: str | None = None) -> None:
 
 
 def _target_head(root: Path, state: State) -> str | None:
-    if folder(state) or not any(row.get("dispatch") for row in state.assignments.values()):
+    if folder(state):
         return None
     target = state.objective["target"]
-    try:
-        return gitio.fetch(root, "origin", target) or gitio.known(root, f"origin/{target}") or gitio.known(root, target)
-    except PodError as exc:
-        if exc.code not in ("git_failed", "git_unavailable"):
-            raise
-        return None
+    return gitio.fetch(root, "origin", target) or gitio.known(root, f"origin/{target}") or gitio.known(root, target)
 
 
 def _folder_logs(objective: str, *, besides: Path | None = None) -> list[Path]:
@@ -3808,7 +3794,8 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
                 fix=f'ask j3w1 or the Director, then run `pod drop --objective {state.id} --why "…" --words "<j3w1\'s or the Director\'s words>"`',
             )
         if not state.dropped:
-            ending.append_closing(writer, {"kind": "objective", "dropped": True, "why": why, **proof, **seat_words})
+            writer.append({"kind": "objective", "dropped": True, "why": why,
+                           **proof, **seat_words})
             state = fold(writer.entries)
         result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:
@@ -3821,7 +3808,6 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
         locks.close()
         result.update(ending.finish(writer, target, root))
         ended = result.get("ended", {})
-        with _run_locks(state.objective.get("run")):
-            _notify_closed(writer, state, left=ended.get("not_landed") or ended.get("unfinished"))
+        _notify_closed(writer, state, left=ended.get("not_landed") or ended.get("unfinished"))
     overlays.evaluate()
     return result

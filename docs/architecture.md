@@ -182,7 +182,7 @@ objective's log file), then checkout, rebinding, and Run (local file locks under
 rebinding lock, then a per-Run lock, and hold them through the ownership check and mutation,
 including across objectives in different repositories that share a Run.
 `open`, `dispatch` (including retries and follow-ups), `accept`,
-`record`, `deliver` and `drop` check ownership with `orca orchestration run-current --json --full`
+`record` (except `--finish`), `deliver` and `drop` check ownership with `orca orchestration run-current --json --full`
 when the objective has a Run. `open --run` on a new objective requires that
 binding before writing the objective and its criteria. `open` in a Git checkout also holds that
 checkout's exclusive per-checkout lock between the objective lock and the rebinding and Run locks,
@@ -207,10 +207,10 @@ refusing without running `CMD` if anything changed while waiting for the checkou
 releases the rebinding and Run locks again while `CMD` runs. After `CMD` finishes it re-acquires
 the shared rebinding lock and per-Run lock in the same global order and repeats that ownership and
 binding check (refusing with `not_current_owner`, `orca_unknown` or `check_stale`, including when
-a sibling objective resumed away and back) before appending anything. Pod also takes the checkout lock
-when taking or releasing a folder's Git lock. It holds the objective lock, releases any Run and
-rebinding locks first, and visits checkouts in resolved path order. `pod resume` takes its destination
-objective lock before acquiring the rebinding lock exclusively. While a check waits for the checkout lock it holds its own
+a sibling objective resumed away and back) before appending anything. Taking and releasing Pod's worktree
+locks also uses the checkout lock. Pod takes it before any rebinding or Run lock.
+`pod resume` takes its destination objective lock before acquiring the
+rebinding lock exclusively. However, while a check waits for the checkout lock it holds its own
 objective lock, so a check command that itself calls Pod on that waiting objective (or starts
 another `pod record --check` or a `pod open` on the same checkout) blocks until the check timeout. Objectives
 sharing a Run already behave this way when a command calls Pod on another objective held behind
@@ -219,8 +219,8 @@ tree was clean before `CMD` and still holds the same commit and tree with no tra
 after it (untracked files the check itself leaves behind do not unbind it), and otherwise records
 the check without a commit or tree.
 
-`pod deliver` (gate evaluation, any host `authorization_verifier`, pending-merge recovery and merge)
-and the target-head `git fetch` before cleanup in `record`, `drop` and
+`pod deliver` (gate evaluation, any host `authorization_verifier`, pending-merge recovery, merge
+and issue reporting before closure) and the target-head `git fetch` before cleanup in `record`, `drop` and
 `deliver` stay under the locks: the gate's evaluation, verifier and merge must remain one fenced
 step because the merge acts on that evaluation, and the cleanup fetch is the short proof cleanup
 relies on.
@@ -282,8 +282,8 @@ A non-owner (such as a repository lead) running from an open objective's own wor
 workspace may record that a provider refused the Run's coordinator with
 `pod record --coordinator-refused --run RUN --terminal HANDLE --why TEXT` (another Git worktree
 refuses with `workspace_mismatch`, another folder workspace with `folder_binding_mismatch`, and a
-closed or dropped objective with `objective_closed`). On an open objective it is the only `record`
-action exempt from the current-owner check. It cannot be combined with other `record` actions and
+closed or dropped objective with `objective_closed`). It is the only `record`
+action exempt from the current-owner check, cannot be combined with other `record` actions, and
 still takes the objective and Run locks. Pod requires `RUN` to be this objective's Run and calls
 `orca orchestration run-show --id RUN --json --full` to verify `HANDLE` matches Orca's current
 `coordinator_handle` (Orca exposes only the current holder, not earlier holders; a mismatch refuses
@@ -627,17 +627,9 @@ in which a closed or dropped objective holds nothing.
 
 ## What goes with an objective
 
-The criterion, drop or merge outcome that closes an objective carries the person's current
-`close_out` preference. Even a log cut short immediately after that line identifies the decision.
-A new criterion that reopens the job starts a new ending when it closes again, as does a new
-delivery of a different head. Observing a merge on a closed job, a refused merge, another drop
-or more proof without reopening preserves the first decision. An interrupted observation
-does not reopen the job. Pod can observe the merge again.
-
-Pod fetches the ending target, closes the issue and deletes the remote branch only when
-`close_out` was enabled at closure and is still enabled. Turning it off pauses outstanding
-remote steps and their retry suggestions. Explicit delivery still updates ordinary checklist
-ticks and evidence comments. Pod can always return a free lock it took earlier.
+`skills/pod/ending.py` ties a folder, an issue and a GitHub branch to the objective they belong to. All that writes
+is behind the person's `close_out: true` in the preference file. With it off, commands do and say
+what they do without it; only a lock Pod took earlier is still given back.
 
 **While it is open.** After `open`, `resume`, `dispatch`, `accept` or `record`, Pod locks the objective's worktree
 with `git worktree lock --reason "Pod job open"`, and the worktree of the same repository that the coordinator's
@@ -649,87 +641,32 @@ command; the reply's `lock` list says what happened.
 **Landed.** Only commits that hold the objective's own changes count: reviewed, checked by the gate, integrated with
 changed paths, or delivered. A commit it only read, discarded, authorized or was opened on proves nothing. The newest
 of them and the tip of the objective's branch must both be on the freshly fetched target: contained in it, or merging
-them (`git merge-tree`) would give the target's own tree. A recorded merge of that newest commit into the
-same target also counts, even after a squash and a later edit to the same lines. The local branch must
-be confirmed absent, at or behind that commit, or held by the target. A failed fetch, unreadable
-tip or fatal containment error leaves the decision unanswered. A complete decision includes
-a readable finding that the work has yet to land. Pod records the first target intent before
-worker cleanup. If cleanup's own fetch times out, the ending still gets its target check.
-Every remote retry requires fresh landing proof, including before local tracking changes.
+them (`git merge-tree`) would give the target's own tree. A recorded merge of that commit into that target
+still counts after later edits to the same lines. Newer branch work must itself have landed. If Pod cannot
+read the target, it leaves the issue, branch and locks alone.
 
 **At the end** (`deliver`, `drop`, or a `record` that closes the objective), after the workers are released:
 
-1. Landed work that Pod did not merge is recorded as delivered by another party. The proved criteria are ticked and
-   commented as at a delivery.
-2. The source issue is closed, unless a criterion is not met (a dropped one is not), its text changed since `open`
-   (checklist box marks and trailing line breaks aside), a box anywhere in it is not ticked, it names no criteria but a title, it has a `wait:`
-   or `on-hold:` label, another open objective was opened from it or from text that names it, or Pod closed it before,
-   or may have, and it is open. The reply names each reason.
-3. When no other open objective uses the folder or the branch and the branch differs from the target,
-   Pod sets `branch.NAME.base` to `refs/remotes/origin/TARGET` before reading the remote branch, so that Orca
-   can prove the local branch merged, unsets the branch's upstream when it is `refs/remotes/origin/TARGET` (reporting a
-   failure and continuing), and deletes the GitHub branch with a push that GitHub refuses when the branch is
-   no longer at the landed commit. After the remote reads Pod takes the checkout lock, checks Git's
-   worktrees and open objectives again, and holds the lock through the push. Branch claims
-   and deletion share the main checkout lock across linked worktrees. Separate clones of
-   the same repository are outside this cross-checkout lock's scope. A push that failed is
-   settled by reading the branch again. The target, the default
-   branch and a branch an open pull request comes from or goes into stay.
-4. The paths Git ignores in the folder are listed.
-5. Pod tries to release its own folder locks independently, including when an issue or branch step fails.
+1. Pod records work landed elsewhere as delivered by another party.
+2. When no other open objective uses the folder or branch, Pod sets `branch.NAME.base` to the target and
+   unsets an upstream of `refs/remotes/origin/TARGET` before asking GitHub about the branch. It deletes
+   only the landed commit's branch, with a lease, and reads it again after a failed push. The target, the
+   default branch and branches used by open pull requests stay. Pod lists paths Git ignores in the folder.
+3. Pod ticks and comments the proved criteria. It leaves the issue open if a criterion is unmet, its text
+   changed since `open` (box marks and trailing line breaks aside), a box is unticked, it has only a title,
+   a `wait:` or `on-hold:` label applies, another open objective names it, or Pod may have closed it before.
+4. For each folder Pod checks again under the checkout lock and releases only `Pod job open` when no open
+   objective uses it. An unreadable log counts as using everything. Unlanded work only loses its lock.
 
-**Folder release.** An objective uses its primary worktree and every folder it recorded.
-Every open objective holds those folders. A job with work recorded by the closing line holds
-them through its first complete target decision, even while the preference is off. This hold
-starts at closure if ending actions were enabled, or at the first target attempt for an older
-job with no recorded preference. A later review cannot start a hold.
-A later failed target read delays its GitHub steps only.
-An unreadable log holds every folder.
-
-Pod considers only folders the job uses that some objective recorded in `folders`. It checks
-Git's exact lock text and all holders again under each folder's checkout lock. Release never
-fetches. A shared lock waits for its last holder. For a free Pod lock, a failed checkout lock,
-fresh listing or unlock is recorded in the acting job's log and leaves other folders independent.
-Git decides whether a lock remains. An unreadable listing preserves outstanding failures and
-reports an otherwise unknown lock as held. No unlock proceeds on that reading.
-
-Work that has yet to land only loses its lock. The reply and the closing mail name its
-branch and folder. On failure `next` names `pod record --finish --objective ID`.
-Pod attempts each edit and comment once per pass, and
-before it repeats a comment whose reply was lost it reads the issue's comments. Pod records the digest of a
-proposed edit first so it can recognize its own tick. Pod removes no folder and no
+The branch, issue and each folder proceed independently. A failed step appears in `ended` and `next` names
+`pod record --finish --objective ID`. Run it from any checkout of the repository, even after the original
+folder or coordinator is gone. It requires one closed or dropped objective and reads current conditions
+without merging, dropping, taking over or writing a note. It exits 2 on refusal and 0 when it ran.
+Only a failed step still outstanding gives this command a `next` field.
+Before repeating a comment whose reply was lost Pod reads the issue's comments. The text an issue edit is about to
+write is recorded first, so that Pod's own tick is never taken for somebody's change. Pod removes no folder and no
 local branch, and leaves each folder under its parent: the lead removes the folder right after the merge or install,
 and Orca's automatic cleanup (1.4.324 or later) removes it otherwise.
-
-**Retrying an ending.** From any checkout of the repository, `pod record --finish` works only on
-closed or dropped objectives. It requires no Run owner and performs no handoff, worker cleanup, drop or
-merge. An `ending` effect has an intent before its outcome. An unanswered remote intent
-remains unfinished. An older closure without a recorded preference can only release a
-positively observed free Pod lock in its own recorded folders. With recorded work it first
-needs a complete target decision, so recovery waits while the preference is off. Without
-that lock neither retry mode fetches for this job. It never closes the issue or deletes
-the branch. Naming an older job with no outstanding work returns a short `note`.
-
-Pod records a completed remote step as `done` and a decision to leave it alone as `skipped`.
-Work that has yet to land, a wait label and a branch another job needs are examples of skips.
-Ordinary commands and automatic retries leave both outcomes alone. A named retry can revisit
-skips. Earlier ticks and comments still count. A new
-criterion can tick an unclaimed checklist box when its text matches exactly one such box and the
-issue text is unchanged.
-
-Without an id, the pass starts at most five jobs, including jobs with only locks to release,
-and starts none after 60 seconds. It plans afresh after every job and reports what remains
-from the last scan. Each failed step
-waits 10 minutes, one hour, six hours and then a day from its failure time. The fifth failure holds
-it. A live folder lock has one such schedule across all its users. The newest failure
-since Git last showed the folder free sets its pause or hold. An immediate ending or named
-retry can try at once. A write guard refusal or a GitHub rejection holds it immediately. Rate limits remain retryable,
-including those reported with HTTP 403. While the target is unreadable, its row stands for the steps
-that have yet to start. Pod retains the error class and
-available exit code, never diagnostic text or input. Nothing schedules a retry. Naming `--objective ID`
-tries missing steps immediately, including paused and held steps. With nothing due the pass reads
-only local state. Planning reads each log once and shares one Git worktree listing across linked
-folders. Pod rechecks ownership under the checkout lock before a deletion or unlock.
 
 **From elsewhere.** `pod drop --objective ID` from another checkout of the repository also ends an objective whose work
 has landed and whose Run has no coordinator, under the same authority as an orphaned one (the `drop-orphan` request or
@@ -741,13 +678,11 @@ refusal names its terminal. Seat objectives are excluded.
 - **Landed but open.** `pod status --all --landed --json` returns `pod-landed/v1`: `objectives`, the open ones whose own
   recorded work is on their target (`objective`, `repository`, `commit`, `open_criteria`, and exactly one of `waits`,
   `held_by`, the coordinating terminal, or `command`, which ends it), and `unreadable` (`objective`, `repository`, the
-  log namespace, and `problem`). It fetches the targets of open jobs, reads Orca and writes no record.
-  Its `endings` field is a local read with the same shape as `pod record --finish --json` and an empty `done` list.
+  log namespace, and `problem`). The open list fetches the targets and reads Orca. The additional `endings`
+  list uses only local Git worktrees and logs. It always appears, empty or with one row per folder in this
+  repository still locked by Pod after all its jobs ended. Each row gives the latest ended `objective`,
+  `repository`, `folder` and retry `command`. Neither list writes a record.
   `deliver` adds the other objectives of its repository as `landed_open` when `close_out` is on.
-- **Endings.** `pod-endings/v1` lists steps settled this pass in `done` (including skips), `due` (with `next_at` and `error_class`) and
-  `held` (with `reason`). Each row names the objective, repository and step. Folder steps also give
-  the zero-based index in the reporting objective's `folders` when present. A pass exits 0 even with work remaining. A refusal exits 2.
-  Single-objective status shows unfinished endings and names the retry command in `next`.
 
 - **The list read.** `pod status --all --json` returns `pod-objectives/v1`. Each open
   objective includes its repository, worktree, branch, Run, pull request and the assignments whose
@@ -925,7 +860,8 @@ ready_check: make quick   # optional; one command under 300 characters
 review_risk: my-risk-check "$POD_BASE" "$POD_COMMIT"   # optional; one command under 300 characters
 ```
 
-No file means no rule. A file this version cannot read requires review and says why.
+When Git confirms the file is absent, no rule applies. If Git cannot read the tree or file, or
+Pod cannot parse the rules, Pod requires deep review and says why.
 
 **Ready check.** When the project names one, `pod dispatch --role review` refuses with
 `ready_check` until that exact command, run by `pod record --check`, exited 0 on the candidate's
@@ -936,16 +872,43 @@ applies. Folder objectives have no such rule. When the file cannot be read, no r
 `note` says so, so the change that repairs the file can be reviewed.
 
 **Review depth.** When the project names a `review_risk` command, a review dispatched without
-`--profile` or `--route` uses the profile it answers. Pod runs it in the worktree with `POD_COMMIT`,
-the commit under review, and `POD_BASE`, where that commit left the target branch; it should compare
-those two commits, not the files on disk. It prints `review-deep` or `review-fast` and exits 0. Any
-other answer, another exit, or more than 60 seconds means `review-deep`, and the reply's `note` says
-why. Rules that cannot be read also mean `review-deep`, with a note. The command is the target
-branch's, like the ready check. It must only read: `--dry-run` runs it as well. A script inside the
-repository would run in the candidate's version, so write the rule in the command itself or name a
-program outside the repository. An explicit `--profile` or `--route` wins, and then it does
-not run. When the person's preferences do not have the chosen profile, the dispatch refuses with
-`profile_unknown`, and naming a profile or route is the way on.
+`--profile` or `--route` uses the profile it answers, and the gate runs `review_risk` itself for
+the exact candidate. Pod runs it in the worktree with `POD_COMMIT`, the commit under review or
+delivery, and `POD_BASE`, where that commit left the target branch; it must compare those two
+commits, not the files on disk. It prints `review-deep` or `review-fast` and exits 0. Any other
+answer, another exit, or more than 60 seconds means `review-deep`, and the reply's `note` says
+why. Unreadable rules also mean `review-deep` at dispatch and delivery. The command comes from
+the target branch and must only read. Dispatch previews run it too. Delivery (including
+`pod deliver --check`) skips it when deep review already covers every changed path. Status and
+`now` never run it. Status notes when delivery will decide the depth.
+
+When `review_risk` answers `review-deep`, fails or gives no valid answer, every changed path needs
+deep coverage. A `review-deep` assignment counts when its effective route (or requested route if
+Orca reported none) belongs to the profile recorded at dispatch. This includes normal fallbacks
+and, on a refusal hop, the recorded `on-refusal` routes. Older assignments without `profile_routes`
+keep the depth of their profile. A person can also name a route with `--route` and `--words`.
+The assignment log must show both. Words alone on a Preferred route give no proof of depth.
+
+The refusal names the uncovered paths and gives a `pod dispatch` command for that objective and
+commit. For a first review above five changed files, fill in its `--reason` before dispatch.
+A review keeps its depth while the content is unchanged, and a review carried from another objective
+counts as deep only when Pod can read that depth in that objective's own record, never because the
+caller says so. The same file, context, independence and final-tree rules apply in the source
+objective. A missing, damaged or circular source proves no depth. Even with `review: none`, a
+deep answer requires deep coverage. A fast answer leaves the ordinary review rule in force.
+
+A change cannot judge itself. If the risk list or risk program lives in the repository, read both
+the list and the program from the base commit (`POD_BASE`), never from the working tree. For
+example:
+
+```yaml
+review_risk: git show "$POD_BASE:tools/review-risk.py" | python3 - "$POD_BASE" "$POD_COMMIT"
+```
+
+where `tools/review-risk.py` also reads its risk-path list from `git show "$POD_BASE:..."` rather
+than from disk. On dispatch, an explicit `--profile` or `--route` wins and `review_risk` does not
+run. Delivery still enforces the depth rule. When the person's preferences do not have the chosen
+profile, the dispatch refuses with `profile_unknown`, and naming a profile or route is the way on.
 
 **Job size.** An objective's first review reports `changed_files`, all the files the objective changes
 against its target, also when `--paths` limits the review. Above five, `pod dispatch` refuses with
@@ -960,9 +923,8 @@ the next one is still the first. Later reviews, corrections included, are not as
 its recorded waits and the next steps in order. Pod derives it when it replies, from Orca's workers and
 the local part of the gate, and stores nothing. It does not read GitHub: a delivery ends at
 `pod deliver`, which does. While a worker runs, the next step is to end the turn. An objective that
-ended shows its state and names `pod record --finish --objective ID` for missing ending steps,
-or `pod deliver` for a delivery that still owes an issue update. When a read fails, `now` says so
-and the command does not fail. `status`, `config`, `record --finish` and `dispatch --dry-run` do not carry it.
+ended shows only its state, and the issue update when `pod deliver` still owes it. The command has already acted by then: when something cannot be read, `now`
+says so and the command does not fail. `status`, `config` and `dispatch --dry-run` do not carry it.
 
 ## Preferences
 

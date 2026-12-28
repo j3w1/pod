@@ -131,18 +131,20 @@ every changed path needs a passing review by a worker that changed nothing.
   and, when no other objective is open there, deletes the GitHub branch and unlocks the folder.
   With a next job for the same folder, open it before the last one ends: the folder stays locked
   and its branch stays, and `--objective` names which one while both are open. Without a next job,
-  let it end so the folder can be removed. A failed GitHub step leaves other steps free to finish.
-  An unreadable target keeps everything in place. `ended` says what ran. From any checkout of the
-  repository, `pod record --finish` retries due steps for up to five ended jobs. Use
-  `pod record --finish --objective ID` to retry one now, even when paused or held. Neither needs
-  the original Run. Work landed outside `pod deliver` ends with `pod drop`
-  (`pod status --all --landed` lists any still open).
+  let it end. An unreadable target leaves everything in place. Otherwise the branch, issue and
+  each folder finish independently. If a step fails, follow `next` with
+  `pod record --finish --objective ID` from any checkout of the repository, even without the
+  original coordinator. This only retries a closed or dropped job. `pod status --all --landed`
+  lists leftover Pod locks and open jobs that landed elsewhere. End those jobs with `pod drop`.
 
 ## Routes and models
 
 Workers run only on routes the person enabled, and only on the Pin when one is set. Choose the
 profile by the task's difficulty, risk and size. Without one Pod uses the role's default, or for a
-review what the project's `review_risk` command answers.
+review what the project's `review_risk` command answers. Delivery requires `review-deep` or an
+explicit route the person named with `--words` when the command says deep, fails or gives an
+unknown answer, or the rules cannot be read. Delivery skips the command when deep review already
+covers every changed path.
 `--dry-run` previews the route. Pod skips paused routes by itself. When every worker slot is
 taken, end your turn; Orca wakes you when one is free.
 `pod models` is the person's: do not change their preferences without their direction.
