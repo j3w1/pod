@@ -11,12 +11,12 @@ FILE = ".pod/config.yaml"
 SCHEMA = "pod-project/v1"
 METHODS = ("merge", "squash", "rebase")
 STRICT = {"review": True, "final_tree_review": False, "merge_method": "merge", "required_checks": None,
-          "ready_check": None, "review_risk": None}
+          "ready_check": None, "review_risk": None, "gate_status": None}
 COMMAND_LIMIT = 300                # as much of a command as a check fact keeps; a rule is shorter, so no cut command equals it
 
 
 def rules(cwd: Path, ref: str) -> dict:
-    """Review requirement, merge method, and optionally the required checks, the ready check and the risk command.
+    """Review requirement, merge method, optional checks, review risk and gate status target.
 
     No file means the project set no rule. A file this version cannot read is not treated as
     permission: review is then required, and the problem is reported.
@@ -41,9 +41,15 @@ def rules(cwd: Path, ref: str) -> dict:
         for name in ("ready_check", "review_risk"):
             if name in value and not (isinstance(value[name], str) and 0 < len(value[name]) < COMMAND_LIMIT):
                 raise ValueError(f"{name} must be one command under {COMMAND_LIMIT} characters")
+        if "gate_status" in value:
+            branch = value["gate_status"]
+            if not (isinstance(branch, str) and 0 < len(branch) < 200
+                    and not any(ch.isspace() or ord(ch) < 32 for ch in branch)):
+                raise ValueError("gate_status must name one target branch")
         return {"review": review == "required", "final_tree_review": final, "merge_method": method,
                 "required_checks": required or None, "ready_check": value.get("ready_check"),
-                "review_risk": value.get("review_risk"), "source": f"{FILE} at {ref[:12]}"}
+                "review_risk": value.get("review_risk"), "gate_status": value.get("gate_status"),
+                "source": f"{FILE} at {ref[:12]}"}
     except (ValueError, PodError) as exc:
         return {**STRICT, "source": f"{FILE} at {ref[:12]}", "problem": str(exc)}
 

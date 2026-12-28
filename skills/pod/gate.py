@@ -74,7 +74,9 @@ def evaluate(root: Path, state: State, *, commit: str | None = None, remote: boo
     # 2. Required checks are green on that head.
     if request and request["state"] == "OPEN" and request["headRefOid"] == candidate:
         number = request["number"]
-        verdict["checks"] = found = github.checks(slug, number, rules["required_checks"])
+        sets_status = rules.get("gate_status") == target
+        verdict["checks"] = found = github.checks(slug, number, rules["required_checks"],
+                                                  ignore=github.GATE_STATUS if sets_status else None)
         refresh_need = None
         for _ in range(SETTLE_READS):       # GitHub computes this shortly after a push; one more read is cheaper than a turn
             if found["state"] != "none" or request.get("mergeStateStatus") != "UNKNOWN":
@@ -89,6 +91,15 @@ def evaluate(root: Path, state: State, *, commit: str | None = None, remote: boo
                 break
         if refresh_need:
             needs.append(refresh_need)
+        elif found["state"] == "none" and request.get("mergeStateStatus") == "BLOCKED" and sets_status:
+            try:
+                missing = github.required_contexts(slug, target) - {github.GATE_STATUS}
+            except PodError as exc:
+                needs.append(f"GitHub reports the pull request BLOCKED. {exc}")
+            else:
+                if missing:
+                    needs.append("GitHub reports the pull request BLOCKED. Missing required checks: "
+                                 + ", ".join(sorted(missing)))
         elif found["state"] == "none" and request.get("mergeStateStatus") in ("BLOCKED", "UNKNOWN", None):
             needs.append(f"GitHub to allow the merge: it reports the pull request {request.get('mergeStateStatus') or 'state unknown'} "
                          "and no check has reported on this head yet")
@@ -184,24 +195,147 @@ def _merged_at(request: dict | None, head: str, target: str) -> bool:
     return bool(request) and request["state"] == "MERGED" and request["headRefOid"] == head and request["baseRefName"] == target
 
 
-def _settle(writer, state: State, request: dict | None, candidate: str) -> dict | None:
-    """Read what became of a merge that was asked for and never confirmed. Returns the intent still worth trying."""
-    pending = next((effect["intent"] for effect in state.merges() if not effect["outcome"]), None)
-    if not pending:
-        return None
-    asked = request if request and request["number"] == pending.get("pr") else (
-        github.pull_request(state.objective["repository"], str(pending["pr"])) if pending.get("pr") else None)
-    if _merged_at(asked, pending["head"], state.objective["target"]):
-        writer.append(_outcome(pending["id"], True, "pull request merged", merge_commit=(asked.get("mergeCommit") or {}).get("oid")))
-        return None
-    if asked is None:
-        raise PodError("merge_unknown", "A merge was asked for and its pull request cannot be read now.",
+def _read_merge(repository: str, number: int | None) -> dict:
+    """A lost reply leaves both merge and status alone until GitHub answers."""
+    try:
+        request = github.pull_request(repository, str(number)) if number else None
+    except PodError:
+        request = None
+    if (not isinstance(request, dict) or request.get("number") != number or not request.get("headRefOid")
+            or not request.get("baseRefName") or request.get("state") not in ("OPEN", "CLOSED", "MERGED")):
+        raise PodError("merge_unknown", "The merge was requested and its outcome could not be read.",
                        fix="run `pod deliver` again when GitHub answers; it never merges twice")
-    if asked["state"] == "OPEN" and asked["headRefOid"] == pending["head"] == candidate:
-        return pending                 # it did not happen and nothing moved: the same intent may be tried again
-    writer.append(_outcome(pending["id"], False, f"not merged: pull request {asked['number']} is {asked['state']} at "
-                                                 f"{asked['headRefOid'][:12]}"))
-    return None
+    return request
+
+
+def _settle(writer, state: State) -> None:
+    """Settle an interrupted attempt before judging a possibly different candidate or target rule."""
+    for effect in state.merges():
+        pending = effect["intent"]
+        if effect["outcome"] or (state.dropped and not pending.get("gate_status")):
+            continue
+        asked = _read_merge(state.objective["repository"], pending.get("pr"))
+        if _merged_at(asked, pending["head"], pending.get("target", state.objective["target"])):
+            writer.append(_outcome(pending["id"], True, "pull request merged",
+                                   merge_commit=(asked.get("mergeCommit") or {}).get("oid")))
+        else:
+            writer.append(_outcome(pending["id"], False, f"not merged: pull request {asked['number']} is {asked['state']} at "
+                                                         f"{asked['headRefOid'][:12]}"))
+
+
+def _owed_withdrawals(state: State) -> list[dict]:
+    """A separate withdrawal intent takes over the original merge's obligation, even across a crash."""
+    owed = []
+    for effect in state.effects.values():
+        intent, outcome = effect["intent"], effect["outcome"]
+        if intent["effect"] == "gate_status" and (outcome or {}).get("withdrawn") is not True:
+            owed.append(intent)
+        elif (intent["effect"] == "merge" and intent.get("gate_status") is True and not state.merged(effect)
+              and (outcome or {}).get("status_withdrawn") is not True):
+            ident = f"withdraw-{intent['id']}"
+            if ident not in state.effects:
+                owed.append({"kind": "effect", "effect": "gate_status", "phase": "intent", "id": ident,
+                             "merge": intent["id"], "head": intent["head"]})
+    return owed
+
+
+def _withdraw(repository: str, head: str, *, just_set: bool = False) -> str | None:
+    """Return a problem unless GitHub confirms there is no longer a success on this head."""
+    try:
+        if not just_set and github.commit_status(repository, head) != "success":
+            return None
+        description = "Pod gate merge did not happen" if just_set else "Pod gate status withdrawn"
+        ok, problem = github.set_status(repository, head, "failure", description=description)
+        if ok:
+            return None
+    except PodError as exc:
+        problem = str(exc)
+    return f"Pod gate withdrawal failed on {head[:12]}: {problem or 'GitHub refused the status'}"
+
+
+def _withdraw_owed(writer, state: State, notes: list[str], *, only: str | None = None) -> set[str]:
+    """After merge readback, clear each obligation only on a confirmed withdrawal or non-success."""
+    attempted = set()
+    for intent in _owed_withdrawals(state):
+        head = intent["head"]
+        if only is not None and head != only:
+            continue
+        attempted.add(head)
+        if intent["id"] not in state.effects:
+            writer.append(intent)
+        if problem := _withdraw(state.objective["repository"], head):
+            notes.append(problem)
+        else:
+            writer.append({"kind": "effect", "effect": "gate_status", "id": intent["id"],
+                           "head": head, "phase": "outcome", "withdrawn": True})
+    return attempted
+
+
+def settle_dropped(writer, state: State) -> dict | None:
+    """A drop can owe a status read or withdrawal, never another merge."""
+    if not _owed_withdrawals(state):
+        return None
+    notes = []
+    try:
+        _settle(writer, state)
+    except PodError as exc:
+        if exc.code != "merge_unknown":
+            raise
+        notes.append(str(exc))
+    else:
+        _withdraw_owed(writer, fold(writer.entries), notes)
+    result = {"objective": state.id, "state": "dropped"}
+    if notes:
+        result["notes"] = [*notes, f'Retry `pod drop --objective {state.id} --why "…"` to settle the Pod gate status.']
+    return result
+
+
+def _publish(writer, repository: str, intent: dict) -> None:
+    """Even a nonzero exit can follow an accepted POST. Leave the status owed until read back."""
+    head = intent["head"]
+    try:
+        ok, problem = github.set_status(repository, head, "success", description=f"Pod gate passed for {intent['target']}")
+        if ok:
+            return
+    except PodError as exc:
+        problem = str(exc)
+    writer.append(_outcome(intent["id"], False, f"status unconfirmed: {problem}"))
+    raise PodError("gate_status_failed", f"GitHub did not confirm Pod gate on {head[:12]}: {problem}",
+                   fix="check `gh auth status` and status permissions, then run `pod deliver` again")
+
+
+def _merge(writer, state: State, verdict: dict, sets_status: bool) -> dict:
+    info, candidate, number = state.objective, verdict["candidate"], verdict["pr"]["number"]
+    repo, method = info["repository"], verdict["rules"]["merge_method"]
+    if "checks" in verdict:
+        writer.append({"kind": "fact", "fact": "ci", "commit": candidate, "state": verdict["checks"]["state"],
+                       "checks": verdict["checks"]["rows"]})
+    ident = state.next_id("m", state.effects)
+    intent = {"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
+              "pr": number, "target": info["target"], "method": method, **({"gate_status": True} if sets_status else {})}
+    writer.append(intent)
+    if sets_status:
+        _publish(writer, repo, intent)
+    try:
+        _, problem = github.merge(repo, number, candidate, method)
+    except PodError as exc:
+        problem = str(exc)
+    after = _read_merge(repo, number)
+    if _merged_at(after, candidate, info["target"]):
+        writer.append(_outcome(ident, True, "pull request merged", merge_commit=(after.get("mergeCommit") or {}).get("oid")))
+        return after
+    note = _withdraw(repo, candidate, just_set=True) if sets_status else None
+    fields = {"status_withdrawn": not note} if sets_status else {}
+    if note:
+        fields["withdrawal_error"] = note
+    if after["state"] == "MERGED":
+        reason = (f"pull request merged into {after['baseRefName']} at {after['headRefOid'][:12]}; "
+                  f"nothing was merged into {info['target']}")
+    else:
+        reason = problem or f"pull request is {after['state']}"
+    writer.append(_outcome(ident, False, f"GitHub did not merge: {reason}", **fields))
+    raise PodError("merge_refused", f"GitHub did not merge pull request {number}: {reason}" + (f". {note}" if note else ""),
+                   fix="resolve what GitHub reported, then run `pod deliver` again")
 
 
 def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: str | None = None) -> dict:
@@ -218,11 +352,19 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
         entries = log.read(target)
         if not entries:
             raise PodError("objective_unknown", f"There is no objective {target.stem}.", fix="run `pod status --all`")
-        return public(evaluate(root, fold(entries), commit=commit))
+        state = fold(entries)
+        if state.dropped:
+            if _owed_withdrawals(state):
+                raise PodError("gate_status_pending", f"Objective {state.id} was dropped with a status to settle.",
+                               fix=f"run `pod deliver --objective {state.id}` without --check to settle it")
+            raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
+        return public(evaluate(root, state, commit=commit))
     closed = False
     with _write_objective(target) as (writer, state):
         _require_owner(state)
         if state.dropped:
+            if result := settle_dropped(writer, state):
+                return result
             raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
         if state.closed and state.objective.get("delivery") == "none":      # nothing to merge: only finish cleaning up
             from .commands import _notify_closed, _target_head
@@ -232,65 +374,71 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                       **ending.finish(writer, target, root)}
             closed = True
         else:
-            verdict = evaluate(root, state)
-            request, candidate, info = verdict["pr"], verdict["candidate"], state.objective
-            # Settle before acting: a merge that already happened is recorded, never repeated.
-            retry = _settle(writer, state, request, candidate)
+            _settle(writer, state)
             state = fold(writer.entries)
-            delivered = any(state.merged(effect) and effect["intent"]["head"] == candidate for effect in state.merges())
-            if not delivered and not retry:
-                landed = _merged_at(request, candidate, info["target"])
-                if landed or _on_target(root, state, candidate, verdict["target_head"]):
-                    ident = state.next_id("m", state.effects)
-                    writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
-                                   "pr": request and request["number"], "target": info["target"], "performed_by": "another party"},
-                                  _outcome(ident, True, "pull request merged" if landed else f"candidate is on {info['target']}",
-                                           merge_commit=((request or {}).get("mergeCommit") or {}).get("oid") if landed else None))
-                    delivered = True
-            if delivered:
-                result = _report(writer, target, root, candidate, request, verdict["target_head"])
-                closed = result.get("state") == "closed"
-            else:
-                if not verdict["pass"]:
-                    if any(state.merged(effect) for effect in state.merges()):
-                        _update_issue(writer, state, request)        # an earlier delivery's proof is still owed to the issue
-                    deep_next = verdict.get("deep_next")
-                    if deep_next:
-                        fix = (f"run `{deep_next}`, accept it, then run `pod deliver` again"
-                               if len(verdict["needs"]) == 1
-                               else f"run `{deep_next}` and satisfy each remaining need, then run `pod deliver` again")
-                    else:
-                        fix = "satisfy each need, then run `pod deliver` again"
-                    raise PodError("gate_closed", "The candidate cannot be delivered yet.", detail={"needs": verdict["needs"]},
-                                   fix=fix)
-                if not _authorize(writer, state, verdict):
-                    raise PodError("authorization_required", f"No authorization covers merging {candidate[:12]} into {info['target']}.",
-                                   fix="ask the person, then `pod record --authorize --words 'what they said'` and deliver again")
-                if "checks" in verdict:
-                    writer.append({"kind": "fact", "fact": "ci", "commit": candidate, "state": verdict["checks"]["state"],
-                                   "checks": verdict["checks"]["rows"]})
-                ident = retry["id"] if retry else state.next_id("m", state.effects)
-                if not retry:
-                    writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
-                                   "pr": request["number"], "target": info["target"], "method": verdict["rules"]["merge_method"]})
-                _, problem = github.merge(info["repository"], request["number"], candidate, verdict["rules"]["merge_method"])
-                after = github.pull_request(info["repository"], str(request["number"]))
-                if not _merged_at(after, candidate, info["target"]):
-                    if after and after["state"] == "OPEN":
-                        writer.append(_outcome(ident, False, f"GitHub did not merge: {problem}"))
-                        raise PodError("merge_refused", f"GitHub did not merge pull request {request['number']}: {problem}",
-                                       fix="resolve what GitHub reported, then run `pod deliver` again")
-                    raise PodError("merge_unknown", "The merge was requested and its outcome could not be read.",
-                                   fix="run `pod deliver` again; it reads GitHub first and never merges twice")
-                writer.append(_outcome(ident, True, "pull request merged", merge_commit=(after.get("mergeCommit") or {}).get("oid")))
-                result = {"merge_commit": (after.get("mergeCommit") or {}).get("oid"),
-                          **_report(writer, target, root, candidate, after, verdict["target_head"])}
-                closed = result.get("state") == "closed"
+            notes = []
+            attempted = _withdraw_owed(writer, state, notes)
+            try:
+                result = _deliver(writer, state, target, root, attempted, notes)
+            except PodError as exc:
+                if notes:
+                    raise PodError(exc.code, " ".join([str(exc), *notes]), detail=exc.detail,
+                                   fix=exc.fix or "resolve the reported problem, then retry `pod deliver`") from exc
+                raise
+            if notes:
+                result.setdefault("notes", []).extend(notes)
+            closed = result.get("state") == "closed"
     if closed:
         overlays.evaluate()
     if routefile.load().close_out and (rows := ending.landed_open(root, beside=target)["objectives"]):
         result["landed_open"] = rows
     return result
+
+
+def _deliver(writer, state: State, target: Path, root: Path, attempted: set[str], notes: list[str]) -> dict:
+    verdict = evaluate(root, state)
+    request, candidate, info = verdict["pr"], verdict["candidate"], state.objective
+    delivered = any(state.merged(effect) and effect["intent"]["head"] == candidate for effect in state.merges())
+    if not delivered:
+        landed = _merged_at(request, candidate, info["target"])
+        if landed or _on_target(root, state, candidate, verdict["target_head"]):
+            ident = state.next_id("m", state.effects)
+            writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
+                           "pr": request and request["number"], "target": info["target"], "performed_by": "another party"},
+                          _outcome(ident, True, "pull request merged" if landed else f"candidate is on {info['target']}",
+                                   merge_commit=((request or {}).get("mergeCommit") or {}).get("oid") if landed else None))
+            delivered = True
+    if delivered:
+        return _report(writer, target, root, candidate, request, verdict["target_head"])
+
+    sets_status = verdict["rules"].get("gate_status") == info["target"]
+    if not verdict["pass"] or not _authorize(writer, state, verdict):
+        # A success can reappear after an earlier confirmed withdrawal. Recheck only our own heads.
+        if sets_status and candidate not in attempted and any(
+                effect["intent"].get("gate_status") and effect["intent"]["head"] == candidate
+                for effect in state.merges()):
+            writer.append({"kind": "effect", "effect": "gate_status", "phase": "intent",
+                           "id": state.next_id("withdraw-", state.effects), "head": candidate})
+            _withdraw_owed(writer, fold(writer.entries), notes, only=candidate)
+        if not verdict["pass"]:
+            if any(state.merged(effect) for effect in state.merges()):
+                _update_issue(writer, state, request)        # an earlier delivery's proof is still owed to the issue
+            deep_next = verdict.get("deep_next")
+            if deep_next:
+                fix = (f"run `{deep_next}`, accept it, then run `pod deliver` again"
+                       if len(verdict["needs"]) == 1
+                       else f"run `{deep_next}` and satisfy each remaining need, then run `pod deliver` again")
+            else:
+                fix = "satisfy each need, then run `pod deliver` again"
+            raise PodError("gate_closed", "The candidate cannot be delivered yet.", detail={"needs": verdict["needs"]}, fix=fix)
+        raise PodError("authorization_required", f"No authorization covers merging {candidate[:12]} into {info['target']}.",
+                       fix="ask the person, then `pod record --authorize --words 'what they said'` and deliver again")
+    if sets_status and notes:
+        raise PodError("gate_status_failed", "A previous Pod gate status remains unconfirmed.",
+                       fix="restore status access and run `pod deliver` again")
+    after = _merge(writer, state, verdict, sets_status)
+    return {"merge_commit": (after.get("mergeCommit") or {}).get("oid"),
+            **_report(writer, target, root, candidate, after, verdict["target_head"])}
 
 
 def _report(writer, target: Path, root: Path, candidate: str, request: dict | None, target_head: str | None) -> dict:
