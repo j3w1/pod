@@ -982,8 +982,8 @@ class DeliverTests(EndingCase):
 
     def test_turning_off_close_out_hides_a_failed_close_until_enabled_again(self):
         self.ready()
-        self.set_gh(fail=["issue view"])
-        self.failed(self.pod("deliver")["ended"])
+        self.set_gh(fail=["issue close"], stderr="HTTP 403")
+        self.failed(self.pod("deliver")["ended"], error="refused")
         self.assertIsNone(self.locked())
         before = self.entries("issue-5")
         self.write_routes(OFF)
@@ -997,7 +997,7 @@ class DeliverTests(EndingCase):
         self.assertEqual(self.entries("issue-5"), before)
         self.write_routes(ON)
         self.set_gh(fail=[])
-        self.assertEqual(self.pod("status")["endings"]["due"][0]["step"], "issue")
+        self.assertEqual(self.pod("status")["endings"]["held"][0]["step"], "issue")
         self.assertIn(FINISH, commands.now(self.repo, "issue-5", {}))
         self.pod("record", "--finish", "-o", "issue-5")
         self.assertEqual(self.issue_state(), "CLOSED")
