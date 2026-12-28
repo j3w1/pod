@@ -3797,7 +3797,12 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
             writer.append({"kind": "objective", "dropped": True, "why": why,
                            **proof, **seat_words})
             state = fold(writer.entries)
-        result = {"objective": state.id, "state": "dropped"}
+        from . import gate
+        result = gate.settle_dropped(writer, state)
+        if result:
+            state = fold(writer.entries)
+        else:
+            result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:
             result["cleanup"] = {"kept": [f"everything: Run {proof['run_gone']['run']} is gone"]}
         elif "run_unowned" in proof:

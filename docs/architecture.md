@@ -10,7 +10,7 @@ This document describes Pod's design. Command help and the tests are the contrac
 | Pod | Objective, criteria, facts, the gate, route preferences, worker-cap retry requests | Authoritative |
 | Orca | Runs and who coordinates them, Tasks, Dispatches, workers, messages, worktrees, request deduplication | Stores ids, reads at use, starts workers only through Orca |
 | Git | Commits, trees, blobs, changed paths, ancestry | Reads, never copies |
-| GitHub | Pull requests, required checks, merge state, issue text | Reads; performs one merge and one issue update |
+| GitHub | Pull requests, required checks, merge state, issue text | Reads, optionally publishes the gate status, merges and updates the issue |
 | Host | Worktree admission and cleanup, process liveness, names, questions and consent delivery | Offers one list read; calls the host's verifier when one is configured |
 | Project | Whether review is required, the merge method, required checks | Reads at the gate, from the target branch |
 
@@ -25,7 +25,7 @@ on Pod.
 | Criterion | Text and `open`, `met` (with fact numbers or what was observed) or `dropped` (with why). One that can only be proved after a merge is marked so |
 | Assignment | Orca Task and Dispatch ids, the digest of the frozen packet, role, declared paths, base commit, requested route, review exception when used |
 | Fact | Immutable: a worker result, check, review with findings, CI readback, authorization, waiver, scope change, decision, takeover. Names its commit and tree where it has one |
-| Effect | The intent and the read-back outcome of an action Pod performs: a merge, an issue update, a cleanup |
+| Effect | The intent and the read-back outcome of a merge, a gate status withdrawal, an issue update or a cleanup |
 
 **Storage.** One append-only file per objective at
 `<state home>/objectives/<repository>/<objective>.jsonl`, one JSON entry per line, written
@@ -572,7 +572,8 @@ including a retry on repeated acceptance. Without a confirmed stop or proof, Pod
 
 1. The candidate is the local branch head, with a clean tree, and the pull request's head.
 2. The required checks are green on that head, read from GitHub (or the project's own list).
-   When no check has reported, GitHub's own merge state must allow the merge.
+   When no check has reported, GitHub's own merge state must allow the merge, with the
+   exception for the project's own gate status described below.
 3. If the project requires review, coverage holds; no required finding is open either way.
 4. Every criterion that can be proved before the merge is met or dropped.
 5. An authorization covers this repository, target and candidate: the person's words recorded
@@ -858,6 +859,7 @@ required_checks:          # optional; default is GitHub's required checks
 - linux
 ready_check: make quick   # optional; one command under 300 characters
 review_risk: my-risk-check "$POD_BASE" "$POD_COMMIT"   # optional; one command under 300 characters
+gate_status: main         # optional target branch for the "Pod gate" commit status
 ```
 
 When Git confirms the file is absent, no rule applies. If Git cannot read the tree or file, or
@@ -909,6 +911,44 @@ where `tools/review-risk.py` also reads its risk-path list from `git show "$POD_
 than from disk. On dispatch, an explicit `--profile` or `--route` wins and `review_risk` does not
 run. Delivery still enforces the depth rule. When the person's preferences do not have the chosen
 profile, the dispatch refuses with `profile_unknown`, and naming a profile or route is the way on.
+
+**Gate status.** The optional `gate_status` rule in `.pod/config.yaml` names one target branch.
+It is off by default. The owner can require the `"Pod gate"` commit status on that branch in
+GitHub. Only a delivery to that exact target publishes success. A stacked pull request into
+another branch cannot qualify the same commit for the protected branch. Neither `pod status`
+nor `pod deliver --check` publishes anything.
+
+For the named target, Pod excludes its own status from required checks. If no other check
+has reported and GitHub says `BLOCKED`, Pod reads both the branch rulesets and classic branch
+protection. It names missing required checks other than `"Pod gate"` and keeps the gate closed
+if neither source is readable. A ruleset 404 requires a readable branch response, even when
+the branch has no classic protection. GitHub still enforces its other merge requirements.
+
+After a pass and authorization, Pod records CI and the merge intent, including the full head
+SHA and whether to publish. It then posts `success` on the 40-character commit SHA and asks
+GitHub to merge that head.
+The only status fields are state, context (`"Pod gate"`) and description. Descriptions are
+fixed sentences with at most the target branch name. A refused or unconfirmed post stops
+the merge. Even a nonzero exit from `gh` can follow a successful post, so Pod still owes a
+status read. A lost merge reply leaves the intent pending until Pod can read the pull request.
+
+When the merge fails, Pod tries to replace success with failure. Each subsequent delivery
+first settles interrupted merges and retries withdrawals owed by the log on their original
+heads, even after a branch moves or the rule is removed. If success reappears on a previously
+withdrawn head and the gate or authorization fails, Pod records another withdrawal intent
+before acting. A confirmed withdrawal or a readable status showing no success clears the
+obligation. To prove absence, GitHub's integer `total_count` must match the number of statuses
+returned. Pod reports a failed withdrawal and retries on the next delivery. It can still
+deliver with a note when the status is off for the target.
+
+`pod drop` tries to settle owed withdrawals and reports failures without blocking the drop.
+On a dropped objective, `pod deliver` can only settle outstanding status work. It never
+evaluates the gate or tries to merge. Once that work is settled, delivery refuses with
+`objective_closed`.
+
+When the gate cannot run, the owner
+switching the GitHub branch-protection rule off is the only way out, never an agent. Anybody with
+the GitHub login can set the status by hand. The gate stops mistakes and shortcuts, not intent.
 
 **Job size.** An objective's first review reports `changed_files`, all the files the objective changes
 against its target, also when `--paths` limits the review. Above five, `pod dispatch` refuses with

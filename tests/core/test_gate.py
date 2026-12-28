@@ -6,7 +6,8 @@ import sys
 
 from unittest.mock import patch
 
-from pod import cli, commands, gate, gitio, log, orca, project, proof
+from pod import cli, commands, gate, github, gitio, log, orca, project, proof
+from pod.errors import PodError
 from pod.state import fold
 from tests.core.support import CoreCase, ROUTES, SLUG
 
@@ -1094,3 +1095,576 @@ class DeepReviewGateTests(GateCase):
             review.update(original, **change)
             log.path("acme--widgets", "source").write_text("".join(json.dumps(row) + "\n" for row in entries))
             self.assertNotIn("src/a.py", covered(), change)
+
+
+class GateStatusTests(GateCase):
+    """Part B and rollout proofs: commit status 'Pod gate' for a named target branch."""
+
+    rules = REQUIRED + "review_risk: echo review-deep\ngate_status: main\n"
+
+    def setUp(self):
+        super().setUp()
+        self.write_routes(ROUTES + DEEP_PROFILES)
+
+    def review_deep(self, *, objective: str | None = None, paths_: list[str] | None = None) -> dict:
+        started = commands.dispatch(
+            self.repo, objective, role="review", profile="review-deep",
+            title="deep review", spec="Review it.", paths_=paths_,
+        )
+        self.finish(started["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        return commands.accept(self.repo, objective, started["assignment"])
+
+    def test_off_by_default_sets_no_commit_status(self):
+        self.project(REQUIRED)
+        self.git(self.repo, "switch", "-q", "-C", "work", "main")
+        self.ready()
+        gate.deliver(self.repo, None)
+        self.assertEqual(self.gh().get("status_history", []), [])
+
+    def test_sets_pod_gate_success_before_merging_for_the_named_target(self):
+        commit = self.commit({"src/a.py": "a\n"})
+        self.review_deep()
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        self.pull_request()
+        self.set_gh(require_gate_status="main")
+        output = gate.deliver(self.repo, None)
+        self.assertEqual((output["merged"], output["state"]), (commit, "closed"))
+        history = self.gh()["status_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual((history[0]["sha"], history[0]["context"], history[0]["state"]),
+                         (commit, "Pod gate", "success"))
+        calls = self.gh()["calls"]
+        status_idx = next(i for i, c in enumerate(calls) if c[0] == "api" and "/statuses/" in c[1])
+        merge_idx = next(i for i, c in enumerate(calls) if c[:2] == ["pr", "merge"])
+        self.assertLess(status_idx, merge_idx)
+
+    def test_missing_or_failing_pod_gate_status_is_not_counted_as_missing_check_or_blocked_merge(self):
+        commit = self.commit({"src/a.py": "a\n"})
+        self.review_deep()
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        # Case 1: Pod gate is pending alongside a passing linux check.
+        self.pull_request()
+        state = self.gh()
+        state["checks"].append({"name": "Pod gate", "bucket": "pending", "state": "PENDING"})
+        self.gh_file.write_text(json.dumps(state))
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+        # Case 2: No other check reported; GitHub reports BLOCKED because Pod gate is required and not yet success.
+        self.pull_request(checks=None)
+        state = self.gh()
+        state["prs"]["7"]["mergeStateStatus"] = "BLOCKED"
+        state["checks"] = [{"name": "Pod gate", "bucket": "fail", "state": "FAILURE"}]
+        state["require_gate_status"] = "main"
+        self.gh_file.write_text(json.dumps(state))
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+        self.assertEqual(gate.deliver(self.repo, None)["merged"], commit)
+
+    def test_failed_merge_and_later_closed_gate_do_not_leave_success(self):
+        commit = self.commit({"src/a.py": "a\n"})
+        self.review_deep()
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        self.pull_request()
+        self.set_gh(fail_merge_once=True)
+        self.refused("merge_refused", gate.deliver, self.repo, None)
+        # Success was set before merge, then replaced with failure when merge did not happen.
+        states = [row["state"] for row in self.gh()["status_history"]]
+        self.assertEqual(states, ["success", "failure"])
+        self.assertEqual(self.gh()["statuses"][commit]["Pod gate"]["state"], "failure")
+        # If success is somehow still on that head when the gate no longer passes, deliver clears it too.
+        state = self.gh()
+        state["statuses"][commit]["Pod gate"]["state"] = "success"
+        state["checks"] = [{"name": "linux", "bucket": "fail", "state": "FAILURE"}]
+        self.gh_file.write_text(json.dumps(state))
+        self.refused("gate_closed", gate.deliver, self.repo, None)
+        self.assertEqual(self.gh()["statuses"][commit]["Pod gate"]["state"], "failure")
+
+    def test_stacked_pr_targeting_another_branch_never_sets_pod_gate_status(self):
+        # Create a base branch `stack-base` off main (carrying the same .pod/config.yaml with gate_status: main).
+        self.git(self.repo, "push", "-q", "origin", "main:refs/heads/stack-base")
+        commands.open_(self.repo, text="stacked work", objective="stacked", target="stack-base", criteria=["done"])
+        commit = self.commit({"src/s.py": "stacked\n"})
+        self.review_deep(objective="stacked")
+        commands.record(self.repo, "stacked", met=["c1"], why="observed", authorize=True, words="merge it")
+        self.pull_request(number=8, base="stack-base")
+        commands.record(self.repo, "stacked", pr=8)
+        output = gate.deliver(self.repo, "stacked")
+        self.assertEqual((output["merged"], output["state"]), (commit, "closed"))
+        # Passing for stack-base must NEVER set "Pod gate" on the commit.
+        self.assertEqual(self.gh().get("status_history", []), [])
+
+    def test_bundle_joining_reviewed_branches_passes_without_re_reviewing_unchanged_files(self):
+        # Branch 1 (obj-1): deep review of src/a.py.
+        commands.open_(self.repo, text="part 1", objective="part-1", criteria=["done"])
+        c1 = self.commit({"src/a.py": "from-1\n"})
+        self.review_deep(objective="part-1")
+        self.git(self.repo, "branch", "feat-1")
+        # Branch 2 (obj-2): deep review of src/b.py.
+        self.git(self.repo, "switch", "-q", "-C", "work", "main")
+        commands.open_(self.repo, text="part 2", objective="part-2", criteria=["done"])
+        c2 = self.commit({"src/b.py": "from-2\n"})
+        self.review_deep(objective="part-2")
+        # Bundle joins feat-1 and feat-2 on work (issue-5).
+        self.git(self.repo, "merge", "-q", "--no-edit", "feat-1")
+        bundle_head = self.git(self.repo, "rev-parse", "HEAD")
+        commands.record(self.repo, "issue-5", carried="part-1", commit=c1, paths=["src/a.py"], verdict="pass")
+        commands.record(self.repo, "issue-5", carried="part-2", commit=c2, paths=["src/b.py"], verdict="pass")
+        commands.record(self.repo, "issue-5", met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        self.pull_request()
+        self.set_gh(require_gate_status="main")
+        output = gate.deliver(self.repo, "issue-5")
+        self.assertEqual((output["merged"], output["state"]), (bundle_head, "closed"))
+        self.assertEqual(self.gh()["statuses"][bundle_head]["Pod gate"]["state"], "success")
+
+    def test_branch_must_be_up_to_date_sets_status_on_new_head_without_new_review(self):
+        first_head = self.commit({"src/a.py": "a\n"})
+        self.review_deep()
+        commands.record(self.repo, None, met=["c1", "c2"], why="observed", authorize=True, words="merge it")
+        # Main advances with an unrelated file while work is open.
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({"unrelated.txt": "main moved\n"})
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.pull_request()
+        self.set_gh(require_gate_status="main", require_up_to_date=True, land=str(self.repo))
+        # First deliver refuses because branch is behind main, and clears success on first_head.
+        self.refused("merge_refused", gate.deliver, self.repo, None)
+        self.assertEqual(self.gh()["statuses"][first_head]["Pod gate"]["state"], "failure")
+        # Bring base in; src/a.py content is unchanged, so no new review is needed.
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        new_head = self.git(self.repo, "rev-parse", "HEAD")
+        self.assertNotEqual(new_head, first_head)
+        self.pull_request()
+        commands.record(self.repo, None, authorize=True, words="merge updated head")
+        output = gate.deliver(self.repo, None)
+        self.assertEqual((output["merged"], output["state"]), (new_head, "closed"))
+        self.assertEqual(self.gh()["statuses"][new_head]["Pod gate"]["state"], "success")
+
+    def ready_deep(self):
+        commit = self.ready(review=False)
+        self.review_deep()
+        return commit
+
+    def interrupt_delivery(self, *, before_status=False):
+        commit = self.ready_deep()
+        action = "set_status" if before_status else "merge"
+        with patch.object(github, action, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            gate.deliver(self.repo, None)
+        intent, = self.effects()
+        self.assertEqual((intent["head"], intent["phase"], intent["gate_status"]), (commit, "intent", True))
+        ci = next(entry for entry in self.entries("issue-5") if entry.get("fact") == "ci")
+        self.assertLess(ci["n"], intent["n"])
+        return commit
+
+    def owed(self):
+        return [intent["head"] for intent in gate._owed_withdrawals(fold(self.entries("issue-5")))]
+
+    def test_crash_before_status_set_reads_absence_before_delivering(self):
+        head = self.interrupt_delivery(before_status=True)
+        self.assertEqual(self.gh().get("status_history", []), [])
+        self.assertEqual(gate.deliver(self.repo, None)["merged"], head)
+        calls = self.gh()["calls"]
+        self.assertLess(calls.index(["api", f"repos/{SLUG}/commits/{head}/status?per_page=100"]),
+                        calls.index(["api", f"repos/{SLUG}/statuses/{head}", "-X"]))
+        self.assertEqual([row["state"] for row in self.gh()["status_history"]], ["success"])
+        self.assertEqual(self.owed(), [])
+
+    def test_crash_after_status_set_withdraws_on_old_head_before_judging_new_head(self):
+        old = self.interrupt_delivery()
+        self.commit({"src/a.py": "new\n"})
+        self.pull_request()
+        self.assertFalse(gate.deliver(self.repo, None, check=True)["pass"])
+        self.assertEqual(len(self.effects()), 1)
+        self.assertEqual(self.gh()["statuses"][old]["Pod gate"]["state"], "success")
+        self.refused("gate_closed", gate.deliver, self.repo, None)
+        self.assertEqual([(row["sha"], row["state"]) for row in self.gh()["status_history"]],
+                         [(old, "success"), (old, "failure")])
+        self.assertEqual(self.owed(), [])
+
+    def test_crash_then_lost_authorization_withdraws_even_on_same_head(self):
+        head = self.interrupt_delivery()
+        commands.record(self.repo, None, withdraw=True)
+        self.set_gh(fail=["withdraw"])
+        error = self.refused("authorization_required", gate.deliver, self.repo, None)
+        self.assertIn("withdrawal failed", str(error))
+        self.assertEqual(self.owed(), [head])
+        self.set_gh(fail=[])
+        self.refused("authorization_required", gate.deliver, self.repo, None)
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "failure")
+        self.assertEqual(self.owed(), [])
+
+    def test_refused_status_stops_before_merge_and_owes_a_read(self):
+        head = self.ready_deep()
+        self.set_gh(fail=["api status"])
+        error = self.refused("gate_status_failed", gate.deliver, self.repo, None)
+        self.assertIn("gh: status refused by host guard", str(error))
+        self.assertEqual(self.gh().get("merge_attempts", 0), 0)
+        self.assertFalse(self.effects()[-1]["merged"])
+        self.assertEqual(self.owed(), [head])
+        commands.record(self.repo, None, withdraw=True)
+        self.refused("authorization_required", gate.deliver, self.repo, None)
+        self.assertIn(["api", f"repos/{SLUG}/commits/{head}/status?per_page=100"], self.gh()["calls"])
+        self.assertEqual(self.gh().get("status_history", []), [])
+        self.assertEqual(self.owed(), [])
+
+    def test_nonzero_exit_after_posting_success_still_owes_withdrawal(self):
+        head = self.ready_deep()
+        self.set_gh(lose_status_reply=True)
+        error = self.refused("gate_status_failed", gate.deliver, self.repo, None)
+        self.assertIn("gh: lost status reply", str(error))
+        self.assertFalse(self.effects()[-1]["merged"])
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "success")
+        self.assertEqual(self.owed(), [head])
+        commands.record(self.repo, None, withdraw=True)
+        self.refused("authorization_required", gate.deliver, self.repo, None)
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "failure")
+        self.assertEqual(self.gh().get("merge_attempts", 0), 0)
+        self.assertEqual(self.owed(), [])
+
+    def refused_merge_with_status(self):
+        head = self.ready_deep()
+        self.set_gh(fail_merge_once=True, fail=["withdraw"])
+        self.refused("merge_refused", gate.deliver, self.repo, None)
+        self.assertEqual(self.owed(), [head])
+        return head
+
+    def test_drop_withdraws_after_a_refused_merge(self):
+        head = self.refused_merge_with_status()
+        self.set_gh(fail=[])
+        self.assertEqual(commands.drop(self.repo, None, why="stop")["state"], "dropped")
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "failure")
+        self.assertEqual(self.gh()["merge_attempts"], 1)
+        self.assertEqual(self.owed(), [])
+
+    def test_dropped_delivery_only_settles_an_unconfirmed_withdrawal(self):
+        head = self.refused_merge_with_status()
+        result = commands.drop(self.repo, None, why="stop")
+        self.assertEqual(result["state"], "dropped")
+        self.assertIn("withdrawal failed", result["notes"][0])
+        self.assertEqual(self.owed(), [head])
+        with patch.object(gate, "evaluate", side_effect=AssertionError("dropped work")):
+            before = self.entries("issue-5")
+            self.refused("gate_status_pending", gate.deliver, self.repo, "issue-5", check=True)
+            self.assertEqual(self.entries("issue-5"), before)
+            self.assertIn("withdrawal failed", gate.deliver(self.repo, "issue-5")["notes"][0])
+            self.assertEqual(self.owed(), [head])
+            self.set_gh(fail=[])
+            result = gate.deliver(self.repo, "issue-5")
+            self.assertEqual(result["state"], "dropped")
+            self.refused("objective_closed", gate.deliver, self.repo, "issue-5")
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "failure")
+        self.assertEqual(self.gh()["merge_attempts"], 1)
+        self.assertEqual(self.gh().get("merges", 0), 0)
+        self.assertEqual(self.owed(), [])
+
+    def test_drop_after_crash_keeps_an_unknown_merge_until_readable(self):
+        head = self.interrupt_delivery()
+        self.set_gh(fail=["pr view"])
+        result = commands.drop(self.repo, None, why="stop")
+        self.assertEqual(result["state"], "dropped")
+        self.assertIn("could not be read", result["notes"][0])
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "success")
+        self.set_gh(fail=[])
+        gate.deliver(self.repo, "issue-5")
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "failure")
+        self.assertEqual(self.gh().get("merge_attempts", 0), 0)
+        self.assertEqual(self.owed(), [])
+
+    def test_reappeared_success_is_still_owed_after_head_and_rule_change(self):
+        head = self.ready_deep()
+        self.set_gh(fail_merge_once=True)
+        self.refused("merge_refused", gate.deliver, self.repo, None)
+        self.assertTrue(self.effects()[-1]["status_withdrawn"])
+        statuses = self.gh()["statuses"]
+        statuses[head]["Pod gate"]["state"] = "success"
+        self.set_gh(statuses=statuses, fail=["withdraw"])
+        self.pull_request(checks="fail")
+        post = github.set_status
+
+        def withdraw(*args, **kwargs):
+            self.assertEqual(self.owed(), [head])
+            return post(*args, **kwargs)
+
+        with patch.object(github, "set_status", side_effect=withdraw):
+            error = self.refused("gate_closed", gate.deliver, self.repo, None)
+        self.assertIn("withdrawal failed", str(error))
+        intent, = self.effects("gate_status")
+        self.assertEqual((intent["phase"], intent["head"]), ("intent", head))
+        self.assertEqual(self.owed(), [head])
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({".pod/config.yaml": REQUIRED})
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.commit({"src/a.py": "changed\n"})
+        self.pull_request()
+        self.set_gh(fail=[])
+        self.refused("gate_closed", gate.deliver, self.repo, None)
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "failure")
+        self.assertEqual(self.effects("gate_status")[-1]["id"], intent["id"])
+        self.assertEqual(self.owed(), [])
+
+    def test_withdrawal_timeout_after_merge_refusal_stays_owed_until_a_read_proves_failure(self):
+        head = self.ready_deep()
+        self.set_gh(fail_merge_once=True)
+        real = github.set_status
+
+        def lost(repo, sha, state, **kwargs):
+            result = real(repo, sha, state, **kwargs)
+            if state == "failure":
+                raise PodError("github_unavailable", "reply lost")
+            return result
+
+        with patch.object(github, "set_status", side_effect=lost):
+            error = self.refused("merge_refused", gate.deliver, self.repo, None)
+        self.assertIn("withdrawal failed", str(error))
+        self.assertIn("reply lost", self.effects()[-1]["withdrawal_error"])
+        self.assertEqual(self.owed(), [head])
+        self.pull_request(checks="fail")
+        self.refused("gate_closed", gate.deliver, self.repo, None)
+        self.assertEqual(self.owed(), [])
+        self.assertEqual([row["state"] for row in self.gh()["status_history"]], ["success", "failure"])
+
+    def test_an_enabled_gate_retries_withdrawal_before_publishing_again(self):
+        head = self.interrupt_delivery()
+        self.set_gh(fail=["withdraw"])
+        error = self.refused("gate_status_failed", gate.deliver, self.repo, None)
+        self.assertIn("withdrawal failed", str(error))
+        self.assertEqual(self.owed(), [head])
+        self.assertEqual(self.gh().get("merge_attempts", 0), 0)
+        self.set_gh(fail=[])
+        self.assertEqual(gate.deliver(self.repo, None)["merged"], head)
+        self.assertEqual(self.owed(), [])
+        self.assertEqual([row["state"] for row in self.gh()["status_history"]], ["success", "failure", "success"])
+
+    def test_lost_status_reply_keeps_withdrawal_owed_until_readable(self):
+        head = self.ready_deep()
+        real = github.set_status
+
+        def lost(*args, **kwargs):
+            real(*args, **kwargs)
+            raise PodError("github_unavailable", "timeout")
+
+        with patch.object(github, "set_status", side_effect=lost):
+            error = self.refused("gate_status_failed", gate.deliver, self.repo, None)
+        self.assertIn("timeout", str(error))
+        self.assertEqual(self.gh().get("merge_attempts", 0), 0)
+        self.assertEqual(self.owed(), [head])
+        self.pull_request(checks="fail")
+        read = f"api repos/{SLUG}/commits/{head}/status?per_page=100"
+        for fail, bad in (([read], []), ([], [read])):
+            self.set_gh(fail=fail, bad_json=bad)
+            error = self.refused("gate_closed", gate.deliver, self.repo, None)
+            self.assertIn("withdrawal failed", str(error))
+            self.assertEqual(self.owed(), [head])
+        self.set_gh(fail=[], bad_json=[])
+        self.refused("gate_closed", gate.deliver, self.repo, None)
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "failure")
+        self.assertEqual(self.owed(), [])
+
+    def test_failed_withdrawal_is_reported_and_retried_even_after_rules_change(self):
+        head = self.ready_deep()
+        self.set_gh(fail_merge_once=True, fail=["withdraw"])
+        error = self.refused("merge_refused", gate.deliver, self.repo, None)
+        self.assertIn("withdrawal failed", str(error))
+        self.assertIn("status refused by host guard", str(error))
+        self.assertFalse(self.effects()[-1]["status_withdrawn"])
+        self.assertEqual(self.owed(), [head])
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({".pod/config.yaml": REQUIRED})
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        output = gate.deliver(self.repo, None)
+        self.assertEqual(output["merged"], head)
+        self.assertIn("withdrawal failed", output["notes"][0])
+        self.assertEqual(self.owed(), [head])
+        self.set_gh(fail=[])
+        gate.deliver(self.repo, None)
+        self.assertEqual(self.owed(), [])
+        self.assertEqual(self.gh()["status_history"][-1]["description"], "Pod gate status withdrawn")
+        self.assertEqual(self.gh()["merges"], 1)
+
+    def test_unknown_merge_result_is_settled_before_any_withdrawal(self):
+        head = self.ready_deep()
+        real = github.pull_request
+
+        def lose_readback(*args):
+            return None if self.gh().get("merges") else real(*args)
+
+        with patch.object(github, "pull_request", side_effect=lose_readback):
+            self.refused("merge_unknown", gate.deliver, self.repo, None)
+        self.assertEqual([entry["phase"] for entry in self.effects()], ["intent"])
+        self.assertEqual(gate.deliver(self.repo, None)["merged"], head)
+        self.assertEqual([row["state"] for row in self.gh()["status_history"]], ["success"])
+        self.assertEqual(self.gh()["merge_attempts"], 1)
+
+    def test_closed_pr_withdraws_and_only_fixed_status_fields_reach_github(self):
+        head = self.ready_deep()
+        self.set_gh(fail_merge_once=True, close_on_failure=True)
+        self.refused("merge_refused", gate.deliver, self.repo, None)
+        self.assertTrue(self.effects()[-1]["status_withdrawn"])
+        self.assertEqual(self.owed(), [])
+        self.assertRegex(head, r"^[a-f0-9]{40}$")
+        self.assertEqual(self.gh()["status_requests"], [
+            ["api", f"repos/{SLUG}/statuses/{head}", "-X", "POST",
+             "-f", f"state={state}", "-f", "context=Pod gate", "-f", f"description={description}"]
+            for state, description in (("success", "Pod gate passed for main"),
+                                       ("failure", "Pod gate merge did not happen"))])
+        for bad in (head[:12], "z" * 40):
+            ok, _ = github.set_status(SLUG, bad, "failure", description="Pod gate status withdrawn")
+            self.assertFalse(ok)
+        self.assertEqual(len(self.gh()["status_requests"]), 2)
+
+    def blocked(self):
+        self.ready_deep()
+        self.pull_request(checks=None)
+        prs = self.gh()["prs"]
+        prs["7"]["mergeStateStatus"] = "BLOCKED"
+        self.set_gh(prs=prs)
+
+    def test_blocked_with_no_reports_checks_rulesets_and_classic_protection(self):
+        self.blocked()
+        rules = [{"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "Pod gate"}, {"context": "linux"}]}}]
+        protection = {"protection": {"required_status_checks": {
+            "contexts": ["Pod gate", "docs"], "checks": [{"context": "build"}]}}}
+        self.set_gh(branch_rules={"main": rules}, branch_protection={"main": protection})
+        need, = self.needs()
+        for name in ("linux", "docs", "build", "BLOCKED"):
+            self.assertIn(name, need)
+        self.assertNotIn("Pod gate", need)
+        self.assertEqual(self.gh().get("status_requests", []), [])
+        self.set_gh(branch_rules={"main": None}, branch_protection={})
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+        rules[0]["parameters"]["required_status_checks"].pop()
+        self.set_gh(branch_rules={"main": rules}, require_gate_status="main")
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+    def test_blocked_with_unreadable_rules_and_protection_stays_blocked(self):
+        self.blocked()
+        endpoints = [f"api repos/{SLUG}/rules/branches/main?per_page=100", f"api repos/{SLUG}/branches/main"]
+        self.set_gh(fail=endpoints[:1], bad_json=endpoints[1:])
+        need, = self.needs()
+        self.assertIn("BLOCKED", need)
+        self.assertIn("gh: refused", need)
+        self.assertIn("JSON", need)
+
+    def test_ruleset_404_needs_a_readable_branch_to_clear_blocked(self):
+        self.blocked()
+        self.set_gh(branch_rules={"main": None}, fail=[f"api repos/{SLUG}/branches/main"])
+        self.refused("gate_status_unreadable", github.required_contexts, SLUG, "main")
+        verdict = gate.deliver(self.repo, None, check=True)
+        self.assertFalse(verdict["pass"])
+        self.assertIn("BLOCKED", verdict["needs"][0])
+        self.assertIn("gh: refused", verdict["needs"][0])
+        self.refused("gate_closed", gate.deliver, self.repo, None)
+        self.assertEqual(self.gh().get("status_requests", []), [])
+        self.assertEqual(self.gh().get("merge_attempts", 0), 0)
+        self.set_gh(fail=[], branch_protection={"main": {"name": "main"}})
+        self.assertTrue(gate.deliver(self.repo, None, check=True)["pass"])
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+
+    def test_blocked_refresh_must_still_name_the_same_target_before_publication(self):
+        self.blocked()
+        request = self.gh()["prs"]["7"]
+        reads = [{**request, "mergeStateStatus": "UNKNOWN"}, {**request, "baseRefName": "other"}]
+        with patch.object(github, "pull_request", side_effect=reads):
+            self.assertIn("targets other", self.needs()[0])
+        self.assertFalse(any(call[0] == "api" for call in self.gh()["calls"]))
+
+    def test_branch_names_are_encoded_for_both_reads(self):
+        self.set_gh(branch_protection={"release/next": {"protection": {"required_status_checks": {"contexts": ["linux"]}}}})
+        self.assertEqual(github.required_contexts(SLUG, "release/next"), {"linux"})
+        self.assertIn(["api", f"repos/{SLUG}/rules/branches/release%2Fnext?per_page=100"], self.gh()["calls"])
+        self.assertIn(["api", f"repos/{SLUG}/branches/release%2Fnext"], self.gh()["calls"])
+
+    def test_fake_github_decodes_branch_bytes_without_loading_network_modules(self):
+        code = ("import sys\n"
+                "sys.modules['urllib'] = None\n"
+                "import fake_gh\n"
+                "print(fake_gh.unquote('release%2Fcaf%C3%A9%25'))\n")
+        done = subprocess.run([sys.executable, "-B", "-c", code], cwd=os.path.dirname(__file__),
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "release/café%")
+
+    def test_partial_status_lists_do_not_prove_absence(self):
+        for response in ({}, {"statuses": [{}]}, {"total_count": 2, "statuses": []},
+                         {"statuses": [{"context": "Pod gate", "state": "unknown"}]}):
+            with patch.object(github, "_json", return_value=(response, None)):
+                self.refused("gate_status_unreadable", github.commit_status, SLUG, "a" * 40)
+
+    def test_missing_or_inconsistent_count_cannot_clear_an_owed_status(self):
+        head = self.interrupt_delivery(before_status=True)
+        commands.record(self.repo, None, withdraw=True)
+        for count in (None, 1, False, 0.0, "0"):
+            with self.subTest(count=count):
+                self.set_gh(status_total_count=count)
+                self.refused("gate_status_unreadable", github.commit_status, SLUG, head)
+                error = self.refused("authorization_required", gate.deliver, self.repo, None)
+                self.assertIn("withdrawal failed", str(error))
+                self.assertEqual(self.owed(), [head])
+        self.set_gh(status_total_count=0)
+        self.refused("authorization_required", gate.deliver, self.repo, None)
+        self.assertEqual(self.owed(), [])
+
+    def test_status_absence_reads_past_githubs_thirty_row_default_page(self):
+        sha = "a" * 40
+        other = {f"check-{i}": {"context": f"check-{i}", "state": "success", "description": "ok"} for i in range(31)}
+        self.set_gh(statuses={sha: other})
+        self.assertIsNone(github.commit_status(SLUG, sha))
+        self.assertIn(["api", f"repos/{SLUG}/commits/{sha}/status?per_page=100"], self.gh()["calls"])
+
+    def test_a_retargeted_merge_withdraws_status_and_reports_where_it_went(self):
+        head = self.ready_deep()
+        retargeted = {**self.gh()["prs"]["7"], "state": "MERGED", "baseRefName": "stack",
+                      "mergeCommit": {"oid": "m" * 40}}
+        with patch.object(github, "merge", return_value=(True, "")), \
+             patch.object(gate, "_read_merge", return_value=retargeted):
+            error = self.refused("merge_refused", gate.deliver, self.repo, None)
+        self.assertIn("merged into stack", str(error))
+        self.assertIn(head[:12], str(error))
+        self.assertIn("nothing was merged into main", str(error))
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "failure")
+        self.assertEqual(self.owed(), [])
+        # If withdrawal fails on a retargeted merge, the debt stays owed.
+        self.set_gh(fail=["withdraw"])
+        with patch.object(github, "merge", return_value=(True, "")), \
+             patch.object(gate, "_read_merge", return_value=retargeted):
+            error = self.refused("merge_refused", gate.deliver, self.repo, None)
+        self.assertIn("withdrawal failed", str(error))
+        self.assertEqual(self.owed(), [head])
+        # Meanwhile an unreadable PR after merge leaves the intent open and withdraws nothing.
+        self.set_gh(fail=[])
+        self.assertEqual(gate.deliver(self.repo, None)["state"], "closed")
+        # Separate check: unreadable readback after merge raises merge_unknown and leaves success intact.
+        self.git(self.repo, "switch", "-q", "-C", "work", "main")
+        commands.open_(self.repo, text="unreadable merge", objective="other", criteria=["done"])
+        head2 = self.commit({"src/u.py": "u\n"})
+        self.review_deep(objective="other")
+        commands.record(self.repo, "other", met=["c1"], why="observed", authorize=True, words="merge it")
+        self.pull_request(number=9)
+        commands.record(self.repo, "other", pr=9)
+        with patch.object(github, "merge", return_value=(True, "")), \
+             patch.object(github, "pull_request", side_effect=[self.gh()["prs"]["9"], None]):
+            self.refused("merge_unknown", gate.deliver, self.repo, "other")
+        self.assertEqual(self.gh()["statuses"][head2]["Pod gate"]["state"], "success")
+
+    def test_dropped_objective_with_gone_run_settles_owed_status_by_repeating_drop(self):
+        head = self.ready_deep()
+        self.set_gh(fail_merge_once=True, fail=["withdraw"])
+        self.refused("merge_refused", gate.deliver, self.repo, None)
+        self.assertEqual(self.owed(), [head])
+        # Simulate the Run being gone in Orca; drop still records drop and points to repeating drop.
+        orca_state = self.orca()
+        orca_state["runs"] = {}
+        orca_state["bound"] = {}
+        self.orca_file.write_text(json.dumps(orca_state))
+        dropped = commands.drop(self.repo, "issue-5", why="abandoned")
+        self.assertEqual(dropped["state"], "dropped")
+        self.assertTrue(any("pod drop --objective issue-5 --why" in note for note in dropped.get("notes", [])))
+        self.assertEqual(self.owed(), [head])
+        # Once withdrawal can succeed, repeating drop clears the debt without merging.
+        self.set_gh(fail=[])
+        settled = commands.drop(self.repo, "issue-5", why="abandoned")
+        self.assertEqual(settled["state"], "dropped")
+        self.assertEqual(self.gh()["statuses"][head]["Pod gate"]["state"], "failure")
+        self.assertEqual(self.owed(), [])
+        self.assertEqual(self.gh().get("merges", 0), 0)
