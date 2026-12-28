@@ -282,8 +282,8 @@ A non-owner (such as a repository lead) running from an open objective's own wor
 workspace may record that a provider refused the Run's coordinator with
 `pod record --coordinator-refused --run RUN --terminal HANDLE --why TEXT` (another Git worktree
 refuses with `workspace_mismatch`, another folder workspace with `folder_binding_mismatch`, and a
-closed or dropped objective with `objective_closed`). It is the only `record`
-action exempt from the current-owner check, cannot be combined with other `record` actions, and
+closed or dropped objective with `objective_closed`). On an open objective it is the only `record`
+action exempt from the current-owner check. It cannot be combined with other `record` actions and
 still takes the objective and Run locks. Pod requires `RUN` to be this objective's Run and calls
 `orca orchestration run-show --id RUN --json --full` to verify `HANDLE` matches Orca's current
 `coordinator_handle` (Orca exposes only the current holder, not earlier holders; a mismatch refuses
@@ -631,7 +631,8 @@ The criterion, drop or merge outcome that closes an objective carries the person
 `close_out` preference. Even a log cut short immediately after that line identifies the decision.
 A new criterion that reopens the job starts a new ending when it closes again, as does a new
 delivery of a different head. Observing a merge on a closed job, a refused merge, another drop
-or more proof without reopening preserves the first decision.
+or more proof without reopening preserves the first decision. An interrupted observation
+does not reopen the job. Pod can observe the merge again.
 
 Pod fetches the ending target, closes the issue and deletes the remote branch only when
 `close_out` was enabled at closure and is still enabled. Turning it off pauses outstanding
@@ -678,17 +679,19 @@ Every remote retry requires fresh landing proof, including before local tracking
 5. Pod tries to release its own folder locks independently, including when an issue or branch step fails.
 
 **Folder release.** An objective uses its primary worktree and every folder it recorded.
-Every open objective holds those folders. A closed or dropped job that enabled ending actions
-and has recorded work holds them from the closing line through its first complete target decision,
-even while the preference is off. A later failed target read delays its GitHub steps only.
+Every open objective holds those folders. A job with work recorded by the closing line holds
+them through its first complete target decision, even while the preference is off. This hold
+starts at closure if ending actions were enabled, or at the first target attempt for an older
+job with no recorded preference. A later review cannot start a hold.
+A later failed target read delays its GitHub steps only.
 An unreadable log holds every folder.
 
 Pod considers only folders the job uses that some objective recorded in `folders`. It checks
 Git's exact lock text and all holders again under each folder's checkout lock. Release never
-fetches. A shared lock waits for its last holder. A failed checkout lock or unlock is recorded
-in the acting job's log and leaves other folders independent. Git decides whether a lock
-remains. An unreadable listing preserves outstanding failures and reports an otherwise unknown
-lock as held. No unlock proceeds on that reading.
+fetches. A shared lock waits for its last holder. For a free Pod lock, a failed checkout lock,
+fresh listing or unlock is recorded in the acting job's log and leaves other folders independent.
+Git decides whether a lock remains. An unreadable listing preserves outstanding failures and
+reports an otherwise unknown lock as held. No unlock proceeds on that reading.
 
 Work that has yet to land only loses its lock. The reply and the closing mail name its
 branch and folder. On failure `next` names `pod record --finish --objective ID`.

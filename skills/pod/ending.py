@@ -16,13 +16,14 @@ LOCK = "Pod job open"
 UNREADABLE = (PodError, OSError, KeyError, TypeError, ValueError)      # a log, or an answer, that is not what it should be
 
 
-def recorded(state: State) -> list[str]:
+def recorded(state: State, *, through: int | None = None) -> list[str]:
     """The commits that hold this objective's own changes, oldest first: reviewed, checked, integrated or delivered. A
     commit it only read, authorized or was opened on may be the target's own, and proves nothing."""
     rows = [(fact["n"], fact.get("integrated_at") or fact.get("commit")) for fact in state.facts
             if fact["fact"] in ("review", "ci") or (fact.get("decision") == "integrated" and fact.get("paths"))]
     rows += [(effect["outcome"]["n"], effect["intent"]["head"]) for effect in state.merges() if state.merged(effect)]
-    return [commit for _, commit in sorted(rows, key=lambda row: row[0]) if commit and commit != state.objective.get("base")]
+    return [commit for n, commit in sorted(rows, key=lambda row: row[0])
+            if (through is None or n <= through) and commit and commit != state.objective.get("base")]
 
 
 def _same_repo(info, slug):
@@ -120,7 +121,7 @@ def _ending(state):
         intent = effect["intent"]
         if intent["effect"] == "ending" and intent["step"] != "lock" and intent["n"] >= n:
             history.setdefault(intent["step"], []).append(effect["outcome"] or intent)
-    return state.entries[n].get("close_out"), history
+    return state.entries[n].get("close_out"), history, n
 
 
 def closes_issue(state):
@@ -142,8 +143,11 @@ def _decided(history):
 def _held_folders(state):
     if not state.closed:
         return _uses(state)
-    enabled, history = _ending(state)
-    return _uses(state) if enabled and recorded(state) and not _decided(history) else set()
+    enabled, history, n = _ending(state)
+    # A review accepted after closure cannot reclaim a folder during another job's unlock.
+    if (enabled or "target" in history) and not _decided(history) and recorded(state, through=n):
+        return _uses(state)
+    return set()
 
 
 def _names(info: dict, source: dict) -> bool:
@@ -219,7 +223,7 @@ class _Scan:
         self.states, self.unreadable, self.used, self.checkouts = {}, {}, {}, {}
         self.recorded, self.reported = set(), set()
         self.free, self.failed = {}, {}
-        self.on = routefile.load().close_out
+        self.on = routefile.load_raw().close_out
         for path in log.every():
             if beside and (path.parent != beside.parent or path == beside):
                 continue
@@ -241,8 +245,8 @@ class _Scan:
             except UNREADABLE as exc:
                 self.unreadable[path] = exc
 
-    def holders(self, folder):
-        return [*self.unreadable, *self.used.get(folder, ())]
+    def holders(self, folder, *, proving=None):
+        return [*self.unreadable, *(p for p in self.used.get(folder, ()) if p != proving)]
 
     def failures(self, folder):
         return sorted((e for e in self.failed.get(folder, ()) if e["ns"] > self.free.get(folder, 0)), key=lambda e: e["ns"])
@@ -316,8 +320,8 @@ def _pending(target, state, step, attempts, folder=None):
 def pending(target, root, state, *, named=False, scan=None, writing=False, aggregate=False):
     if not state.entries or not state.closed or state.objective.get("workspace_kind") == "folder":
         return []
-    enabled, history = _ending(state)
-    work = bool(recorded(state))
+    enabled, history, n = _ending(state)
+    work = bool(recorded(state, through=n if enabled is None else None))
     # Across jobs, report a shared lock once through a recorder with a folder index.
     folders = _folders(state) if aggregate or enabled is None else _uses(state)
     scan = scan or _Scan(target.parent.name)
@@ -328,7 +332,7 @@ def pending(target, root, state, *, named=False, scan=None, writing=False, aggre
     if (writing and held is None) or (needs_proof and not scan.on and held is not None):
         folders.clear()
     for folder in sorted(folders - scan.reported):
-        if scan.holders(folder) or (held is not None and folder not in held):
+        if scan.holders(folder, proving=target if needs_proof else None) or (held is not None and folder not in held):
             continue
         failures = scan.failures(folder)
         row = _pending(target, state, "lock", failures, folder)
@@ -394,7 +398,7 @@ def retry(cwd: Path, objective: str | None) -> dict:
                 if selected:
                     raise
                 continue
-            if named and not missing and _ending(state) == (None, {}):
+            if named and not missing and _ending(state)[:2] == (None, {}):
                 held = scan.listing(path, state, root)[1] if _folders(state) else set()
                 note["note"] = ("no free Pod lock could be confirmed" if held is None or held & _folders(state)
                                 else "already finished before ending records; no Pod lock remains")
@@ -423,15 +427,6 @@ def release(target, root, state, attempt, said, *, automatic):
         with ExitStack() as guard:
             try:
                 guard.enter_context(log.checkout_lock(folder))
-            except UNREADABLE as exc:
-                held = scan.listing(target, state, root)[1]
-                if held is None:
-                    said["lock"].append(f"{folder}: lock state unknown")
-                elif folder in held and not scan.holders(folder) and (not automatic or _due(_schedule(state, failures))):
-                    with attempt("lock", folder, failures):
-                        raise exc
-                continue
-            try:
                 listed = gitio.worktrees(root)
                 if not listed:
                     raise PodError("git_unavailable", "Folder locks unreadable.")
@@ -446,8 +441,13 @@ def release(target, root, state, attempt, said, *, automatic):
                         said["lock"] += _lock(root, [folder], listed, take=False)
                     continue
                 failures = current.failures(folder)
-            except UNREADABLE:
-                said["lock"].append(f"{folder}: lock state unknown")
+            except UNREADABLE as exc:
+                held = scan.listing(target, state, root)[1]
+                if held and folder in held and not scan.holders(folder) and (not automatic or _due(_schedule(state, failures))):
+                    with attempt("lock", folder, failures):
+                        raise exc
+                else:
+                    said["lock"].append(f"{folder}: lock state unknown")
                 continue
             if not automatic or _due(_schedule(state, failures)):
                 with attempt("lock", folder, failures):
@@ -457,7 +457,7 @@ def release(target, root, state, attempt, said, *, automatic):
 def finish(writer, target, root, *, only=None, named=False, done=None):
     from . import gate
     state = fold(writer.entries)
-    info, (enabled, history) = state.objective, _ending(state)
+    info, (enabled, history, n) = state.objective, _ending(state)
     on = routefile.load().close_out
     if info.get("workspace_kind") != "folder":
         root = home(state, root, target.parent.name)
@@ -495,7 +495,7 @@ def finish(writer, target, root, *, only=None, named=False, done=None):
                 outcome["free_ns"] = {folder: time_ns()}
         writer.append({**effect, "phase": "outcome", **outcome})
 
-    if enabled is None and recorded(state) and not _decided(history):
+    if enabled is None and recorded(state, through=n) and not _decided(history):
         if not on or not any(row["step"] == "target" for row in pending(target, root, state, named=only is None or named)):
             return {}
         with attempt("target"):

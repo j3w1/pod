@@ -142,7 +142,7 @@ def _merged_at(request: dict | None, head: str, target: str) -> bool:
 
 def _settle(writer, state: State, request: dict | None, candidate: str) -> dict | None:
     """Read what became of a merge that was asked for and never confirmed. Returns the intent still worth trying."""
-    pending = next((effect["intent"] for effect in state.merges() if not effect["outcome"]), None)
+    pending = state.pending_merge()
     if not pending:
         return None
     asked = request if request and request["number"] == pending.get("pr") else (
@@ -180,8 +180,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
     with log.writer(target) as writer, ExitStack() as locks:
         state = fold(writer.entries)
         # A delivery of another head can publish a new branch claim at its merge intent.
-        if not state.dropped and state.objective.get("delivery") != "none" and (state.closed or any(
-                effect["outcome"] is None for effect in state.merges())):
+        if not state.dropped and state.objective.get("delivery") != "none" and (state.closed or state.pending_merge()):
             locks.enter_context(ending.branch_locks(root, *ending._uses(state)))
         locks.enter_context(_run_locks(state.objective.get("run")))
         _require_owner(state)
@@ -342,7 +341,13 @@ def _update_issue(writer, state: State, request: dict | None, *, closing: bool =
         return {}
     known = [source["digest"]] + [outcome["digest"] for outcome in _issue_updates(state) if outcome.get("digest")]
     ident = state.next_id("u", state.effects)
-    document = github.issue(source["repository"], source["number"])
+    try:
+        document = github.issue(source["repository"], source["number"])
+    except ending.UNREADABLE:
+        if closing:
+            raise
+        owed = [name for name, wanted in (("the checklist edit", to_tick or added), ("the evidence comment", to_comment)) if wanted]
+        return {"issue": "issue unreadable", "issue_owed": owed, "next": "run `pod deliver` again to finish the issue update"}
     # A tick intent keeps an edit owed even when the comment succeeds first.
     if added:
         to_tick = _added_ticks(state, document["body"], to_tick, added)
@@ -487,7 +492,7 @@ def _close_issue(writer, target: Path, reply: dict, outcome: dict) -> str:
     both = {"kind": "effect", "effect": "issue_update", "id": state.next_id("u", state.effects)}
     writer.append({**both, "phase": "intent", "close": True})
     closed = github.close_issue(source["repository"], source["number"])
-    if closed.exit_code is not None:   # a timeout may have closed it before somebody reopened it
+    if closed or closed.error_class in ("write_guard", "refused"):  # any other failure may have lost a successful reply
         writer.append({**both, "phase": "outcome", "closed": bool(closed)})
     if not closed:
         raise closed.failure("issue_not_closed")
@@ -507,15 +512,17 @@ def _branch(root: Path, target: Path, info: dict, commit: str, said: dict, outco
     users = _using(target, uses)
     if not name or not slug or users:
         return f"{name} stays: " + (f"{', '.join(users)} still uses it or its folder" if users else "not a branch on GitHub")
-    if name != into and gitio.known(root, f"refs/heads/{name}"):
+    if name != into and gitio.branch_tip(root, name):
         base = f"refs/remotes/origin/{into}"
         gitio.git(root, "config", f"branch.{name}.base", base)
-        try:
-            up = gitio.git(root, "rev-parse", "--symbolic-full-name", f"{name}@{{upstream}}", check=False)
-            if up.returncode == 0 and up.stdout.decode(errors="replace").strip() == base:
+        up = gitio.git(root, "for-each-ref", "--format=%(upstream)", f"refs/heads/{name}").stdout.decode()
+        if not up.endswith("\n"):  # a branch without an upstream still gives one empty line
+            raise PodError("git_unavailable", "Git returned no upstream information.")
+        if up.strip() == base:
+            try:
                 gitio.git(root, "branch", "--unset-upstream", name)
-        except ending.UNREADABLE:
-            said["upstream"] = f"{name} upstream not unset (Git cannot unset upstream for this branch)"
+            except ending.UNREADABLE:
+                said["upstream"] = f"{name} upstream not unset (Git cannot unset upstream for this branch)"
     default, there = gitio.remote_branch(root, name)
     if not default or name in (into, default):
         return f"{name} stays: it is the target or the default branch, or GitHub names no default"

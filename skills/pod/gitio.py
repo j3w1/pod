@@ -117,11 +117,26 @@ def dirty(cwd: Path, *, untracked: bool = True) -> list[str]:
 
 
 def fetch(cwd: Path, remote: str, name: str, *, check: bool = False) -> str | None:
-    """Return the fetched commit, preserving Git failures when the caller needs their exit codes."""
-    if git(cwd, "fetch", "--quiet", "--no-tags", remote, name, check=check).returncode != 0:
+    """Read the object id from this fetch, even if another reader fetches before we return."""
+    source, dest = f"refs/heads/{name}", f"refs/remotes/{remote}/{name}"
+    if git(cwd, "check-ref-format", source, check=check).returncode:
         return None
-    done = git(cwd, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}", check=check)
-    return done.stdout.decode().strip() or None
+    # Ignore configured refspecs and never follow a symbolic destination into a local branch.
+    symbolic = git(cwd, "symbolic-ref", "--quiet", dest, check=False)
+    if symbolic.returncode != 1:
+        if check and symbolic.returncode:
+            raise PodError("git_failed", "The tracking ref could not be read.", {"exit_code": symbolic.returncode})
+        return None
+    done = git(cwd, "fetch", "--porcelain", "--verbose", "--no-tags", "--no-prune", "--no-write-fetch-head",
+               "--refmap=", remote, f"+{source}:{dest}", check=check)
+    if done.returncode:
+        return None
+    # Porcelain gives flag, old id, new id and destination. The fast-forward flag is a space.
+    for line in done.stdout.decode().splitlines():
+        fields = line[1:].split()
+        if len(fields) == 3 and fields[2] == dest and SHA.fullmatch(fields[1]):
+            return fields[1]
+    return None
 
 
 def merge_base(cwd: Path, one: str, other: str) -> str | None:
@@ -158,9 +173,20 @@ def holds(cwd: Path, head: str, work: str, *, strict=False) -> bool:
 
 def remote_branch(cwd: Path, name: str) -> tuple[str | None, str | None]:
     """The remote's default branch and the commit its branch `name` is at, read now; None for one it does not have."""
-    lines = _text(cwd, "ls-remote", "--symref", "origin", "HEAD", f"refs/heads/{name}").splitlines()
-    refs = {ref: value for value, _, ref in (line.partition("\t") for line in lines) if ref != "HEAD" or value.startswith("ref: ")}
-    return refs.get("HEAD", "").removeprefix("ref: refs/heads/") or None, refs.get(f"refs/heads/{name}")
+    branch = f"refs/heads/{name}"
+    lines = _text(cwd, "ls-remote", "--symref", "origin", "HEAD", branch).splitlines()
+    default, refs = None, {}
+    for line in lines:
+        value, _, ref = line.partition("\t")
+        if ref == "HEAD" and value.startswith("ref: refs/heads/"):
+            default = value.removeprefix("ref: refs/heads/")
+        elif ref and SHA.fullmatch(value):
+            refs[ref] = value
+        else:
+            raise PodError("git_unavailable", "Git returned an unreadable remote ref.")
+    if "HEAD" not in refs and branch not in refs:
+        raise PodError("git_unavailable", "Git returned no remote refs.")
+    return default, refs.get(branch)
 
 
 def ignored(cwd: Path) -> list[str]:

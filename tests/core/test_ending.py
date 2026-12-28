@@ -331,6 +331,40 @@ class LandedTests(EndingCase):
         self.assertEqual(ended["not_landed"], f"Nothing was deleted: branch work in {self.repo}.")
         self.assertIsNone(self.locked())
 
+    def test_status_fetching_staging_cannot_supply_the_main_ending_commit(self):
+        work = self.recorded()
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/staging")
+        self.pod("open", "--text", "Stage", "-o", "stage", "--target", "staging")
+        git, fetched = gitio.git, []
+
+        def interleave(root, *args, **kwargs):
+            done = git(root, *args, **kwargs)
+            if args[0] == "fetch":
+                fetched.append(args[-1])
+                if len(fetched) == 1:
+                    self.assertEqual(self.pod("status", "-o", "stage")["target"], "staging")
+            return done
+
+        with patch.object(gitio, "git", side_effect=interleave):
+            self.assertIn("not_landed", self.drop()["ended"])
+        self.assertEqual(len(fetched), 2)
+        self.assertIn("main", fetched[0])
+        self.assertIn("staging", fetched[1])
+        self.assertFalse(fold(self.entries("issue-5")).merges())
+        self.assertEqual(self.on_github("staging"), work)
+        self.assert_untouched()
+
+    def test_fetch_does_not_follow_a_configured_refspec_into_a_checked_out_branch(self):
+        main = self.git(self.main, "rev-parse", "HEAD")
+        work = self.recorded()
+        self.land()
+        self.git(self.repo, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*")
+        self.assertEqual(gitio.fetch(self.repo, "origin", "main"), work)
+        self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), main)
+        self.git(self.repo, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main")
+        self.assertIsNone(gitio.fetch(self.repo, "origin", "main"))
+        self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), main)
+
     def test_the_base_is_no_work_and_a_branch_that_went_on_has_not_landed(self):
         self.pod("record", "--authorize")                       # the target's own commit
         self.assertIn("not_landed", self.drop()["ended"])
@@ -757,6 +791,27 @@ class IssueTests(EndingCase):
             self.failed(self.drop()["ended"], error="unavailable", code=None)
         self.assert_open(self.drop()["ended"]["issue"], "Pod closed it before, or may have, and it is open")
 
+    def test_a_nonzero_exit_after_a_real_close_cannot_close_a_reopened_issue(self):
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        gh = github.gh
+
+        def lose_reply(*args, **kwargs):
+            done = gh(*args, **kwargs)
+            if args[:2] == ("issue", "close"):
+                done.returncode, done.stderr = 1, b"connection lost"
+            return done
+
+        with patch.object(github, "gh", side_effect=lose_reply):
+            self.failed(self.drop()["ended"], error="unavailable")
+        self.assertEqual(self.issue_state(), "CLOSED")
+        self.change_issue(state="OPEN")
+        issue, = self.pod("record", "--finish")["due"]
+        with patch.object(log, "now", return_value=issue["next_at"]):
+            self.assertEqual([row["step"] for row in self.pod("record", "--finish")["done"]], ["issue"])
+        self.assertEqual((self.issue_state(), self.gh()["closes"]), ("OPEN", 1))
+
     def test_pods_own_tick_is_no_change_by_somebody_else_when_its_reply_was_lost(self):
         self.pod("open", "--issue", "5")
         self.recorded()
@@ -797,8 +852,8 @@ class IssueTests(EndingCase):
         self.recorded()
         self.land()
         self.failed(self.drop()["ended"])
-        self.set_gh(fail=["issue close"])
-        self.failed(self.drop()["ended"])
+        self.set_gh(fail=["issue close"], stderr="HTTP 403")
+        self.failed(self.drop()["ended"], error="refused")
         self.assertEqual((self.locked(), bool(self.on_github())), (None, False))
         self.set_gh(fail=[])
         self.assertEqual(self.drop()["ended"]["issue"], "closed")
@@ -823,7 +878,7 @@ class DeliverTests(EndingCase):
 
     def test_deliver_again_after_a_failed_issue_close(self):
         self.ready()
-        self.set_gh(fail=["issue close"])
+        self.set_gh(fail=["issue close"], stderr="HTTP 403")
         reply = self.pod("deliver")
         self.assertEqual((reply["state"], reply["next"]), ("closed", f"run `{FINISH}` to finish"))
         self.assertIsNone(self.locked())
@@ -845,6 +900,19 @@ class DeliverTests(EndingCase):
         comment, = self.gh()["comments"]
         self.assertIn("- it works (seen)", comment)
         self.assertEqual((self.gh()["edits"], self.issue_state(), self.on_github()), (1, "OPEN", head))
+
+    def test_an_unreadable_issue_after_merge_does_not_prevent_release(self):
+        head = self.ready()
+        self.write_routes(OFF)
+        self.set_gh(fail=["issue view"])
+        result = self.pod("deliver")
+        self.assertEqual((result["merged"], result["state"], self.locked()), (head, "closed", None))
+        self.assertEqual(result["issue_owed"], ["the checklist edit", "the evidence comment"])
+        self.assertIn("pod deliver", result["next"])
+        self.set_gh(fail=[])
+        self.pod("deliver")
+        self.assertEqual((self.gh()["merges"], self.gh()["edits"], len(self.gh()["comments"])), (1, 1, 1))
+        self.assertEqual((self.issue_state(), self.on_github()), ("OPEN", head))
 
     def test_only_real_closures_capture_the_preference(self):
         self.ready()
@@ -888,9 +956,33 @@ class DeliverTests(EndingCase):
         self.pod("deliver")
         self.assertIn("- more evidence (confirmed)", self.gh()["comments"][-1])
 
+    def test_an_interrupted_merge_observation_keeps_the_job_closed_for_both_retries(self):
+        self.pod("open", "--issue", "5", "--no-delivery")
+        head = self.commit({"file": "work"})
+        self.land()
+        with patch.object(github, "issue", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.pod("record", "--met", "c1", "--why", "seen", "--carried", "review", "--commit", head,
+                     "--paths", "file", "--verdict", "pass")
+        path = log.path("acme--widgets", "issue-5")
+        merge, = fold(log.read(path)).merges()
+        self.assertEqual(merge["intent"]["performed_by"], "another party")
+        lines = path.read_bytes().splitlines(keepends=True)
+        n = merge["outcome"]["n"]
+        prefix = b"".join(lines[:n]) + lines[n][:20]
+        for selector in ((), ("-o", "issue-5")):
+            with self.subTest(selector=selector):
+                path.write_bytes(prefix)
+                self.issue(5, "Make the widget", BODY)
+                ending._lock(self.repo, [str(self.repo)], take=True)
+                result = self.pod("record", "--finish", *selector)
+                self.assertIn("issue", [row["step"] for row in result["done"]])
+                state = fold(log.read(path))
+                self.assertTrue(any(state.merged(effect) for effect in state.merges()))
+                self.assertEqual((state.closed, self.issue_state(), self.locked()), (True, "CLOSED", None))
+
     def test_turning_off_close_out_hides_a_failed_close_until_enabled_again(self):
         self.ready()
-        self.set_gh(fail=["issue close"])
+        self.set_gh(fail=["issue view"])
         self.failed(self.pod("deliver")["ended"])
         self.assertIsNone(self.locked())
         before = self.entries("issue-5")
@@ -1034,7 +1126,7 @@ class DeliverTests(EndingCase):
     def test_the_command_that_finishes_names_its_own_objective_when_another_is_open_in_the_folder(self):
         self.ready()
         self.pod("open", "--text", "The next thing", "--objective", "two")
-        self.set_gh(fail=["issue close"])
+        self.set_gh(fail=["issue close"], stderr="HTTP 403")
         reply = self.pod("deliver", "-o", "issue-5")
         self.assertIn(FINISH, reply["next"])
         self.set_gh(fail=[])
@@ -1294,6 +1386,42 @@ class FinishTests(EndingCase):
         self.assertEqual((self.issue_state(), self.on_github()), ("OPEN", head))
         self.assertFalse(any(e.get("step") in ("branch", "issue") for e in self.entries("issue-5")))
 
+    def unmarked_target_with_sibling(self, sibling):
+        self.pod("open", "--text", "Other work", "-o", sibling)
+        self.landed_job()
+        self.drop(sibling)
+        with log.writer(log.path("acme--widgets", "issue-5")) as writer:
+            writer.append({"kind": "objective", "dropped": True})
+        with patch.object(gitio, "fetch", return_value=None):
+            paused = self.pod("record", "--finish", "-o", "issue-5")
+        target, = paused["due"]
+        self.assertEqual((target["step"], target["error_class"]), ("target", "target_unreadable"))
+        with self.local_only():
+            self.assertEqual(self.pod("record", "--finish"), paused)
+            self.assertEqual(self.pod("status", "--all", "--landed")["endings"], paused)
+        self.assertIn("issue-5", self.drop(sibling)["ended"]["lock"][0])
+        self.assertEqual(self.locked(), LOCK)
+        with patch.object(log, "now", return_value=target["next_at"]):
+            self.assert_released(self.pod("record", "--finish"))
+
+    def test_an_unmarked_target_in_backoff_holds_against_an_earlier_sibling(self):
+        self.unmarked_target_with_sibling("a")
+
+    def test_an_unmarked_target_in_backoff_holds_against_a_later_sibling(self):
+        self.unmarked_target_with_sibling("z")
+
+    def test_landed_status_leaves_an_expired_overlay_in_the_preference_file(self):
+        text = ON + (
+            "profiles:\n  build-fast: implement codex/sol/high\n"
+            "overlays:\n  - name: temporary\n    kind: profile\n    scope: host\n"
+            "    until: time:2001-01-02T00:00:00Z\n    words: switch\n    set_by: owner\n"
+            "    set_at: 2001-01-01T00:00:00Z\n    change:\n      build-fast: claude/opus/high\n"
+        )
+        config = self.write_routes(text)
+        self.assertTrue(ending._Scan().on)
+        self.assertEqual(self.pod("status", "--all", "--landed")["endings"], EMPTY)
+        self.assertEqual(config.read_text(), text)
+
     def test_unreadable_listing_on_repeat_drop_cannot_create_target_debt(self):
         self.landed_job()
         self.pod("open", "--text", "second", "-o", "second")
@@ -1374,6 +1502,41 @@ class FinishTests(EndingCase):
         self.git(self.repo, "switch", "--detach")
         self.git(self.repo, "branch", "-D", "work")
         self.assert_released(self.pod("record", "--finish", "-o", "issue-5"))
+
+    def test_second_tip_read_timing_out_leaves_tracking_due_but_unlocks(self):
+        head = self.landed_job()
+        git, reads = gitio.git, 0
+
+        def timeout(root, *args, **kwargs):
+            nonlocal reads
+            if args[0] == "rev-parse" and args[-1].startswith("refs/heads/work"):
+                reads += 1
+                if reads == 2:
+                    raise PodError("git_unavailable", "timeout")
+            return git(root, *args, **kwargs)
+
+        with patch.object(gitio, "git", side_effect=timeout):
+            self.failed(self.drop()["ended"], "branch", "unavailable", None)
+        self.assertEqual((self.issue_state(), self.on_github(), self.locked()), ("CLOSED", head, None))
+        self.assertEqual(self.pod("record", "--finish")["due"][0]["step"], "branch")
+        self.pod("record", "--finish", "-o", "issue-5")
+        self.assertEqual(self.git(self.repo, "config", "branch.work.base"), "refs/remotes/origin/main")
+        self.assertFalse(self.on_github())
+
+    def test_unreadable_upstream_and_incomplete_remote_listing_keep_the_branch_due(self):
+        head = self.landed_job()
+        run = subprocess.run
+
+        def incomplete(args, **kwargs):
+            if args[:2] == ["git", "for-each-ref"]:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal")
+            return run(args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=incomplete):
+            self.failed(self.drop()["ended"], "branch", "other", 128)
+        with patch.object(gitio, "_text", return_value="ref: refs/heads/main\tHEAD\npartial"):
+            self.failed(self.drop()["ended"], "branch", "unavailable", None)
+        self.assertEqual((self.on_github(), self.locked()), (head, None))
 
     def test_truncated_worktree_listing_cannot_settle_an_unlock(self):
         self.pod("open", "--text", "work", "-o", "folder")
@@ -1458,7 +1621,7 @@ class FinishTests(EndingCase):
 
     def test_rate_limited_issue_is_due_but_integration_refusal_is_held(self):
         self.landed_job()
-        self.set_gh(fail=["issue close"], stderr="HTTP 403: API rate limit exceeded")
+        self.set_gh(fail=["issue view"], stderr="HTTP 403: API rate limit exceeded")
         self.failed(self.drop()["ended"], error="unavailable")
         self.assertEqual(self.pod("record", "--finish")["due"][0]["step"], "issue")
         self.set_gh(stderr="Resource not accessible by integration")
@@ -1632,7 +1795,7 @@ class FinishTests(EndingCase):
 
     def test_an_issue_retry_does_not_claim_a_lock_already_returned(self):
         self.landed_job()
-        self.set_gh(fail=["issue close"])
+        self.set_gh(fail=["issue view"])
         self.failed(self.drop()["ended"])
         self.assertIsNone(self.locked())
         self.set_gh(fail=[])
@@ -1730,7 +1893,7 @@ class FinishTests(EndingCase):
 
     def test_automatic_retry_honors_a_new_unlock_pause_from_a_sibling_ending_during_fetch(self):
         self.landed_job()
-        self.set_gh(fail=["issue close"])
+        self.set_gh(fail=["issue view"])
         self.failed(self.drop()["ended"])
         self.set_gh(fail=[])
         self.pod("open", "--text", "next", "-o", "next")
@@ -1888,7 +2051,7 @@ class FinishTests(EndingCase):
         self.write_routes(OFF)
         self.landed_job()
         self.write_routes(ON)
-        self.set_gh(fail=["issue close"])
+        self.set_gh(fail=["issue view"])
         self.failed(self.drop()["ended"])
         self.set_gh(fail=[])
         self.assertFalse(fold(self.entries("issue-5")).objective.get("folders"))
@@ -1916,7 +2079,7 @@ class FinishTests(EndingCase):
     def test_failed_issue_retry_does_not_reclaim_even_a_continuously_shared_lock(self):
         self.landed_job()
         self.pod("open", "--text", "second", "-o", "second")
-        self.set_gh(fail=["issue close"])
+        self.set_gh(fail=["issue view"])
         self.failed(self.drop()["ended"])
         with patch.object(gitio, "fetch", return_value=None):
             result = self.pod("record", "--finish", "-o", "issue-5")
@@ -2012,7 +2175,7 @@ class FinishTests(EndingCase):
 
     def test_repository_case_matches_but_unrelated_local_repositories_do_not(self):
         self.landed_job()
-        self.set_gh(fail=["issue close"])
+        self.set_gh(fail=["issue close"], stderr="HTTP 403")
         self.drop()
         self.set_gh(fail=[])
         url = f"https://github.com/{SLUG.upper()}.git"
@@ -2043,7 +2206,7 @@ class FinishTests(EndingCase):
         self.pod("open", "--text", "Using the folder", "-o", "active")
         for code, error, key in ((1, "other", "due"), (2, "write_guard", "held")):
             with self.subTest(error=error):
-                self.set_gh(fail=["issue close"], exit_code=code)
+                self.set_gh(fail=["issue comment"], exit_code=code)
                 self.failed(self.drop()["ended"], error=error, code=code)
                 with self.local_only():
                     result = self.pod("record", "--finish")
@@ -2186,7 +2349,7 @@ class FinishTests(EndingCase):
 
     def test_backoff_uses_failure_times_then_holds_until_named(self):
         self.landed_job()
-        self.set_gh(fail=["issue close"], exit_code=2, stderr="gh: Unreadable file, object or malformed privacy input. Nothing sent.")
+        self.set_gh(fail=["issue comment"], exit_code=2, stderr="gh: Unreadable file, object or malformed privacy input. Nothing sent.")
         when = datetime.fromisoformat("2026-01-01T00:00:00Z")
         with patch.object(log, "now", side_effect=lambda: when.isoformat().replace("+00:00", "Z")):
             self.failed(self.drop()["ended"], error="could_not_check", code=2)
@@ -2198,7 +2361,7 @@ class FinishTests(EndingCase):
                     self.assertEqual(datetime.fromisoformat(row["next_at"]), when)
                 reply = self.pod("record", "--finish")
             self.assertEqual((reply["due"], reply["held"][0]["step"]), ([], "issue"))
-            self.assertEqual(self.gh()["calls"].count(["issue", "close", "5"]), 5)
+            self.assertEqual(self.gh()["calls"].count(["issue", "comment", "5"]), 5)
             when += timedelta(days=10)
             with self.local_only():
                 self.assertEqual(self.pod("record", "--finish"), reply)
@@ -2346,6 +2509,55 @@ class FinishTests(EndingCase):
         with patch.object(log, "now", return_value=lock["next_at"]):
             result = self.pod("record", "--finish")
         self.assertEqual(result, {**EMPTY, "done": [{"objective": "both", "repository": SLUG, "step": "lock", "folder": 0}]})
+        self.assertIsNone(self.locked())
+
+    def test_a_fresh_worktree_read_failure_records_the_exit_and_pauses_release(self):
+        self.pod("open", "--text", "Check it", "-o", "job")
+        run, reads = subprocess.run, 0
+
+        def fail_fresh_read(args, **kwargs):
+            nonlocal reads
+            if args[:3] == ["git", "worktree", "list"]:
+                reads += 1
+                if reads == 1:
+                    return subprocess.CompletedProcess(args, 128, b"", b"fatal: private diagnostic")
+            return run(args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=fail_fresh_read):
+            result = self.drop("job")
+        self.failed(result["ended"], "lock", "other", 128)
+        self.assertIn("pod record --finish --objective job", result["next"])
+        self.assertNotIn("private diagnostic", json.dumps(self.entries("job")))
+        with self.local_only():
+            paused = self.pod("record", "--finish")
+            row, = paused["due"]
+            self.assertEqual((paused["done"], row["error_class"], row["exit_code"], self.locked()), ([], "other", 128, LOCK))
+            with patch.object(log, "now", return_value=row["next_at"]):
+                self.assertEqual(self.pod("record", "--finish")["done"][0]["step"], "lock")
+        self.assertIsNone(self.locked())
+
+    def test_accepting_a_review_during_sibling_unlock_cannot_revive_a_hold(self):
+        self.pod("open", "--text", "Review", "-o", "review")
+        head = self.commit({"src/a.py": "change"})
+        started = commands.dispatch(self.repo, "review", role="review", title="Review", spec="Read it.",
+                                    route="codex/sol/high", reason="test review")
+        self.pod("open", "--text", "Other work", "-o", "sibling")
+        self.finish(started["task"], {"outcome": "succeeded", "verdict": "pass", "findings": [], "summary": "read"})
+        self.drop("review")
+        self.assertEqual(self.locked(), LOCK)
+        git, flock = gitio.git, fcntl.flock
+
+        def accept_before_unlock(root, *args, **kwargs):
+            if args[:2] == ("worktree", "unlock"):
+                with patch.object(fcntl, "flock", side_effect=lambda fd, op: flock(fd, op | fcntl.LOCK_NB)):
+                    commands.accept(self.repo, "review", started["assignment"])
+                state = fold(self.entries("review"))
+                self.assertEqual(ending.recorded(state), [head])
+                self.assertFalse(ending._held_folders(state))
+            return git(root, *args, **kwargs)
+
+        with patch.object(gitio, "git", side_effect=accept_before_unlock):
+            self.assertEqual(self.drop("sibling")["ended"]["lock"], [f"{self.repo} unlocked"])
         self.assertIsNone(self.locked())
 
     def test_open_and_unlock_cannot_enter_each_others_checkout_decision(self):

@@ -39,6 +39,10 @@ class State:
     def merged(self, effect: dict) -> bool:
         return bool(effect["outcome"] and effect["outcome"].get("merged") is True)
 
+    def pending_merge(self) -> dict | None:
+        """Only an actual request needs settlement. An interrupted observation can be made again."""
+        return next((e["intent"] for e in self.merges() if not e["outcome"] and not e["intent"].get("performed_by")), None)
+
     def open_criteria(self, *, before_merge_only: bool = False) -> list[dict]:
         return [row for row in self.criteria.values() if row["state"] == "open"
                 and not (before_merge_only and row.get("after_merge"))]
@@ -60,10 +64,9 @@ class State:
         """
         if self.dropped:
             return True
-        merges = self.merges()
-        if self.open_criteria() or any(effect["outcome"] is None for effect in merges):
+        if self.open_criteria() or self.pending_merge():
             return False               # a criterion is open, or a merge was asked for and its outcome is not read yet
-        return any(self.merged(effect) for effect in merges) or self.objective.get("delivery") == "none"
+        return any(self.merged(effect) for effect in self.merges()) or self.objective.get("delivery") == "none"
 
     def next_id(self, prefix: str, existing) -> str:
         numbers = [int(key[len(prefix):]) for key in existing if key.startswith(prefix) and key[len(prefix):].isdigit()]
