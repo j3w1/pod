@@ -101,15 +101,19 @@ def append_closing(writer, *entries):
 
 def _held_folders(state: State) -> set[str]:
     folders = state.objective.get("folders") or []
+    worktree = state.objective.get("worktree")
     if not state.closed:
-        return {folder for folder in (state.objective.get("worktree"), *folders) if folder}
+        return {folder for folder in (worktree, *folders) if folder}
     history = _history(state)
     attempts = history.get(("target", None))
     if not attempts or attempts[-1].get("status") == "done":
         return set()
     # A fresh target read cannot reclaim a lock this closure already returned.
-    return {folder for index, folder in enumerate(folders)
+    held = {folder for index, folder in enumerate(folders)
             if history.get(("lock", index), [{}])[-1].get("status") != "done"}
+    if worktree and worktree not in folders:
+        held.add(worktree)
+    return held
 
 
 def _inside(folder: str):

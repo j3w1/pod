@@ -1628,6 +1628,32 @@ class FinishTests(EndingCase):
         self.assertEqual({row["step"] for row in finished["done"]}, {"target", "issue", "branch", "lock"})
         self.assertEqual((self.locked(), self.issue_state()), (None, "CLOSED"))
 
+    def test_a_job_opened_without_close_out_holds_the_shared_lock_until_the_target_recovers(self):
+        self.write_routes(OFF)
+        self.landed_job()
+        self.write_routes(ON)
+        self.pod("open", "--text", "second", "-o", "second")
+        self.drop("second")
+        self.assertEqual(self.locked(), LOCK)
+
+        def during_fetch(*args, **kwargs):
+            commands.drop(self.repo, "second", why="finished")
+            self.assertEqual(self.locked(), LOCK)
+            return None
+
+        with patch.object(gitio, "fetch", side_effect=during_fetch):
+            self.failed(self.drop()["ended"], "target", "target_unreadable", None)
+        with self.local_only():
+            result = self.pod("record", "--finish")
+        self.assertEqual(result["done"], [])
+        target, = result["due"]
+        self.assertEqual((target["objective"], target["step"]), ("issue-5", "target"))
+        self.assertEqual(self.locked(), LOCK)
+        with patch.object(log, "now", return_value=target["next_at"]):
+            finished = self.pod("record", "--finish")
+        self.assertIn({"objective": "second", "repository": SLUG, "step": "lock", "folder": 0}, finished["done"])
+        self.assertIsNone(self.locked())
+
     def test_shared_locks_cost_one_read_per_log_and_one_worktree_listing(self):
         self.pod("open", "--text", "Using the folder", "-o", "active")
         for i in range(12):
