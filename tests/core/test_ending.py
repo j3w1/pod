@@ -822,7 +822,7 @@ class IssueTests(EndingCase):
         issue, = self.pod("record", "--finish")["due"]
         with patch.object(log, "now", return_value=issue["next_at"]):
             self.assertEqual([row["step"] for row in self.pod("record", "--finish")["done"]], ["issue"])
-        self.assertEqual((self.issue_state(), self.gh()["closes"]), ("OPEN", 0))
+        self.assertEqual((self.issue_state(), self.gh().get("closes", 0)), ("OPEN", 0))
 
     def test_pods_own_tick_is_no_change_by_somebody_else_when_its_reply_was_lost(self):
         self.pod("open", "--issue", "5")
