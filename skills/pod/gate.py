@@ -454,7 +454,8 @@ def _report(writer, target: Path, root: Path, candidate: str, request: dict | No
     if state.closed:
         tidied = cleanup.tidy(writer, root, state, target_head=target_head, again="pod deliver")
         result.update({**tidied, **({"next": result.get("next") or tidied["next"]} if tidied.get("next") else {})})
-        result.update(ending.finish(writer, target, root))
+        finished = ending.finish(writer, target, root)
+        result.update({**finished, **({"next": result.get("next") or finished["next"]} if finished.get("next") else {})})
     return result
 
 

@@ -118,23 +118,28 @@ def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
 
 
 def _running(state: State) -> dict[str, list[str]]:
-    """Folders where a worker of this objective is still running, keyed by folder path."""
+    """Folders where a worker of this objective is still running, or cannot be ruled out, keyed by folder path."""
     run = state.objective.get("run")
     rows = [row for row in state.assignments.values() if row.get("dispatch")]
     if not run or not rows:
         return {}
     try:
-        workers = {row["dispatch"]: row for row in orca.workers(run)}
+        workers: dict[str, dict] | None = {row["dispatch"]: row for row in orca.workers(run)}
     except PodError as exc:
         if exc.code == "run_not_found":
             return {}
-        raise
+        workers = None
     found: dict[str, list[str]] = {}
     for row in rows:
-        worker = workers.get(row["dispatch"])
-        if not worker or not orca.live(worker):
+        if workers is None:
+            worker, active = None, True
+        else:
+            worker = workers.get(row["dispatch"])
+            finished = bool(worker and worker["status"] == "completed" and worker["state"] in ("succeeded", "failed"))
+            active = bool(worker and orca.live(worker)) or (not finished and not state.result(row["id"]))
+        if not active:
             continue
-        place = worker.get("worktree") or (
+        place = (worker or {}).get("worktree") or (
             None if str(row.get("worktree") or "").startswith("new-") else (row.get("worktree") or state.objective.get("worktree"))
         )
         if place:
@@ -154,24 +159,25 @@ def finish(writer, target: Path, root: Path) -> dict:
     if not on and not folders:
         return {}
     try:
-        running, held = _running(state), False
+        running = _running(state)
         if on:
-            held = _settle(writer, state, target, root, said, running)
+            _settle(writer, state, target, root, said, running)
         for folder in folders:
-            active = running.get(str(Path(folder)), [])
-            users = _using(target, _inside(folder)) + active
-            held = held or bool(active)
+            users = _using(target, _inside(folder)) + running.get(str(Path(folder)), [])
             locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
             if not users and _using(target, _inside(folder)):          # one opened here meanwhile
                 locks += _lock(root, [folder], take=True)
     except UNREADABLE as exc:                   # the merge or the drop stands
         return {"ended": {**said, "unfinished": f"{exc} The rest is left as it is, locks included."},
                 "next": _retry(state)}
+    held = any(running.get(str(Path(folder))) for folder in folders) or (
+        "branch" in said and bool(state.objective.get("worktree")) and bool(running.get(str(Path(state.objective["worktree"]))))
+    )
     return {"ended": {**said, "lock": locks}, **({"next": _retry(state)} if held else {})}
 
 
-def _settle(writer, state: State, target: Path, root: Path, said: dict, running: dict[str, list[str]]) -> bool:
-    """The issue and the branch, each only when the work has landed and nothing else needs it. Returns whether a running worker held the branch."""
+def _settle(writer, state: State, target: Path, root: Path, said: dict, running: dict[str, list[str]]) -> None:
+    """The issue and the branch, each only when the work has landed and nothing else needs it."""
     info, commit = state.objective, landed(root, state)
     if commit and not any(state.merged(effect) for effect in state.merges()):       # someone else delivered it
         both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
@@ -184,10 +190,8 @@ def _settle(writer, state: State, target: Path, root: Path, said: dict, running:
         said["branch"] = _delete_branch(root, target, info, commit, said, active)
         if str(root) == info["worktree"] and (ignored := gitio.ignored(root)):         # not the caller's own folder
             said["ignored"] = f"Git ignores in {root}: {', '.join(ignored)}. Delete only what you made yourself."
-        return bool(active)
-    if info.get("workspace_kind") != "folder":
+    elif info.get("workspace_kind") != "folder":
         said["not_landed"] = f"Nothing was deleted: branch {info.get('branch')} in {info.get('worktree')}."
-    return False
 
 
 def _close_issue(writer, target: Path) -> str:
