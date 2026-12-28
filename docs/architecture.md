@@ -207,8 +207,8 @@ refusing without running `CMD` if anything changed while waiting for the checkou
 releases the rebinding and Run locks again while `CMD` runs. After `CMD` finishes it re-acquires
 the shared rebinding lock and per-Run lock in the same global order and repeats that ownership and
 binding check (refusing with `not_current_owner`, `orca_unknown` or `check_stale`, including when
-a sibling objective resumed away and back) before appending anything. Taking and releasing Pod's worktree
-locks also uses the checkout lock. Pod takes it before any rebinding or Run lock.
+a sibling objective resumed away and back) before appending anything. Locking and unlocking a worktree
+also uses the checkout lock. Pod takes it before any rebinding or Run lock.
 `pod resume` takes its destination objective lock before acquiring the
 rebinding lock exclusively. However, while a check waits for the checkout lock it holds its own
 objective lock, so a check command that itself calls Pod on that waiting objective (or starts
