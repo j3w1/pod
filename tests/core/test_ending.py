@@ -694,6 +694,17 @@ class IssueTests(EndingCase):
         self.issue(5, "Make the widget", "Please.")
         self.assert_open(self.ended(), "it names no criteria, only a title")
 
+    def test_an_initial_title_does_not_claim_a_box_unticked_before_the_first_closure(self):
+        self.issue(5, "T", "- [x] T\n")
+        self.pod("open", "--issue", "5", "--no-delivery")
+        head = self.commit({"src/a.py": "a\n"})
+        self.pod("record", "--carried", "review", "--commit", head, "--paths", "src/a.py", "--verdict", "pass")
+        self.land()
+        self.change_issue(body="- [ ] T\n")
+        result = self.pod("record", "--met", "c1", "--why", "seen")
+        self.assertEqual(self.gh()["issues"]["5"]["body"], "- [ ] T\n")
+        self.assert_open(result["ended"]["issue"], "it has a box that is not ticked")
+
     def test_no_boxes_and_named_criteria_close_it_and_the_comment_lists_them(self):
         self.issue(5, "Make the widget", "Please.")
         self.assertEqual(self.ended("it turns"), "closed")
@@ -1395,6 +1406,20 @@ class FinishTests(EndingCase):
         self.assertEqual((intent["phase"], outcome["phase"], outcome["status"]), ("intent", "outcome", "failed"))
         self.assertEqual(self.locked(), LOCK)
 
+    def test_a_drop_during_a_successful_first_target_fetch_releases_the_shared_lock(self):
+        self.landed_job()
+        self.pod("open", "--text", "second", "-o", "second")
+        fetch = gitio.fetch
+
+        def during_fetch(*args, **kwargs):
+            commands.drop(self.repo, "second", why="finished")
+            self.assertEqual(self.locked(), LOCK)
+            return fetch(*args, **kwargs)
+
+        with patch.object(gitio, "fetch", side_effect=during_fetch):
+            self.assertEqual(self.drop()["ended"]["lock"], [f"{self.repo} unlocked"])
+        self.assertIsNone(self.locked())
+
     def test_interrupted_target_fetch_keeps_the_lock_until_recovery(self):
         self.landed_job()
         self.pod("open", "--text", "second", "-o", "second")
@@ -1420,6 +1445,23 @@ class FinishTests(EndingCase):
             result = self.pod("record", "--finish")
         self.assertCountEqual([row["objective"] for row in result["done"] if row["step"] == "target"], ["issue-5", "second"])
         self.assertEqual((result["due"], result["held"]), ([], []))
+        self.assertIsNone(self.locked())
+
+    def test_releasing_a_shared_lock_does_not_trigger_another_fetch_in_the_same_pass(self):
+        self.pod("open", "--text", "first", "-o", "a")
+        self.reviewed(self.landed_job(), "a")
+        self.drop()
+        before = self.entries("issue-5")
+        self.assertFalse(any(e.get("step") == "lock" for e in before))
+        with patch.object(gitio, "fetch", return_value=None):
+            self.failed(self.drop("a")["ended"], "target", "target_unreadable", None)
+        target, = self.pod("status", "-o", "a")["endings"]["due"]
+        with (patch.object(log, "now", return_value=target["next_at"]),
+              patch.object(gitio, "fetch", wraps=gitio.fetch) as fetch):
+            result = self.pod("record", "--finish")
+        fetch.assert_called_once()
+        self.assertEqual({row["objective"] for row in result["done"]}, {"a"})
+        self.assertEqual(self.entries("issue-5"), before)
         self.assertIsNone(self.locked())
 
     def test_an_older_job_cannot_release_a_shared_lock_during_target_backoff(self):

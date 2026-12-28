@@ -245,6 +245,8 @@ def closures(state: State):
     replay, closed = State(), False
     for entry in state.entries:
         apply(replay, entry)
+        if not replay.criteria and not replay.dropped and not replay.merges():
+            continue  # The opening entry precedes its initial criteria, even with no delivery.
         if entry["kind"] in ("objective", "criterion") or entry.get("effect") == "merge":
             now = replay.closed
             if now and not closed:
@@ -414,9 +416,13 @@ def retry(cwd: Path, objective: str | None) -> dict:
                     remaining -= 1
                     before = len(writer.entries)
                     finish(writer, target, root, only=due)
-                    done.extend(_row(target, state, e["step"], e.get("folder")) for e in writer.entries[before:]
-                                if e.get("effect") == "ending" and e.get("status") in ("done", "skipped")
-                                and (e["step"], e.get("folder")) in due)
+                    settled = [e for e in writer.entries[before:] if e.get("effect") == "ending"
+                               and e.get("status") in ("done", "skipped") and (e["step"], e.get("folder")) in due]
+                    done.extend(_row(target, state, e["step"], e.get("folder")) for e in settled)
+                    released = {state.objective["folders"][e["folder"]] for e in settled
+                                if e["step"] == "lock" and e["status"] == "done"}
+                    if released and (held := scan.listing(target, state, root)[1]):
+                        held.difference_update(released)
                     state = scan.states[target] = fold(writer.entries)
                     scan.update_holders(target, state)
                     missing = pending(target, root, state, scan=scan)
@@ -475,21 +481,28 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
             said["issue"] = "already closed"
         if history.get(("branch", None), [{}])[-1].get("status") == "done":
             said["branch"] = f"{info.get('branch')} is not on GitHub"
-    locks = []
-    for index, folder in sorted(enumerate(folders), key=lambda item: Path(item[1]).resolve()):
-        if wanted("lock", index):
-            if users := _using(target, _inside(folder)):
-                said["lock"].append(f"{folder} is still used by {', '.join(users)}")
-            else:
-                locks.append((index, folder))
+
+    def available_locks():
+        locks, shared = [], []
+        for index, folder in sorted(enumerate(folders), key=lambda item: Path(item[1]).resolve()):
+            if wanted("lock", index):
+                if users := _using(target, _inside(folder)):
+                    shared.append(f"{folder} is still used by {', '.join(users)}")
+                else:
+                    locks.append((index, folder))
+        return locks, shared
+
+    locks, said["lock"] = available_locks()
     if on and (do_issue or do_branch or locks or (("target", None) in history and wanted("target"))):
         commit = None
         if info.get("workspace_kind") != "folder" and recorded(state):
             with attempt("target"):
                 commit = landed(root, state)
-        if "failed" in said:
-            said["unfinished"] = f"The target branch {info['target']} could not be read."
-            return reply
+            if "failed" in said:
+                said["unfinished"] = f"The target branch {info['target']} could not be read."
+                return reply
+            if said["lock"]:  # A sibling may have ended during the fetch, leaving this job to return the lock.
+                locks, said["lock"] = available_locks()
         if commit and not any(state.merged(effect) for effect in state.merges()):
             both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
             writer.append({**both, "phase": "intent", "head": commit, "pr": None, "target": info["target"], "performed_by": "another party"},

@@ -298,8 +298,9 @@ def _issue_work(state: State):
     met = [row for row in state.criteria.values() if row["state"] == "met"]
     attempted = {ident for effect in state.effects.values() for ident in effect["intent"].get("tick", [])}
     unticked = [row for row in met if row["id"] not in ticked]
-    first_end = next(ending.closures(state), len(state.entries))
-    added = {e["id"] for e in state.entries if e["kind"] == "criterion" and "text" in e and e["n"] > first_end}
+    first_end = next(ending.closures(state), None)
+    added = set() if first_end is None else {
+        e["id"] for e in state.entries[first_end + 1:] if e["kind"] == "criterion" and "text" in e}
     return ([row for row in unticked if "line" in row or row["id"] in attempted],
             [row for row in met if row["id"] not in commented],
             [row for row in unticked if "line" not in row and row["id"] in added])
