@@ -1628,16 +1628,16 @@ class FinishTests(EndingCase):
         self.assertEqual({row["step"] for row in finished["done"]}, {"target", "issue", "branch", "lock"})
         self.assertEqual((self.locked(), self.issue_state()), (None, "CLOSED"))
 
-    def test_a_job_opened_without_close_out_holds_the_shared_lock_until_the_target_recovers(self):
+    def target_holding_unrecorded_folder(self, sibling):
         self.write_routes(OFF)
         self.landed_job()
         self.write_routes(ON)
-        self.pod("open", "--text", "second", "-o", "second")
-        self.drop("second")
+        self.pod("open", "--text", sibling, "-o", sibling)
+        self.drop(sibling)
         self.assertEqual(self.locked(), LOCK)
 
         def during_fetch(*args, **kwargs):
-            commands.drop(self.repo, "second", why="finished")
+            commands.drop(self.repo, sibling, why="finished")
             self.assertEqual(self.locked(), LOCK)
             return None
 
@@ -1649,10 +1649,89 @@ class FinishTests(EndingCase):
         target, = result["due"]
         self.assertEqual((target["objective"], target["step"]), ("issue-5", "target"))
         self.assertEqual(self.locked(), LOCK)
+        return target
+
+    def test_a_job_opened_without_close_out_holds_the_shared_lock_until_the_target_recovers(self):
+        target = self.target_holding_unrecorded_folder("second")
         with patch.object(log, "now", return_value=target["next_at"]):
             finished = self.pod("record", "--finish")
         self.assertIn({"objective": "second", "repository": SLUG, "step": "lock", "folder": 0}, finished["done"])
         self.assertIsNone(self.locked())
+
+    def test_target_recovery_revisits_a_sibling_that_sorted_first(self):
+        target = self.target_holding_unrecorded_folder("a")
+        with patch.object(log, "now", return_value=target["next_at"]):
+            result = self.pod("record", "--finish")
+        self.assertIn({"objective": "a", "repository": SLUG, "step": "lock", "folder": 0}, result["done"])
+        self.assertEqual((result["due"], result["held"], self.locked()), ([], [], None))
+
+    def test_target_recovery_lists_an_earlier_sibling_when_time_runs_out(self):
+        target = self.target_holding_unrecorded_folder("a")
+        with patch.object(log, "now", return_value=target["next_at"]), patch.object(ending, "time") as clock:
+            clock.monotonic.side_effect = [0, 0, 60]
+            result = self.pod("record", "--finish")
+        lock, = result["due"]
+        self.assertEqual((lock["objective"], lock["step"], lock["folder"], self.locked()), ("a", "lock", 0, LOCK))
+        with self.local_only():
+            self.pod("record", "--finish")
+        self.assertIsNone(self.locked())
+
+    def test_target_retry_between_folder_reads_defers_unlock_without_recording_an_attempt(self):
+        self.write_routes(OFF)
+        self.landed_job()
+        self.write_routes(ON)
+        self.set_gh(fail=["issue close"])
+        self.failed(self.drop()["ended"])
+        self.set_gh(fail=[])
+        self.assertFalse(fold(self.entries("issue-5")).objective.get("folders"))
+        self.pod("open", "--text", "second", "-o", "second")
+        using, retries = ending._using, []
+
+        def after_read(target, uses):
+            users = using(target, uses)
+            if target.stem == "second" and not retries:
+                self.assertEqual(users, [])
+                with patch.object(gitio, "fetch", return_value=None):
+                    retries.append(self.pod("record", "--finish", "-o", "issue-5"))
+            return users
+
+        with patch.object(ending, "_using", side_effect=after_read):
+            self.assertIn("issue-5", self.drop("second")["ended"]["lock"][0])
+        self.assertIn("target", [row["step"] for row in retries[0]["due"]])
+        self.assertFalse(any(e.get("step") == "lock" for e in self.entries("second")))
+        self.pod("record", "--finish", "-o", "issue-5")
+        self.assertEqual((self.issue_state(), self.locked()), ("CLOSED", LOCK))
+        with self.local_only():
+            lock, = self.pod("status", "-o", "second")["endings"]["due"]
+            self.assertEqual((lock["step"], lock["folder"]), ("lock", 0))
+            result = self.pod("record", "--finish")
+        self.assertEqual(result, {**EMPTY, "done": [{"objective": "second", "repository": SLUG, "step": "lock", "folder": 0}]})
+        self.assertIsNone(self.locked())
+
+    def test_a_recorded_skip_does_not_hide_a_free_pod_lock(self):
+        self.pod("open", "--text", "first", "-o", "first")
+        self.pod("open", "--text", "second", "-o", "second")
+        self.drop("first")
+        with log.writer(log.path("acme--widgets", "first")) as writer:
+            state = fold(writer.entries)
+            step = {"kind": "effect", "effect": "ending", "step": "lock", "folder": 0, "close_out": True,
+                    "id": state.next_id("e", state.effects)}
+            writer.append({**step, "phase": "intent"}, {**step, "phase": "outcome", "status": "skipped"})
+        with log.writer(log.path("acme--widgets", "second")) as writer:
+            writer.append({"kind": "objective", "dropped": True})
+        with self.local_only():
+            result = self.pod("record", "--finish")
+        self.assertEqual(result, {**EMPTY, "done": [{"objective": "first", "repository": SLUG, "step": "lock", "folder": 0}]})
+        self.assertIsNone(self.locked())
+
+    def test_a_failed_unlock_is_settled_when_git_no_longer_has_the_lock(self):
+        self.landed_job()
+        with patch.object(ending, "_lock", side_effect=PodError("git_failed", "unlock failed")):
+            self.failed(self.drop()["ended"], "lock", "other", None)
+        self.git(self.main, "worktree", "unlock", str(self.repo))
+        with self.local_only():
+            self.assertEqual(self.pod("record", "--finish"), EMPTY)
+            self.assertEqual(self.pod("record", "--finish", "-o", "issue-5"), EMPTY)
 
     def test_shared_locks_cost_one_read_per_log_and_one_worktree_listing(self):
         self.pod("open", "--text", "Using the folder", "-o", "active")
