@@ -298,6 +298,21 @@ def closes_issue(state: State) -> bool:
     return state.closed and routefile.load().close_out and not _lock_only(_history(state))
 
 
+def _schedule(state, attempts):
+    last = attempts[-1] if attempts else {}
+    count = sum(a.get("status") == "failed" for a in attempts)
+    if last.get("reason") or count > len(PAUSES):
+        return {"reason": last.get("reason") or "five failures"}
+    at = datetime.fromisoformat(last.get("at", state.entries[-1]["at"]))
+    if last.get("status") == "failed":
+        at += timedelta(minutes=PAUSES[count - 1])
+    return {"next_at": at.isoformat().replace("+00:00", "Z")}
+
+
+def _due(row):
+    return "next_at" in row and row["next_at"] <= log.now()
+
+
 def pending(target: Path, root: Path, state: State, *, named=False, scan=None, behind_target=False) -> list[dict]:
     """Derive unfinished steps locally. Both retry modes require history or a free Pod lock."""
     info = state.objective
@@ -332,14 +347,7 @@ def pending(target: Path, root: Path, state: State, *, named=False, scan=None, b
         row = {**_row(target, state, *key), "error_class": last.get("error_class")}
         if last.get("exit_code") is not None:
             row["exit_code"] = last["exit_code"]
-        count = sum(a.get("status") == "failed" for a in attempts)
-        if last.get("reason") or count > len(PAUSES):
-            row["reason"] = last.get("reason") or "five failures"
-        else:
-            at = datetime.fromisoformat(last.get("at", state.entries[-1]["at"]))
-            if last.get("status") == "failed":
-                at += timedelta(minutes=PAUSES[count - 1])
-            row["next_at"] = at.isoformat().replace("+00:00", "Z")
+        row.update(_schedule(state, attempts))
         rows.append(row)
     return rows
 
@@ -383,7 +391,7 @@ def retry(cwd: Path, objective: str | None) -> dict:
             note["note"] = ("Pod could not read the folder locks" if held is None else
                             "another job may still use the folder" if held.intersection(folders)
                             else "already finished before ending records; no Pod lock remains")
-        due = {(r["step"], r.get("folder")) for r in missing if named or ("next_at" in r and r["next_at"] <= log.now())}
+        due = {(r["step"], r.get("folder")) for r in missing if named or _due(r)}
         if any(r["step"] == "target" for r in missing) and ("target", None) not in due:
             due.clear()
         if writing and due and not _history(state):
@@ -412,7 +420,7 @@ def retry(cwd: Path, objective: str | None) -> dict:
                 if due and (named or time.monotonic() < deadline):
                     remaining -= 1
                     before = len(writer.entries)
-                    finish(writer, target, root, only=due)
+                    finish(writer, target, root, only=due, named=named, scan=scan)
                     for entry in writer.entries[before:]:
                         if entry.get("effect") != "ending" or entry["phase"] != "outcome":
                             continue
@@ -438,7 +446,7 @@ def retry(cwd: Path, objective: str | None) -> dict:
     return {**summary(rows, done), **note}
 
 
-def finish(writer, target: Path, root: Path, *, only=None) -> dict:
+def finish(writer, target: Path, root: Path, *, only=None, named=False, scan=None) -> dict:
     """The target gates all work. An issue, branch or individual unlock failure gates nothing else."""
     state, on = fold(writer.entries), routefile.load().close_out
     info, history = state.objective, _history(state)
@@ -494,8 +502,14 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
                     shared.append(f"{folder} is still used by {', '.join(users)}")
                 else:
                     locks.append((index, folder))
-            elif fetched and ("lock", index) not in history and _free_lock(target, root, folder):
-                locks.append((index, folder))
+            elif fetched and scan is not None:
+                attempts = history.get(("lock", index), [])
+                if _complete(state, attempts, named) or not _free_lock(target, root, folder):
+                    continue
+                if named or not attempts or _due(_schedule(state, attempts)):
+                    locks.append((index, folder))
+                else:
+                    scan.used.pop(folder, None)  # Show the pause or hold even without a new outcome.
         return locks, shared
 
     locks, said["lock"] = available_locks()

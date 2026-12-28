@@ -1427,11 +1427,18 @@ class FinishTests(EndingCase):
             self.assertEqual(self.drop()["ended"]["lock"], [f"{self.repo} unlocked"])
         self.assertIsNone(self.locked())
 
-    def retry_during_sibling_drop(self, *selector):
+    def retry_during_sibling_drop(self, *selector, failures=0):
         self.landed_job()
-        self.pod("open", "--text", "second", "-o", "second")
+        if failures:
+            with patch.object(ending, "_lock", side_effect=PodError("git_failed", "unlock failed")):
+                for _ in range(failures):
+                    self.failed(self.drop()["ended"], "lock", "other", None)
+        else:
+            self.pod("open", "--text", "second", "-o", "second")
         with patch.object(gitio, "fetch", return_value=None):
             self.failed(self.drop()["ended"], "target", "target_unreadable", None)
+        if failures:
+            self.pod("open", "--text", "second", "-o", "second")
         target, = self.pod("status", "-o", "issue-5")["endings"]["due"]
         fetch = gitio.fetch
 
@@ -1441,16 +1448,41 @@ class FinishTests(EndingCase):
             return fetch(*args, **kwargs)
 
         with patch.object(log, "now", return_value=target["next_at"]), patch.object(gitio, "fetch", side_effect=during_fetch):
-            result = self.pod("record", "--finish", *selector)
+            return self.pod("record", "--finish", *selector)
+
+    def assert_released(self, result):
         self.assertIsNone(self.locked())
         self.assertIn({"objective": "issue-5", "repository": SLUG, "step": "lock", "folder": 0}, result["done"])
         self.assertEqual((result["due"], result["held"]), ([], []))
 
     def test_a_drop_during_a_named_target_retry_releases_the_shared_lock(self):
-        self.retry_during_sibling_drop("-o", "issue-5")
+        self.assert_released(self.retry_during_sibling_drop("-o", "issue-5"))
 
     def test_a_drop_during_an_automatic_target_retry_releases_the_shared_lock(self):
-        self.retry_during_sibling_drop()
+        self.assert_released(self.retry_during_sibling_drop())
+
+    def test_named_target_retry_releases_a_shared_lock_after_five_unlock_failures(self):
+        self.assert_released(self.retry_during_sibling_drop("-o", "issue-5", failures=5))
+
+    def test_automatic_target_retry_releases_a_shared_lock_when_the_unlock_is_due(self):
+        self.assert_released(self.retry_during_sibling_drop(failures=1))
+
+    def test_automatic_target_retry_preserves_the_unlock_pause_when_the_sibling_drops(self):
+        result = self.retry_during_sibling_drop(failures=2)
+        self.assertEqual([row["step"] for row in result["done"]], ["target"])
+        lock, = result["due"]
+        self.assertEqual((lock["step"], lock["folder"], result["held"], self.locked()), ("lock", 0, [], LOCK))
+        _, second = [e for e in self.entries("issue-5") if e.get("step") == "lock" and e.get("status") == "failed"]
+        self.assertEqual(datetime.fromisoformat(lock["next_at"]), datetime.fromisoformat(second["at"]) + timedelta(hours=1))
+        with patch.object(log, "now", return_value=lock["next_at"]):
+            self.assert_released(self.pod("record", "--finish"))
+
+    def test_automatic_target_retry_keeps_the_unlock_held_when_the_sibling_drops(self):
+        result = self.retry_during_sibling_drop(failures=5)
+        self.assertEqual([row["step"] for row in result["done"]], ["target"])
+        lock, = result["held"]
+        self.assertEqual((lock["step"], lock["reason"], result["due"], self.locked()), ("lock", "five failures", [], LOCK))
+        self.assert_released(self.pod("record", "--finish", "-o", "issue-5"))
 
     def test_interrupted_target_fetch_keeps_the_lock_until_recovery(self):
         self.landed_job()
