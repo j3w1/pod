@@ -1,8 +1,11 @@
 """The project's own rules, read from the target branch so a change cannot relax its own gate."""
 
+import os
 from pathlib import Path
+import subprocess
 
 from . import gitio, yamlsubset
+from .errors import PodError
 
 FILE = ".pod/config.yaml"
 SCHEMA = "pod-project/v1"
@@ -18,10 +21,10 @@ def rules(cwd: Path, ref: str) -> dict:
     No file means the project set no rule. A file this version cannot read is not treated as
     permission: review is then required, and the problem is reported.
     """
-    text = gitio.show(cwd, ref, FILE)
-    if text is None:
-        return {**STRICT, "review": False, "source": "none"}
     try:
+        text = gitio.show(cwd, ref, FILE)
+        if text is None:
+            return {**STRICT, "review": False, "source": "none"}
         blocks = yamlsubset.parse(text)
         value = {name: yamlsubset.scalar(block.value) for name, block in blocks.items() if name != "required_checks"}
         if value.get("schema") != SCHEMA:
@@ -41,5 +44,31 @@ def rules(cwd: Path, ref: str) -> dict:
         return {"review": review == "required", "final_tree_review": final, "merge_method": method,
                 "required_checks": required or None, "ready_check": value.get("ready_check"),
                 "review_risk": value.get("review_risk"), "source": f"{FILE} at {ref[:12]}"}
-    except ValueError as exc:
+    except (ValueError, PodError) as exc:
         return {**STRICT, "source": f"{FILE} at {ref[:12]}", "problem": str(exc)}
+
+
+def review_depth(cwd: Path, rules: dict, commit: str, base: str | None, *,
+                 runner=None) -> tuple[str | None, str | None]:
+    """The review profile the project's own risk command picks for this commit, and why when it did not decide.
+
+    None leaves the role's default profile. Only a clean exit with a known answer can pick the lighter review.
+    """
+    if rules.get("problem"):         # which command the file names is unknown
+        return "review-deep", f"review-deep is used because {FILE} could not be read"
+    command = rules.get("review_risk")
+    if not command:
+        return None, None
+    run = subprocess.run if runner is None else runner
+    try:
+        done = run(command, shell=True, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                   env={**os.environ, "POD_BASE": base or "", "POD_COMMIT": commit})
+        answer = done.stdout.decode(errors="replace").strip()
+        if done.returncode == 0 and answer in ("review-deep", "review-fast"):
+            return answer, None
+        ended = f"exited {done.returncode}" if done.returncode else f"answered {answer[:40]!r}"
+    except subprocess.TimeoutExpired:
+        ended = "did not finish within 60 seconds"
+    except (OSError, ValueError) as exc:
+        ended = f"could not start ({exc})"
+    return "review-deep", f"review-deep is used because this project's review_risk command {ended}"

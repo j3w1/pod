@@ -11,9 +11,9 @@ from pathlib import Path
 import posixpath
 import re
 
-from . import gitio
+from . import gitio, log
 from .errors import PodError
-from .state import State
+from .state import State, fold
 
 
 _NUMBER = r"[1-9][0-9]*"
@@ -354,17 +354,75 @@ def open_required(cwd: Path, state: State, candidate: str, *, trees: dict | None
     return [row for row in findings(cwd, state, candidate, trees=trees) if row["open"] and row.get("required")]
 
 
-def coverage(cwd: Path, state: State, candidate: str, base: str, *, final_tree: bool = False,
-             trees: dict | None = None) -> dict:
-    """Which paths changed since the merge base, and which of them no applicable review covers."""
-    changed = gitio.changed(cwd, base, candidate)
-    tree = gitio.tree(cwd, candidate)
-    trees = {} if trees is None else trees   # each commit's tree is listed once per command's cache
-    current = gitio.blobs(cwd, candidate, changed, trees=trees)
-    covered: dict = {}
-    locations = {review["n"]: finding_paths(cwd, review, trees=trees) for review in state.of("review")}
-    for review in state.of("review"):
-        if final_tree and review.get("tree") != tree:
+def _review_is_deep(state: State, review: dict) -> bool:
+    """Whether a recorded non-carried review ran with the deep profile or a route the person named with words."""
+    assignment = state.assignments.get(review.get("reviewer") or "")
+    if not assignment or assignment.get("role") != "review":
+        return False
+    if assignment.get("profile") == "review-deep":
+        if "profile_routes" not in assignment:  # older logs recorded only the profile
+            return True
+        route = assignment.get("effective") or assignment.get("route")
+        routes = assignment["profile_routes"]
+        if isinstance(routes, list) and route in routes:
+            return True
+        refusal_routes = assignment.get("refusal_routes")
+        if assignment.get("refusal_of") and isinstance(refusal_routes, list) and route in refusal_routes:
+            return True
+    exc = assignment.get("review_exception")
+    if (assignment.get("explicit_route") is True and isinstance(exc, dict) and exc.get("kind") == "words"
+            and isinstance(exc.get("words"), str) and bool(exc["words"].strip())):
+        requested = assignment.get("route")
+        effective = assignment.get("effective")
+        if not isinstance(requested, str) or not requested:
+            return False
+        if not effective:
+            return True
+        if not isinstance(effective, str):
+            return False
+        from . import routefile
+        return routefile._route_in_effective(effective, (requested,))
+    return False
+
+
+def _carried_objective_id(reference: object) -> str | None:
+    """The source objective id named by a carried-review reference, or None when it names no objective."""
+    if not isinstance(reference, str) or not reference:
+        return None
+    if log.NAME.fullmatch(reference):
+        return reference
+    for sep in ("#", ":"):
+        if sep in reference:
+            head = reference.partition(sep)[0]
+            if log.NAME.fullmatch(head):
+                return head
+    return None
+
+
+def _carried_deep_covers(cwd: Path, review: dict, candidate: str, current: dict, final_tree: str | None,
+                         trees: dict, visited: frozenset[str]) -> dict:
+    """Prove depth from the source objective under the same coverage rules, stopping at a cycle."""
+    other_id = _carried_objective_id(review.get("carried"))
+    if not other_id or other_id in visited:
+        return {}
+    try:
+        repository, _ = gitio.repository(cwd)
+        source = fold(log.read(log.path(repository, other_id)))
+        if source.id != other_id or source.objective.get("workspace_kind") == "folder":
+            return {}
+        return _covered(cwd, source, candidate, current, final_tree, trees, visited | {other_id})
+    except (PodError, OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {}                         # a missing or damaged source proves no depth
+
+
+def _covered(cwd: Path, state: State, candidate: str, current: dict, final_tree: str | None,
+             trees: dict, deep_sources: frozenset[str] | None) -> dict:
+    """Map candidate paths to the first applicable review. Only deep coverage follows source logs."""
+    covered = {}
+    reviews = state.of("review")
+    locations = {review["n"]: finding_paths(cwd, review, trees=trees) for review in reviews}
+    for review in reviews:
+        if final_tree and review.get("tree") != final_tree:
             continue
         context = review.get("context") or []
         wanted = [name for name in review["paths"] if name in current and name not in covered and _clean(review, name, locations)]
@@ -374,11 +432,27 @@ def coverage(cwd: Path, state: State, candidate: str, base: str, *, final_tree: 
             then = gitio.blobs(cwd, review["commit"], wanted, trees=trees)
             if context and gitio.identities(cwd, review["commit"], context) != gitio.identities(cwd, candidate, context):
                 continue             # something the review depended on changed: it no longer applies
-        except PodError:         # the reviewed commit is not in this repository: it proves nothing here
+        except PodError:             # the reviewed commit is not in this repository: it proves nothing here
             continue
-        for name in wanted:
-            if then[name] == current[name]:
-                covered[name] = review["n"]
+        matched = {name: current[name] for name in wanted if then[name] == current[name]}
+        if matched and deep_sources is not None:
+            if review.get("carried"):
+                matched = _carried_deep_covers(cwd, review, candidate, matched, final_tree, trees, deep_sources)
+            elif not _review_is_deep(state, review):
+                continue
+        for name in matched:
+            covered[name] = review["n"]
+    return covered
+
+
+def coverage(cwd: Path, state: State, candidate: str, base: str, *, final_tree: bool = False,
+             deep: bool = False, trees: dict | None = None) -> dict:
+    """Which paths changed since the merge base, and which of them no applicable review covers."""
+    changed = gitio.changed(cwd, base, candidate)
+    tree = gitio.tree(cwd, candidate) if final_tree else None
+    trees = {} if trees is None else trees
+    current = gitio.blobs(cwd, candidate, changed, trees=trees)
+    covered = _covered(cwd, state, candidate, current, tree, trees, frozenset({state.id}) if deep else None)
     return {"changed": changed, "uncovered": [name for name in changed if name not in covered], "covered": covered}
 
 

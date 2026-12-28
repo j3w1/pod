@@ -139,7 +139,10 @@ every changed path needs a passing review by a worker that changed nothing.
 
 Workers run only on routes the person enabled, and only on the Pin when one is set. Choose the
 profile by the task's difficulty, risk and size. Without one Pod uses the role's default, or for a
-review what the project's `review_risk` command answers.
+review what the project's `review_risk` command answers. Delivery requires `review-deep` or an
+explicit route the person named with `--words` when the command says deep, fails or gives an
+unknown answer, or the rules cannot be read. Delivery skips the command when deep review already
+covers every changed path.
 `--dry-run` previews the route. Pod skips paused routes by itself. When every worker slot is
 taken, end your turn; Orca wakes you when one is free.
 `pod models` is the person's: do not change their preferences without their direction.

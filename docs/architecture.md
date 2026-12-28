@@ -857,7 +857,8 @@ ready_check: make quick   # optional; one command under 300 characters
 review_risk: my-risk-check "$POD_BASE" "$POD_COMMIT"   # optional; one command under 300 characters
 ```
 
-No file means no rule. A file this version cannot read requires review and says why.
+When Git confirms the file is absent, no rule applies. If Git cannot read the tree or file, or
+Pod cannot parse the rules, Pod requires deep review and says why.
 
 **Ready check.** When the project names one, `pod dispatch --role review` refuses with
 `ready_check` until that exact command, run by `pod record --check`, exited 0 on the candidate's
@@ -868,16 +869,43 @@ applies. Folder objectives have no such rule. When the file cannot be read, no r
 `note` says so, so the change that repairs the file can be reviewed.
 
 **Review depth.** When the project names a `review_risk` command, a review dispatched without
-`--profile` or `--route` uses the profile it answers. Pod runs it in the worktree with `POD_COMMIT`,
-the commit under review, and `POD_BASE`, where that commit left the target branch; it should compare
-those two commits, not the files on disk. It prints `review-deep` or `review-fast` and exits 0. Any
-other answer, another exit, or more than 60 seconds means `review-deep`, and the reply's `note` says
-why. Rules that cannot be read also mean `review-deep`, with a note. The command is the target
-branch's, like the ready check. It must only read: `--dry-run` runs it as well. A script inside the
-repository would run in the candidate's version, so write the rule in the command itself or name a
-program outside the repository. An explicit `--profile` or `--route` wins, and then it does
-not run. When the person's preferences do not have the chosen profile, the dispatch refuses with
-`profile_unknown`, and naming a profile or route is the way on.
+`--profile` or `--route` uses the profile it answers, and the gate runs `review_risk` itself for
+the exact candidate. Pod runs it in the worktree with `POD_COMMIT`, the commit under review or
+delivery, and `POD_BASE`, where that commit left the target branch; it must compare those two
+commits, not the files on disk. It prints `review-deep` or `review-fast` and exits 0. Any other
+answer, another exit, or more than 60 seconds means `review-deep`, and the reply's `note` says
+why. Unreadable rules also mean `review-deep` at dispatch and delivery. The command comes from
+the target branch and must only read. Dispatch previews run it too. Delivery (including
+`pod deliver --check`) skips it when deep review already covers every changed path. Status and
+`now` never run it. Status notes when delivery will decide the depth.
+
+When `review_risk` answers `review-deep`, fails or gives no valid answer, every changed path needs
+deep coverage. A `review-deep` assignment counts when its effective route (or requested route if
+Orca reported none) belongs to the profile recorded at dispatch. This includes normal fallbacks
+and, on a refusal hop, the recorded `on-refusal` routes. Older assignments without `profile_routes`
+keep the depth of their profile. A person can also name a route with `--route` and `--words`.
+The assignment log must show both. Words alone on a Preferred route give no proof of depth.
+
+The refusal names the uncovered paths and gives a `pod dispatch` command for that objective and
+commit. For a first review above five changed files, fill in its `--reason` before dispatch.
+A review keeps its depth while the content is unchanged, and a review carried from another objective
+counts as deep only when Pod can read that depth in that objective's own record, never because the
+caller says so. The same file, context, independence and final-tree rules apply in the source
+objective. A missing, damaged or circular source proves no depth. Even with `review: none`, a
+deep answer requires deep coverage. A fast answer leaves the ordinary review rule in force.
+
+A change cannot judge itself. If the risk list or risk program lives in the repository, read both
+the list and the program from the base commit (`POD_BASE`), never from the working tree. For
+example:
+
+```yaml
+review_risk: git show "$POD_BASE:tools/review-risk.py" | python3 - "$POD_BASE" "$POD_COMMIT"
+```
+
+where `tools/review-risk.py` also reads its risk-path list from `git show "$POD_BASE:..."` rather
+than from disk. On dispatch, an explicit `--profile` or `--route` wins and `review_risk` does not
+run. Delivery still enforces the depth rule. When the person's preferences do not have the chosen
+profile, the dispatch refuses with `profile_unknown`, and naming a profile or route is the way on.
 
 **Job size.** An objective's first review reports `changed_files`, all the files the objective changes
 against its target, also when `--paths` limits the review. Above five, `pod dispatch` refuses with

@@ -41,3 +41,9 @@ class DocumentTests(unittest.TestCase):
         for name in ("README.md", "skills/pod/SKILL.md", "docs/architecture.md"):
             used = set(re.findall(r"`pod ([a-z]+)\b", (ROOT / name).read_text()))
             self.assertLessEqual(used, known, f"{name}: {sorted(used - known)}")
+
+    def test_architecture_documents_base_commit_review_risk(self):
+        arch = (ROOT / "docs" / "architecture.md").read_text()
+        self.assertIn("A change cannot judge itself", arch)
+        self.assertIn('git show "$POD_BASE:', arch)
+        self.assertIn("read both\nthe list and the program from the base commit", arch)
