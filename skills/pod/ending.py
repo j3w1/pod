@@ -81,8 +81,8 @@ def _names(info: dict, source: dict) -> bool:
                for found in named)
 
 
-def _lock(root: Path, folders: list[str], listed: list[dict] | None = None, *, take: bool) -> list[str]:
-    """Take or give back Pod's own lock on these worktrees; any other lock is left alone. Says what changed or could not."""
+def _lock(root: Path, folders: list[str], listed: list[dict] | None = None, *, take: bool, preview=False) -> list[str] | None:
+    """Take or give back Pod's own lock, leaving other locks alone. A preview returns None if a write is needed."""
     said = []
     rows = {row["worktree"]: row.get("locked") for row in (listed or gitio.worktrees(root))[1:]}      # Git cannot lock the main checkout
     for folder in folders:
@@ -91,6 +91,8 @@ def _lock(root: Path, folders: list[str], listed: list[dict] | None = None, *, t
         elif rows.get(folder) not in (None, LOCK):
             said.append(f"{folder} has another lock ({rows[folder] or 'no reason given'}), left as it is")
         elif folder in rows and take == (rows[folder] is None):
+            if preview:
+                return None
             gitio.git(root, "worktree", *(("lock", "--reason", LOCK) if take else ("unlock",)), folder)
             said.append(f"{folder} {'locked' if take else 'unlocked'}")
     return said
@@ -115,15 +117,18 @@ def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
                     seat = handle and (orca.call("terminal", "show", "--terminal", handle).get("terminal") or {}).get("worktreePath")
                 except PodError as exc:
                     seat = said.append(f"the folder of this terminal could not be read ({exc.code})")
-            for folder in sorted({Path(f).resolve() for f in [*known, state.objective["worktree"], seat] if f}):
-                locks.enter_context(log.checkout_lock(folder))
-            locks.enter_context(_run_locks(state.objective.get("run")))
             listed = gitio.worktrees(root)
             ours = [row["worktree"] for row in listed if row["worktree"] == seat]
             folders = list(dict.fromkeys([*known, state.objective["worktree"], *ours]))
+            # An open objective already naming these folders prevents their release.
+            if folders == known and (messages := _lock(root, folders, listed, take=True, preview=True)) is not None:
+                return {"lock": said + messages} if said or messages else {}
+            for folder in sorted({Path(f).resolve() for f in folders}):
+                locks.enter_context(log.checkout_lock(folder))
+            locks.enter_context(_run_locks(state.objective.get("run")))
             if folders != known:                # recorded first, so that a lock Pod took is one it can find again
                 writer.append({"kind": "objective", "folders": folders})
-            said += _lock(root, folders, listed, take=True)
+            said += _lock(root, folders, take=True)
     except UNREADABLE as exc:                   # a lock that failed never fails the command
         said.append(f"not locked: {exc}")
     return {"lock": said} if said else {}
@@ -152,9 +157,13 @@ def finish(writer, target: Path, root: Path) -> dict:
         for folder in folders:
             with _step(said, f"lock {folder}"):
                 users = _using(target, _inside(folder))
-                with log.checkout_lock(folder):
-                    users = users or _using(target, _inside(folder))
-                    locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
+                if not users:
+                    with log.checkout_lock(folder):
+                        users = _using(target, _inside(folder))
+                        if not users:
+                            locks += _lock(root, [folder], take=False)
+                if users:
+                    locks.append(f"{folder} is still used by {', '.join(users)}")
     except UNREADABLE as exc:                   # the merge or the drop stands
         said["unfinished"] = f"target: {exc}"
     if "unfinished" in said or "upstream" in said:
@@ -163,7 +172,7 @@ def finish(writer, target: Path, root: Path) -> dict:
 
 
 def _settle(writer, state: State, target: Path, root: Path, said: dict, reply: dict) -> None:
-    """The issue and the branch, each only when the work has landed and nothing else needs it."""
+    """Report proof of delivery. Close the issue and delete the branch only when the work has landed."""
     info, commit = state.objective, landed(root, state)
     if commit and not any(state.merged(effect) for effect in state.merges()):       # someone else delivered it
         both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
@@ -178,19 +187,25 @@ def _settle(writer, state: State, target: Path, root: Path, said: dict, reply: d
         said["not_landed"] = f"Nothing was deleted: branch {info.get('branch')} in {info.get('worktree')}."
     if info["source"]["kind"] == "issue":
         with _step(said, "issue"):
-            said["issue"] = _close_issue(writer, target, reply) if commit else "not touched: nothing shows its work on the target"
+            said["issue"] = _settle_issue(writer, target, reply, close=bool(commit))
 
 
-def _close_issue(writer, target: Path, reply: dict) -> str:
-    """Tick, comment and close the source issue of landed work, or the reasons it stays open."""
+def _settle_issue(writer, target: Path, reply: dict, *, close: bool) -> str:
+    """Report a Pod merge even if the branch moved on and the issue must stay open."""
     from .gate import _issue_updates, _update_issue, issue_owed
     state = fold(writer.entries)
     source = state.objective["source"]
-    pr = next(effect["intent"].get("pr") for effect in reversed(state.merges()) if state.merged(effect))
-    reply.update(_update_issue(writer, state, pr and {"number": pr}))
-    state, document = fold(writer.entries), github.issue(source["repository"], source["number"])
+    merge = next((effect["intent"] for effect in reversed(state.merges()) if state.merged(effect)
+                  and (close or not effect["intent"].get("performed_by"))), None)
+    if not merge or (not close and (not state.closed or state.dropped)):
+        return "not touched: nothing shows its work on the target"
+    reply.update(_update_issue(writer, state, {"number": merge["pr"]} if merge.get("pr") else None))
+    state = fold(writer.entries)
     if any(issue_owed(state)):
         raise PodError("issue_owed", "GitHub did not take the issue's tick or comment.")
+    if not close:
+        return "stays open: the branch has work not on the target"
+    document = github.issue(source["repository"], source["number"])
     if document["state"] != "OPEN":
         return "already closed"
     known, boxes = [source["digest"], *(row.get("digest") for row in _issue_updates(state))], issue.boxes(document["body"])

@@ -374,9 +374,7 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
         where = f"pull request {request['number']}" if request else "the target branch"
         text = "\n".join([f"Delivered through {where}. Criteria proved:", ""] + fresh + (
             ["", "The issue text changed after the objective opened, so its checklist was left as it is."] if changed else []))
-        if github.comment_issue(source["repository"], source["number"], text) or (
-                state.closed and routefile.load().close_out and any(
-                    row["body"] == text for row in github.issue(source["repository"], source["number"]).get("comments") or [])):
+        if github.comment_issue(source["repository"], source["number"], text):
             outcome["commented"] = [row["id"] for row in to_comment]
     writer.append(outcome)
     owed = [name for name, wanted, got in (("the checklist edit", to_tick, outcome["ticked"]),

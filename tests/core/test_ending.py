@@ -162,6 +162,14 @@ class LockTests(EndingCase):
         self.drop("two")
         self.assertIsNone(self.locked())
 
+    def test_holding_and_leaving_a_shared_folder_do_not_wait_for_another_check(self):
+        self.pod("open", "--issue", "5")
+        self.pod("open", "--text", "Something else", "--objective", "two")
+        with log.checkout_lock(self.repo), patch.object(log, "checkout_lock", side_effect=AssertionError("would block")):
+            self.assertEqual(ending.hold(self.repo, "issue-5", False), {})
+            self.assertEqual(self.drop()["ended"]["lock"], [f"{self.repo} is still used by acme--widgets/two"])
+        self.assertEqual(self.locked(), LOCK)
+
     def test_an_objective_that_opens_while_another_ends_keeps_the_lock(self):
         self.pod("open", "--issue", "5")
         real, seen = ending._using, []
@@ -962,8 +970,14 @@ class DeliverTests(EndingCase):
     def test_a_lost_reply_to_the_comment_posts_no_second_one_in_the_same_delivery(self):
         self.ready()
         self.set_gh(lost=["issue comment"])
-        self.assertEqual(self.pod("deliver")["ended"]["issue"], "closed")
-        self.assertEqual((len(self.gh()["comments"]), self.gh()["closes"]), (1, 1))
+        reply = self.pod("deliver")
+        self.assertIn("did not take", reply["ended"]["unfinished"])
+        self.assertEqual(reply["next"], "pod record --finish --objective issue-5")
+        self.assertEqual((len(self.gh()["comments"]), self.issue_state()), (1, "OPEN"))
+        again = self.pod("record", "--finish", "-o", "issue-5")
+        self.assertNotIn("next", again)
+        self.assertEqual(again["ended"]["issue"], "closed")
+        self.assertEqual((self.gh()["edits"], len(self.gh()["comments"]), self.gh()["closes"]), (1, 1, 1))
 
     def test_the_command_that_finishes_names_its_own_objective_when_another_is_open_in_the_folder(self):
         self.ready()
@@ -989,6 +1003,26 @@ class DeliverTests(EndingCase):
         self.assertEqual((self.locked(), self.issue_state()), (LOCK, "OPEN"))
         self.assertEqual(self.pod("record", "--met", "c2", "--why", "it runs")["ended"]["issue"], "closed")
         self.assertIsNone(self.locked())
+
+    def test_the_last_proof_reaches_the_issue_when_the_branch_has_moved_on(self):
+        self.issue(5, "Make the widget", BODY + "- [ ] it runs\n")
+        self.pod("open", "--issue", "5")
+        self.pod("record", "--after-merge", "c2")
+        merged = self.recorded()
+        self.pull_request()
+        self.set_gh(land=str(self.repo))
+        self.assertEqual(self.pod("deliver")["merged"], merged)
+        self.commit({"next.txt": "more work\n"})
+        reply = self.pod("record", "--met", "c2", "--why", "seen running")
+        self.assertEqual(reply["now"], "closed")
+        self.assertNotIn("next", reply)
+        self.assertIn("stays open", reply["ended"]["issue"])
+        self.assertEqual((self.issue_state(), self.on_github()), ("OPEN", merged))
+        self.assertNotIn("next", self.pod("record", "--finish", "-o", "issue-5"))
+        state = self.gh()
+        self.assertIn("- [x] it runs", state["issues"]["5"]["body"])
+        self.assertEqual((state["edits"], len(state["comments"])), (2, 2))
+        self.assertIn("it runs (seen running)", state["comments"][1])
 
     def test_with_one_of_two_boxes_ticked_by_hand_a_delivery_ticks_the_other(self):
         body = "## Proof of Done\n- [ ] first\n- [ ] second\n"
