@@ -2789,6 +2789,10 @@ def _run_binding_snapshot(binding: dict | None) -> tuple | None:
 
 def record(cwd: Path, objective: str | None, **given) -> dict:
     """Add what only the coordinator knows: a criterion met, a decision, a person's words, the note."""
+    if given.pop("finish", False):
+        if any(value is not None and value is not False for value in given.values()):
+            raise PodError("finish_exclusive", "--finish takes only --objective and --json.", fix="run `pod record --finish` alone")
+        return ending.retry(cwd, objective)
     if given.get("coordinator_refused"):
         extra = [key for key, value in given.items()
                  if key not in _COORDINATOR_REFUSED_KEYS and value is not None and value is not False]
@@ -3015,6 +3019,8 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             _notify_closed(writer, after)
             result.update(cleanup.tidy(writer, root, after, target_head=_target_head(root, after),
                                        again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
+            locks.close()
+            checkout_locks.close()
             result.update(ending.finish(writer, target, root))
     if closed:
         overlays.evaluate()
@@ -3281,6 +3287,8 @@ def view(root: Path, state: State, target: Path, *, remote: bool = True, gate: b
     if preferences.role_holds:
         result["role_holds"] = routefile.role_holds_view(preferences)
     if state.closed:
+        if status_format and (pending := ending.pending(target, root, state)):
+            result.update(endings=ending.summary(pending), next=f"pod record --finish --objective {state.id}")
         return result
     live, live_workers = _live_workers(state) if remote else ({}, {})
     idle_unreported: set[str] = set()
@@ -3366,6 +3374,8 @@ def now(cwd: Path, objective: str | None, reply: dict) -> str:
         return f"state not read ({exc.code}); next: run `pod status`"
     if state.closed:
         from . import gate as gates
+        if ending.pending(target, root, state):
+            return f"{'dropped' if state.dropped else 'closed'}; next: `pod record --finish --objective {state.id}`"
         owed = not state.dropped and any(gates.issue_owed(state))
         return "dropped" if state.dropped else "closed" + (
             "; next: `pod deliver`, which updates the issue with what was proved since" if owed else "")
@@ -3770,7 +3780,9 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
     A folder objective whose workspace Orca no longer lists can be dropped by id from any terminal;
     that proof is recorded with the drop."""
     target, root, here = _drop_target(cwd, objective)
-    with _write_objective(target) as (writer, state):
+    with log.writer(target) as writer, ExitStack() as locks:
+        state = fold(writer.entries)
+        locks.enter_context(_run_locks(state.objective.get("run")))
         proof = _drop_proof(state, here, explicit=objective is not None, words=words, root=root)
         seat_words = _seat_words(words) if state.seat else {}
         if state.seat and (not state.dropped or "run_unowned" in proof) and not seat_words:
@@ -3791,8 +3803,10 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
         else:
             result.update(cleanup.tidy(writer, root, state, target_head=_target_head(root, state),
                                        again=f"pod drop --objective {state.id} --why …"))
+        locks.close()
         result.update(ending.finish(writer, target, root))
         ended = result.get("ended", {})
-        _notify_closed(writer, state, left=ended.get("not_landed") or ended.get("unfinished"))
+        with _run_locks(state.objective.get("run")):
+            _notify_closed(writer, state, left=ended.get("not_landed") or ended.get("unfinished"))
     overlays.evaluate()
     return result

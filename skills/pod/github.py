@@ -4,12 +4,60 @@ Every outcome reported here was read from GitHub. A command that fails or cannot
 yields None or a refusal, never an assumed result.
 """
 
+from dataclasses import dataclass
 import json
+import re
 import subprocess
 
 from .errors import PodError
 
 GREEN = ("pass", "skipping")
+UNCHECKED = "Unreadable file, object or malformed privacy input. Nothing sent."
+
+
+@dataclass(frozen=True)
+class WriteResult:
+    ok: bool
+    exit_code: int | None
+    error_class: str | None = None
+    held_reason: str | None = None
+
+    def __bool__(self):
+        return self.ok
+
+    def detail(self) -> dict:
+        detail = {"error_class": self.error_class, "exit_code": self.exit_code}
+        if self.held_reason:
+            detail["reason"] = self.held_reason
+        return detail
+
+    def failure(self, code: str) -> PodError:
+        return PodError(code, f"Operation failed ({self.error_class}).", self.detail(), fix="check access and retry")
+
+
+def classify(done: subprocess.CompletedProcess | Exception, *, git: bool = False) -> WriteResult:
+    """Only the classification crosses the boundary into an ending record."""
+    if isinstance(done, Exception):
+        kind = getattr(done, "code", None)
+        if kind == "target_unreadable":
+            return WriteResult(False, None, kind)
+        if kind in ("git_unavailable", "github_unavailable", "gh_timeout") or isinstance(done, (OSError, subprocess.TimeoutExpired)):
+            return WriteResult(False, None, "unavailable")
+        if isinstance(done, PodError) and done.detail and "error_class" in done.detail:
+            return WriteResult(False, done.detail["exit_code"], done.detail["error_class"], done.detail.get("reason"))
+        code, message = None, str(done) if kind == "git_failed" else ""
+    else:
+        code, message = done.returncode, (done.stderr or b"").decode(errors="replace")
+    if code == 0:
+        return WriteResult(True, code)
+    if not git and code == 2:
+        return (WriteResult(False, code, "could_not_check") if UNCHECKED in message else
+                WriteResult(False, code, "write_guard", "write guard"))
+    if re.search(r"\b(403|422)\b|permission denied|forbidden|validation failed|\[remote rejected\]", message, re.I):
+        return WriteResult(False, code, "refused", "refused")
+    if re.search(r"\b(5\d\d|429)\b|network|timed? ?out|connection|resolve host|rate limit|server error|unavailable", message, re.I):
+        return WriteResult(False, code, "unavailable")
+    return WriteResult(False, code, "other")
 
 
 def gh(*args: str, stdin: str | None = None, timeout: int = 60) -> subprocess.CompletedProcess:
@@ -24,18 +72,18 @@ def gh(*args: str, stdin: str | None = None, timeout: int = 60) -> subprocess.Co
 def _json(*args: str):
     done = gh(*args)
     if done.returncode != 0:
-        return None, done.stderr.decode(errors="replace").strip()[:300]
+        return None, classify(done)
     try:
-        return json.loads(done.stdout), None
+        value = json.loads(done.stdout)
+        return value, None if value is not None else WriteResult(False, 0, "other")
     except ValueError:
-        return None, "gh returned text that is not JSON"
+        return None, WriteResult(False, done.returncode, "other")
 
 
 def issue(repository: str, number: int) -> dict:
     value, problem = _json("issue", "view", str(number), "--repo", repository, "--json", "number,title,body,state,url,labels,comments")
     if value is None:
-        raise PodError("issue_unreadable", f"Issue {repository}#{number} could not be read: {problem}",
-                       fix="check the issue number and `gh auth status`")
+        raise problem.failure("issue_unreadable")
     return value
 
 
@@ -52,7 +100,7 @@ def requests_on(repository: str, branch: str) -> list[int]:
     for side in ("--head", "--base"):
         rows, problem = _json("pr", "list", "--repo", repository, "--state", "open", side, branch, "--json", "number")
         if rows is None:
-            raise PodError("pull_requests_unreadable", f"The open pull requests on {branch} could not be read: {problem}")
+            raise problem.failure("pull_requests_unreadable")
         found += [row["number"] for row in rows]
     return found
 
@@ -97,13 +145,20 @@ def merge(repository: str, number: int, head: str, method: str) -> tuple[bool, s
     return done.returncode == 0, done.stderr.decode(errors="replace").strip()[:300]
 
 
-def edit_issue(repository: str, number: int, body: str) -> bool:
-    return gh("issue", "edit", str(number), "--repo", repository, "--body-file", "-", stdin=body).returncode == 0
+def _write(*args, **kwargs) -> WriteResult:
+    try:
+        return classify(gh("issue", *args, **kwargs))
+    except PodError as exc:
+        return classify(exc)
 
 
-def comment_issue(repository: str, number: int, text: str) -> bool:
-    return gh("issue", "comment", str(number), "--repo", repository, "--body-file", "-", stdin=text).returncode == 0
+def edit_issue(repository: str, number: int, body: str) -> WriteResult:
+    return _write("edit", str(number), "--repo", repository, "--body-file", "-", stdin=body)
 
 
-def close_issue(repository: str, number: int) -> bool:
-    return gh("issue", "close", str(number), "--repo", repository, "--reason", "completed").returncode == 0
+def comment_issue(repository: str, number: int, text: str) -> WriteResult:
+    return _write("comment", str(number), "--repo", repository, "--body-file", "-", stdin=text)
+
+
+def close_issue(repository: str, number: int) -> WriteResult:
+    return _write("close", str(number), "--repo", repository, "--reason", "completed")

@@ -131,8 +131,11 @@ every changed path needs a passing review by a worker that changed nothing.
   and, when no other objective is open there, deletes the GitHub branch and unlocks the folder.
   With a next job for the same folder, open it before the last one ends: the folder stays locked
   and its branch stays, and `--objective` names which one while both are open. Without a next job,
-  let it end; the folder may then be removed. `ended` says what ran or why not; rerun if `next`
-  names a command. Work landed outside `pod deliver` ends with `pod drop`
+  let it end so the folder can be removed. A failed GitHub step leaves other steps free to finish.
+  An unreadable target keeps everything in place. `ended` says what ran. From any checkout of the
+  repository, `pod record --finish` retries due steps for up to five ended jobs. Use
+  `pod record --finish --objective ID` to retry one now, even when paused or held. Neither needs
+  the original Run. Work landed outside `pod deliver` ends with `pod drop`
   (`pod status --all --landed` lists any still open).
 
 ## Routes and models

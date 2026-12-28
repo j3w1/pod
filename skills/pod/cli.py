@@ -107,6 +107,8 @@ def parser() -> argparse.ArgumentParser:
                        "When a provider refuses the coordinator, someone else, such as the repository lead, records that from the "
                        "objective's own worktree or folder workspace with --coordinator-refused --run RUN --terminal HANDLE "
                        "--why TEXT, on its own.")
+    one.add_argument("--finish", action="store_true",
+                     help="on its own: retry due endings in this repository, or all missing steps of one ended --objective")
     one.add_argument("--met", action="append", metavar="CRITERION")
     one.add_argument("--facts", action="extend", type=_list, metavar="N,N",
                      help="fact numbers that prove the criteria named with --met (repeatable)")
@@ -290,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         result = execute(args, Path.cwd())
-        if args.command in ENDS_WITH_NOW and not getattr(args, "dry_run", False):
+        if args.command in ENDS_WITH_NOW and not getattr(args, "dry_run", False) and not getattr(args, "finish", False):
             from . import commands, ending
             if not getattr(args, "coordinator_refused", False):          # someone else records that
                 result.update(ending.hold(Path.cwd(), result.get("objective") or args.objective, args.command in ("open", "resume")))

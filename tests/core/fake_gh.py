@@ -32,7 +32,7 @@ def dispatch(argv, env, read_stdin):
     what = args[:2]
     if " ".join(what) in state.get("fail", []):
         _save(state_path, state)
-        return 1, "", "gh: refused\n"
+        return state.get("exit_code", 1), "", state.get("stderr", "gh: refused\n")
     if what == ["issue", "view"]:
         _save(state_path, state)
         row = state["issues"].get(args[2])

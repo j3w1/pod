@@ -207,9 +207,10 @@ refusing without running `CMD` if anything changed while waiting for the checkou
 releases the rebinding and Run locks again while `CMD` runs. After `CMD` finishes it re-acquires
 the shared rebinding lock and per-Run lock in the same global order and repeats that ownership and
 binding check (refusing with `not_current_owner`, `orca_unknown` or `check_stale`, including when
-a sibling objective resumed away and back) before appending anything. Besides `open`, no other
-command takes the checkout lock, and `pod resume` takes its destination objective lock before acquiring the
-rebinding lock exclusively. However, while a check waits for the checkout lock it holds its own
+a sibling objective resumed away and back) before appending anything. Pod also takes the checkout lock
+when taking or releasing a folder's Git lock. It holds the objective lock, releases any Run and
+rebinding locks first, and visits checkouts in resolved path order. `pod resume` takes its destination
+objective lock before acquiring the rebinding lock exclusively. While a check waits for the checkout lock it holds its own
 objective lock, so a check command that itself calls Pod on that waiting objective (or starts
 another `pod record --check` or a `pod open` on the same checkout) blocks until the check timeout. Objectives
 sharing a Run already behave this way when a command calls Pod on another objective held behind
@@ -218,8 +219,8 @@ tree was clean before `CMD` and still holds the same commit and tree with no tra
 after it (untracked files the check itself leaves behind do not unbind it), and otherwise records
 the check without a commit or tree.
 
-`pod deliver` (gate evaluation, any host `authorization_verifier`, pending-merge recovery, merge
-and issue reporting) and the target-head `git fetch` before cleanup in `record`, `drop` and
+`pod deliver` (gate evaluation, any host `authorization_verifier`, pending-merge recovery and merge)
+and the target-head `git fetch` before cleanup in `record`, `drop` and
 `deliver` stay under the locks: the gate's evaluation, verifier and merge must remain one fenced
 step because the merge acts on that evaluation, and the cleanup fetch is the short proof cleanup
 relies on.
@@ -640,9 +641,10 @@ command; the reply's `lock` list says what happened.
 **Landed.** Only commits that hold the objective's own changes count: reviewed, checked by the gate, integrated with
 changed paths, or delivered. A commit it only read, discarded, authorized or was opened on proves nothing. The newest
 of them and the tip of the objective's branch must both be on the freshly fetched target: contained in it, or merging
-them (`git merge-tree`) would give the target's own tree. A branch that went on since has not landed. After a squash
-merge, later changes to the same lines on the target can hide the work; then the issue and the branch stay. When the
-target cannot be read, nothing is deleted, the locks stay and the reply says so.
+them (`git merge-tree`) would give the target's own tree. A recorded merge of that newest commit into the
+same target also counts, even after a squash and a later edit to the same lines. The local branch must
+be absent, at or behind that commit, or held by the target. An unreadable target blocks every ending
+step, including local tracking changes and unlocks.
 
 **At the end** (`deliver`, `drop`, or a `record` that closes the objective), after the workers are released:
 
@@ -652,7 +654,8 @@ target cannot be read, nothing is deleted, the locks stay and the reply says so.
    (checklist box marks and trailing line breaks aside), a box anywhere in it is not ticked, it names no criteria but a title, it has a `wait:`
    or `on-hold:` label, another open objective was opened from it or from text that names it, or Pod closed it before,
    or may have, and it is open. The reply names each reason.
-3. When no other open objective uses the folder or the branch, Pod sets `branch.NAME.base` to the target, so that Orca
+3. When no other open objective uses the folder or the branch and the branch differs from the target,
+   Pod sets `branch.NAME.base` to `refs/remotes/origin/TARGET` before reading the remote branch, so that Orca
    can prove the local branch merged, unsets the branch's upstream when it is `refs/remotes/origin/TARGET` (reporting a
    failure and continuing), and deletes the GitHub branch with a push that GitHub refuses when the branch is
    no longer at the landed commit. A push that failed is settled by reading the branch again. The target, the default
@@ -660,13 +663,28 @@ target cannot be read, nothing is deleted, the locks stay and the reply says so.
 4. The paths Git ignores in the folder are listed.
 5. Last, Pod removes its own lock from each recorded folder that no other open objective uses.
 
-Work that has not landed only loses its lock; the reply and the closing mail name its branch and folder. A log that
-cannot be read counts as an open objective that uses everything. When a read or a write fails on the way, the locks
-stay and `next` names the command, with its objective, that finishes the rest. It does only what is missing, and
-before it repeats a comment whose reply was lost it reads the issue's comments. The text an issue edit is about to
-write is recorded first, so that Pod's own tick is never taken for somebody's change. Pod removes no folder and no
+Work that has not landed only loses its lock. The reply and the closing mail name its branch and folder. A log that
+cannot be read counts as an open objective that uses everything. The issue, branch and each folder release
+proceed independently. Pod checks folder use and the lock text again under the checkout lock. The last
+user releases a shared lock. A decision to leave an issue open finishes that step. On failure `next`
+names `pod record --finish --objective ID`. Pod attempts each edit and comment once per pass, and
+before it repeats a comment whose reply was lost it reads the issue's comments. Pod records the digest of a
+proposed edit first so it can recognize its own tick. Pod removes no folder and no
 local branch, and leaves each folder under its parent: the lead removes the folder right after the merge or install,
 and Orca's automatic cleanup (1.4.324 or later) removes it otherwise.
+
+**Retrying an ending.** From any checkout of the repository, `pod record --finish` works only on
+closed or dropped objectives. It requires no Run owner and performs no handoff, worker cleanup, drop or
+merge. It derives missing steps from `ending` effects, each with an intent before the outcome. An
+unanswered intent remains unfinished. Before the first effect, only a recorded folder with an unshared
+Pod lock qualifies for automatic recovery. A named objective also permits older jobs without that lock.
+
+Without an id, the pass starts at most five jobs and starts none after 60 seconds. Each failed step
+waits 10 minutes, one hour, six hours and then a day from its failure time. The fifth failure holds
+it. A write guard refusal or a GitHub rejection holds it immediately. Pod retains the error class and
+available exit code, never diagnostic text or input. Nothing schedules a retry. Naming `--objective ID`
+tries missing steps immediately, including paused and held steps. With nothing due the pass reads
+only local state.
 
 **From elsewhere.** `pod drop --objective ID` from another checkout of the repository also ends an objective whose work
 has landed and whose Run has no coordinator, under the same authority as an orphaned one (the `drop-orphan` request or
@@ -678,8 +696,13 @@ refusal names its terminal. Seat objectives are excluded.
 - **Landed but open.** `pod status --all --landed --json` returns `pod-landed/v1`: `objectives`, the open ones whose own
   recorded work is on their target (`objective`, `repository`, `commit`, `open_criteria`, and exactly one of `waits`,
   `held_by`, the coordinating terminal, or `command`, which ends it), and `unreadable` (`objective`, `repository`, the
-  log namespace, and `problem`). It fetches the targets, reads Orca and writes no record, whatever the preference.
+  log namespace, and `problem`). It fetches the targets of open jobs, reads Orca and writes no record.
+  Its `endings` field is a local read with the same shape as `pod record --finish --json` and an empty `done` list.
   `deliver` adds the other objectives of its repository as `landed_open` when `close_out` is on.
+- **Endings.** `pod-endings/v1` lists `done` this pass, `due` (with `next_at` and `error_class`) and
+  `held` (with `reason`). Each row names the objective, repository and step. Folder steps also give
+  the zero-based index in `folders`. A pass exits 0 even with work remaining. A refusal exits 2.
+  Single-objective status shows unfinished endings and names the retry command in `next`.
 
 - **The list read.** `pod status --all --json` returns `pod-objectives/v1`. Each open
   objective includes its repository, worktree, branch, Run, pull request and the assignments whose
@@ -892,8 +915,9 @@ the next one is still the first. Later reviews, corrections included, are not as
 its recorded waits and the next steps in order. Pod derives it when it replies, from Orca's workers and
 the local part of the gate, and stores nothing. It does not read GitHub: a delivery ends at
 `pod deliver`, which does. While a worker runs, the next step is to end the turn. An objective that
-ended shows only its state, and the issue update when `pod deliver` still owes it. The command has already acted by then: when something cannot be read, `now`
-says so and the command does not fail. `status`, `config` and `dispatch --dry-run` do not carry it.
+ended shows its state and names `pod record --finish --objective ID` for missing ending steps,
+or `pod deliver` for a delivery that still owes an issue update. When a read fails, `now` says so
+and the command does not fail. `status`, `config`, `record --finish` and `dispatch --dry-run` do not carry it.
 
 ## Preferences
 

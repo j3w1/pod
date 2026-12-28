@@ -6,6 +6,7 @@ reads. `deliver` records its intent before it acts and reads the outcome back fr
 a repeated call after a lost response settles what happened instead of doing it again.
 """
 
+from contextlib import ExitStack
 from pathlib import Path
 import time
 
@@ -160,7 +161,7 @@ def _settle(writer, state: State, request: dict | None, candidate: str) -> dict 
 
 
 def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: str | None = None) -> dict:
-    from .commands import _require_owner, _write_objective, locate, place
+    from .commands import _require_owner, _run_locks, locate, place
     placed = place(cwd)                      # read once: the refusal and the lookup see the same placement
     if placed[3] is not None:                # a folder workspace has no Git: nothing here can deliver, whatever its logs hold
         raise PodError("folder_no_delivery", "An Orca folder workspace has no Git checkout, so nothing in it can deliver.",
@@ -175,7 +176,9 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
             raise PodError("objective_unknown", f"There is no objective {target.stem}.", fix="run `pod status --all`")
         return public(evaluate(root, fold(entries), commit=commit))
     closed = False
-    with _write_objective(target) as (writer, state):
+    with log.writer(target) as writer, ExitStack() as locks:
+        state = fold(writer.entries)
+        locks.enter_context(_run_locks(state.objective.get("run")))
         _require_owner(state)
         if state.dropped:
             raise PodError("objective_closed", f"Objective {state.id} was dropped.", fix="open a new objective")
@@ -183,8 +186,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
             from .commands import _notify_closed, _target_head
             _notify_closed(writer, state)
             result = {"objective": state.id, "state": "closed",
-                      **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver"),
-                      **ending.finish(writer, target, root)}
+                      **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver")}
             closed = True
         else:
             verdict = evaluate(root, state)
@@ -203,7 +205,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                                            merge_commit=((request or {}).get("mergeCommit") or {}).get("oid") if landed else None))
                     delivered = True
             if delivered:
-                result = _report(writer, target, root, candidate, request, verdict["target_head"])
+                result = _report(writer, root, candidate, request, verdict["target_head"])
                 closed = result.get("state") == "closed"
             else:
                 if not verdict["pass"]:
@@ -232,8 +234,11 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                                    fix="run `pod deliver` again; it reads GitHub first and never merges twice")
                 writer.append(_outcome(ident, True, "pull request merged", merge_commit=(after.get("mergeCommit") or {}).get("oid")))
                 result = {"merge_commit": (after.get("mergeCommit") or {}).get("oid"),
-                          **_report(writer, target, root, candidate, after, verdict["target_head"])}
+                          **_report(writer, root, candidate, after, verdict["target_head"])}
                 closed = result.get("state") == "closed"
+        if closed:
+            locks.close()
+            result.update(ending.finish(writer, target, root))
     if closed:
         overlays.evaluate()
     if routefile.load().close_out and (rows := ending.landed_open(root, beside=target)["objectives"]):
@@ -241,20 +246,20 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
     return result
 
 
-def _report(writer, target: Path, root: Path, candidate: str, request: dict | None, target_head: str | None) -> dict:
+def _report(writer, root: Path, candidate: str, request: dict | None, target_head: str | None) -> dict:
     """What a delivery left behind it: the issue updated, and, once the objective is closed, its workers and
     worktrees released. Neither can undo the merge; what could not be done is said and tried again next time."""
     state = fold(writer.entries)
     if state.closed:
         from .commands import _notify_closed
         _notify_closed(writer, state)
-    result = {"objective": state.id, "merged": candidate, **_update_issue(writer, state, request)}
-    state = fold(writer.entries)
+    result = {"objective": state.id, "merged": candidate}
+    if not state.closed or not routefile.load().close_out:  # otherwise finish owns this pass's only issue attempt
+        result.update(_update_issue(writer, state, request))
     result["state"] = "closed" if state.closed else "open"
     if state.closed:
         tidied = cleanup.tidy(writer, root, state, target_head=target_head, again="pod deliver")
         result.update({**tidied, **({"next": result.get("next") or tidied["next"]} if tidied.get("next") else {})})
-        result.update(ending.finish(writer, target, root))
     return result
 
 
@@ -284,7 +289,7 @@ def _issue_updates(state: State) -> list[dict]:
             if effect["intent"]["effect"] == "issue_update"]           # one without an answer: only the text it may have written
 
 
-def _update_issue(writer, state: State, request: dict | None) -> dict:
+def _update_issue(writer, state: State, request: dict | None, *, closing: bool = False) -> dict:
     """Tick the proved criteria on the source issue and comment the evidence. Never untick.
 
     The tick and the comment are owed separately: one that failed is tried again by the next
@@ -303,12 +308,15 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
     writer.append({"kind": "effect", "effect": "issue_update", "phase": "intent", "id": ident, **wrote,
                    "tick": [row["id"] for row in to_tick], "comment": [row["id"] for row in to_comment]})
     outcome = {"kind": "effect", "effect": "issue_update", "phase": "outcome", "id": ident, "ticked": [], "commented": [], **wrote}
+    failures = []
     if to_tick and changed:
         outcome["ticked"] = [row["id"] for row in to_tick]       # settled: a text the person changed is left as it is
         outcome["left_unedited"] = True
     elif to_tick:
-        if body == document["body"] or github.edit_issue(source["repository"], source["number"], body):
+        if body == document["body"] or (edit := github.edit_issue(source["repository"], source["number"], body)):
             outcome["ticked"] = [row["id"] for row in to_tick]
+        else:
+            failures.append(edit)
     lines = {row["id"]: f"- {row['text']}" + (f" ({row['why']})" if row.get("why") else "") for row in to_comment}
     posted = "\n".join(row["body"] for row in document.get("comments") or [])          # an earlier reply may have been lost
     outcome["commented"] = [one for one, line in lines.items() if line in posted and any(
@@ -317,9 +325,15 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
         where = f"pull request {request['number']}" if request else "the target branch"
         text = "\n".join([f"Delivered through {where}. Criteria proved:", ""] + fresh + (
             ["", "The issue text changed after the objective opened, so its checklist was left as it is."] if changed else []))
-        if github.comment_issue(source["repository"], source["number"], text):
+        sent = github.comment_issue(source["repository"], source["number"], text)
+        if sent or (closing and sent.error_class == "other" and any(
+                row["body"] == text for row in github.issue(source["repository"], source["number"]).get("comments") or [])):
             outcome["commented"] = [row["id"] for row in to_comment]
+        else:
+            failures.append(sent)
     writer.append(outcome)
+    if closing and failures:
+        raise max(failures, key=lambda result: bool(result.held_reason)).failure("issue_owed")
     owed = [name for name, wanted, got in (("the checklist edit", to_tick, outcome["ticked"]),
                                            ("the evidence comment", to_comment, outcome["commented"])) if wanted and not got]
     said = ("checklist left unchanged" if changed else "checklist ticked" if outcome["ticked"] else
