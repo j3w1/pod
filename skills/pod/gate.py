@@ -448,7 +448,14 @@ def _report(writer, target: Path, root: Path, candidate: str, request: dict | No
     if state.closed:
         from .commands import _notify_closed
         _notify_closed(writer, state)
-    result = {"objective": state.id, "merged": candidate, **_update_issue(writer, state, request)}
+    try:
+        updated = _update_issue(writer, state, request)
+    except PodError as exc:
+        to_tick, to_comment = issue_owed(fold(writer.entries))
+        owed = [name for name, wanted in (("the checklist edit", to_tick), ("the evidence comment", to_comment)) if wanted]
+        updated = {"issue": f"could not be read ({exc.code})" if exc.code == "issue_unreadable" else f"not updated ({exc.code})",
+                   "issue_owed": owed, "next": "run `pod deliver` again to finish the issue update"} if owed else {}
+    result = {"objective": state.id, "merged": candidate, **updated}
     state = fold(writer.entries)
     result["state"] = "closed" if state.closed else "open"
     if state.closed:
@@ -497,12 +504,7 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
         return {}
     known = [source["digest"]] + [outcome["digest"] for outcome in _issue_updates(state) if outcome.get("digest")]
     ident = state.next_id("u", state.effects)
-    try:
-        document = github.issue(source["repository"], source["number"])
-    except PodError as exc:
-        owed = [name for name, wanted in (("the checklist edit", to_tick), ("the evidence comment", to_comment)) if wanted]
-        return {"issue": f"could not be read ({exc.code})", "issue_owed": owed,
-                "next": "run `pod deliver` again to finish the issue update"}
+    document = github.issue(source["repository"], source["number"])
     changed = bool(to_tick) and not issue.unchanged(document["body"], known)
     body = issue.tick(document["body"], [row["line"] for row in to_tick if not changed])
     wrote = {"digest": issue.digest(body)} if to_tick and not changed else {}      # kept first, so that Pod knows its own edit again
@@ -513,11 +515,8 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
         outcome["ticked"] = [row["id"] for row in to_tick]       # settled: a text the person changed is left as it is
         outcome["left_unedited"] = True
     elif to_tick:
-        try:
-            if body == document["body"] or github.edit_issue(source["repository"], source["number"], body):
-                outcome["ticked"] = [row["id"] for row in to_tick]
-        except PodError:
-            pass
+        if body == document["body"] or github.edit_issue(source["repository"], source["number"], body):
+            outcome["ticked"] = [row["id"] for row in to_tick]
     lines = {row["id"]: f"- {row['text']}" + (f" ({row['why']})" if row.get("why") else "") for row in to_comment}
     posted = "\n".join(row["body"] for row in document.get("comments") or [])          # an earlier reply may have been lost
     outcome["commented"] = [one for one, line in lines.items() if line in posted and any(
@@ -526,11 +525,8 @@ def _update_issue(writer, state: State, request: dict | None) -> dict:
         where = f"pull request {request['number']}" if request else "the target branch"
         text = "\n".join([f"Delivered through {where}. Criteria proved:", ""] + fresh + (
             ["", "The issue text changed after the objective opened, so its checklist was left as it is."] if changed else []))
-        try:
-            if github.comment_issue(source["repository"], source["number"], text):
-                outcome["commented"] = [row["id"] for row in to_comment]
-        except PodError:
-            pass
+        if github.comment_issue(source["repository"], source["number"], text):
+            outcome["commented"] = [row["id"] for row in to_comment]
     writer.append(outcome)
     owed = [name for name, wanted, got in (("the checklist edit", to_tick, outcome["ticked"]),
                                            ("the evidence comment", to_comment, outcome["commented"])) if wanted and not got]
