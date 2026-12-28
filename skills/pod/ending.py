@@ -287,7 +287,7 @@ def summary(rows, done=()):
 
 
 def _free_lock(target, root, state, due):
-    """A previous job in this pass may already have returned a legacy job's only lock."""
+    """A previous job in this pass may already have returned an older job's only lock."""
     for index, folder in enumerate(state.objective.get("folders") or []):
         if ("lock", index) in due:
             with log.checkout_lock(folder):
