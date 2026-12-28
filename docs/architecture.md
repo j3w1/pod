@@ -282,8 +282,8 @@ A non-owner (such as a repository lead) running from an open objective's own wor
 workspace may record that a provider refused the Run's coordinator with
 `pod record --coordinator-refused --run RUN --terminal HANDLE --why TEXT` (another Git worktree
 refuses with `workspace_mismatch`, another folder workspace with `folder_binding_mismatch`, and a
-closed or dropped objective with `objective_closed`). It is the only `record`
-action exempt from the current-owner check, cannot be combined with other `record` actions, and
+closed or dropped objective with `objective_closed`). On an open objective it is the only `record`
+action exempt from the current-owner check. It cannot be combined with other `record` actions and
 still takes the objective and Run locks. Pod requires `RUN` to be this objective's Run and calls
 `orca orchestration run-show --id RUN --json --full` to verify `HANDLE` matches Orca's current
 `coordinator_handle` (Orca exposes only the current holder, not earlier holders; a mismatch refuses
@@ -679,9 +679,11 @@ refusal names its terminal. Seat objectives are excluded.
 - **Landed but open.** `pod status --all --landed --json` returns `pod-landed/v1`: `objectives`, the open ones whose own
   recorded work is on their target (`objective`, `repository`, `commit`, `open_criteria`, and exactly one of `waits`,
   `held_by`, the coordinating terminal, or `command`, which ends it), and `unreadable` (`objective`, `repository`, the
-  log namespace, and `problem`). The open list fetches the targets and reads Orca. The additional `endings`
-  list uses only local Git worktrees and logs. It always appears, empty or with one row per folder in this
-  repository still locked by Pod after all its jobs ended. Each row gives the latest ended `objective`,
+  log namespace, and `problem`). The open list may fetch targets and read Orca. The additional `endings`
+  list uses local Git worktrees and logs. It makes no network calls of its own. If Git cannot list this
+  repository's worktrees, `unreadable` gives the error code with `objective: null` and `endings` is empty.
+  The list always appears, empty or with one row per folder in this repository still locked by Pod
+  after all its jobs ended. Each row gives the latest ended `objective`,
   `repository`, `folder` and retry `command`. Neither list writes a record.
   `deliver` adds the other objectives of its repository as `landed_open` when `close_out` is on.
 

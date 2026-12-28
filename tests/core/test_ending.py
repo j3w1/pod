@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from pod import cli, ending, github, gitio, log, orca
 from pod.errors import PodError
+from pod.state import fold
 from tests.core.support import CoreCase, ROUTES, SLUG
 
 ON = ROUTES + "merge_authorization: coordinator\nclose_out: true\n"
@@ -182,6 +183,29 @@ class LockTests(EndingCase):
             self.drop()
         self.assertEqual(self.locked(), LOCK)
 
+    def test_a_closed_job_reopened_during_unlock_gets_the_lock_back_before_checkout_release(self):
+        self.pod("open", "--issue", "5")
+        self.pod("open", "--text", "Investigate", "--no-delivery", "-o", "two")
+        self.pod("record", "-o", "two", "--met", "c1", "--why", "seen")
+        self.assertTrue(fold(self.entries("two")).closed)
+        git, checkout = gitio.git, log.checkout_lock
+
+        @contextlib.contextmanager
+        def exclusive(folder):
+            with checkout(folder), patch.object(log, "checkout_lock", side_effect=AssertionError("would block")):
+                yield
+                self.assertEqual(self.locked(), LOCK)
+
+        def reopen(cwd, *args, **kwargs):
+            if args[:2] == ("worktree", "unlock"):
+                self.pod("record", "-o", "two", "--add-criterion", "Look again")
+            return git(cwd, *args, **kwargs)
+
+        with patch.object(log, "checkout_lock", exclusive), patch.object(gitio, "git", side_effect=reopen):
+            self.drop()
+        self.assertFalse(fold(self.entries("two")).closed)
+        self.assertEqual(self.locked(), LOCK)
+
     def test_the_folder_the_coordinators_terminal_sits_in_is_locked_too(self):
         seat = self.worktree("seat")
         self.sits_in(seat)
@@ -239,6 +263,27 @@ class LockTests(EndingCase):
         self.write_routes(OFF)
         self.assertEqual(self.drop()["ended"], {"lock": [f"{self.repo} unlocked"]})
         self.assertEqual((self.issue_state(), bool(self.on_github())), ("OPEN", True))
+
+    def test_the_last_job_can_return_a_shared_lock_it_never_recorded_with_close_out_off(self):
+        self.pod("open", "--text", "First", "-o", "a")
+        self.write_routes(OFF)
+        self.pod("open", "--text", "Second", "-o", "b")
+        self.drop("a")
+        self.assertEqual(self.locked(), LOCK)
+        git = gitio.git
+
+        def refuse(cwd, *args, **kwargs):
+            if args[:2] == ("worktree", "unlock"):
+                raise PodError("git_failed", "busy")
+            return git(cwd, *args, **kwargs)
+
+        with patch.object(gitio, "git", side_effect=refuse):
+            self.assertIn("busy", self.drop("b")["ended"]["unfinished"])
+        row, = self.pod("status", "--all", "--landed", cwd=self.main)["endings"]
+        self.assertEqual(row["command"], "pod record --finish --objective b")
+        reply = self.pod(*row["command"].split()[1:], cwd=self.main)
+        self.assertEqual(reply["ended"], {"lock": [f"{self.repo} unlocked"]})
+        self.assertIsNone(self.locked())
 
     def test_a_folder_workspace_has_no_git_and_its_issue_stays_open(self):
         folder = self.tmp / "notes"
@@ -955,6 +1000,36 @@ class DeliverTests(EndingCase):
         self.assertIn("pull request 7", self.gh()["comments"][0])
         self.assertNotIn("landed_open", reply)
 
+    def test_a_pull_request_merged_at_the_opening_commit_reports_evidence_only(self):
+        base = self.git(self.repo, "rev-parse", "origin/main")
+        self.pod("open", "--issue", "5", "--pr", "7")
+        self.pull_request(state="MERGED")
+        self.pod("record", "--met", "c1", "--why", "seen")
+        reply = self.pod("deliver")
+        self.assertEqual((reply["merged"], reply["state"]), (base, "closed"))
+        self.assertIn("not_landed", reply["ended"])
+        self.assertEqual((self.issue_state(), self.on_github()), ("OPEN", base))
+        self.assertIn("- [x] it works", self.gh()["issues"]["5"]["body"])
+        self.assertIn("it works (seen)", self.gh()["comments"][0])
+
+    def test_an_interrupted_observation_does_not_hide_a_pending_gate_status_merge(self):
+        self.pod("open", "--issue", "5")
+        head = self.recorded()
+        self.pull_request(state="MERGED")
+        self.land()
+        intent = {"kind": "effect", "effect": "merge", "phase": "intent", "head": head, "target": "main"}
+        with log.writer(log.path("acme--widgets", "issue-5")) as writer:
+            writer.append({**intent, "id": "m1", "performed_by": "another party", "pr": None})
+            self.assertIsNone(fold(writer.entries).pending_merge())
+            writer.append({**intent, "id": "m2", "pr": 7, "method": "squash", "gate_status": True})
+            self.assertEqual(fold(writer.entries).pending_merge()["id"], "m2")
+        self.assertEqual(self.pod("deliver")["state"], "closed")
+        state = fold(self.entries("issue-5"))
+        self.assertIsNone(state.effects["m1"]["outcome"])
+        self.assertTrue(state.merged(state.effects["m2"]))
+        self.assertIsNone(state.pending_merge())
+        self.assertEqual(self.gh().get("merge_attempts", 0), 0)
+
     def test_deliver_again_after_a_failed_issue_close(self):
         self.ready()
         self.set_gh(fail=["issue close"])
@@ -1136,6 +1211,89 @@ class ListingTests(EndingCase):
         self.pod("record", "--note", "going on")
         self.assertIn("folders", json.dumps(self.entries("issue-5")))
         self.assertEqual(self.pod("status", "--all"), before)
+
+    def test_only_the_open_job_fetches_when_a_closed_folder_also_needs_finishing(self):
+        other = self.worktree("other")
+        self.sits_in(other)
+        self.pod("open", "--text", "Earlier job", "-o", "earlier", cwd=other)
+        self.sits_in(self.repo)
+        self.pod("open", "--issue", "5")
+        commit = self.recorded(met=False)
+        self.reviewed(commit, "earlier")
+        self.drop("earlier", cwd=other)
+        self.git(self.main, "worktree", "lock", "--reason", LOCK, str(other))
+        self.land()
+        with patch.object(gitio, "fetch", wraps=gitio.fetch) as fetch, \
+                patch.object(gitio, "remote_branch", side_effect=AssertionError("remote")), \
+                patch.object(github, "gh", side_effect=AssertionError("gh")), \
+                patch.object(orca, "call", side_effect=AssertionError("orca")):
+            reply = self.pod("status", "--all", "--landed")
+        fetch.assert_called_once_with(self.repo, "origin", "main")
+        self.assertEqual(reply["unreadable"], [])
+        job, = reply["objectives"]
+        self.assertEqual((job["objective"], job["commit"]), ("issue-5", commit))
+        row, = reply["endings"]
+        self.assertEqual((row["objective"], row["folder"]), ("earlier", str(other)))
+
+    def test_worktree_list_errors_are_reported_only_inside_a_repository(self):
+        self.pod("open", "--issue", "5")
+        self.drop()
+        self.git(self.main, "worktree", "lock", "--reason", LOCK, str(self.repo))
+        run = subprocess.run
+        for code in ("git_failed", "git_unavailable"):
+            def fail(args, **kwargs):
+                if args[:3] == ["git", "worktree", "list"]:
+                    if code == "git_unavailable":
+                        raise subprocess.TimeoutExpired(args, 120)
+                    return subprocess.CompletedProcess(args, 128, b"", b"cannot list worktrees")
+                return run(args, **kwargs)
+
+            with self.subTest(code=code), patch.object(subprocess, "run", side_effect=fail):
+                reply = self.pod("status", "--all", "--landed")
+                self.assertEqual(reply["endings"], [])
+                self.assertEqual(reply["unreadable"], [{"objective": None, "repository": "acme--widgets", "problem": code}])
+                outside = self.pod("status", "--all", "--landed", cwd=self.tmp)
+                self.assertEqual((outside["unreadable"], outside["endings"]), ([], []))
+
+    def test_a_failed_tip_or_ancestry_read_after_fetch_is_not_a_landing_verdict(self):
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        git = gitio.git
+        for read in (("rev-parse", "--verify", "--quiet", "refs/heads/work^{commit}"), ("merge-base", "--is-ancestor")):
+            fetched = []
+
+            def fail(cwd, *args, **kwargs):
+                if args[:len(read)] == read:
+                    self.assertEqual(fetched, [0])
+                    return subprocess.CompletedProcess(args, 128, b"", b"read failed")
+                done = git(cwd, *args, **kwargs)
+                if args[0] == "fetch":
+                    fetched.append(done.returncode)
+                return done
+
+            with self.subTest(read=read), patch.object(gitio, "git", side_effect=fail):
+                reply = self.pod("status", "--all", "--landed")
+                self.assertEqual(reply["objectives"], [])
+                self.assertEqual(reply["unreadable"],
+                                 [{"objective": "issue-5", "repository": "acme--widgets", "problem": "git_failed"}])
+
+    def test_another_fetch_overwriting_fetch_head_cannot_make_work_look_landed(self):
+        self.pod("open", "--issue", "5")
+        work = self.recorded()
+        git = gitio.git
+
+        def interleave(cwd, *args, **kwargs):
+            done = git(cwd, *args, **kwargs)
+            if args[0] == "fetch":
+                self.assertEqual(done.returncode, 0)
+                self.git(cwd, "fetch", "-q", "origin", "work")
+            return done
+
+        with patch.object(gitio, "git", side_effect=interleave):
+            reply = self.pod("status", "--all", "--landed")
+        self.assertEqual(self.git(self.repo, "rev-parse", "FETCH_HEAD"), work)
+        self.assertEqual((reply["unreadable"], reply["objectives"]), ([], []))
 
     def test_what_cannot_be_read_is_listed_apart(self):
         self.pod("open", "--issue", "5")

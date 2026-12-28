@@ -3,7 +3,7 @@ its issue is closed, its GitHub branch deleted and the folder released. All that
 `close_out` preference. Whatever is in doubt stays as it is and is named.
 """
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import os
 from pathlib import Path
 import re
@@ -81,7 +81,8 @@ def _names(info: dict, source: dict) -> bool:
                for found in named)
 
 
-def _lock(root: Path, folders: list[str], listed: list[dict] | None = None, *, take: bool, preview=False) -> list[str] | None:
+def _lock(root: Path, folders: list[str], listed: list[dict] | None = None, *, take: bool, preview=False,
+          recheck: Path | None = None) -> list[str] | None:
     """Take or give back Pod's own lock, leaving other locks alone. A preview returns None if a write is needed."""
     said = []
     rows = {row["worktree"]: row.get("locked") for row in (listed or gitio.worktrees(root))[1:]}      # Git cannot lock the main checkout
@@ -95,6 +96,8 @@ def _lock(root: Path, folders: list[str], listed: list[dict] | None = None, *, t
                 return None
             gitio.git(root, "worktree", *(("lock", "--reason", LOCK) if take else ("unlock",)), folder)
             said.append(f"{folder} {'locked' if take else 'unlocked'}")
+            if recheck and _using(recheck, _inside(folder)):  # a criterion can reopen a job during unlock
+                said += _lock(root, [folder], take=True)
     return said
 
 
@@ -146,12 +149,13 @@ def finish(writer, target: Path, root: Path) -> dict:
     """Close the issue, delete the branch and, last, release the folders of an objective that ended. Never raises."""
     state, on, said, locks = fold(writer.entries), routefile.load().close_out, {}, []
     folders, root = state.objective.get("folders") or [], home(state, root)
-    if not on and not folders:
-        return {}
     reply = {}
     try:
         if on:
             _settle(writer, state, target, root, said, reply)
+        elif not folders and (state.objective.get("workspace_kind") == "folder" or not any(
+                row["worktree"] == state.objective["worktree"] and row.get("locked") == LOCK for row in gitio.worktrees(root))):
+            return {}
         if state.objective.get("workspace_kind") != "folder":
             folders = dict.fromkeys([state.objective["worktree"], *folders])
         for folder in folders:
@@ -161,7 +165,7 @@ def finish(writer, target: Path, root: Path) -> dict:
                     with log.checkout_lock(folder):
                         users = _using(target, _inside(folder))
                         if not users:
-                            locks += _lock(root, [folder], take=False)
+                            locks += _lock(root, [folder], take=False, recheck=target)
                 if users:
                     locks.append(f"{folder} is still used by {', '.join(users)}")
     except UNREADABLE as exc:                   # the merge or the drop stands
@@ -191,12 +195,11 @@ def _settle(writer, state: State, target: Path, root: Path, said: dict, reply: d
 
 
 def _settle_issue(writer, target: Path, reply: dict, *, close: bool) -> str:
-    """Report a Pod merge even if the branch moved on and the issue must stay open."""
+    """Report a recorded merge even if the branch moved on and the issue must stay open."""
     from .gate import _issue_updates, _update_issue, issue_owed
     state = fold(writer.entries)
     source = state.objective["source"]
-    merge = next((effect["intent"] for effect in reversed(state.merges()) if state.merged(effect)
-                  and (close or not effect["intent"].get("performed_by"))), None)
+    merge = next((effect["intent"] for effect in reversed(state.merges()) if state.merged(effect)), None)
     if not merge or (not close and (not state.closed or state.dropped)):
         return "not touched: nothing shows its work on the target"
     reply.update(_update_issue(writer, state, {"number": merge["pr"]} if merge.get("pr") else None))
@@ -270,8 +273,11 @@ def landed_open(cwd: Path, *, beside: Path | None = None) -> dict:
     try:
         locked = {r["worktree"]: () for r in gitio.worktrees(cwd) if r.get("locked") == LOCK} if not beside else {}
         namespace, slug = gitio.repository(cwd) if locked else (None, None)
-    except PodError:
-        locked = {}      # the host-wide listing also works outside Git
+    except PodError as exc:
+        locked = {}
+        with suppress(PodError):  # the host-wide listing also works outside Git
+            namespace, _ = gitio.repository(gitio.root(cwd))
+            unread.append({"objective": None, "repository": namespace, "problem": exc.code})
     for path in [path for path in log.every() if not beside or (path.parent == beside.parent and path != beside)]:
         state = None
         try:
