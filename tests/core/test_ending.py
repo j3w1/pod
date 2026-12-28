@@ -349,6 +349,53 @@ class LandedTests(EndingCase):
         (self.tmp / "away.git").rename(self.bare)
         self.assert_finished(self.drop()["ended"])
 
+    def test_a_target_fetch_timeout_counts_as_unreadable_and_names_next(self):
+        self.recorded()
+        self.land()
+        real_run = subprocess.run
+
+        def slow_fetch(args, *rest, **options):
+            if list(args[:2]) == ["git", "fetch"]:
+                raise subprocess.TimeoutExpired(args, options.get("timeout", 120))
+            return real_run(args, *rest, **options)
+
+        with patch.object(gitio.subprocess, "run", side_effect=slow_fetch):
+            reply = self.drop()
+        self.assertEqual(reply["state"], "dropped")
+        self.assertIn("target branch main could not be read", reply["ended"]["unfinished"])
+        self.assertIn("pod drop --objective issue-5", reply["next"])
+        self.assertEqual((self.locked(), self.issue_state(), bool(self.on_github())), (LOCK, "OPEN", True))
+        self.assert_finished(self.drop()["ended"])
+
+    def test_a_running_worker_keeps_its_folder_locked_and_branch_on_github_until_it_finishes(self):
+        self.recorded()
+        self.land()
+        started = self.pod("dispatch", "--role", "investigate", "--title", "look", "--spec", "Look.")
+        reply = self.drop()
+        self.assertEqual(reply["state"], "dropped")
+        self.assertEqual((self.locked(), bool(self.on_github())), (LOCK, True))
+        self.assertIn("worker a1", reply["ended"]["branch"])
+        self.assertIn("worker a1", reply["ended"]["lock"][0])
+        self.assertIn("pod drop --objective issue-5", reply["next"])
+        self.finish(started["task"], {"outcome": "succeeded", "summary": "done"})
+        again = self.drop()
+        self.assertEqual((again["ended"]["branch"], again["ended"]["lock"]), ("work deleted on GitHub", [f"{self.repo} unlocked"]))
+        self.assertEqual((self.locked(), self.on_github()), (None, ""))
+        self.assertNotIn("next", again)
+
+    def test_a_running_worker_keeps_its_folder_locked_even_when_close_out_is_off(self):
+        started = self.pod("dispatch", "--role", "investigate", "--title", "look", "--spec", "Look.")
+        self.write_routes(OFF)
+        reply = self.drop()
+        self.assertEqual(self.locked(), LOCK)
+        self.assertIn("worker a1", reply["ended"]["lock"][0])
+        self.assertIn("pod drop --objective issue-5", reply["next"])
+        self.finish(started["task"], {"outcome": "succeeded", "summary": "done"})
+        again = self.drop()
+        self.assertEqual(again["ended"]["lock"], [f"{self.repo} unlocked"])
+        self.assertIsNone(self.locked())
+        self.assertNotIn("next", again)
+
     def test_a_github_branch_that_moved_stays(self):
         self.recorded()
         self.land()
@@ -804,6 +851,64 @@ class DeliverTests(EndingCase):
         self.assertEqual((self.locked(), self.issue_state()), (LOCK, "OPEN"))
         self.assertEqual(self.pod("record", "--met", "c2", "--why", "it runs")["ended"]["issue"], "closed")
         self.assertIsNone(self.locked())
+
+    def test_a_target_fetch_timeout_when_record_closes_keeps_everything_and_names_next(self):
+        self.issue(5, "Make the widget", BODY + "- [ ] it runs\n")
+        self.pod("open", "--issue", "5")
+        self.pod("record", "--after-merge", "c2")
+        self.recorded()
+        self.pull_request()
+        self.set_gh(land=str(self.repo))
+        self.pod("deliver")
+        real_run = subprocess.run
+
+        def slow_fetch(args, *rest, **options):
+            if list(args[:2]) == ["git", "fetch"]:
+                raise subprocess.TimeoutExpired(args, options.get("timeout", 120))
+            return real_run(args, *rest, **options)
+
+        with patch.object(gitio.subprocess, "run", side_effect=slow_fetch):
+            reply = self.pod("record", "--met", "c2", "--why", "it runs")
+        self.assertIn("target branch main could not be read", reply["ended"]["unfinished"])
+        self.assertIn("pod record --objective issue-5", reply["next"])
+        self.assertEqual((self.locked(), self.issue_state(), bool(self.on_github())), (LOCK, "OPEN", True))
+        ended = self.pod("record", "-o", "issue-5", "--note", "finish")["ended"]
+        self.assertEqual((ended["issue"], ended["branch"], self.locked()), ("closed", "work deleted on GitHub", None))
+
+    def test_an_unreadable_issue_after_merge_does_not_stop_cleanup_or_unlock(self):
+        commit = self.ready()
+        started = self.pod("dispatch", "--role", "investigate", "--title", "look", "--spec", "Look.")
+        self.finish(started["task"], {"outcome": "succeeded", "summary": "done"})
+        self.write_routes(OFF)
+        self.set_gh(fail=["issue view"])
+        reply = self.pod("deliver")
+        self.assertEqual((reply["merged"], reply["state"]), (commit, "closed"))
+        self.assertIn("could not be read", reply["issue"])
+        self.assertEqual(reply["issue_owed"], ["the checklist edit", "the evidence comment"])
+        self.assertIn("pod deliver", reply["next"])
+        self.assertIn(started["dispatch"], reply["cleanup"]["released"])
+        self.assertEqual(reply["ended"], {"lock": [f"{self.repo} unlocked"]})
+        self.assertIsNone(self.locked())
+        self.set_gh(fail=[])
+        again = self.pod("deliver")
+        self.assertEqual(again["issue"], "checklist ticked, evidence commented")
+        self.assertNotIn("issue_owed", again)
+        self.assertEqual(self.gh()["merges"], 1)
+
+    def test_an_unreadable_issue_after_merge_with_close_out_still_runs_cleanup(self):
+        commit = self.ready()
+        started = self.pod("dispatch", "--role", "investigate", "--title", "look", "--spec", "Look.")
+        self.finish(started["task"], {"outcome": "succeeded", "summary": "done"})
+        self.set_gh(fail=["issue view"])
+        reply = self.pod("deliver")
+        self.assertEqual((reply["merged"], reply["state"]), (commit, "closed"))
+        self.assertEqual(reply["issue_owed"], ["the checklist edit", "the evidence comment"])
+        self.assertIn(started["dispatch"], reply["cleanup"]["released"])
+        self.assertEqual(self.locked(), LOCK)
+        self.assertIn("pod record --objective issue-5", reply["next"])
+        self.set_gh(fail=[])
+        ended = self.pod("record", "-o", "issue-5", "--note", "finish")["ended"]
+        self.assertEqual((ended["issue"], ended["branch"], self.locked()), ("closed", "work deleted on GitHub", None))
 
     def test_with_one_of_two_boxes_ticked_by_hand_a_delivery_ticks_the_other(self):
         body = "## Proof of Done\n- [ ] first\n- [ ] second\n"

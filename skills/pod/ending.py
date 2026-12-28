@@ -117,6 +117,36 @@ def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
     return {"lock": said} if said else {}
 
 
+def _running(state: State) -> dict[str, list[str]]:
+    """Folders where a worker of this objective is still running, keyed by folder path."""
+    run = state.objective.get("run")
+    rows = [row for row in state.assignments.values() if row.get("dispatch")]
+    if not run or not rows:
+        return {}
+    try:
+        workers = {row["dispatch"]: row for row in orca.workers(run)}
+    except PodError as exc:
+        if exc.code == "run_not_found":
+            return {}
+        raise
+    found: dict[str, list[str]] = {}
+    for row in rows:
+        worker = workers.get(row["dispatch"])
+        if not worker or not orca.live(worker):
+            continue
+        place = worker.get("worktree") or (
+            None if str(row.get("worktree") or "").startswith("new-") else (row.get("worktree") or state.objective.get("worktree"))
+        )
+        if place:
+            found.setdefault(str(Path(place)), []).append(f"worker {row['id']}")
+    return found
+
+
+def _retry(state: State) -> str:
+    return (f"run `pod {'drop' if state.dropped else 'record'} --objective {state.id} "
+            f"{'--why' if state.dropped else '--note'} …` to finish")
+
+
 def finish(writer, target: Path, root: Path) -> dict:
     """Close the issue, delete the branch and, last, release the folders of an objective that ended. Never raises."""
     state, on, said, locks = fold(writer.entries), routefile.load().close_out, {}, []
@@ -124,22 +154,24 @@ def finish(writer, target: Path, root: Path) -> dict:
     if not on and not folders:
         return {}
     try:
+        running, held = _running(state), False
         if on:
-            _settle(writer, state, target, root, said)
+            held = _settle(writer, state, target, root, said, running)
         for folder in folders:
-            users = _using(target, _inside(folder))
+            active = running.get(str(Path(folder)), [])
+            users = _using(target, _inside(folder)) + active
+            held = held or bool(active)
             locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
             if not users and _using(target, _inside(folder)):          # one opened here meanwhile
                 locks += _lock(root, [folder], take=True)
     except UNREADABLE as exc:                   # the merge or the drop stands
         return {"ended": {**said, "unfinished": f"{exc} The rest is left as it is, locks included."},
-                "next": f"run `pod {'drop' if state.dropped else 'record'} --objective {state.id} "
-                        f"{'--why' if state.dropped else '--note'} …` to finish"}
-    return {"ended": {**said, "lock": locks}}
+                "next": _retry(state)}
+    return {"ended": {**said, "lock": locks}, **({"next": _retry(state)} if held else {})}
 
 
-def _settle(writer, state: State, target: Path, root: Path, said: dict) -> None:
-    """The issue and the branch, each only when the work has landed and nothing else needs it."""
+def _settle(writer, state: State, target: Path, root: Path, said: dict, running: dict[str, list[str]]) -> bool:
+    """The issue and the branch, each only when the work has landed and nothing else needs it. Returns whether a running worker held the branch."""
     info, commit = state.objective, landed(root, state)
     if commit and not any(state.merged(effect) for effect in state.merges()):       # someone else delivered it
         both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
@@ -148,11 +180,14 @@ def _settle(writer, state: State, target: Path, root: Path, said: dict) -> None:
     if info["source"]["kind"] == "issue":
         said["issue"] = _close_issue(writer, target) if commit else "not touched: nothing shows its work on the target"
     if commit:
-        said["branch"] = _delete_branch(root, target, info, commit, said)
+        active = running.get(str(Path(info["worktree"])), []) if info.get("worktree") else []
+        said["branch"] = _delete_branch(root, target, info, commit, said, active)
         if str(root) == info["worktree"] and (ignored := gitio.ignored(root)):         # not the caller's own folder
             said["ignored"] = f"Git ignores in {root}: {', '.join(ignored)}. Delete only what you made yourself."
-    elif info.get("workspace_kind") != "folder":
+        return bool(active)
+    if info.get("workspace_kind") != "folder":
         said["not_landed"] = f"Nothing was deleted: branch {info.get('branch')} in {info.get('worktree')}."
+    return False
 
 
 def _close_issue(writer, target: Path) -> str:
@@ -191,11 +226,11 @@ def _close_issue(writer, target: Path) -> str:
     return "closed"
 
 
-def _delete_branch(root: Path, target: Path, info: dict, commit: str, said: dict) -> str:
+def _delete_branch(root: Path, target: Path, info: dict, commit: str, said: dict, active: list[str] = ()) -> str:
     """Delete the GitHub branch while it is at the landed commit and nothing else needs it, or say why it stays."""
     name, into, slug = info.get("branch"), info["target"], info.get("repository")
     users = _using(target, lambda other: _inside(info["worktree"])(other) or (
-        other.get("repository") == slug and name in (other.get("branch"), other.get("target"))))
+        other.get("repository") == slug and name in (other.get("branch"), other.get("target")))) + list(active)
     if not name or not slug or users:
         return f"{name} stays: " + (f"{', '.join(users)} still uses it or its folder" if users else "not a branch on GitHub")
     default, there = gitio.remote_branch(root, name)
