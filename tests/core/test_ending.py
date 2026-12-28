@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import fcntl
 import hashlib
 import io
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -1460,6 +1461,86 @@ class FinishTests(EndingCase):
 
     def test_a_drop_during_an_automatic_target_retry_releases_the_shared_lock(self):
         self.assert_released(self.retry_during_sibling_drop())
+
+    def test_an_issue_retry_does_not_claim_a_lock_already_returned(self):
+        self.landed_job()
+        self.set_gh(fail=["issue close"])
+        self.failed(self.drop()["ended"])
+        self.assertIsNone(self.locked())
+        self.set_gh(fail=[])
+        self.pod("open", "--text", "second", "-o", "second")
+        self.assertEqual(self.locked(), LOCK)
+        issue, = self.pod("status", "-o", "issue-5")["endings"]["due"]
+        self.assertEqual(issue["step"], "issue")
+        fetch = gitio.fetch
+
+        def during_fetch(*args, **kwargs):
+            dropped = commands.drop(self.repo, "second", why="finished")
+            self.assertEqual(dropped["ended"]["lock"], [f"{self.repo} unlocked"])
+            self.assertIsNone(self.locked())
+            return fetch(*args, **kwargs)
+
+        with patch.object(log, "now", return_value=issue["next_at"]), patch.object(gitio, "fetch", side_effect=during_fetch):
+            result = self.pod("record", "--finish")
+        self.assertEqual(result, {**EMPTY, "done": [{"objective": "issue-5", "repository": SLUG, "step": "issue"}]})
+        self.assertEqual((self.issue_state(), self.locked()), ("CLOSED", None))
+        self.assertEqual([e["phase"] for e in self.entries("issue-5") if e.get("step") == "lock"], ["intent", "outcome"])
+
+    def test_shared_folder_across_lock_and_target_attempts(self):
+        for name in ("first", "second"):
+            self.pod("open", "--text", name, "-o", name)
+        self.reviewed(self.commit({"work.txt": "change"}), "first")
+        first, second = (log.path("acme--widgets", name) for name in ("first", "second"))
+        opened = {path: path.read_bytes() for path in (first, second)}
+        head = self.git(self.main, "rev-parse", "main")
+
+        def attempt(ident, step, status, **fields):
+            if status == "none":
+                return []
+            effect = {"kind": "effect", "effect": "ending", "step": step, "id": ident, **fields}
+            rows = [{**effect, "phase": "intent"}]
+            if status != "intent":
+                rows.append({**effect, "phase": "outcome", "status": status,
+                             **({"error_class": "other"} if status == "failed" else {})})
+            return rows
+
+        def assert_after_drop(protected):
+            self.assertEqual(self.locked(), LOCK if protected else None)
+            if protected:
+                rows = ending.pending(first, self.repo, fold(log.read(first)))
+                self.assertIn("target", [row["step"] for row in rows])
+
+        def during_fetch(*args, **kwargs):
+            if timing == "ended during fetch":
+                commands.drop(self.repo, "second", why="finished")
+                assert_after_drop(lock != "done")
+            return head
+
+        cases = product(("none", "failed", "skipped", "done"), ("none", "intent", "failed", "done"),
+                        ("open", "ended before", "ended during fetch"))
+        for lock, target, timing in cases:
+            with self.subTest(lock=lock, target=target, timing=timing):
+                for path, data in opened.items():
+                    path.write_bytes(data)
+                ending._lock(self.repo, [str(self.repo)], take=True)
+                with log.writer(first) as writer:
+                    # A failed branch read makes the retry fetch even with a settled lock and target.
+                    writer.append({"kind": "objective", "dropped": True}, *attempt("e1", "branch", "failed"),
+                                  *attempt("e2", "lock", lock, folder=0, close_out=True), *attempt("e3", "target", target))
+                if timing == "ended before":
+                    protected = target in ("intent", "failed") and lock != "done"
+                    with log.writer(second) as writer:
+                        ending.append_closing(writer, {"kind": "objective", "dropped": True})
+                        planned = ending.pending(second, self.repo, fold(writer.entries))
+                        self.assertEqual(any(row["step"] == "lock" for row in planned), not protected)
+                        ending.finish(writer, second, self.repo)
+                    assert_after_drop(protected)
+                due = (datetime.fromisoformat(log.now()) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+                with patch.object(log, "now", return_value=due), patch.object(gitio, "fetch", side_effect=during_fetch) as fetch:
+                    result = ending.retry(self.repo, None)
+                fetch.assert_called_once()
+                self.assertEqual((result["due"], result["held"]), ([], []))
+                self.assertEqual(self.locked(), LOCK if timing == "open" else None)
 
     def test_named_target_retry_releases_a_shared_lock_after_five_unlock_failures(self):
         self.assert_released(self.retry_during_sibling_drop("-o", "issue-5", failures=5))

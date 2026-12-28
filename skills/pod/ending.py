@@ -99,17 +99,23 @@ def append_closing(writer, *entries):
     return writer.append(*entries)
 
 
-def _holds_folder(state: State) -> bool:
+def _held_folders(state: State) -> set[str]:
+    folders = state.objective.get("folders") or []
     if not state.closed:
-        return True
-    attempts = _history(state).get(("target", None))
-    return bool(attempts) and attempts[-1].get("status") != "done"
+        return {folder for folder in (state.objective.get("worktree"), *folders) if folder}
+    history = _history(state)
+    attempts = history.get(("target", None))
+    if not attempts or attempts[-1].get("status") == "done":
+        return set()
+    # A fresh target read cannot reclaim a lock this closure already returned.
+    return {folder for index, folder in enumerate(folders)
+            if history.get(("lock", index), [{}])[-1].get("status") != "done"}
 
 
 def _inside(folder: str):
     def uses(state):
         info = state.objective
-        return folder in (info.get("worktree"), *(info.get("folders") or [])) and _holds_folder(state)
+        return folder in (info.get("worktree"), *(info.get("folders") or [])) and folder in _held_folders(state)
     return uses
 
 
@@ -211,10 +217,10 @@ class _Scan:
 
     def update_holders(self, path, state):
         if state.entries:
-            held = _holds_folder(state)
+            held = _held_folders(state)
             for folder in (state.objective.get("worktree"), *(state.objective.get("folders") or [])):
                 users = self.used.setdefault(folder, set())
-                if held:
+                if folder in held:
                     users.add(path)
                 else:
                     users.discard(path)
@@ -502,11 +508,13 @@ def finish(writer, target: Path, root: Path, *, only=None, named=False, scan=Non
                     shared.append(f"{folder} is still used by {', '.join(users)}")
                 else:
                     locks.append((index, folder))
-            elif fetched and scan is not None:
+            elif fetched:
                 attempts = history.get(("lock", index), [])
-                if _complete(state, attempts, named) or not _free_lock(target, root, folder):
+                # A skipped unlock left the lock with a sibling that may have deferred to this fetch.
+                status = attempts[-1].get("status") if attempts else None
+                if status == "done" or not _free_lock(target, root, folder):
                     continue
-                if named or not attempts or _due(_schedule(state, attempts)):
+                if scan is None or named or not attempts or status == "skipped" or _due(_schedule(state, attempts)):
                     locks.append((index, folder))
                 else:
                     scan.used.pop(folder, None)  # Show the pause or hold even without a new outcome.
@@ -524,7 +532,7 @@ def finish(writer, target: Path, root: Path, *, only=None, named=False, scan=Non
             if "failed" in said:
                 said["unfinished"] = f"The target branch {info['target']} could not be read."
                 return reply
-            if said["lock"] or only is not None:  # A sibling may have ended during the fetch.
+            if only is not None or len(locks) < len(folders):  # A sibling may have ended during the fetch.
                 locks, said["lock"] = available_locks(fetched=True)
         if commit and not any(state.merged(effect) for effect in state.merges()):
             both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
