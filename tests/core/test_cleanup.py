@@ -250,7 +250,7 @@ class CleanupTests(CleanupCase):
         output = gate.deliver(self.repo, None)
         self.assertEqual((output["state"], self.gh()["merges"]), ("closed", 1))
         self.assertIn(f"worktree {place}: Orca did not remove it (worktree_remove_failed", output["cleanup"]["kept"][0])
-        self.assertIn("run `pod deliver` again to finish cleaning up; the delivery itself is unaffected", output["next"])
+        self.assertIn("run `pod deliver --objective issue-5` again to finish cleaning up; the delivery itself is unaffected", output["next"])
         self.assertTrue(place.exists())
         self.assertEqual(commands.listing()["objectives"], [])               # still closed
         self.set_orca(removal_fails=False)

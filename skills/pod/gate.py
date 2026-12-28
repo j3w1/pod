@@ -370,7 +370,7 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
             from .commands import _end_cleanup, _notify_closed
             _notify_closed(writer, state)
             result = {"objective": state.id, "state": "closed",
-                      **_end_cleanup(writer, target, root, state, again="pod deliver")}
+                      **_end_cleanup(writer, target, root, state, again=f"pod deliver --objective {state.id}")}
             closed = True
         else:
             _settle(writer, state)
@@ -458,12 +458,12 @@ def _report(writer, target: Path, root: Path, candidate: str, request: dict | No
     state = fold(writer.entries)
     result["state"] = "closed" if state.closed else "open"
     if state.closed:
-        tidied = cleanup.tidy(writer, root, state, target_head=target_head, again="pod deliver")
+        tidied = cleanup.tidy(writer, root, state, target_head=target_head, again=f"pod deliver --objective {state.id}")
         result.update({**tidied, **({"next": result.get("next") or tidied["next"]} if tidied.get("next") else {})})
         finished = ending.finish(writer, target, root)
         if result.get("issue_owed") and not any(issue_owed(fold(writer.entries))):
+            result.pop("issue", None)
             result.pop("issue_owed", None)
-            result["issue"] = "checklist ticked, evidence commented"
             if tidied.get("next"):
                 result["next"] = tidied["next"]
             else:

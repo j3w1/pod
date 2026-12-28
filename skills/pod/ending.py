@@ -63,10 +63,8 @@ def _using(target: Path, uses) -> list[str]:
     return found
 
 
-def _ended_using(target: Path, uses, folder: str | None) -> list[str]:
-    """Ended objectives matching `uses` that still have a running worker in `folder`."""
-    if not folder:
-        return []
+def _ended_using(target: Path, uses, folder: str | None = None) -> list[str]:
+    """Ended objectives matching `uses` that still have a running worker (in `folder`, or anywhere when `folder` is None)."""
     found = []
     for path in log.every():
         if path == target:
@@ -77,7 +75,9 @@ def _ended_using(target: Path, uses, folder: str | None) -> list[str]:
                 continue
             if any(not row.get("void") and (row.get("dispatch") or row.get("request")) and not state.result(row["id"])
                    for row in state.assignments.values()):
-                if workers := _running(state).get(str(Path(folder))):
+                active = _running(state)
+                workers = active.get(str(Path(folder))) if folder else list(dict.fromkeys(w for group in active.values() for w in group))
+                if workers:
                     found.append(f"{path.parent.name}/{path.stem} ({', '.join(workers)})")
         except UNREADABLE:
             continue
@@ -198,27 +198,36 @@ def _retry(state: State) -> str:
             f"{'--why' if state.dropped else '--note'} …` to finish")
 
 
+def _branch_uses(info: dict):
+    name, slug = info.get("branch"), info.get("repository")
+    return lambda other: _inside(info["worktree"])(other) or (
+        other.get("repository") == slug and name in (other.get("branch"), other.get("target")))
+
+
 def finish(writer, target: Path, root: Path) -> dict:
     """Close the issue, delete the branch and, last, release the folders of an objective that ended. Never raises."""
     state, on, said, locks = fold(writer.entries), routefile.load().close_out, {}, []
     folders, root = state.objective.get("folders") or [], home(state, root)
     if not on and not folders:
         return {}
+    held = False
     try:
         running = _running(state)
         if on:
             _settle(writer, state, target, root, said, running)
         for folder in folders:
-            users = _using(target, _inside(folder)) + _ended_using(target, _inside(folder), folder) + running.get(str(Path(folder)), [])
+            workers = _ended_using(target, _inside(folder), folder) + running.get(str(Path(folder)), [])
+            users = _using(target, _inside(folder)) + workers
+            held = held or bool(workers)
             locks += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
             if not users and _using(target, _inside(folder)):          # one opened here meanwhile
                 locks += _lock(root, [folder], take=True)
+        if "branch" in said and not held:
+            info = state.objective
+            held = bool(info.get("worktree") and running.get(str(Path(info["worktree"])))) or bool(_ended_using(target, _branch_uses(info)))
     except UNREADABLE as exc:                   # the merge or the drop stands
         return {"ended": {**said, "unfinished": f"{exc} The rest is left as it is, locks included."},
                 "next": _retry(state)}
-    held = any(running.get(str(Path(folder))) for folder in folders) or (
-        "branch" in said and bool(state.objective.get("worktree")) and bool(running.get(str(Path(state.objective["worktree"]))))
-    )
     return {"ended": {**said, "lock": locks}, **({"next": _retry(state)} if held else {})}
 
 
@@ -279,9 +288,8 @@ def _close_issue(writer, target: Path) -> str:
 def _delete_branch(root: Path, target: Path, info: dict, commit: str, said: dict, active: list[str] = ()) -> str:
     """Delete the GitHub branch while it is at the landed commit and nothing else needs it, or say why it stays."""
     name, into, slug = info.get("branch"), info["target"], info.get("repository")
-    uses = lambda other: _inside(info["worktree"])(other) or (
-        other.get("repository") == slug and name in (other.get("branch"), other.get("target")))
-    users = _using(target, uses) + _ended_using(target, uses, info.get("worktree")) + list(active)
+    uses = _branch_uses(info)
+    users = _using(target, uses) + _ended_using(target, uses) + list(active)
     if not name or not slug or users:
         return f"{name} stays: " + (f"{', '.join(users)} still uses it or its folder" if users else "not a branch on GitHub")
     default, there = gitio.remote_branch(root, name)

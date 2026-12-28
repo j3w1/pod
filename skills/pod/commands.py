@@ -3014,7 +3014,7 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
         if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
             _notify_closed(writer, after)
             result.update(_end_cleanup(writer, target, root, after,
-                                       again=f"pod record --objective {after.id} --note …" if folder(after) else "pod deliver"))
+                                       again=f"pod record --objective {after.id} --note …" if folder(after) else f"pod deliver --objective {after.id}"))
     if closed:
         overlays.evaluate()
     return result
@@ -3636,7 +3636,7 @@ def _end_cleanup(writer, target: Path, root: Path, state: State, *, again: str) 
                 "next": ending._retry(state)}
     tidied = cleanup.tidy(writer, root, state, target_head=head, again=again)
     finished = ending.finish(writer, target, root)
-    return {**tidied, **finished, **({"next": tidied.get("next") or finished["next"]} if finished.get("next") else {})}
+    return {**tidied, **finished}
 
 
 def _folder_logs(objective: str, *, besides: Path | None = None) -> list[Path]:

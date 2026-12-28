@@ -443,10 +443,31 @@ class LandedTests(EndingCase):
         self.assertEqual((self.locked(), bool(self.on_github())), (LOCK, True))
         self.assertIn("acme--widgets/issue-5 (worker a1)", reply["ended"]["branch"])
         self.assertIn("acme--widgets/issue-5 (worker a1)", reply["ended"]["lock"][0])
+        self.assertIn("pod drop --objective two", reply["next"])
         self.finish(started["task"], {"outcome": "succeeded", "summary": "done"})
         again = self.drop("two")
         self.assertEqual((again["ended"]["branch"], again["ended"]["lock"]), ("work deleted on GitHub", [f"{self.repo} unlocked"]))
         self.assertEqual((self.locked(), self.on_github()), (None, ""))
+        self.assertNotIn("next", again)
+
+    def test_a_running_worker_of_an_ended_job_targeting_this_branch_from_another_folder_keeps_the_branch(self):
+        self.recorded()
+        self.land()
+        other = self.worktree("other")
+        self.sits_in(other)
+        self.pod("open", "--text", "Based on work", "--objective", "child", "--target", "work", cwd=other)
+        started = self.pod("dispatch", "-o", "child", "--role", "investigate", "--title", "look", "--spec", "Look.", cwd=other)
+        self.drop("child", cwd=other)
+        self.sits_in(self.repo)
+        reply = self.drop("issue-5")
+        self.assertEqual((self.locked(), bool(self.on_github())), (None, True))
+        self.assertIn("acme--widgets/child (worker a1)", reply["ended"]["branch"])
+        self.assertIn("pod drop --objective issue-5", reply["next"])
+        self.finish(started["task"], {"outcome": "succeeded", "summary": "done"})
+        again = self.drop("issue-5")
+        self.assertEqual(again["ended"]["branch"], "work deleted on GitHub")
+        self.assertEqual(self.on_github(), "")
+        self.assertNotIn("next", again)
 
     def test_path_and_id_worktree_selectors_hold_right_folders_when_orca_is_unavailable(self):
         seat = self.worktree("seat")
@@ -584,10 +605,31 @@ class LandedTests(EndingCase):
         self.assertEqual((self.locked(), bool(self.on_github())), (LOCK, True))
         self.assertIn("acme--widgets/issue-5 (worker a1)", reply["ended"]["branch"])
         self.assertIn("acme--widgets/issue-5 (worker a1)", reply["ended"]["lock"][0])
+        self.assertIn("pod drop --objective two", reply["next"])
         self.finish(started["task"], {"outcome": "succeeded", "summary": "done"})
         again = self.drop("two")
         self.assertEqual((again["ended"]["branch"], again["ended"]["lock"]), ("work deleted on GitHub", [f"{self.repo} unlocked"]))
         self.assertEqual((self.locked(), self.on_github()), (None, ""))
+        self.assertNotIn("next", again)
+
+    def test_a_running_worker_of_an_ended_job_targeting_this_branch_from_another_folder_keeps_the_branch(self):
+        self.recorded()
+        self.land()
+        other = self.worktree("other")
+        self.sits_in(other)
+        self.pod("open", "--text", "Based on work", "--objective", "child", "--target", "work", cwd=other)
+        started = self.pod("dispatch", "-o", "child", "--role", "investigate", "--title", "look", "--spec", "Look.", cwd=other)
+        self.drop("child", cwd=other)
+        self.sits_in(self.repo)
+        reply = self.drop("issue-5")
+        self.assertEqual((self.locked(), bool(self.on_github())), (None, True))
+        self.assertIn("acme--widgets/child (worker a1)", reply["ended"]["branch"])
+        self.assertIn("pod drop --objective issue-5", reply["next"])
+        self.finish(started["task"], {"outcome": "succeeded", "summary": "done"})
+        again = self.drop("issue-5")
+        self.assertEqual(again["ended"]["branch"], "work deleted on GitHub")
+        self.assertEqual(self.on_github(), "")
+        self.assertNotIn("next", again)
 
     def test_path_and_id_worktree_selectors_hold_right_folders_when_orca_is_unavailable(self):
         seat = self.worktree("seat")
@@ -1186,9 +1228,29 @@ class DeliverTests(EndingCase):
         with patch.object(github, "issue", side_effect=flaky_issue):
             reply = self.pod("deliver")
         self.assertEqual((reply["merged"], reply["state"], reply["ended"]["issue"]), (commit, "closed", "closed"))
+        self.assertNotIn("issue", reply)
         self.assertNotIn("issue_owed", reply)
         self.assertNotIn("next", reply)
         self.assertIsNone(self.locked())
+
+    def test_a_failed_cleanup_and_ending_name_their_own_objective_when_another_is_open(self):
+        self.issue(5, "Make the widget", BODY + "- [ ] it runs\n")
+        self.pod("open", "--issue", "5")
+        self.pod("record", "--after-merge", "c2")
+        self.recorded()
+        self.pull_request()
+        self.set_gh(land=str(self.repo))
+        self.pod("deliver")
+        started = self.pod("dispatch", "-o", "issue-5", "--role", "investigate", "--title", "look", "--spec", "Look.")
+        self.finish(started["task"], {"outcome": "succeeded", "summary": "done"})
+        self.pod("open", "--text", "Next job", "--objective", "two")
+        with patch.object(orca, "workers", side_effect=PodError("orca_unknown", "Orca unreachable")):
+            reply = self.pod("record", "-o", "issue-5", "--met", "c2", "--why", "it runs")
+        self.assertIn("pod record --objective issue-5", reply["next"])
+        self.set_gh(fail=[])
+        again = self.pod("record", "-o", "issue-5", "--note", "finish")
+        self.assertEqual(again["ended"]["issue"], "closed")
+        self.assertIn(started["dispatch"], again["cleanup"]["released"])
 
     def test_with_one_of_two_boxes_ticked_by_hand_a_delivery_ticks_the_other(self):
         body = "## Proof of Done\n- [ ] first\n- [ ] second\n"
