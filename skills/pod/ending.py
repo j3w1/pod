@@ -74,13 +74,29 @@ def landed(root: Path, state: State, heads: dict | None = None, *, checkout: Pat
 
 
 @contextmanager
-def branch_locks(root: Path | None, worktree: str | None = None):
+def branch_locks(root: Path | None, *folders: str | None):
     """Serialize branch claims and deletion across linked checkouts, in resolved path order."""
     with ExitStack() as locks:
         if root is not None:
-            for path in sorted({gitio.main_checkout(root).resolve(), Path(worktree or root).resolve()}):
+            checkouts = (root, gitio.main_checkout(root), *folders)
+            for path in sorted({Path(item).resolve() for item in checkouts if item}):
                 locks.enter_context(log.checkout_lock(path))
         yield
+
+
+def append_closing(writer, *entries):
+    """Publish a new closure and its target intent together, before even the worker cleanup fetch."""
+    if not any(e["kind"] == "criterion" or e.get("dropped") or e.get("effect") == "merge" for e in entries):
+        return writer.append(*entries)
+    state = fold(writer.entries)
+    if not state.closed and state.objective.get("workspace_kind") != "folder" and routefile.load().close_out:
+        for n, entry in enumerate(entries, len(writer.entries)):
+            apply(state, {"n": n, "at": None, **entry})
+        if state.closed and recorded(state):
+            intent = {"kind": "effect", "effect": "ending", "phase": "intent", "step": "target",
+                      "id": state.next_id("e", state.effects)}
+            return writer.append(*entries, intent)[:-1]
+    return writer.append(*entries)
 
 
 def _holds_folder(state: State) -> bool:
@@ -187,13 +203,21 @@ class _Scan:
                 continue
             try:
                 state = fold(log.read(path))
-                if state.entries and _holds_folder(state):
-                    for folder in (state.objective.get("worktree"), *(state.objective.get("folders") or [])):
-                        self.used.setdefault(folder, set()).add(path)
+                self.update_holders(path, state)
                 if repository is None or path.parent.name == repository:
                     self.states[path] = state
             except UNREADABLE as exc:
                 self.unreadable[path] = exc
+
+    def update_holders(self, path, state):
+        if state.entries:
+            held = _holds_folder(state)
+            for folder in (state.objective.get("worktree"), *(state.objective.get("folders") or [])):
+                users = self.used.setdefault(folder, set())
+                if held:
+                    users.add(path)
+                else:
+                    users.discard(path)
 
     def listing(self, target, state, root):
         """Share one Git listing among all linked worktrees of the same checkout."""
@@ -216,19 +240,24 @@ class _Scan:
         return self.checkouts[namespace, own]
 
 
-def _history(state: State) -> dict:
-    """Only steps from the most recent closure count. Issue evidence spans closures."""
-    endings = [effect for effect in state.effects.values() if effect["intent"]["effect"] == "ending"]
-    if not endings:
-        return {}
-    replay, closed, closed_at = State(), False, 0
+def closures(state: State):
+    """Entry numbers where the objective became closed, even with close_out off."""
+    replay, closed = State(), False
     for entry in state.entries:
         apply(replay, entry)
         if entry["kind"] in ("objective", "criterion") or entry.get("effect") == "merge":
             now = replay.closed
             if now and not closed:
-                closed_at = entry["n"]
+                yield entry["n"]
             closed = now
+
+
+def _history(state: State) -> dict:
+    """Only steps from the most recent closure count. Issue evidence spans closures."""
+    endings = [effect for effect in state.effects.values() if effect["intent"]["effect"] == "ending"]
+    if not endings:
+        return {}
+    closed_at = max(closures(state), default=0)
     history = {}
     for effect in endings:
         intent = effect["intent"]
@@ -248,6 +277,9 @@ def _complete(state, attempts, named=False):
     status = last.get("status")
     if last.get("step") == "issue" and status in ("done", "skipped") and not state.dropped:
         from .gate import issue_owed
+        if status == "skipped" and not any(e["kind"] == "criterion" and e.get("state") == "met"
+                                           for e in state.entries[last["n"] + 1:]):
+            return not named
         if any(issue_owed(state)):  # a dropped criterion can be proved without reopening
             return False
     return status == "done" or (status == "skipped" and not named)
@@ -258,6 +290,10 @@ def _lock_only(history):
     # attempt could only have been written with close_out off.
     return bool(history) and all(step == "lock" and not attempts[0].get("close_out")
                                  for (step, _), attempts in history.items())
+
+
+def closes_issue(state: State) -> bool:
+    return state.closed and routefile.load().close_out and not _lock_only(_history(state))
 
 
 def pending(target: Path, root: Path, state: State, *, named=False, scan=None, behind_target=False) -> list[dict]:
@@ -379,8 +415,11 @@ def retry(cwd: Path, objective: str | None) -> dict:
                     before = len(writer.entries)
                     finish(writer, target, root, only=due)
                     done.extend(_row(target, state, e["step"], e.get("folder")) for e in writer.entries[before:]
-                                if e.get("effect") == "ending" and e.get("status") in ("done", "skipped"))
-                    missing = pending(target, root, fold(writer.entries), scan=scan)
+                                if e.get("effect") == "ending" and e.get("status") in ("done", "skipped")
+                                and (e["step"], e.get("folder")) in due)
+                    state = scan.states[target] = fold(writer.entries)
+                    scan.update_holders(target, state)
+                    missing = pending(target, root, state, scan=scan)
                 elif due:
                     remaining = 0
                 else:
@@ -408,30 +447,26 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
     @contextmanager
     def attempt(step, folder=None):
         prior = history.get((step, folder), [])
-        # A target read has no side effect. Record only a failure or recovery.
-        record = step != "target" or (bool(prior) and not _complete(state, prior))
         latest = fold(writer.entries)
         effect = {"kind": "effect", "effect": "ending", "step": step, "id": latest.next_id("e", latest.effects)}
         if folder is not None:
             effect["folder"] = folder
             effect["close_out"] = on
-        if record:
+        if step == "target" and prior and prior[-1]["phase"] == "intent":
+            effect["id"] = prior[-1]["id"]
+        else:
             writer.append({**effect, "phase": "intent"})
         outcome = {"status": "done"}
         try:
             yield outcome
         except UNREADABLE as exc:
-            if step == "target" and not record:
-                writer.append({**effect, "phase": "intent"})
-                record = True
             failure = {"step": step, **github.classify(exc).detail()}
             if sum(a.get("status") == "failed" for a in prior) >= len(PAUSES):
                 failure.setdefault("reason", "five failures")
             outcome.update(status="failed", **failure)
             said.setdefault("failed", []).append(failure)
             reply["next"] = f"run `pod record --finish --objective {state.id}` to finish"
-        if record:
-            writer.append({**effect, "phase": "outcome", **outcome})
+        writer.append({**effect, "phase": "outcome", **outcome})
 
     do_issue = info["source"]["kind"] == "issue" and wanted("issue")
     do_branch = wanted("branch")
@@ -448,8 +483,10 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
             else:
                 locks.append((index, folder))
     if on and (do_issue or do_branch or locks or (("target", None) in history and wanted("target"))):
-        with attempt("target"):
-            commit = landed(root, state)
+        commit = None
+        if info.get("workspace_kind") != "folder" and recorded(state):
+            with attempt("target"):
+                commit = landed(root, state)
         if "failed" in said:
             said["unfinished"] = f"The target branch {info['target']} could not be read."
             return reply

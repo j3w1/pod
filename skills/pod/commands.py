@@ -2883,7 +2883,12 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
             # Recheck ownership after waiting for the checkout locks. A queued check
             # also needs the same Run binding before it can start its command.
             locks.close()
-            checkout_locks.enter_context(ending.branch_locks(root) if claims_branch else log.checkout_lock(root))
+            if claims_branch:
+                info = state.objective
+                folders = [info.get("worktree"), *(info.get("folders") or [])] if state.closed else []
+                checkout_locks.enter_context(ending.branch_locks(root, *folders))
+            else:
+                checkout_locks.enter_context(log.checkout_lock(root))
             locks.enter_context(_run_locks(run))
             owner = _run_binding_snapshot(_require_owner(state))
             if given.get("check") and owner != before_owner:
@@ -3014,8 +3019,8 @@ def record(cwd: Path, objective: str | None, **given) -> dict:
                                 fix=f'ask j3w1 or the Director, then repeat `pod record --objective {state.id} … --words "<j3w1\'s or the Director\'s words>"`',
                             )
                         entry.update(seat_words)
-        writer.append(*entries)
-        result = {"recorded": done, "entries": [row["n"] for row in writer.entries[-len(entries):]]}
+        written = ending.append_closing(writer, *entries)
+        result = {"recorded": done, "entries": [row["n"] for row in written]}
         after = fold(writer.entries)
         closed = after.closed
         if closed:           # its last criterion is met: tidy now, and again on any later record or deliver
@@ -3380,6 +3385,8 @@ def now(cwd: Path, objective: str | None, reply: dict) -> str:
         if ending.pending(target, root, state):
             return f"{'dropped' if state.dropped else 'closed'}; next: `pod record --finish --objective {state.id}`"
         owed = not state.dropped and any(gates.issue_owed(state))
+        if owed and any(row["step"] == "issue" for row in ending.pending(target, root, state, named=True)):
+            return f"closed. Once the work lands, run `pod record --finish --objective {state.id}`"
         return "dropped" if state.dropped else "closed" + (
             "; next: `pod deliver`, which updates the issue with what was proved since" if owed else "")
     waits = _format_waits(_waits(state))
@@ -3800,8 +3807,7 @@ def drop(cwd: Path, objective: str | None, *, why: str, words: str | None = None
                 fix=f'ask j3w1 or the Director, then run `pod drop --objective {state.id} --why "…" --words "<j3w1\'s or the Director\'s words>"`',
             )
         if not state.dropped:
-            writer.append({"kind": "objective", "dropped": True, "why": why,
-                           **proof, **seat_words})
+            ending.append_closing(writer, {"kind": "objective", "dropped": True, "why": why, **proof, **seat_words})
             state = fold(writer.entries)
         result = {"objective": state.id, "state": "dropped"}
         if "run_gone" in proof:

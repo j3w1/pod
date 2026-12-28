@@ -148,7 +148,8 @@ def _settle(writer, state: State, request: dict | None, candidate: str) -> dict 
     asked = request if request and request["number"] == pending.get("pr") else (
         github.pull_request(state.objective["repository"], str(pending["pr"])) if pending.get("pr") else None)
     if _merged_at(asked, pending["head"], state.objective["target"]):
-        writer.append(_outcome(pending["id"], True, "pull request merged", merge_commit=(asked.get("mergeCommit") or {}).get("oid")))
+        ending.append_closing(writer, _outcome(pending["id"], True, "pull request merged",
+                                               merge_commit=(asked.get("mergeCommit") or {}).get("oid")))
         return None
     if asked is None:
         raise PodError("merge_unknown", "A merge was asked for and its pull request cannot be read now.",
@@ -205,10 +206,11 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                 landed = _merged_at(request, candidate, info["target"])
                 if landed or _on_target(root, state, candidate, verdict["target_head"]):
                     ident = state.next_id("m", state.effects)
-                    writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
-                                   "pr": request and request["number"], "target": info["target"], "performed_by": "another party"},
-                                  _outcome(ident, True, "pull request merged" if landed else f"candidate is on {info['target']}",
-                                           merge_commit=((request or {}).get("mergeCommit") or {}).get("oid") if landed else None))
+                    ending.append_closing(
+                        writer, {"kind": "effect", "effect": "merge", "phase": "intent", "id": ident, "head": candidate,
+                                 "pr": request and request["number"], "target": info["target"], "performed_by": "another party"},
+                        _outcome(ident, True, "pull request merged" if landed else f"candidate is on {info['target']}",
+                                 merge_commit=((request or {}).get("mergeCommit") or {}).get("oid") if landed else None))
                     delivered = True
             if delivered:
                 result = _report(writer, root, candidate, request, verdict["target_head"])
@@ -238,7 +240,8 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
                                        fix="resolve what GitHub reported, then run `pod deliver` again")
                     raise PodError("merge_unknown", "The merge was requested and its outcome could not be read.",
                                    fix="run `pod deliver` again; it reads GitHub first and never merges twice")
-                writer.append(_outcome(ident, True, "pull request merged", merge_commit=(after.get("mergeCommit") or {}).get("oid")))
+                ending.append_closing(writer, _outcome(ident, True, "pull request merged",
+                                                       merge_commit=(after.get("mergeCommit") or {}).get("oid")))
                 result = {"merge_commit": (after.get("mergeCommit") or {}).get("oid"),
                           **_report(writer, root, candidate, after, verdict["target_head"])}
                 closed = result.get("state") == "closed"
@@ -260,7 +263,7 @@ def _report(writer, root: Path, candidate: str, request: dict | None, target_hea
         from .commands import _notify_closed
         _notify_closed(writer, state)
     result = {"objective": state.id, "merged": candidate}
-    if not state.closed or not routefile.load().close_out:  # otherwise finish owns this pass's only issue attempt
+    if not ending.closes_issue(state):  # otherwise finish owns this pass's only issue attempt
         result.update(_update_issue(writer, state, request))
     result["state"] = "closed" if state.closed else "open"
     if state.closed:
@@ -295,7 +298,7 @@ def _issue_work(state: State):
     met = [row for row in state.criteria.values() if row["state"] == "met"]
     attempted = {ident for effect in state.effects.values() for ident in effect["intent"].get("tick", [])}
     unticked = [row for row in met if row["id"] not in ticked]
-    first_end = next((e["n"] for e in state.entries if e.get("effect") == "ending"), len(state.entries))
+    first_end = next(ending.closures(state), len(state.entries))
     added = {e["id"] for e in state.entries if e["kind"] == "criterion" and "text" in e and e["n"] > first_end}
     return ([row for row in unticked if "line" in row or row["id"] in attempted],
             [row for row in met if row["id"] not in commented],
