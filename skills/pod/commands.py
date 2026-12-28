@@ -3632,10 +3632,15 @@ def _notify_closed(writer, state: State, *, left: str | None = None) -> None:
 
 
 def _target_head(root: Path, state: State) -> str | None:
-    if folder(state):
+    if folder(state) or not any(row.get("dispatch") for row in state.assignments.values()):
         return None
     target = state.objective["target"]
-    return gitio.fetch(root, "origin", target) or gitio.known(root, f"origin/{target}") or gitio.known(root, target)
+    try:
+        return gitio.fetch(root, "origin", target) or gitio.known(root, f"origin/{target}") or gitio.known(root, target)
+    except PodError as exc:
+        if exc.code not in ("git_failed", "git_unavailable"):
+            raise
+        return None
 
 
 def _folder_logs(objective: str, *, besides: Path | None = None) -> list[Path]:

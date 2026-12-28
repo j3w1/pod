@@ -18,7 +18,7 @@ def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProces
         raise PodError("git_unavailable", f"git {args[0]} did not complete: {exc}", fix="check the repository and retry") from exc
     if check and done.returncode != 0:
         raise PodError("git_failed", f"git {' '.join(args)}: {done.stderr.decode(errors='replace').strip()[:300]}",
-                       fix="resolve the Git error and retry")
+                       detail={"exit_code": done.returncode}, fix="resolve the Git error and retry")
     return done
 
 
@@ -91,11 +91,11 @@ def dirty(cwd: Path, *, untracked: bool = True) -> list[str]:
     return [item[3:] for item in out.split("\0") if item]
 
 
-def fetch(cwd: Path, remote: str, name: str) -> str | None:
-    """Bring the remote branch up to date and return its commit; None when it cannot be read."""
-    if git(cwd, "fetch", "--quiet", "--no-tags", remote, name, check=False).returncode != 0:
+def fetch(cwd: Path, remote: str, name: str, *, check: bool = False) -> str | None:
+    """Return the fetched commit, preserving Git failures when the caller needs their exit codes."""
+    if git(cwd, "fetch", "--quiet", "--no-tags", remote, name, check=check).returncode != 0:
         return None
-    done = git(cwd, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}", check=False)
+    done = git(cwd, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}", check=check)
     return done.stdout.decode().strip() or None
 
 

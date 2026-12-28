@@ -12,7 +12,7 @@ import time
 
 from . import github, gitio, issue, log, orca, routefile
 from .errors import PodError
-from .state import State, fold
+from .state import State, apply, fold
 
 LOCK = "Pod job open"
 UNREADABLE = (PodError, OSError, KeyError, TypeError, ValueError)      # a log, or an answer, that is not what it should be
@@ -27,30 +27,41 @@ def recorded(state: State) -> list[str]:
     return [commit for _, commit in sorted(rows, key=lambda row: row[0]) if commit and commit != state.objective.get("base")]
 
 
-def home(state: State, root: Path) -> Path:
+def _same_repo(info, slug):
+    return (info.get("repository") or "").lower() == (slug or "").lower()
+
+
+def home(state: State, root: Path, namespace: str | None = None) -> Path:
     """Use the caller's checkout if the original folder is gone or has changed repositories."""
     own = Path(state.objective.get("worktree") or root)
     if own == root or not own.is_dir():
         return root
     try:
-        return own if gitio.repository(own)[1] == state.objective.get("repository") else root
+        repository, slug = gitio.repository(own)
+        if not slug and repository != (namespace or gitio.repository(root)[0]):
+            return root
+        return own if _same_repo(state.objective, slug) else root
     except PodError:
         return root
 
 
-def landed(root: Path, state: State, heads: dict | None = None) -> str | None:
+def landed(root: Path, state: State, heads: dict | None = None, *, checkout: Path | None = None) -> str | None:
     """The recorded commit whose work is on the target now, or None; a branch that went on has not landed. `heads` caches fetches."""
     commits, info, heads = recorded(state), state.objective, {} if heads is None else heads
     if not commits or info.get("workspace_kind") == "folder":
         return None
-    root = home(state, root)
-    key = (gitio.main_checkout(root), info["target"])
+    if checkout is None:
+        root = home(state, root)
+    key = (checkout or root, info["target"])
+    detail = None
     try:
-        head = heads[key] = heads[key] if key in heads else gitio.fetch(root, "origin", info["target"])
-    except PodError:
-        head = None
+        head = heads[key] = heads[key] if key in heads else gitio.fetch(root, "origin", info["target"], check=True)
+    except PodError as exc:
+        detail = exc.detail
+        head = heads[key] = None
     if not head:
-        raise PodError("target_unreadable", f"The target branch {info['target']} could not be read.", fix="retry when it can be fetched")
+        raise PodError("target_unreadable", f"The target branch {info['target']} could not be read.", detail,
+                       fix="retry when it can be fetched")
     tip = gitio.known(root, f"refs/heads/{info.get('branch') or ''}")
     if any(state.merged(effect) and effect["intent"].get("target") == info["target"]
            and effect["intent"]["head"] == commits[-1] for effect in state.merges()):
@@ -144,12 +155,64 @@ def hold(cwd: Path, objective: str | None, arrived: bool) -> dict:
 PAUSES = (10, 60, 360, 1440)
 
 
+class _Scan:
+    """One local planning pass. Never use its observations to authorize a push or unlock."""
+
+    def __init__(self, repository=None, *, beside=None):
+        self.states, self.unreadable, self.used = {}, {}, set()
+        self.checkouts = {}
+        self.on = routefile.load().close_out
+        for path in log.every():
+            if beside and (path.parent != beside.parent or path == beside):
+                continue
+            try:
+                state = fold(log.read(path))
+                if state.entries and not state.closed:
+                    self.used.add(state.objective.get("worktree"))
+                    self.used.update(state.objective.get("folders") or [])
+                if repository is None or path.parent.name == repository:
+                    self.states[path] = state
+            except UNREADABLE as exc:
+                self.unreadable[path] = exc
+
+    def listing(self, target, state, root):
+        """Share one Git listing among all linked worktrees of the same checkout."""
+        own = Path(state.objective.get("worktree") or root)
+        namespace = target.parent.name
+        if (namespace, own) in self.checkouts:
+            return self.checkouts[namespace, own]
+        folder = home(state, root, namespace)
+        if (namespace, folder) not in self.checkouts:
+            try:
+                listed = gitio.worktrees(folder)
+                held = {row["worktree"] for row in listed[1:] if row.get("locked") == LOCK}
+                main = Path(listed[0]["worktree"]) if listed else folder
+                for row in listed:
+                    self.checkouts[namespace, Path(row["worktree"])] = main, held
+                self.checkouts[namespace, folder] = main, held
+            except UNREADABLE:
+                self.checkouts[namespace, folder] = folder, None
+        self.checkouts[namespace, own] = self.checkouts[namespace, folder]
+        return self.checkouts[namespace, own]
+
+
 def _history(state: State) -> dict:
-    """Each folder has its own step, identified by its position in the objective's folders."""
+    """Only steps from the most recent closure count. Issue evidence spans closures."""
+    endings = [effect for effect in state.effects.values() if effect["intent"]["effect"] == "ending"]
+    if not endings:
+        return {}
+    replay, closed, closed_at = State(), False, 0
+    for entry in state.entries:
+        apply(replay, entry)
+        if entry["kind"] in ("objective", "criterion") or entry.get("effect") == "merge":
+            now = replay.closed
+            if now and not closed:
+                closed_at = entry["n"]
+            closed = now
     history = {}
-    for effect in state.effects.values():
+    for effect in endings:
         intent = effect["intent"]
-        if intent["effect"] == "ending":
+        if intent["n"] >= closed_at:
             key = (intent["step"], intent.get("folder"))
             history.setdefault(key, []).append(effect["outcome"] or intent)
     return history
@@ -160,35 +223,47 @@ def _row(target, state, step, folder=None):
             "step": step, **({"folder": folder} if folder is not None else {})}
 
 
-def _complete(attempts):
-    return bool(attempts) and attempts[-1].get("status") in ("done", "skipped")
+def _complete(attempts, named=False):
+    status = attempts[-1].get("status") if attempts else None
+    return status == "done" or (status == "skipped" and not named)
 
 
-def pending(target: Path, root: Path, state: State, *, named=False) -> list[dict]:
-    """Derive unfinished steps locally. A lock is the only automatic way into a pre-ending log."""
+def _lock_only(history):
+    # Before the preference was recorded, a lock with no preceding issue or branch
+    # attempt could only have been written with close_out off.
+    return bool(history) and all(step == "lock" and not attempts[0].get("close_out")
+                                 for (step, _), attempts in history.items())
+
+
+def pending(target: Path, root: Path, state: State, *, named=False, scan=None, behind_target=False) -> list[dict]:
+    """Derive unfinished steps locally. Both retry modes require history or a free Pod lock."""
     info = state.objective
     if not state.entries or not state.closed or info.get("workspace_kind") == "folder":
         return []
     history, folders = _history(state), info.get("folders") or []
-    locks = [("lock", i) for i in range(len(folders)) if not _complete(history.get(("lock", i)))]
-    if not named and locks:
-        try:
-            held = {r["worktree"] for r in gitio.worktrees(home(state, root))[1:] if r.get("locked") == LOCK}
-        except UNREADABLE:
-            held = set()
-        locks = [key for key in locks if key in history or folders[key[1]] in held]
-    free = [key for key in locks if not _using(target, _inside(folders[key[1]]))]
-    if not named and not free and (locks or not history):
+    locks = [("lock", i) for i in range(len(folders)) if not _complete(history.get(("lock", i)), named)]
+    if locks:
+        scan = scan or _Scan(target.parent.name)
+        _, held = scan.listing(target, state, root)
+        locks = [key for key in locks if not scan.unreadable and folders[key[1]] not in scan.used
+                 and (key in history or (held and folders[key[1]] in held))]
+    if not locks and not history:
         return []
-    steps = [("branch", None)] if routefile.load().close_out else []
-    if steps and info["source"]["kind"] == "issue":
-        steps.insert(0, ("issue", None))
-    if steps and ("target", None) in history:
-        steps.insert(0, ("target", None))
+    on = scan.on if scan else routefile.load().close_out
+    remote = on and not _lock_only(history)
+    steps = []
+    if ("target", None) in history:
+        steps.append(("target", None))
+    if (remote and info["source"]["kind"] == "issue") or ("issue", None) in history:
+        steps.append(("issue", None))
+    if remote or ("branch", None) in history:
+        steps.append(("branch", None))
     rows = []
-    for key in steps + free:
+    for key in steps + locks:
         attempts = history.get(key, [])
-        if _complete(attempts):
+        if _complete(attempts, named and (on or key[0] == "lock")):
+            continue
+        if on and not behind_target and rows and rows[0]["step"] == "target" and not attempts:
             continue
         last = attempts[-1] if attempts else {}
         row = {**_row(target, state, *key), "error_class": last.get("error_class")}
@@ -211,30 +286,63 @@ def summary(rows, done=()):
             "held": [r for r in rows if "reason" in r]}
 
 
+def _free_lock(target, root, state, due):
+    """A previous job in this pass may already have returned a legacy job's only lock."""
+    for index, folder in enumerate(state.objective.get("folders") or []):
+        if ("lock", index) in due:
+            with log.checkout_lock(folder):
+                listed = gitio.worktrees(home(state, root, target.parent.name))
+                if any(row["worktree"] == folder and row.get("locked") == LOCK for row in listed[1:]):
+                    if not _using(target, _inside(folder)):
+                        return True
+    return False
+
+
 def retry(cwd: Path, objective: str | None) -> dict:
     """Only this checkout's repository. No Run, gate, worker cleanup or handoff."""
     deadline, root = time.monotonic() + 60, gitio.root(cwd)
     repository, slug = gitio.repository(root)
     named = objective is not None
-    targets = [log.path(repository, objective)] if named else [p for p in log.every() if p.parent.name == repository]
+    scan = _Scan(repository)
+    targets = [log.path(repository, objective)] if named else scan.states
+    note = {}
 
-    def plan(target, state):
-        if not state.entries or state.objective.get("repository") != slug or state.id != target.stem:
+    def plan(target, state, *, writing=False):
+        if not state.entries or not _same_repo(state.objective, slug) or state.id != target.stem:
             if named:
                 raise PodError("objective_unknown", f"There is no objective {objective} in this repository.")
             return [], set()
         if named and not state.closed:
             raise PodError("objective_open", f"Objective {objective} is still open.")
-        missing = pending(target, root, state, named=named)
+        missing = pending(target, root, state, named=named, scan=scan, behind_target=writing)
+        if named and not missing and not _history(state):
+            folders = state.objective.get("folders") or []
+            held = scan.listing(target, state, root)[1] if folders else set()
+            note["note"] = ("Pod could not read the folder locks" if held is None else
+                            "another job may still use the folder" if held.intersection(folders)
+                            else "already finished before ending records; no Pod lock remains")
         due = {(r["step"], r.get("folder")) for r in missing if named or ("next_at" in r and r["next_at"] <= log.now())}
-        if any(r["step"] == "target" for r in missing) and ("target", None) not in due:
+        if not scan.on:
+            due = {key for key in due if key[0] == "lock"}
+        elif any(r["step"] == "target" for r in missing) and ("target", None) not in due:
             due.clear()
+        if writing and due and not _history(state):
+            try:
+                free = _free_lock(target, root, state, due)
+            except UNREADABLE:
+                free = False
+            if not free:
+                if named:
+                    note["note"] = "no free Pod lock could be confirmed"
+                return [], set()
         return missing, due
 
     rows, done, remaining = [], [], 5
     for target in targets:
         try:
-            missing, due = plan(target, fold(log.read(target)))
+            if target in scan.unreadable:
+                raise scan.unreadable[target]
+            missing, due = plan(target, scan.states.get(target, State()))
         except UNREADABLE:
             if named:
                 raise
@@ -242,18 +350,20 @@ def retry(cwd: Path, objective: str | None) -> dict:
         if due and remaining:
             with log.writer(target) as writer:
                 state = fold(writer.entries)
-                missing, due = plan(target, state)
+                planned, due = plan(target, state, writing=True)
                 if due and (named or time.monotonic() < deadline):
                     remaining -= 1
                     before = len(writer.entries)
                     finish(writer, target, root, only=due)
                     done.extend(_row(target, state, e["step"], e.get("folder")) for e in writer.entries[before:]
-                                if e.get("effect") == "ending" and e.get("status") == "done")
-                    missing = pending(target, root, fold(writer.entries))
+                                if e.get("effect") == "ending" and e.get("status") in ("done", "skipped"))
+                    missing = pending(target, root, fold(writer.entries), scan=scan)
                 elif due:
                     remaining = 0
+                else:
+                    missing = planned
         rows.extend(missing)
-    return summary(rows, done)
+    return {**summary(rows, done), **note}
 
 
 def finish(writer, target: Path, root: Path, *, only=None) -> dict:
@@ -261,27 +371,32 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
     state, on = fold(writer.entries), routefile.load().close_out
     info, history = state.objective, _history(state)
     folders = info.get("folders") or []
+    on = on and not _lock_only(history)
     if not on and not folders:
         return {}
-    root = home(state, root)
+    root = home(state, root, target.parent.name)
     reply = {"ended": {"lock": []}}
     said = reply["ended"]
+
+    def wanted(step, folder=None):
+        key = (step, folder)
+        return key in only if only is not None else not _complete(history.get(key))
 
     @contextmanager
     def attempt(step, folder=None):
         prior = history.get((step, folder), [])
-        complete = _complete(prior)
         # A target read has no side effect. Record only a failure or recovery.
-        record = not complete and (step != "target" or bool(prior))
+        record = step != "target" or (bool(prior) and not _complete(prior))
         latest = fold(writer.entries)
         effect = {"kind": "effect", "effect": "ending", "step": step, "id": latest.next_id("e", latest.effects)}
         if folder is not None:
             effect["folder"] = folder
+            effect["close_out"] = on
         if record:
             writer.append({**effect, "phase": "intent"})
         outcome = {"status": "done"}
         try:
-            yield not complete
+            yield outcome
         except UNREADABLE as exc:
             if step == "target" and not record:
                 writer.append({**effect, "phase": "intent"})
@@ -295,7 +410,21 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
         if record:
             writer.append({**effect, "phase": "outcome", **outcome})
 
-    if on:
+    do_issue = info["source"]["kind"] == "issue" and wanted("issue")
+    do_branch = wanted("branch")
+    if on and only is None:
+        if history.get(("issue", None), [{}])[-1].get("status") == "done":
+            said["issue"] = "already closed"
+        if history.get(("branch", None), [{}])[-1].get("status") == "done":
+            said["branch"] = f"{info.get('branch')} is not on GitHub"
+    locks = []
+    for index, folder in sorted(enumerate(folders), key=lambda item: Path(item[1]).resolve()):
+        if wanted("lock", index):
+            if users := _using(target, _inside(folder)):
+                said["lock"].append(f"{folder} is still used by {', '.join(users)}")
+            else:
+                locks.append((index, folder))
+    if on and (do_issue or do_branch or locks or (("target", None) in history and wanted("target"))):
         with attempt("target"):
             commit = landed(root, state)
         if "failed" in said:
@@ -305,43 +434,44 @@ def finish(writer, target: Path, root: Path, *, only=None) -> dict:
             both = {"kind": "effect", "effect": "merge", "id": state.next_id("m", state.effects)}
             writer.append({**both, "phase": "intent", "head": commit, "pr": None, "target": info["target"], "performed_by": "another party"},
                           {**both, "phase": "outcome", "merged": True, "observed": f"its work is on {info['target']}"})
-        if info["source"]["kind"] == "issue" and (only is None or ("issue", None) in only):
-            with attempt("issue") as act:
-                said["issue"] = _close_issue(writer, target, reply, act) if commit else "not touched: nothing shows its work on the target"
-        if only is None or ("branch", None) in only:
-            with attempt("branch") as act:
+        if do_issue:
+            with attempt("issue") as outcome:
                 if commit:
-                    said["branch"] = _branch(root, target, info, commit, said, act)
-                elif info.get("workspace_kind") != "folder":
-                    said["not_landed"] = f"Nothing was deleted: branch {info.get('branch')} in {info.get('worktree')}."
+                    said["issue"] = _close_issue(writer, target, reply, outcome)
+                else:
+                    outcome["status"] = "skipped"
+                    said["issue"] = "not touched: nothing shows its work on the target"
+        if do_branch:
+            with attempt("branch") as outcome:
+                if commit:
+                    said["branch"] = _branch(root, target, info, commit, said, outcome)
+                else:
+                    outcome["status"] = "skipped"
+                    if info.get("workspace_kind") != "folder":
+                        said["not_landed"] = f"Nothing was deleted: branch {info.get('branch')} in {info.get('worktree')}."
         if commit and str(root) == info["worktree"]:
             try:
                 if ignored := gitio.ignored(root):
                     said["ignored"] = f"Git ignores in {root}: {', '.join(ignored)}. Delete only what you made yourself."
             except UNREADABLE:
                 said["ignored"] = "Ignored files could not be listed."
-    for index, folder in sorted(enumerate(folders), key=lambda item: Path(item[1]).resolve()):
-        if only is not None and ("lock", index) not in only:
-            continue
-        if users := _using(target, _inside(folder)):
-            said["lock"].append(f"{folder} is still used by {', '.join(users)}")
-            continue
-        with attempt("lock", index) as act:
-            if act:
-                with log.checkout_lock(folder):
-                    users = _using(target, _inside(folder))
-                    said["lock"] += [f"{folder} is still used by {', '.join(users)}"] if users else _lock(root, [folder], take=False)
+    for index, folder in locks:
+        with attempt("lock", index) as outcome, log.checkout_lock(folder):
+            if users := _using(target, _inside(folder)):
+                outcome["status"] = "skipped"
+                said["lock"].append(f"{folder} is still used by {', '.join(users)}")
+            else:
+                said["lock"] += _lock(root, [folder], take=False)
     return reply
 
 
-def _close_issue(writer, target: Path, reply: dict, act: bool) -> str:
+def _close_issue(writer, target: Path, reply: dict, outcome: dict) -> str:
     """Tick, comment and close the source issue of landed work, or the reasons it stays open."""
     from .gate import _issue_updates, _update_issue, issue_owed
     state = fold(writer.entries)
     source = state.objective["source"]
     pr = next(effect["intent"].get("pr") for effect in reversed(state.merges()) if state.merged(effect))
-    if act:
-        reply.update(_update_issue(writer, state, pr and {"number": pr}, closing=True))
+    reply.update(_update_issue(writer, state, pr and {"number": pr}, closing=True))
     state, document = fold(writer.entries), github.issue(source["repository"], source["number"])
     if any(issue_owed(state)):
         raise PodError("issue_owed", "GitHub did not take the issue's tick or comment.")
@@ -361,9 +491,8 @@ def _close_issue(writer, target: Path, reply: dict, act: bool) -> str:
         (any(effect["intent"].get("close") and (effect["outcome"] or {"closed": True})["closed"] for effect in state.effects.values()),
          "Pod closed it before, or may have, and it is open")) if wrong]
     if why:
+        outcome["status"] = "skipped"
         return "stays open: " + "; ".join(why)
-    if not act:
-        return "stays open: the issue step already finished"
     both = {"kind": "effect", "effect": "issue_update", "id": state.next_id("u", state.effects)}
     writer.append({**both, "phase": "intent", "close": True})
     closed = github.close_issue(source["repository"], source["number"])
@@ -374,14 +503,19 @@ def _close_issue(writer, target: Path, reply: dict, act: bool) -> str:
     return "closed"
 
 
-def _branch(root: Path, target: Path, info: dict, commit: str, said: dict, act: bool) -> str:
+def _branch(root: Path, target: Path, info: dict, commit: str, said: dict, outcome: dict) -> str:
     """Set local tracking before any remote read, only when nobody else needs this branch."""
     name, into, slug = info.get("branch"), info["target"], info.get("repository")
-    users = _using(target, lambda other: _inside(info["worktree"])(other) or (
-        other.get("repository") == slug and name in (other.get("branch"), other.get("target"))))
+
+    def uses(other):
+        return _inside(info["worktree"])(other) or (
+            slug and _same_repo(other, slug) and name in (other.get("branch"), other.get("target")))
+
+    outcome["status"] = "skipped"
+    users = _using(target, uses)
     if not name or not slug or users:
         return f"{name} stays: " + (f"{', '.join(users)} still uses it or its folder" if users else "not a branch on GitHub")
-    if act and name != into and gitio.known(root, f"refs/heads/{name}"):
+    if name != into and gitio.known(root, f"refs/heads/{name}"):
         base = f"refs/remotes/origin/{into}"
         gitio.git(root, "config", f"branch.{name}.base", base)
         try:
@@ -390,20 +524,24 @@ def _branch(root: Path, target: Path, info: dict, commit: str, said: dict, act: 
                 gitio.git(root, "branch", "--unset-upstream", name)
         except UNREADABLE:
             said["upstream"] = f"{name} upstream not unset (Git cannot unset upstream for this branch)"
-    return _delete_branch(root, name, into, slug, commit, said, act)
-
-
-def _delete_branch(root, name, into, slug, commit, said, act):
     default, there = gitio.remote_branch(root, name)
     if not default or name in (into, default):
         return f"{name} stays: it is the target or the default branch, or GitHub names no default"
+    if not there:
+        outcome["status"] = "done"
+        return f"{name} is not on GitHub"
     if there != commit:
-        return f"{name} stays on GitHub: it moved to {there[:12]}" if there else f"{name} is not on GitHub"
+        return f"{name} stays on GitHub: it moved to {there[:12]}"
     if requests := github.requests_on(slug, name):
         return f"{name} stays on GitHub: open pull request {', '.join(map(str, requests))} uses it"
-    if not act:
-        return f"{name} stays: the branch step already finished"
-    done = gitio.git(root, "push", "--quiet", f"--force-with-lease=refs/heads/{name}:{commit}", "origin", f":refs/heads/{name}", check=False)
+    with log.checkout_lock(info["worktree"]):
+        for row in gitio.worktrees(root):
+            if row.get("branch") == f"refs/heads/{name}" and row.get("worktree") != info["worktree"]:
+                return f"{name} stays: checked out in another folder"
+        if users := _using(target, uses):
+            return f"{name} stays: {', '.join(users)} still uses it or its folder"
+        done = gitio.git(root, "push", "--quiet", f"--force-with-lease=refs/heads/{name}:{commit}",
+                         "origin", f":refs/heads/{name}", check=False)
     if done.returncode:
         failure = github.classify(done, git=True)
         try:
@@ -416,27 +554,33 @@ def _delete_branch(root, name, into, slug, commit, said, act):
             raise failure.failure("branch_not_deleted")
         if there:
             return said["branch"]
+    outcome["status"] = "done"
     return f"{name} deleted on GitHub"
 
 
 def landed_open(cwd: Path, *, beside: Path | None = None) -> dict:
     """Open objectives whose recorded work is on their target, and what ends each one. Reads only. `beside` is one
     objective's log: then only the others of its repository."""
-    rows, unread, heads, on, missing = [], [], {}, routefile.load().close_out, []
-    for path in [path for path in log.every() if not beside or (path.parent == beside.parent and path != beside)]:
+    scan = _Scan(beside=beside)
+    rows, heads, missing = [], {}, []
+    problems = scan.unreadable.copy()
+    for path, state in scan.states.items():
         try:
-            state = fold(log.read(path))
             if not beside and state.closed:
-                missing.extend(pending(path, cwd, state))
+                missing.extend(pending(path, cwd, state, scan=scan))
             if not state.entries or state.closed or state.seat or not recorded(state):
                 continue
-            if gitio.repository(gitio.root(home(state, cwd)))[0] != path.parent.name:
+            root = gitio.root(home(state, cwd, path.parent.name))
+            if gitio.repository(root)[0] != path.parent.name:
                 raise PodError("checkout_missing", "Its folder is gone and this is no checkout of its repository.")
-            if commit := landed(cwd, state, heads):
+            checkout, _ = scan.listing(path, state, root)
+            if commit := landed(root, state, heads, checkout=checkout):
                 rows.append({"objective": state.id, "repository": state.objective.get("repository") or path.parent.name,
-                             "commit": commit, "open_criteria": len(state.open_criteria()), **_way(state, on)})
+                             "commit": commit, "open_criteria": len(state.open_criteria()), **_way(state, scan.on)})
         except UNREADABLE as exc:
-            unread.append({"objective": path.stem, "repository": path.parent.name, "problem": getattr(exc, "code", type(exc).__name__)})
+            problems[path] = exc
+    unread = [{"objective": path.stem, "repository": path.parent.name, "problem": getattr(exc, "code", type(exc).__name__)}
+              for path, exc in sorted(problems.items())]
     return {"schema": "pod-landed/v1", "objectives": rows, "unreadable": unread, "endings": summary(missing)}
 
 

@@ -188,6 +188,12 @@ def deliver(cwd: Path, objective: str | None, *, check: bool = False, commit: st
             result = {"objective": state.id, "state": "closed",
                       **cleanup.tidy(writer, root, state, target_head=_target_head(root, state), again="pod deliver")}
             closed = True
+        elif state.closed and routefile.load().close_out and (candidate := gitio.commit(root)) in {
+                effect["intent"]["head"] for effect in state.merges() if state.merged(effect)}:
+            # This exact candidate already merged. Only cleanup and unfinished ending steps remain.
+            from .commands import _target_head
+            result = _report(writer, root, candidate, None, _target_head(root, state))
+            closed = True
         else:
             verdict = evaluate(root, state)
             request, candidate, info = verdict["pr"], verdict["candidate"], state.objective
@@ -281,12 +287,32 @@ def issue_owed(state: State) -> tuple[list[dict], list[dict]]:
     done = _issue_updates(state)
     ticked, commented = ({ident for outcome in done for ident in outcome.get(key, [])} for key in ("ticked", "commented"))
     met = [row for row in state.criteria.values() if row["state"] == "met"]
-    return [row for row in met if "line" in row and row["id"] not in ticked], [row for row in met if row["id"] not in commented]
+    attempted = {ident for effect in state.effects.values() for ident in effect["intent"].get("tick", [])}
+    return ([row for row in met if ("line" in row or row["id"] in attempted) and row["id"] not in ticked],
+            [row for row in met if row["id"] not in commented])
 
 
 def _issue_updates(state: State) -> list[dict]:
     return [effect["outcome"] or {"digest": effect["intent"].get("digest")} for effect in state.effects.values()
             if effect["intent"]["effect"] == "issue_update"]           # one without an answer: only the text it may have written
+
+
+def _added_ticks(state, body, to_tick, to_comment):
+    """After reopening, match added criteria only to unique, still-unclaimed boxes."""
+    first_end = next((e["n"] for e in state.entries if e.get("effect") == "ending"), len(state.entries))
+    added = {e["id"] for e in state.entries if e["kind"] == "criterion" and "text" in e and e["n"] > first_end}
+    ticked = {ident for update in _issue_updates(state) for ident in update.get("ticked", [])}
+    claimed = {row.get("line") for row in state.criteria.values()}
+    boxes = issue.criteria(body)
+    ticks = {row["id"]: row for row in to_tick}
+    for row in to_comment + to_tick:
+        ident = row["id"]
+        if ident in added and ident not in ticked and "line" not in row:
+            matches = [box["line"] for box in boxes if box["text"] == row["text"] and box["line"] not in claimed]
+            if len(matches) == 1:
+                claimed.add(matches[0])
+                ticks[ident] = {**row, "line": matches[0]}
+    return list(ticks.values())
 
 
 def _update_issue(writer, state: State, request: dict | None, *, closing: bool = False) -> dict:
@@ -302,8 +328,11 @@ def _update_issue(writer, state: State, request: dict | None, *, closing: bool =
     known = [source["digest"]] + [outcome["digest"] for outcome in _issue_updates(state) if outcome.get("digest")]
     ident = state.next_id("u", state.effects)
     document = github.issue(source["repository"], source["number"])
+    # A tick intent keeps an edit owed even when the comment succeeds first.
+    if closing and any("line" not in row for row in to_comment + to_tick):
+        to_tick = _added_ticks(state, document["body"], to_tick, to_comment)
     changed = bool(to_tick) and not issue.unchanged(document["body"], known)
-    body = issue.tick(document["body"], [row["line"] for row in to_tick if not changed])
+    body = issue.tick(document["body"], [row["line"] for row in to_tick if not changed and "line" in row])
     wrote = {"digest": issue.digest(body)} if to_tick and not changed else {}      # kept first, so that Pod knows its own edit again
     writer.append({"kind": "effect", "effect": "issue_update", "phase": "intent", "id": ident, **wrote,
                    "tick": [row["id"] for row in to_tick], "comment": [row["id"] for row in to_comment]})
@@ -326,14 +355,20 @@ def _update_issue(writer, state: State, request: dict | None, *, closing: bool =
         text = "\n".join([f"Delivered through {where}. Criteria proved:", ""] + fresh + (
             ["", "The issue text changed after the objective opened, so its checklist was left as it is."] if changed else []))
         sent = github.comment_issue(source["repository"], source["number"], text)
-        if sent or (closing and sent.error_class == "other" and any(
-                row["body"] == text for row in github.issue(source["repository"], source["number"]).get("comments") or [])):
+        confirmed = bool(sent)
+        if closing and not sent and sent.error_class == "other":
+            try:
+                comments = github.issue(source["repository"], source["number"]).get("comments") or []
+                confirmed = any(row["body"] == text for row in comments)
+            except ending.UNREADABLE as exc:
+                failures.append(github.classify(exc))
+        if confirmed:
             outcome["commented"] = [row["id"] for row in to_comment]
         else:
             failures.append(sent)
     writer.append(outcome)
     if closing and failures:
-        raise max(failures, key=lambda result: bool(result.held_reason)).failure("issue_owed")
+        raise max(failures, key=lambda result: (bool(result.held_reason), result.error_class == "write_guard")).failure("issue_owed")
     owed = [name for name, wanted, got in (("the checklist edit", to_tick, outcome["ticked"]),
                                            ("the evidence comment", to_comment, outcome["commented"])) if wanted and not got]
     said = ("checklist left unchanged" if changed else "checklist ticked" if outcome["ticked"] else

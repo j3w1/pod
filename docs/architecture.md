@@ -644,7 +644,8 @@ of them and the tip of the objective's branch must both be on the freshly fetche
 them (`git merge-tree`) would give the target's own tree. A recorded merge of that newest commit into the
 same target also counts, even after a squash and a later edit to the same lines. The local branch must
 be absent, at or behind that commit, or held by the target. An unreadable target blocks every ending
-step, including local tracking changes and unlocks.
+step, including local tracking changes and unlocks. If the earlier fetch for worker cleanup times out,
+cleanup proceeds without that proof and the ending still gets its own target check.
 
 **At the end** (`deliver`, `drop`, or a `record` that closes the objective), after the workers are released:
 
@@ -658,7 +659,9 @@ step, including local tracking changes and unlocks.
    Pod sets `branch.NAME.base` to `refs/remotes/origin/TARGET` before reading the remote branch, so that Orca
    can prove the local branch merged, unsets the branch's upstream when it is `refs/remotes/origin/TARGET` (reporting a
    failure and continuing), and deletes the GitHub branch with a push that GitHub refuses when the branch is
-   no longer at the landed commit. A push that failed is settled by reading the branch again. The target, the default
+   no longer at the landed commit. After the remote reads Pod takes the checkout lock, checks Git's
+   worktrees and open objectives again, and holds the lock through the push. A push that failed is
+   settled by reading the branch again. The target, the default
    branch and a branch an open pull request comes from or goes into stay.
 4. The paths Git ignores in the folder are listed.
 5. Last, Pod removes its own lock from each recorded folder that no other open objective uses.
@@ -666,7 +669,8 @@ step, including local tracking changes and unlocks.
 Work that has not landed only loses its lock. The reply and the closing mail name its branch and folder. A log that
 cannot be read counts as an open objective that uses everything. The issue, branch and each folder release
 proceed independently. Pod checks folder use and the lock text again under the checkout lock. The last
-user releases a shared lock. A decision to leave an issue open finishes that step. On failure `next`
+user releases a shared lock. Only that folder's step waits for the last user. Issue and branch failures
+remain visible. On failure `next`
 names `pod record --finish --objective ID`. Pod attempts each edit and comment once per pass, and
 before it repeats a comment whose reply was lost it reads the issue's comments. Pod records the digest of a
 proposed edit first so it can recognize its own tick. Pod removes no folder and no
@@ -676,15 +680,27 @@ and Orca's automatic cleanup (1.4.324 or later) removes it otherwise.
 **Retrying an ending.** From any checkout of the repository, `pod record --finish` works only on
 closed or dropped objectives. It requires no Run owner and performs no handoff, worker cleanup, drop or
 merge. It derives missing steps from `ending` effects, each with an intent before the outcome. An
-unanswered intent remains unfinished. Before the first effect, only a recorded folder with an unshared
-Pod lock qualifies for automatic recovery. A named objective also permits older jobs without that lock.
+unanswered intent remains unfinished. Both retry modes require an ending effect since the objective
+last closed or an unshared Pod lock on a recorded folder. Naming an older job without either returns
+empty lists and a short `note`. Turning `close_out` back on leaves a lock-only ending made with it off
+settled.
+
+Pod records a completed action as `done` and a decision to leave work alone as `skipped`. Work that
+has yet to land, a wait label and a branch another job needs are examples of skips. Ordinary commands
+and automatic retries leave both outcomes alone. A named retry also revisits skips. Reopening the
+objective starts a new ending when it closes again. Earlier ticks and comments still count. A new
+criterion can tick an unclaimed checklist box when its text matches exactly one such box and the
+issue text is unchanged.
 
 Without an id, the pass starts at most five jobs and starts none after 60 seconds. Each failed step
 waits 10 minutes, one hour, six hours and then a day from its failure time. The fifth failure holds
-it. A write guard refusal or a GitHub rejection holds it immediately. Pod retains the error class and
+it. A write guard refusal or a GitHub rejection holds it immediately. Rate limits remain retryable,
+including those reported with HTTP 403. While the target is unreadable, its row stands for the steps
+that have yet to start. Pod retains the error class and
 available exit code, never diagnostic text or input. Nothing schedules a retry. Naming `--objective ID`
 tries missing steps immediately, including paused and held steps. With nothing due the pass reads
-only local state.
+only local state. Planning reads each log once and shares one Git worktree listing across linked
+folders. Pod rechecks ownership under the checkout lock before a deletion or unlock.
 
 **From elsewhere.** `pod drop --objective ID` from another checkout of the repository also ends an objective whose work
 has landed and whose Run has no coordinator, under the same authority as an orphaned one (the `drop-orphan` request or
@@ -699,7 +715,7 @@ refusal names its terminal. Seat objectives are excluded.
   log namespace, and `problem`). It fetches the targets of open jobs, reads Orca and writes no record.
   Its `endings` field is a local read with the same shape as `pod record --finish --json` and an empty `done` list.
   `deliver` adds the other objectives of its repository as `landed_open` when `close_out` is on.
-- **Endings.** `pod-endings/v1` lists `done` this pass, `due` (with `next_at` and `error_class`) and
+- **Endings.** `pod-endings/v1` lists steps settled this pass in `done` (including skips), `due` (with `next_at` and `error_class`) and
   `held` (with `reason`). Each row names the objective, repository and step. Folder steps also give
   the zero-based index in `folders`. A pass exits 0 even with work remaining. A refusal exits 2.
   Single-objective status shows unfinished endings and names the retry command in `next`.
