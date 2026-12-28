@@ -812,6 +812,18 @@ class IssueTests(EndingCase):
             self.assertEqual([row["step"] for row in self.pod("record", "--finish")["done"]], ["issue"])
         self.assertEqual((self.issue_state(), self.gh()["closes"]), ("OPEN", 1))
 
+    def test_a_server_error_on_close_stays_doubtful_and_does_not_reclose_a_reopened_issue(self):
+        self.pod("open", "--issue", "5")
+        self.recorded()
+        self.land()
+        self.set_gh(fail=["issue close"], stderr="HTTP 502: Bad Gateway")
+        self.failed(self.drop()["ended"], error="unavailable")
+        self.set_gh(fail=[])
+        issue, = self.pod("record", "--finish")["due"]
+        with patch.object(log, "now", return_value=issue["next_at"]):
+            self.assertEqual([row["step"] for row in self.pod("record", "--finish")["done"]], ["issue"])
+        self.assertEqual((self.issue_state(), self.gh()["closes"]), ("OPEN", 0))
+
     def test_pods_own_tick_is_no_change_by_somebody_else_when_its_reply_was_lost(self):
         self.pod("open", "--issue", "5")
         self.recorded()
@@ -1621,7 +1633,7 @@ class FinishTests(EndingCase):
 
     def test_rate_limited_issue_is_due_but_integration_refusal_is_held(self):
         self.landed_job()
-        self.set_gh(fail=["issue view"], stderr="HTTP 403: API rate limit exceeded")
+        self.set_gh(fail=["issue close"], stderr="HTTP 403: API rate limit exceeded")
         self.failed(self.drop()["ended"], error="unavailable")
         self.assertEqual(self.pod("record", "--finish")["due"][0]["step"], "issue")
         self.set_gh(stderr="Resource not accessible by integration")
@@ -2349,7 +2361,7 @@ class FinishTests(EndingCase):
 
     def test_backoff_uses_failure_times_then_holds_until_named(self):
         self.landed_job()
-        self.set_gh(fail=["issue comment"], exit_code=2, stderr="gh: Unreadable file, object or malformed privacy input. Nothing sent.")
+        self.set_gh(fail=["issue close"], exit_code=2, stderr="gh: Unreadable file, object or malformed privacy input. Nothing sent.")
         when = datetime.fromisoformat("2026-01-01T00:00:00Z")
         with patch.object(log, "now", side_effect=lambda: when.isoformat().replace("+00:00", "Z")):
             self.failed(self.drop()["ended"], error="could_not_check", code=2)
@@ -2361,7 +2373,7 @@ class FinishTests(EndingCase):
                     self.assertEqual(datetime.fromisoformat(row["next_at"]), when)
                 reply = self.pod("record", "--finish")
             self.assertEqual((reply["due"], reply["held"][0]["step"]), ([], "issue"))
-            self.assertEqual(self.gh()["calls"].count(["issue", "comment", "5"]), 5)
+            self.assertEqual(self.gh()["calls"].count(["issue", "close", "5"]), 5)
             when += timedelta(days=10)
             with self.local_only():
                 self.assertEqual(self.pod("record", "--finish"), reply)

@@ -492,7 +492,7 @@ def _close_issue(writer, target: Path, reply: dict, outcome: dict) -> str:
     both = {"kind": "effect", "effect": "issue_update", "id": state.next_id("u", state.effects)}
     writer.append({**both, "phase": "intent", "close": True})
     closed = github.close_issue(source["repository"], source["number"])
-    if closed or closed.error_class in ("write_guard", "refused"):  # any other failure may have lost a successful reply
+    if closed or closed.rejected:  # any other failure may have lost a successful reply
         writer.append({**both, "phase": "outcome", "closed": bool(closed)})
     if not closed:
         raise closed.failure("issue_not_closed")

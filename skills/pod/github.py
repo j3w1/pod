@@ -21,6 +21,7 @@ class WriteResult:
     exit_code: int | None
     error_class: str | None = None
     held_reason: str | None = None
+    rejected: bool = False
 
     def __bool__(self):
         return self.ok
@@ -53,15 +54,15 @@ def classify(done: subprocess.CompletedProcess | Exception, *, git: bool = False
     if code == 0:
         return WriteResult(True, code)
     if not git and code == 2:
-        return (WriteResult(False, code, "could_not_check") if UNCHECKED in message else
-                WriteResult(False, code, "write_guard", "write guard"))
+        return (WriteResult(False, code, "could_not_check", rejected=True) if UNCHECKED in message else
+                WriteResult(False, code, "write_guard", "write guard", rejected=True))
     statuses = re.findall(r"\b(?:http(?:\s+status)?|status)\s*:?\s*(403|422|429|5\d\d)\b", message, re.I)
     if "429" in statuses or re.search(r"rate limit|abuse (?:detection|rate)", message, re.I):
-        return WriteResult(False, code, "unavailable")
+        return WriteResult(False, code, "unavailable", rejected=True)
     if {"403", "422"}.intersection(statuses) or re.search(
             r"permission denied|forbidden|validation failed|unprocessable|resource not accessible by integration|\[remote rejected\]",
             message, re.I):
-        return WriteResult(False, code, "refused", "refused")
+        return WriteResult(False, code, "refused", "refused", rejected=True)
     if statuses or re.search(r"network|timed? ?out|connection|resolve host|server error|unavailable", message, re.I):
         return WriteResult(False, code, "unavailable")
     return WriteResult(False, code, "other")
