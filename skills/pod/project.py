@@ -59,6 +59,7 @@ def review_depth(cwd: Path, rules: dict, commit: str, base: str | None, *,
     """The review profile the project's own risk command picks for this commit, and why when it did not decide.
 
     None leaves the role's default profile. Only a clean exit with a known answer can pick the lighter review.
+    A change cannot judge itself: any repository-hosted risk list or script must be read from POD_BASE, never the working tree.
     """
     if rules.get("problem"):         # which command the file names is unknown
         return "review-deep", f"review-deep is used because {FILE} could not be read"

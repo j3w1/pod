@@ -17,7 +17,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from pod.installer import BANNER, bundle_digest, bundle_files
+from pod.installer import bundle_digest, bundle_files
 from tests.install.install_support import (BUNDLE, ROOT, VERSION, archive_tree, doctor, ignored_sigint, local_server,
                                            restore_child_signals, run_install, run_install_pty, run_pod, sandbox)
 
@@ -54,64 +54,50 @@ class InstallerCase(unittest.TestCase):
 
 
 class TerminalOutputTests(InstallerCase):
-    @staticmethod
-    def screen(raw: bytes) -> str:
-        return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw.decode("utf-8", "replace")).replace("\r", "")
-
     def colour(self, **extra):
         env = {**self.env, "TERM": "xterm-256color", **extra}
         env.pop("NO_COLOR")
         return env
 
-    def test_banner_is_small_ascii(self):
-        self.assertEqual(len(BANNER), 6)
-        self.assertTrue(all(len(line) <= 64 and all(32 <= ord(char) <= 126 for char in line) for line in BANNER))
-
-    def test_terminal_shows_art_one_line_per_stage_and_a_compact_summary(self):
+    def test_terminal_output_is_byte_equal_to_non_terminal_and_prints_version_and_paths(self):
+        first = self.installed()
+        for phrase in (f"pod-install: Version: {VERSION}", f"Installed Codex skill: {self.canonical}",
+                       f"Installed Claude Code skill: {self.home / 'claude/skills/pod'}",
+                       f"Command: {self.launcher}", f"Preferences: {self.config} (created)",
+                       "PATH: open a new shell", "Existing agent sessions and workers are unchanged"):
+            self.assertIn(phrase, first.stdout)
+        plain = run_install(self.env)
         code, raw = run_install_pty(self.colour())
-        self.assertEqual(code, 0, raw.decode("utf-8", "replace"))
-        text = self.screen(raw)
-        lines = text.splitlines()
-        self.assertGreaterEqual(len(re.findall(r"#+\s+\(o\)", "\n".join(lines[:6]))), 3)
-        self.assertIn(VERSION, lines[6])
-        self.assertIn(b"38;5;255", raw)
-        stage_lines = [line for line in lines if re.match(r"^\s+[✓!✗]\s+", line)]
-        for stage in ("Checking prerequisites", "Installing skills", "Installing pod command", "Preferences", "PATH"):
-            self.assertEqual(sum(stage in line for line in stage_lines), 1, stage)
-        for label in ("Codex skill", "Claude Code skill", "pod command", "Environment", "Next", "~/.agents/skills/pod",
-                      "~/.local/bin/pod", "Existing agent sessions and workers unchanged"):
-            self.assertIn(label, text)
-        self.assertNotIn("pod-install:", text)
+        self.assertEqual((code, plain.returncode), (0, 0), raw.decode("utf-8", "replace"))
+        self.assertEqual(raw.replace(b"\r\n", b"\n"), (plain.stdout + plain.stderr).encode())
+        self.assertNotIn(b"\x1b", raw)
+        self.assertIn(f"pod-install: Version: {VERSION}\n".encode(), raw.replace(b"\r\n", b"\n"))
 
-    def test_ascii_locale_and_no_color_stay_plain(self):
-        code, raw = run_install_pty({**self.env, "LC_ALL": "C", "TERM": "xterm-256color", "NO_COLOR": "1"})
-        self.assertEqual(code, 0)
-        text = self.screen(raw)
-        self.assertTrue(text.isascii())
-        self.assertNotIn(b"\x1b[", raw)
-        self.assertIn("[ok]", text)
-        self.assertIn("[!]", text)
-
-    def test_a_refusal_names_state_next_action_and_exit_code(self):
+    def test_a_refusal_is_plain_and_names_state_next_action_and_exit_code(self):
         self.launcher.parent.mkdir(parents=True)
         self.launcher.write_bytes(b"foreign command\n")
+        plain = run_install(self.env)
         code, raw = run_install_pty(self.colour())
-        self.assertEqual(code, 1)
-        text = self.screen(raw)
-        for phrase in ("Install stopped", "Refuse unrelated pod command", "~/.local/bin/pod", "State",
-                       "previous skill and launcher", "Next", "Exit code 1"):
-            self.assertIn(phrase, text)
+        self.assertEqual((code, plain.returncode), (1, 1))
+        self.assertEqual(raw.replace(b"\r\n", b"\n"), (plain.stdout + plain.stderr).encode())
+        self.assertNotIn(b"\x1b", raw)
+        for phrase in ("pod-install: Refuse unrelated pod command", str(self.launcher), "State:",
+                       "previous skill and launcher", "Next:", "install.sh", "Exit code: 1"):
+            self.assertIn(phrase, plain.stderr)
         self.assertEqual(self.launcher.read_bytes(), b"foreign command\n")
         self.assertFalse(self.receipt.exists())
 
-    def test_a_bootstrap_refusal_uses_the_same_layout(self):
+    def test_a_bootstrap_refusal_uses_the_same_plain_layout(self):
         uname = self.root / "bin/uname"
         uname.write_text("#!/bin/sh\necho Darwin\n")
         uname.chmod(0o755)
+        plain = run_install(self.env)
         code, raw = run_install_pty(self.colour())
-        self.assertEqual(code, 1)
-        for phrase in ("Install stopped", "Linux is required", "State", "Next", "Exit code 1"):
-            self.assertIn(phrase, self.screen(raw))
+        self.assertEqual((code, plain.returncode), (1, 1))
+        self.assertEqual(raw.replace(b"\r\n", b"\n"), (plain.stdout + plain.stderr).encode())
+        self.assertNotIn(b"\x1b", raw)
+        for phrase in ("pod-install: Linux is required", "State:", "Next:", "install.sh", "Exit code: 1"):
+            self.assertIn(phrase, plain.stderr)
         self.assertFalse(self.receipt.exists())
 
     def test_unreadable_preferences_and_a_ready_path_are_explicit(self):
@@ -120,9 +106,10 @@ class TerminalOutputTests(InstallerCase):
         env = {**self.env, "PATH": str(self.launcher.parent) + ":" + self.env["PATH"], "TERM": "xterm-256color"}
         code, raw = run_install_pty(env)
         self.assertEqual(code, 0)
-        text = self.screen(raw)
-        self.assertIn("Preferences  needs attention", text)
-        self.assertIn("PATH  ready", text)
+        text = raw.decode("utf-8", "replace").replace("\r\n", "\n")
+        self.assertNotIn("\x1b", text)
+        self.assertIn("pod-install: Preferences: invalid", text)
+        self.assertIn("pod-install: PATH: launcher directory is already on PATH", text)
         self.assertIn("pod config edit", text)
         self.assertEqual(self.config.read_bytes(), b"schema: [\n")
 
@@ -131,8 +118,10 @@ class TerminalOutputTests(InstallerCase):
         newer, _ = self.newer()
         code, raw = run_install_pty(self.colour(POD_INSTALL_SOURCE=newer.as_uri(), POD_TEST_NPX_MODE="partial_fail"))
         self.assertEqual(code, 3)
-        for phrase in ("Install stopped", "Skill copy may be incomplete", "receipt remains installing", "Exit code 3"):
-            self.assertIn(phrase, self.screen(raw))
+        text = raw.decode("utf-8", "replace").replace("\r\n", "\n")
+        self.assertNotIn("\x1b", text)
+        for phrase in ("Skill copy may be incomplete", "receipt remains installing", "install.sh", "Exit code: 3"):
+            self.assertIn(phrase, text)
 
 
 class PlacementTests(InstallerCase):

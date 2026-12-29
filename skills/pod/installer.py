@@ -21,7 +21,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import textwrap
 import unicodedata
 import urllib.request
 
@@ -45,12 +44,6 @@ def yaml_string(value: str) -> str:
             or value != value.strip() or value[0] in "[{&*!|>%@`'\"" or "#" in value):
         return f"'{value}'"
     return value
-BANNER = ("         /\\                       /\\           /\\",
-          "  ______/  \\___          ______/  \\_      __/ \\_",
-          "_/#### (o)    \\__      _/### (o)    \\_    /# (o) \\",
-          "\\_  ___  __/\\__  /      \\_  __/\\__  _/    \\_ __/_/",
-          "  \\/   \\/      \\/          \\/     \\/         \\/",
-          "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~")
 
 
 class InstallError(Exception):
@@ -59,10 +52,10 @@ class InstallError(Exception):
         self.code = code
 
 
-# Output: plain lines in pipes and logs, a small staged layout on a terminal.
+# Output: plain lines everywhere.
 
 def _clean(value: object) -> str:
-    """Strip control, format and surrogate characters before anything reaches a terminal."""
+    """Strip control, format and surrogate characters before anything is printed."""
     text = str(value)
     if text.isascii() and text.isprintable():
         return text
@@ -70,82 +63,7 @@ def _clean(value: object) -> str:
 
 
 def _say(message: str) -> None:
-    if not sys.stdout.isatty():
-        print("pod-install: " + _clean(message), flush=True)
-
-
-def _utf8() -> bool:
-    setting = next((os.environ[key] for key in ("LC_ALL", "LC_CTYPE", "LANG") if os.environ.get(key)), "C")
-    return os.environ.get("TERM") != "dumb" and ("UTF-8" in setting.upper() or "UTF8" in setting.upper())
-
-
-def _color() -> bool:
-    return sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
-
-
-def _paint(value: str, code: str) -> str:
-    return f"\033[{code}m{value}\033[0m" if _color() else value
-
-
-def _marker(state: str) -> str:
-    return ({"ok": "✓", "warn": "!", "fail": "✗"} if _utf8() else {"ok": "[ok]", "warn": "[!]", "fail": "[x]"})[state]
-
-
-def _columns() -> int:
-    return shutil.get_terminal_size((80, 24)).columns
-
-
-def _stage(label: str, *, state: str = "ok", detail: str | None = None, plain: str | None = None) -> None:
-    if not sys.stdout.isatty():
-        if plain is not None:
-            _say(plain)
-        return
-    marker = _paint(_marker(state), {"ok": "38;5;37", "warn": "38;5;214", "fail": "38;5;160"}[state])
-    print(f"  {marker}  {_clean(label)}" + (f"  {_clean(detail)}" if detail else ""), flush=True)
-
-
-def _banner(version: str) -> None:
-    if not sys.stdout.isatty():
-        return
-    for index, line in enumerate(BANNER):
-        if not _color():
-            print(line, flush=True)
-        elif index == len(BANNER) - 1:
-            print(_paint(line, "38;5;30"), flush=True)
-        else:
-            print("".join(_paint(part, "38;5;255" if part == "(o)" else "38;5;23" if part.startswith("#") else "38;5;37")
-                          for part in re.split(r"(\(o\)|#+)", line) if part), flush=True)
-    print(_paint(f"             Pod {version} / one-shot install", "1;38;5;153"), flush=True)
-
-
-def _section(title: str, *, stream=None) -> None:
-    heading = "  " + title + " "
-    rule = ("─" if _utf8() else "-") * max(0, min(60, max(24, _columns() - 2)) - len(heading))
-    print(_paint(heading + rule, "38;5;30"), file=sys.stdout if stream is None else stream, flush=True)
-
-
-def _display_path(path: Path, home: Path) -> str:
-    try:
-        relative = path.relative_to(home)
-        value = "~" if not relative.parts else "~/" + relative.as_posix()
-    except ValueError:
-        value = str(path)
-    value, width = _clean(value), min(52, max(14, _columns() - 24))
-    if len(value) <= width:
-        return value
-    mark = "…" if _utf8() else "..."
-    room = width - len(mark)
-    return value[:(room + 1) // 2] + mark + value[len(value) - room // 2:]
-
-
-def _field(label: str, value: str) -> None:
-    print(f"  {_paint(label.ljust(18), '38;5;153')}{_clean(value)}", flush=True)
-
-
-def _path_label(path_status: str, notes: list[str]) -> str:
-    if "manual PATH step" in path_status:
-        return "manual step"
-    return "ready" if "already on PATH" in path_status else "open a new shell"
+    print("pod-install: " + _clean(message), flush=True)
 
 
 def _attention(prefs: tuple[str, str | None]) -> str | None:
@@ -154,80 +72,38 @@ def _attention(prefs: tuple[str, str | None]) -> str | None:
     return prefs[1]
 
 
-def _summary(paths: dict[str, Path], prefs: tuple[str, str | None], path_status: str, notes: list[str],
+def _summary(version: str, paths: dict[str, Path], prefs: tuple[str, str | None], path_status: str,
              duplicates: list[str], preserved: Path | None) -> None:
-    home, config = paths["home"], paths["config"] / "config.yaml"
+    config = paths["config"] / "config.yaml"
     agents = [name + (" found (sign-in not checked)" if shutil.which(name) else " not found") for name in ("codex", "claude")]
     orca = "Orca found (connection not checked)" if shutil.which("orca") else "Orca not found"
-    if not sys.stdout.isatty():
-        _say(f"Installed Codex skill: {paths['canonical']}")
-        _say(f"Installed Claude Code skill: {paths['claude'] / 'skills/pod'}")
-        _say(f"Command: {paths['launcher']} ({path_status})")
-        _say(f"Preferences: {config} ({prefs[0]})")
-        if _attention(prefs):
-            _say(f"Preferences need attention: {_attention(prefs)}")
-        if preserved:
-            _say(f"Preserved changed skill at {preserved}")
-        for duplicate in duplicates:
-            _say(f"Duplicate skill at {duplicate}; inspect and remove it manually if unused")
-        _say("In session: $pod <objective>  /  /pod <issue-url>")
-        for line in (orca, *agents, "Existing agent sessions and workers are unchanged"):
-            _say(line)
-        return
-    label = _path_label(path_status, notes)
-    print()
-    _section("Installed")
-    _field("Codex skill", _display_path(paths["canonical"], home))
-    _field("Claude Code skill", _display_path(paths["claude"] / "skills/pod", home))
-    _field("pod command", _display_path(paths["launcher"], home))
-    _field("Preferences", f"{'needs attention' if prefs[0] == 'invalid' else prefs[0]}  {_display_path(config, home)}")
-    _field("PATH", label)
+    _say(f"Installed Codex skill: {paths['canonical']}")
+    _say(f"Installed Claude Code skill: {paths['claude'] / 'skills/pod'}")
+    _say(f"Command: {paths['launcher']} ({path_status})")
+    _say(f"Preferences: {config} ({prefs[0]})")
     if _attention(prefs):
-        _field("Attention", _attention(prefs))
+        _say(f"Preferences need attention: {_attention(prefs)}")
     if preserved:
-        _field("Preserved", _display_path(preserved, home))
+        _say(f"Preserved changed skill at {preserved}")
     for duplicate in duplicates:
-        _field("Duplicate", _display_path(Path(duplicate), home) + " (inspect before removal)")
-    for note in notes:
-        _field("Note", note.replace(str(home), "~"))
-    _section("Environment")
-    for line in (orca, *agents, "Existing agent sessions and workers unchanged"):
-        print("  " + line, flush=True)
-    _section("Next")
-    if label == "open a new shell":
-        print("  Open a new shell for the pod command.", flush=True)
-    elif label == "manual step":
-        print("  Resolve the PATH note above before using the pod command.", flush=True)
-    if prefs[0] == "invalid":
-        print("  Correct preferences with pod config edit before delegation.", flush=True)
-    print("  Codex       $pod <objective>", flush=True)
-    print("  Claude Code /pod <issue-url>", flush=True)
-    print("  Optional    pod models  (review routes)", flush=True)
+        _say(f"Duplicate skill at {duplicate}; inspect and remove it manually if unused")
+    _say("In session: $pod <objective>  /  /pod <issue-url>")
+    for line in (orca, *agents, "Existing agent sessions and workers are unchanged", f"Version: {version}"):
+        _say(line)
 
 
 def _failure(message: str, code: int) -> None:
-    if not sys.stdout.isatty():
-        print("pod-install: " + _clean(message), file=sys.stderr, flush=True)
-        return
-    print(file=sys.stderr)
-    _section("Install stopped", stream=sys.stderr)
-    mark = _paint(_marker("fail"), "38;5;160")
-    display = _clean(message).replace(str(Path.home()), "~")
-    for index, row in enumerate(textwrap.wrap(display, max(20, _columns() - 7)) or [""]):
-        print(f"  {mark if index == 0 else ' '}  {row}", file=sys.stderr, flush=True)
     state = {3: "Skill copy may be incomplete; the receipt remains installing.",
              130: "Interrupted; no completed installation is claimed.",
              2: "No installation action was accepted."}.get(code, "The previous skill and launcher were not promoted.")
-    print("  State  " + state, file=sys.stderr, flush=True)
-    print("  Existing agent sessions and workers unchanged.", file=sys.stderr, flush=True)
-    _section("Next", stream=sys.stderr)
     cause = ("Inspect the unrelated pod command" if "unrelated pod command" in message else
              "Inspect the reported path" if "foreign" in message or "redirected" in message else
              "Resolve the reported cause")
-    print(f"  {cause}, then rerun:", file=sys.stderr, flush=True)
-    for row in textwrap.wrap(REINSTALL, max(20, _columns() - 4), break_long_words=False):
-        print("  " + row, file=sys.stderr, flush=True)
-    print(f"  Exit code {code}", file=sys.stderr, flush=True)
+    for line in (_clean(message),
+                 f"State: {state} Existing agent sessions and workers are unchanged.",
+                 f"Next: {cause}, then rerun: {REINSTALL}",
+                 f"Exit code: {code}"):
+        print("pod-install: " + line, file=sys.stderr, flush=True)
 
 
 # Locations, the derived bundle and the receipt.
@@ -633,14 +509,12 @@ def _finish(paths: dict[str, Path], source_bundle: Path, *, fail: int, first: bo
     prefs = _preferences(paths, source_bundle, first=first)
     if prefs[0] == "failed":
         raise InstallError(fail, prefs[1] + "; rerun the installer")
-    _stage("Preferences", state="ok" if prefs[0] != "invalid" and not prefs[1] else "warn",
-           detail="needs attention" if prefs[0] == "invalid" else prefs[0], plain="Preferences: " + prefs[0])
+    _say("Preferences: " + prefs[0])
     path_status, notes = _path(paths)
-    label = _path_label(path_status, notes)
-    _stage("PATH", state="ok" if label == "ready" else "warn", detail=label, plain="PATH: " + path_status)
+    _say("PATH: " + path_status)
     for note in notes:
         _say(note)
-    return prefs, path_status, notes
+    return prefs, path_status
 
 
 def _remove_earlier_environments(data: Path) -> None:
@@ -655,9 +529,8 @@ def install(stage: Path) -> int:
     paths = _paths()
     source_bundle = stage / "skills/pod"
     template = _launcher_template(_python(), paths["canonical"])
-    _banner(_version(source_bundle))
     _preflight(stage, paths, template)
-    _stage("Checking prerequisites", plain="Preflight ready")
+    _say("Preflight ready")
     paths["data"].mkdir(parents=True, exist_ok=True, mode=0o700)
     with (paths["data"] / ".install.lock").open("a+b") as lock:
         try:
@@ -674,10 +547,9 @@ def install(stage: Path) -> int:
         if (receipt and receipt.get("status") == "installed" and receipt.get("target") == target
                 and current == target["digest"] and launcher_owned(paths["launcher"], {launcher_digest})["owned"]
                 and claude_link.resolve(strict=False) == canonical.resolve(strict=False)):
-            _stage("Installing skills", detail="Already current", plain="Already current")
-            _stage("Installing pod command", detail="already present")
-            prefs, path_status, notes = _finish(paths, source_bundle, fail=1, first=False)
-            _summary(paths, prefs, path_status, notes, duplicates(paths), None)
+            _say("Already current")
+            prefs, path_status = _finish(paths, source_bundle, fail=1, first=False)
+            _summary(target["version"], paths, prefs, path_status, duplicates(paths), None)
             return 0
         previous = ({"version": _version(canonical), "digest": current} if current else
                     receipt.get("previous") if receipt and receipt["status"] == "installing" else None)
@@ -706,16 +578,16 @@ def install(stage: Path) -> int:
             raise InstallError(3, "Placed skill differs from validated source; rerun the installer")
         if not claude_link.is_symlink() or claude_link.resolve(strict=False) != canonical.resolve(strict=False):
             raise InstallError(3, "Claude skill link differs from canonical source; rerun the installer")
-        _stage("Installing skills", plain="Skills: verified one canonical bundle")
+        _say("Skills: verified one canonical bundle")
         _atomic(paths["launcher"], template, mode=0o755)
-        _stage("Installing pod command", plain="Launcher: installed")
-        prefs, path_status, notes = _finish(paths, source_bundle, fail=3, first=first)
+        _say("Launcher: installed")
+        prefs, path_status = _finish(paths, source_bundle, fail=3, first=first)
         record["status"] = "installed"
         record.pop("first", None)
         _write_receipt(receipt_file, record)
         _say("Receipt: installed")
         _remove_earlier_environments(paths["data"])
-        _summary(paths, prefs, path_status, notes, duplicates(paths), preserved)
+        _summary(target["version"], paths, prefs, path_status, duplicates(paths), preserved)
         return 0
 
 
@@ -753,8 +625,7 @@ def update() -> int:
         result = subprocess.run([str(_python()), str(stage / "skills/pod/scripts/pod.py"), "__install", str(stage)],
                                 stdin=subprocess.DEVNULL, timeout=420)
         if result.returncode == 0:
-            _stage("Update", detail="Reload active coordinators; running workers unchanged",
-                   plain="Reload active coordinators before new starts; running workers are unchanged")
+            _say("Reload active coordinators before new starts; running workers are unchanged")
         return result.returncode
 
 
@@ -783,10 +654,7 @@ def main(argv: list[str] | None = None) -> int:
             return install(Path(args[0]))
         raise InstallError(2, "Expected one extracted source directory")
     except KeyboardInterrupt:
-        if sys.stdout.isatty():
-            _failure("Interrupted before completion", 130)
-        else:
-            _say("Interrupted; rerun the installer to verify or recover the previous bundle")
+        _failure("Interrupted before completion", 130)
         return 130
     except InstallError as exc:
         code = _failure_code(exc.code)

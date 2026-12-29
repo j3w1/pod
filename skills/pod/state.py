@@ -84,7 +84,7 @@ class State:
         return routes
 
     def author_families(self) -> set[str]:
-        """Model families (providers) with an accepted implement assignment on this objective."""
+        """Model families (providers) with an accepted implement assignment on this objective (whole objective, not only the reviewed commit)."""
         from . import routefile
         return {routefile.route_family(route) for route in self.author_routes()}
 

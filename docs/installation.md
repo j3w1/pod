@@ -37,7 +37,7 @@ The script refuses root and other systems. It downloads one tarball, rejects uns
 7. Adds the PATH block where needed.
 8. Marks the receipt `installed`.
 
-An incomplete copy blocks the launcher until a rerun repairs it. Output is plain in pipes and logs; a terminal also gets one small ASCII banner.
+An incomplete copy blocks the launcher until a rerun repairs it. Output is plain lines everywhere.
 
 The bundle is whatever the skill directory holds: every Python, Markdown, JSON and YAML file under `skills/pod`, plus `VERSION`. No list names its files, so a new module is part of the bundle as soon as it is added. `python -m pod.skill_validation` checks the source tree, and `python -m pod.skill_validation --installed PATH` proves a placed copy carries the same bytes.
 

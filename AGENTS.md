@@ -8,7 +8,7 @@ exemption. Inspect Git state and preserve unrelated work.
 | Adding a subsystem, a coordinator-facing command or a persisted record kind, or answering an incident by adding one | `docs/design-principles.md` |
 | Changing how objectives, facts, proof or the gate work | `docs/architecture.md` |
 | Editing skill text | `skills/pod/SKILL.md` front matter; hosted CI runs `python -m pod.skill_validation` |
-| Changing the model registry, refresh or workspace | `docs/architecture.md` "Models" |
+| Changing the model registry, refresh or workspace | `skills/pod/models/registry.json` and `tests/models/test_registry.py` |
 | Changing the installer | `docs/installation.md` |
 | Changing CI | `tests/install/test_workflow.py` |
 | Fixing outside these areas | Nothing extra |
