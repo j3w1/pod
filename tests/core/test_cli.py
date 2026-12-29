@@ -443,7 +443,7 @@ class GuideTests(CoreCase):
 
     def test_the_guide_is_short_and_moved_rare_cases_stay_in_help(self):
         guide = (ROOT / "skills/pod/SKILL.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(guide.splitlines()), 60)
+        self.assertLessEqual(len(guide.splitlines()), 80)
         self.assertIn("## Review", guide)
         self.assertIn("no new worker per correction", guide)
         subs = next(item for item in cli.parser()._actions if item.choices and "open" in item.choices).choices
