@@ -193,7 +193,7 @@ def parser() -> argparse.ArgumentParser:
 
     one = command("config", "Show the personal preference file, or open it in your editor.", objective=False)
     one.add_argument("action", nargs="?", choices=("edit",))
-    sub.add_parser("models", help="model routes and public observations", add_help=False)
+    sub.add_parser("models", help="model routes and preferences", add_help=False)
     command("doctor", "Read-only installation and capability diagnostics.", objective=False)
     sub.add_parser("update", help="update the installed bundle", add_help=False)
     return top
