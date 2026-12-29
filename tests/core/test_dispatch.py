@@ -3528,11 +3528,11 @@ class TaskCreateDisplayNameTests(CoreCase):
         self.assertEqual(started["reason"], "needs deep analysis")
         row = state.fold(self.entries("widget")).assignments[started["assignment"]]
         self.assertEqual(row["reason"], "needs deep analysis")
+        sha1 = self.commit({"src/a.py": "a\n"})
         self.finish(started["task"], {"outcome": "succeeded"})
-        commands.accept(self.repo, None, started["assignment"])
+        commands.accept(self.repo, None, started["assignment"], integrated=sha1)
 
         # A non-counting failed review (completed=False) does not exempt implement.
-        self.commit({"src/a.py": "a\n"})
         rev0 = commands.dispatch(self.repo, None, profile="review-fast", title="rev0", spec="Review.")
         self.finish(rev0["task"], {"outcome": "failed", "verdict": "fail",
                                    "findings": [{"path": "src/a.py", "required": True, "text": "bug"}]})
@@ -3547,13 +3547,13 @@ class TaskCreateDisplayNameTests(CoreCase):
         self.assertTrue(commands.dispatch(self.repo, None, profile="build-deep", dry_run=True)["ok"])
         fix_run = self.start(role=None, profile="build-deep", paths_=["src/"])
         self.assertNotIn("reason", fix_run)
+        sha2 = self.commit({"src/a.py": "fixed\n"})
         self.finish(fix_run["task"], {"outcome": "succeeded"})
-        commands.accept(self.repo, None, fix_run["assignment"])
+        commands.accept(self.repo, None, fix_run["assignment"], integrated=sha2)
         self.refused("profile_reason_required", commands.dispatch, self.repo, None,
                      profile="review-deep", title="rev-deep", spec="Review.")
 
         # Once a later counting review passes, implement requires --reason again.
-        self.commit({"src/a.py": "fixed\n"})
         rev2 = commands.dispatch(self.repo, None, profile="review-fast", title="rev2", spec="Review.")
         self.finish(rev2["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
         commands.accept(self.repo, None, rev2["assignment"])
