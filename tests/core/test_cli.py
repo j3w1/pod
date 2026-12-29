@@ -443,14 +443,19 @@ class GuideTests(CoreCase):
 
     def test_the_guide_is_short_and_moved_rare_cases_stay_in_help(self):
         guide = (ROOT / "skills/pod/SKILL.md").read_text(encoding="utf-8")
+        flat = " ".join(guide.split())
         self.assertLessEqual(len(guide.splitlines()), 80)
         self.assertIn("## Review", guide)
-        self.assertIn("no new worker per correction", " ".join(guide.split()))
+        self.assertIn("whoever holds the objective corrects it; there is no new worker per correction", flat)
+        self.assertIn("Commit the candidate before dispatching a review", flat)
+        self.assertIn("stop patching", flat)
+        self.assertIn("non-criterion box may be ticked without adding words", flat)
         subs = next(item for item in cli.parser()._actions if item.choices and "open" in item.choices).choices
-        for name, moved in (("open", "Orca folder workspace"), ("open", "before the last one ends"),
+        for name, moved in (("open", "Orca folder workspace"), ("open", "locks the Git worktree while open"),
                             ("dispatch", "never starts a second worker"),
-                            ("deliver", "never merges twice"), ("deliver", "review_risk"),
-                            ("deliver", "deletes the GitHub branch")):
+                            ("accept", "single later review covers them all"),
+                            ("deliver", "never merges twice"), ("deliver", "fails, gives an unknown answer"),
+                            ("deliver", "when no other objective is open there, deletes the GitHub branch")):
             with self.subTest(command=name, moved=moved):
                 self.assertIn(moved, " ".join(subs[name].format_help().split()))
 

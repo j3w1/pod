@@ -42,8 +42,9 @@ def parser() -> argparse.ArgumentParser:
                   rare="Failed review rounds count for a line of work: --continues carries them over, and so does reopening an "
                        "issue whose last objective ended on a failed review, or unreviewed with rounds it had taken over. "
                        "In an Orca folder workspace (no Git checkout), open with --no-delivery; a review reads the plan in "
-                       "its task text and the objective closes when no criterion is open. With close_out on, open a next job "
-                       "for the same folder before the last one ends so its folder and branch stay locked (--objective names which one).")
+                       "its task text and the objective closes when no criterion is open. With close_out on, Pod locks the "
+                       "Git worktree while open; open a next job for the same folder before the last one ends so the folder "
+                       "stays locked and its branch stays (--objective names which one).")
     one.add_argument("--issue", metavar="N", help="issue number, owner/name#number or URL")
     one.add_argument("--text", help="the objective in a sentence, when there is no issue")
     one.add_argument("--criterion", action="append", metavar="TEXT", help="state a criterion yourself (repeatable)")
@@ -93,7 +94,9 @@ def parser() -> argparse.ArgumentParser:
                   rare="A worker that stopped without reporting: read its pane to see why, then settle it with --refused when its "
                        "provider refused the work, or --discarded, and dispatch again. Pod settles it only once Orca proves "
                        "that it stopped; for a live worker with no report Pod asks Orca to stop it first. A refused attempt does "
-                       "not count as a review round. Repeating accept returns the recorded decision.")
+                       "not count as a review round. A finding under no_file counts against every path of its review until a "
+                       "single later review covers them all or marks it fixed; a mistyped path not in the commit closes only "
+                       "by a fixed mark or the person's waiver. Repeating accept returns the recorded decision.")
     one.add_argument("assignment")
     one.add_argument("--integrated", metavar="COMMIT", help="the commit that now holds its work")
     one.add_argument("--discarded", action="store_true",
@@ -167,10 +170,12 @@ def parser() -> argparse.ArgumentParser:
 
     one = command("deliver", "Run the gate and merge the exact candidate, once.",
                   rare="After a lost reply run deliver again; it never merges twice. Delivery runs the project's review_risk "
-                       "command unless deep review already covers every changed path, and requires review-deep (or the person's "
-                       "--route with --words) when it says deep or cannot be read. Ending releases finished workers, removes "
-                       "clean delivered worktrees Orca made, and with close_out on closes the issue, deletes the GitHub branch "
-                       "and unlocks the folder; rerun if next names a command.")
+                       "command unless deep review already covers every changed path, and requires review-deep (or an explicit "
+                       "route with --words) when it says deep, fails, gives an unknown answer or the rules cannot be read. "
+                       "An objective closes once merged with no open criterion. Ending releases finished workers and removes "
+                       "clean delivered worktrees Orca made; with close_out on, once on the target it closes the issue and, "
+                       "when no other objective is open there, deletes the GitHub branch and unlocks the folder (`ended` says "
+                       "what ran or why not; rerun if `next` names a command).")
     one.add_argument("--check", action="store_true", help="print the verdict and change nothing")
     one.add_argument("--commit", help="with --check: the exact candidate to judge (default: HEAD)")
 
