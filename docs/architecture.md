@@ -97,7 +97,7 @@ One append-only JSONL file per objective lives at `<state home>/objectives/<repo
 | `pod status --all --json` | `pod-objectives/v1` (open objectives, `unaccepted` with `browser_scope`, `assignment_records`, `coordinator_refusals`, optional `waits`) | `tests/core/test_cli.py`, `tests/core/test_dispatch.py`, `tests/core/test_wait.py`, `tests/core/test_coordinator_refusal.py` |
 | `pod status --all --landed --json` | `pod-landed/v1` (open objectives whose own recorded work is on target) | `tests/core/test_ending.py` |
 | `pod status --results --json` | `pod-results/v1` (per-model review outcomes from local logs) | `tests/core/test_results.py` |
-| `pod deliver --check --json` | Check-only verdict (no `schema`; `pass` covers conditions 1–4, `authorized` reports condition 5 separately) | `tests/core/test_gate.py` |
+| `pod deliver --check --json` | Check-only verdict (no `schema`; `pass` covers clean PR head, required checks, review coverage/findings, `.pod/config.yaml` rules and pre-merge criteria; `authorized` reports merge authorization separately) | `tests/core/test_gate.py` |
 | `pod config --json` | Stored base `profiles`, preferences and `capabilities.folder_no_delivery` (no `schema`) | `tests/core/test_cli.py`, `tests/core/test_folder.py` |
 | `pod models --json` | `pod-models/v1` with host-effective `routing` (`schema: pod-routing/v1`), `base_profiles`, `overlays`, `temporary` | `tests/models/test_cli.py`, `tests/core/test_overlays.py` |
 | `pod models status --json` | `pod-models/v1` with `status.registry` (`models`, `routes`) and `status.preferences` | `tests/models/test_cli.py`, `tests/models/test_registry.py` |
