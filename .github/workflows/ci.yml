@@ -84,11 +84,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ needs.python.outputs.version }}
       - name: The resolved interpreter is the one running
         run: test "$(python -c 'import platform; print(platform.python_version())')" = "${{ needs.python.outputs.version }}"
+      - name: Note large test growth
+        if: github.event_name == 'pull_request'
+        run: |
+          python - <<'PY' || true
+          import subprocess
+          try:
+              proc = subprocess.run(["git", "diff", "--numstat", "HEAD^1", "HEAD", "--", "tests"],
+                                    capture_output=True, text=True, check=False)
+              if proc.returncode == 0:
+                  net = sum(int(a) - int(d) for line in proc.stdout.splitlines()
+                            for a, d, *_ in [line.split("\t", 2)] if a.isdigit() and d.isdigit())
+                  if net > 150:
+                      print(f"::notice::Tests grew by {net} lines net in this pull request; check whether new cases can extend an existing test.")
+          except Exception:
+              pass
+          PY
       - uses: actions/setup-node@v4
         with:
           node-version: "24"

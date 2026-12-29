@@ -61,6 +61,12 @@ scenario or coverage inventory to keep. Missing live Orca, model or provider evi
 remain unavailable or NOT_RUN. Do not weaken a check or fabricate compatibility. Removing
 behaviour removes its tests and its documentation in the same change.
 
+Four test rules keep the suite small and honest:
+- One behaviour has one test, at the lowest level that really shows it.
+- A review finding first extends an existing test, and that test must fail without the fix.
+- Removing a function removes its tests and fixtures in the same change.
+- `tests/core/fake_orca.py` replays answers of the real Orca and contains no scheduling logic of its own.
+
 Keep README.md approachable and follow the editorial structure of
 https://github.com/obra/superpowers/blob/main/README.md with original Pod wording. Document
 only implemented behaviour. Keep detailed contracts in the linked documents.

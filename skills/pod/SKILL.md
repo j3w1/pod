@@ -43,7 +43,7 @@ follow `fix:` instead of trying variations.
 - Give a writing worker its `--paths`; one runs per worktree, and a second needs other paths and `--worktree new-child`.
 - End your turn so Orca wakes you, integrate its commit, run `pod accept` and read what it flags.
 - When a worker stops without reporting, read its pane and see `pod accept --help`.
-- Commit before `pod record --check "COMMAND"` so the exit counts for that commit; prove criteria with `pod record --met`.
+- Commit before `pod record --check "COMMAND"` so the exit counts for that commit; prove criteria with `pod record --met` (a `--met … --why` note is published in the issue comment, so nothing private belongs in it).
 - Push, open the pull request and run `pod deliver`.
 
 ## Review
@@ -56,7 +56,7 @@ follow `fix:` instead of trying variations.
 - Name `--context` paths when a review depends on something it does not cover.
 - A required finding closes only when a review of the corrected file passes or marks it fixed, or the person waives it; unchanged content does not close it.
 - Pod compares whole files and later reviews only, so check for returning faults inside other edits or commits reviewed before the finding.
-- Never rephrase, narrow or split work to get past a provider refusal: run `pod accept a1 --refused` and dispatch the same work again without `--route` so Pod chooses the next route.
+- Never rephrase, narrow or split work to get past a provider refusal: run `pod accept aN --refused` and dispatch the same work again without `--route` so Pod chooses the next route.
 
 ## Evidence, decisions and stopping
 
