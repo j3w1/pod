@@ -445,7 +445,7 @@ class GuideTests(CoreCase):
         guide = (ROOT / "skills/pod/SKILL.md").read_text(encoding="utf-8")
         self.assertLessEqual(len(guide.splitlines()), 80)
         self.assertIn("## Review", guide)
-        self.assertIn("no new worker per correction", guide)
+        self.assertIn("no new worker per correction", " ".join(guide.split()))
         subs = next(item for item in cli.parser()._actions if item.choices and "open" in item.choices).choices
         for name, moved in (("open", "Orca folder workspace"), ("open", "before the last one ends"),
                             ("dispatch", "never starts a second worker"),
