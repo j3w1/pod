@@ -678,6 +678,11 @@ def apply(*, routes: dict | None = None, preferred=KEEP, pinned=KEEP,
                 raise PodError("profile_in_use",
                                f"Profile {pname!r} is the default profile for {role_key} and cannot be removed or changed to another role.",
                                fix=f"update or clear default_profiles.{role_key} first")
+        for pname in current.reason_on_profiles:
+            if pname not in after_profiles:
+                raise PodError("profile_in_use",
+                               f"Profile {pname!r} is listed in reason_on_profiles and cannot be removed.",
+                               fix="remove it from reason_on_profiles with `pod config edit` first")
 
         wanted_overlays = list(current.overlays)
         wanted_ended = list(current.ended_overlays)

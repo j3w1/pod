@@ -492,6 +492,7 @@ def _apply_ended_locked(
                     or result.role_holds != current.role_holds
                     or result.profiles != current.profiles
                     or result.default_profiles != current.default_profiles
+                    or result.reason_on_profiles != current.reason_on_profiles
                     or result.overlays != remaining
                     or result.ended_overlays != wanted_ended):
                 raise PodError("preferences_edit_unsafe", "The overlay end could not be verified safely.",

@@ -1795,3 +1795,38 @@ class RouteFileTests(PodCase):
             (after.ended_overlays[0].name, after.ended_overlays[0].kind, after.ended_overlays[0].change),
             ("allow-codex-reviews", "review-family", ("codex", "claude")),
         )
+
+    def test_reason_on_profiles_loads_and_validates(self):
+        base = (
+            "schema: pod/v2\n"
+            "routes:\n"
+            "  codex/gpt-6.2-sol/high: enabled\n"
+            "preferred: codex/gpt-6.2-sol/high\n"
+            "pinned: null\n"
+            "profiles:\n"
+            "  build-deep: implement codex/gpt-6.2-sol/high\n"
+            "  review-deep: review codex/gpt-6.2-sol/high\n"
+        )
+        for extra, expected in (
+            ("", []),
+            ("reason_on_profiles: []\n", []),
+            ("reason_on_profiles: null\n", []),
+            ("reason_on_profiles:\n  - build-deep\n  - review-deep\n  - build-deep\n", ["build-deep", "review-deep"]),
+            ("reason_on_profiles: [build-deep, review-deep, build-deep]\n", ["build-deep", "review-deep"]),
+        ):
+            with self.subTest(extra=extra):
+                prefs = routefile.load(self.write_routes(base + extra))
+                self.assertEqual((prefs.status, prefs.reason_on_profiles), ("ok", expected))
+
+        for bad in (
+            "reason_on_profiles: build-deep\n",
+            "reason_on_profiles: [Bad Name]\n",
+            "reason_on_profiles: [build-deep,,review-deep]\n",
+            "reason_on_profiles:\n  - 42\n",
+            "reason_on_profiles: [no-such-profile]\n",
+        ):
+            with self.subTest(bad=bad):
+                prefs = routefile.load(self.write_routes(base + bad))
+                self.assertEqual((prefs.status, prefs.reason_on_profiles), ("invalid", []))
+                self.assertIn("reason_on_profiles", prefs.problem)
+

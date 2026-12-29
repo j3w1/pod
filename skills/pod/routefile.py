@@ -177,6 +177,7 @@ class Preferences:
     review_cap: int = 2                    # failed review rounds before a re-scope or the person's decision
     review_auto_round: bool = False        # one automatic extra review round at the cap, once per line of work
     close_out: bool = False                # lock an open objective's folder; close its issue and branch once landed
+    reason_on_profiles: list[str] = field(default_factory=list)
     max_active_workers: int | None = None
     max_active_workers_by_role: dict[str, int] = field(default_factory=dict)
     authorization_verifier: list | None = None
@@ -2101,6 +2102,22 @@ def load_raw(path: Path | None = None) -> Preferences:
                     raise ValueError(f"default_profiles.{role_key} names profile {pname!r} with role {prof.role}, not {role_key}")
                 parsed_defaults[role_key] = pname
             result.default_profiles = parsed_defaults
+        if "reason_on_profiles" in blocks:
+            block = blocks["reason_on_profiles"]
+            if block.value is not None and not block.lines and block.value.strip().startswith("[") and block.value.strip().endswith("]"):
+                inner = block.value.strip()[1:-1].strip()
+                parts = [part.strip() for part in inner.split(",")] if inner else []
+                if any(not part for part in parts):
+                    raise ValueError("reason_on_profiles must be a list of profile names")
+                names = [yamlsubset.scalar(part) for part in parts]
+            else:
+                names = yamlsubset.sequence(block)
+            for pname in names:
+                if not valid_profile_name(pname):
+                    raise ValueError("reason_on_profiles must name valid profiles")
+                if pname not in result.profiles:
+                    raise ValueError(f"reason_on_profiles names unknown profile {pname!r}")
+            result.reason_on_profiles = list(dict.fromkeys(names))
         result.routes, result.status = routes, "ok"
     except (OSError, UnicodeError, ValueError, OverflowError) as exc:
         result.status, result.problem = "invalid", str(exc)
@@ -2109,7 +2126,8 @@ def load_raw(path: Path | None = None) -> Preferences:
         result.review_auto_round = result.close_out = False
         result.review_agents, result.paused_agents, result.paused_meta = [], [], {}
         result.soft_drained_agents, result.soft_drained_meta, result.profiles = [], {}, {}
-        result.default_profiles, result.role_holds, result.overlays, result.ended_overlays = {}, {}, [], []
+        result.default_profiles, result.reason_on_profiles, result.role_holds = {}, [], {}
+        result.overlays, result.ended_overlays = [], []
         result.max_active_workers, result.max_active_workers_by_role = None, {}
     return result
 

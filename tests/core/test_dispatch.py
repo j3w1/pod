@@ -3491,3 +3491,73 @@ class TaskCreateDisplayNameTests(CoreCase):
         self.assertEqual(len(self.orca()["rename_calls"]), renames_before)
         self.assertFalse(state.fold(self.entries("widget")).assignments[unreadable["assignment"]].get("void"))
 
+    def test_reason_on_profiles_dispatch_dry_run_recording_and_failed_review_exemption(self):
+        base = (
+            ROUTES
+            + "review_agents: [codex]\n"
+            + "profiles:\n"
+            + "  build-fast: implement claude/opus/high\n"
+            + "  build-deep: implement claude/opus/high\n"
+            + "  review-fast: review codex/sol/high\n"
+            + "  review-deep: review codex/sol/high\n"
+            + "default_profiles:\n"
+            + "  implement: build-deep\n"
+        )
+        # Empty/missing list changes nothing in pod config or dispatch.
+        self.write_routes(base)
+        self.assertNotIn("reason_on_profiles", cli._config(False))
+        self.write_routes(base + "reason_on_profiles: []\n")
+        self.assertNotIn("reason_on_profiles", cli._config(False))
+        self.assertTrue(commands.dispatch(self.repo, None, role="implement", dry_run=True)["ok"])
+
+        # Listed profile refuses before starting any worker, for --profile, default profile, and --dry-run.
+        self.write_routes(base + "reason_on_profiles:\n  - build-deep\n  - review-deep\n")
+        self.assertEqual(cli._config(False)["reason_on_profiles"], ["build-deep", "review-deep"])
+        self.refused("profile_reason_required", self.start, role=None, profile="build-deep", paths_=["a/"])
+        self.refused("profile_reason_required", self.start, role="implement", reason="  ", paths_=["a/"])
+        self.assertFalse(self.orca_file.exists())
+        for kwargs in ({"profile": "build-deep"}, {"role": "implement"}):
+            preview = commands.dispatch(self.repo, None, dry_run=True, **kwargs)
+            self.assertEqual((preview["ok"], preview["refused"]["code"]), (False, "profile_reason_required"))
+            self.assertIn("lighter profile", preview["refused"]["fix"])
+        # Explicit --route without --profile is unaffected.
+        self.assertTrue(commands.dispatch(self.repo, None, role="implement", route="claude/opus/high", dry_run=True)["ok"])
+
+        # Giving --reason succeeds and records it in the existing assignment `reason` field.
+        started = self.start(role=None, profile="build-deep", paths_=["src/"], reason="needs deep analysis")
+        self.assertEqual(started["reason"], "needs deep analysis")
+        row = state.fold(self.entries("widget")).assignments[started["assignment"]]
+        self.assertEqual(row["reason"], "needs deep analysis")
+        sha1 = self.commit({"src/a.py": "a\n"})
+        self.finish(started["task"], {"outcome": "succeeded"})
+        commands.accept(self.repo, None, started["assignment"], integrated=sha1)
+
+        # A non-counting failed review (completed=False) does not exempt implement.
+        rev0 = commands.dispatch(self.repo, None, profile="review-fast", title="rev0", spec="Review.")
+        self.finish(rev0["task"], {"outcome": "failed", "verdict": "fail",
+                                   "findings": [{"path": "src/a.py", "required": True, "text": "bug"}]},
+                    outcome="failed")
+        commands.accept(self.repo, None, rev0["assignment"])
+        self.refused("profile_reason_required", self.start, role=None, profile="build-deep", paths_=["src/"])
+
+        # A counting failed review on the same objective exempts implement (both real and --dry-run), not review.
+        rev1 = commands.dispatch(self.repo, None, profile="review-fast", title="rev1", spec="Review.")
+        self.finish(rev1["task"], {"outcome": "succeeded", "verdict": "fail",
+                                   "findings": [{"path": "src/a.py", "required": True, "text": "still broken"}]})
+        commands.accept(self.repo, None, rev1["assignment"])
+        self.assertTrue(commands.dispatch(self.repo, None, profile="build-deep", dry_run=True)["ok"])
+        fix_run = self.start(role=None, profile="build-deep", paths_=["src/"])
+        self.assertNotIn("reason", fix_run)
+        sha2 = self.commit({"src/a.py": "fixed\n"})
+        self.finish(fix_run["task"], {"outcome": "succeeded"})
+        commands.accept(self.repo, None, fix_run["assignment"], integrated=sha2)
+        self.refused("profile_reason_required", commands.dispatch, self.repo, None,
+                     profile="review-deep", title="rev-deep", spec="Review.")
+
+        # Once a later counting review passes, implement requires --reason again.
+        rev2 = commands.dispatch(self.repo, None, profile="review-fast", title="rev2", spec="Review.")
+        self.finish(rev2["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, rev2["assignment"])
+        self.refused("profile_reason_required", self.start, role=None, profile="build-deep", paths_=["src/"])
+
+
