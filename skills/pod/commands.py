@@ -360,7 +360,7 @@ def _packet_heading(state: State, assignment: dict) -> str:
     return f"# Assignment {state.id} {assignment['id']} ({assignment['role']})"
 
 
-def packet(state: State, assignment: dict, spec: str) -> str:
+def packet(state: State, assignment: dict, spec: str, *, open_findings: list[dict] | None = None) -> str:
     role, paths_ = assignment["role"], assignment.get("paths") or []
     in_folder = folder(state)
     lines = [_packet_heading(state, assignment)]
@@ -400,6 +400,9 @@ def packet(state: State, assignment: dict, spec: str) -> str:
     else:
         lines.append("- Read only. Change nothing.")
     if role == "implement":
+        if open_findings:
+            lines += ["", "## Open required findings", "",
+                      *("- " + _format_finding(row, kind=False) for row in open_findings)]
         note_lines = _reviewer_note_lines(state)
         if note_lines:
             lines += ["", "## Reviewer context", "", *note_lines]
@@ -1154,16 +1157,24 @@ def dispatch(cwd: Path, objective: str | None, *, role: str | None = None, profi
             live = _live(state)
             target_wt = None if worktree.startswith("new-") else (str(root) if worktree in ("current", f"path:{root}") else worktree)
             for other in state.assignments.values():
-                if other["role"] != "implement" or other["id"] not in live or live.get(other["id"]) is False:
+                if other["role"] != "implement" or other["id"] not in live:
                     continue
+                if live.get(other["id"]) is False and not other.get("follows"):
+                    continue
+                retry_fix = (f"run `pod dispatch --retry {other['id']}` to settle whether it started"
+                             if not other.get("dispatch")
+                             else f"inspect {other['id']} ({other['dispatch']}) in Orca and settle it with `pod accept {other['id']}`"
+                             if live.get(other["id"]) is None
+                             else f"settle {other['id']} first with `pod accept {other['id']} --integrated COMMIT` or `--discarded`"
+                             if live.get(other["id"]) is False else None)
                 if gitio.overlap(paths_, other.get("paths") or []):
                     raise PodError("paths_overlap", f"Assignment {other['id']} is not settled and may change the same files.",
-                                   fix=f"wait for {other['id']}, stop it through Orca, or declare paths that do not overlap")
+                                   fix=retry_fix or f"wait for {other['id']}, stop it through Orca, or declare paths that do not overlap")
                 other_raw = other.get("worktree") or "current"
                 other_wt = None if other_raw.startswith("new-") else (str(root) if other_raw in ("current", f"path:{root}") else other_raw)
                 if target_wt is not None and other_wt == target_wt:
                     raise PodError("worktree_busy", f"Assignment {other['id']} already holds this worktree.",
-                                   fix=f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
+                                   fix=retry_fix or f"wait for {other['id']}, stop it through Orca, or pass --worktree new-child")
         run = _dispatch_run(writer, state, new_run_lock)
         ident = state.next_id("a", state.assignments)
         route_skips = _route_skips(res.trace)
@@ -1641,13 +1652,7 @@ FRESH = "dispatch the next step as fresh work (`pod dispatch --role …` or `--p
 
 def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *, title: str | None, spec: str | None,
                commit: str | None) -> dict:
-    """Send the next step of the same investigation to the worker that did the last one, as a new assignment.
-
-    Orca turns mail to a finished worker's Dispatch into a follow-up Task with its own Dispatch; its receipt
-    names both. The new assignment keeps the parent's role, profile, route and worktree, and `pod accept`
-    reads it like any other. Only investigate work follows up: a review's second look by the same reviewer
-    is not an independent read, and a writer's next step needs a base and attribution a fresh dispatch proves.
-    """
+    """Send the next step of the same investigation or builder fix to the worker that did the last one."""
     parent = state.assignments.get(parent_id)
     if not parent or parent.get("void") or not parent.get("dispatch"):
         raise PodError("assignment_unknown", f"There is no started assignment {parent_id} to follow up.",
@@ -1655,12 +1660,15 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
     if parent["role"] == "review":
         raise PodError("follow_up_review", f"{parent_id} is a review; a review never follows up.",
                        fix="for a correction, commit the fixes and dispatch a fresh review of the changed paths")
-    if parent["role"] != "investigate":
-        # A writer's next step needs its base, its worktree and its attribution proven; a fresh dispatch proves them.
-        raise PodError("follow_up_role", f"{parent_id} is an implement assignment; only investigate work follows up.",
-                       fix="dispatch the next implement step fresh, with --paths and the commit it starts from")
+    if parent["role"] not in ("investigate", "implement"):
+        raise PodError("follow_up_role", f"{parent_id} has role {parent['role']}; only investigate and implement work follow up.",
+                       fix=FRESH)
     if not spec:
         raise PodError("dispatch_incomplete", "A follow-up needs the task text.", fix="pass --spec or --spec-file")
+    role = parent["role"]
+    if role == "implement" and commit is not None:
+        raise PodError("follow_up_flags", f"An implement follow-up starts from {parent_id}'s accepted HEAD, not --commit.",
+                       fix="omit --commit, or dispatch a fresh implement assignment")
     newest = parent_id
     while True:
         newer = [row["id"] for row in state.assignments.values() if row.get("follows") == newest and not row.get("void")]
@@ -1669,19 +1677,67 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
         newest = newer[-1]
     if newest != parent_id:
         # Orca sends mail for an earlier Dispatch of a chain to its newest one, so only the newest step is followed.
-        raise PodError("follow_up_superseded", f"{newest} is a later step of {parent_id}'s job.",
-                       fix=f"follow up the newest step of this job: `pod dispatch --follow-up {newest}`")
-    role = parent["role"]
-    effective = parent["route"]
-    ancestor = parent
-    while ancestor:
-        observed = ancestor.get("effective") or (ancestor["route"] if ancestor.get("effective_seen") else None)
-        if observed:
-            effective = observed
-            break
-        ancestor = state.assignments.get(ancestor.get("follows"))
+        latest = state.assignments[newest]
+        latest_done = state.result(newest) if role == "implement" else None
+        if role == "implement" and not latest.get("dispatch"):
+            fix = f"run `pod dispatch --retry {newest}` to settle whether it started"
+        elif role == "implement" and latest_done is None:
+            fix = f"wait for {newest} to finish and settle it with `pod accept {newest}`"
+        elif role == "implement" and latest_done.get("decision") == "discarded":
+            fix = f"{newest} was discarded; dispatch a fresh implement assignment"
+        else:
+            fix = f"follow up the newest step of this job: `pod dispatch --follow-up {newest}`"
+        raise PodError("follow_up_superseded", f"{newest} is a later step of {parent_id}'s job.", fix=fix)
+    head: str | None = None
+    if role == "implement":
+        if folder(state):
+            raise PodError("follow_up_base", "A folder workspace has no Git checkout; a builder follow-up needs a Git worktree.",
+                           fix=FRESH)
+        done = state.result(parent_id)
+        if not done:
+            raise PodError("follow_up_owner", f"{parent_id} has not been accepted yet.",
+                           fix=f"wait for {parent_id} to report if still running, then accept it with `pod accept {parent_id} --integrated COMMIT`")
+        if done.get("decision") != "integrated" or done.get("contained") is not True or not done.get("integrated_at"):
+            why = (f"was {done.get('decision')}, not integrated" if done.get("decision") != "integrated"
+                   else "was not contained unchanged at its accepted commit")
+            fix = ("dispatch a fresh implement assignment" if done.get("decision") == "discarded"
+                   else "reconcile the worktree, then dispatch a fresh implement assignment")
+            raise PodError("follow_up_owner", f"{parent_id} {why}.", fix=fix)
+        unsettled = [row for row in state.assignments.values()
+                     if row["id"] != parent_id and row["role"] in ("implement", "review")
+                     and not row.get("void") and not state.result(row["id"])]
+        if unsettled:
+            unknown = [row["id"] for row in unsettled if not row.get("dispatch")]
+            names = ", ".join(row["id"] for row in unsettled)
+            fix = (f"run `pod dispatch --retry {unknown[0]}` to settle whether it started" if unknown
+                   else f"wait for {names} to finish and settle each with `pod accept <id>`")
+            raise PodError("follow_up_busy", f"Cannot follow up {parent_id} while {names} is unsettled.", fix=fix)
+        impls = [row["id"] for row in state.assignments.values() if row["role"] == "implement" and not row.get("void")]
+        if impls[-1] != parent_id:
+            newer_done = state.result(impls[-1]) or {}
+            fix = (f"{impls[-1]} was discarded; dispatch a fresh implement assignment"
+                   if newer_done.get("decision") == "discarded"
+                   else f"follow up {impls[-1]} if it was integrated, or dispatch a fresh implement assignment")
+            raise PodError("follow_up_owner", f"{parent_id} is not the newest implement assignment ({impls[-1]} came after it).",
+                           fix=fix)
+        if any((state.merged(effect) and effect["outcome"]["n"] > done["n"])
+               or (effect["outcome"] is None and effect["intent"]["n"] > done["n"])
+               for effect in state.merges()):
+            raise PodError("follow_up_owner", f"A merge was recorded after {parent_id} was accepted.",
+                           fix="reconcile delivery state, or dispatch a fresh implement assignment")
+        if (parent.get("worktree") or "current") != "current" or str(root) != state.objective.get("worktree"):
+            raise PodError("follow_up_base", f"{parent_id} can only be followed up in the objective's own worktree (current).",
+                           fix="run from the objective's own worktree, or dispatch a fresh implement assignment")
+        if dirty := gitio.dirty(root, untracked=True):
+            raise PodError("follow_up_base", f"The worktree is not clean ({', '.join(dirty[:5])}).",
+                           fix="find out whose changes these are; nothing is sent until the tree is clean at the accepted commit")
+        head = gitio.commit(root, "HEAD")
+        if head != done["integrated_at"]:
+            raise PodError("follow_up_base", f"HEAD is {head[:12]}, not {done['integrated_at'][:12]} where {parent_id} was accepted.",
+                           fix=f"find out whose commits moved HEAD away from {done['integrated_at'][:12]}; nothing is sent until HEAD is at the accepted commit, or dispatch a fresh implement assignment")
+    effective = state.effective_route(parent)
     preferences = routefile.load()
-    routefile.check_follow_up(preferences, effective, profile=parent.get("profile"), objective=state.id)
+    routefile.check_follow_up(preferences, effective, profile=parent.get("profile"), objective=state.id, role=role)
     counts = _check_worker_cap(preferences, role, target, state, writer=writer)
     route = effective if routefile.ROUTE.fullmatch(effective) else parent["route"]
     run = state.objective["run"]
@@ -1691,7 +1747,7 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
         raise PodError("follow_up_busy", f"{parent_id} has not reported yet (Orca says {task.get('status')}"
                        f"{', with no report' if task.get('status') in ('completed', 'failed') else ''}).",
                        fix=f"wait for Orca to wake you with {parent_id}'s report, then follow up")
-    base = None if folder(state) else gitio.commit(root, commit or "HEAD")
+    base = head if role == "implement" else (None if folder(state) else gitio.commit(root, commit or "HEAD"))
     if writer is None:
         return {"dry_run": True, "pass": True, "ok": True, "follows": parent_id,
                 "role": role, "profile": parent.get("profile"), "route": route}
@@ -1708,7 +1764,8 @@ def _follow_up(writer, target: Path, root: Path, state: State, parent_id: str, *
                   **({"pinned": parent["pinned"]} if parent.get("pinned") else {}),
                   **({"tab_role": parent["tab_role"]} if parent.get("tab_role") else {}),
                   "browser_scope": parent.get("browser_scope") or "none"}
-    text = packet(state, assignment, spec)
+    open_findings = proof.open_required(root, state, base) if role == "implement" else None
+    text = packet(state, assignment, spec, open_findings=open_findings)
     subject = _task_title(parent.get("profile"), role, route, state.id, ident, title)
     assignment["packet"] = hashlib.sha256(text.encode()).hexdigest()
     writer.append(assignment)
@@ -1730,30 +1787,50 @@ def _settle_follow_up(writer, state: State, ident: str, got: dict, *, counts=Non
     """Record what Orca's follow-up receipt says, the same way for the first reply and for `--retry`."""
     row = state.assignments[ident]
     parent = state.assignments[row["follows"]]
+    builder = row["role"] == "implement"
     failed = got.get("state") == "failed"
-    task_started = bool(got.get("delivery") and got.get("task") and got.get("dispatch"))
+    seen_tasks = {item.get("task") for item in state.assignments.values() if item.get("task")}
+    seen_dispatches = {item.get("dispatch") for item in state.assignments.values() if item.get("dispatch")}
+    same_ids = builder and (got.get("task") in seen_tasks or got.get("dispatch") in seen_dispatches)
+    task_started = bool(got.get("delivery") and got.get("task") and got.get("dispatch")) and not same_ids
     if not failed and not task_started and not (got.get("mail") and not got.get("delivery")):
         # Orca neither reported failure nor proved a follow-up Task or mail: whether a Task started stays unknown.
-        raise PodError("start_unknown", f"Orca's receipt for {ident} proves neither a follow-up Task nor mail.",
-                       fix=f"run `pod dispatch --retry {ident}` once Orca records it, or {FRESH}")
+        fix = (f"run `pod dispatch --retry {ident}` once Orca records it; until then {ident} holds this worktree"
+               if builder else f"run `pod dispatch --retry {ident}` once Orca records it, or {FRESH}")
+        raise PodError("start_unknown", f"Orca's receipt for {ident} proves neither a follow-up Task nor mail.", fix=fix)
     if failed or not task_started:
         writer.append({"kind": "assignment", "id": ident, "void": True, "refused": "follow_up_not_started",
                        **({"task": got["task"]} if got.get("task") else {})})
         if failed and got.get("dispatch"):
             capacity.wake(settled=(got["dispatch"],))
         why = ("Orca reports it failed" if failed else "Orca delivered it as mail, not as a follow-up Task")
-        raise PodError("follow_up_not_started", f"No follow-up Task started for {ident}: {why}.", fix=FRESH)
+        fix = f"inspect {parent['dispatch']} in Orca before starting another builder" if builder and not failed else FRESH
+        raise PodError("follow_up_not_started", f"No follow-up Task started for {ident}: {why}.", fix=fix)
     started = {"task": got["task"], "dispatch": got["dispatch"], "state": got.get("state"),
                **({"effective": got["effective"]} if got.get("effective") else {})}
     result = _started(writer, ident, started, row["route"], role=row["role"])
     capacity.wake(started=state.objective["run"], role=row["role"], counts=counts, preferences=preferences)
     result.update(follows=row["follows"], delivery=got["delivery"])
+    if builder and got.get("follow_up_of") != parent["dispatch"]:
+        seen = got.get("follow_up_of") or "none"
+        raise PodError(
+            "follow_up_parent_mismatch",
+            f"Orca started {ident} (task {got['task']}, dispatch {got['dispatch']}) with followUpOf {seen}, "
+            f"not {row['follows']}'s {parent['dispatch']}; that worker may be writing.",
+            fix=f"inspect dispatch {got['dispatch']} (task {got['task']}) in Orca and settle {ident} with "
+                f"`pod accept {ident} --discarded` once it stops, or `--integrated COMMIT` after verifying its work",
+        )
     notes = []
     if got.get("follow_up_of") and got["follow_up_of"] != parent["dispatch"]:
         notes.append(f"Orca followed up Dispatch {got['follow_up_of']}, not {row['follows']}'s {parent['dispatch']}")
     if got["delivery"] == "started_fresh":
-        notes.append(f"Orca could not resume {row['follows']}'s session and started its agent fresh: its earlier "
-                     "conversation is gone; state the context this step needs, or dispatch fresh")
+        if builder:
+            notes.append(f"Orca could not resume {row['follows']}'s session and started its agent fresh: its earlier "
+                         f"conversation is gone; this packet carries the base, paths and open findings—wait for {ident} "
+                         "to finish instead of starting another builder")
+        else:
+            notes.append(f"Orca could not resume {row['follows']}'s session and started its agent fresh: its earlier "
+                         "conversation is gone; state the context this step needs, or dispatch fresh")
     if row.get("title") and got.get("new_terminal"):
         rename_note = _rename_worker_tab(
             state.objective["run"], state, ident, started, profile=row.get("profile"), role=row["role"],
@@ -2025,8 +2102,11 @@ def _settle_start(writer, state: State, ident: str, *, root: Path | None = None,
                 and (answer["receipt"].get("state") != "outcome_unknown"
                      or orca.submit_withheld(answer["receipt"].get("dispatchId")))):
             return _settle_follow_up(writer, state, ident, orca.follow_up_receipt(answer["receipt"]))
+        fix = (f"run `pod dispatch --retry {ident}` once Orca records it; until then {ident} holds this worktree"
+               if row["role"] == "implement"
+               else f"run `pod dispatch --retry {ident}` once Orca records it, or {FRESH}")
         raise PodError("start_unknown", f"Orca holds no receipt for {ident}'s request {row['request']}, so whether the "
-                       "follow-up was sent is unknown.", fix=f"run `pod dispatch --retry {ident}` once Orca records it, or {FRESH}")
+                       "follow-up was sent is unknown.", fix=fix)
     in_folder = folder(state)
     receipt = answer.get("receipt") if answer.get("state") == "completed" else None
     receipt = receipt if isinstance(receipt, dict) else {}
@@ -2154,6 +2234,17 @@ def parse_result(body: str | None) -> dict:
     return {}
 
 
+def _builder_changed(root: Path, base: str, commit: str, target: str | None) -> list[str]:
+    """Paths changed from `base` to `commit`, excluding files matching a merged newer target commit."""
+    direct = gitio.changed(root, base, commit) if commit != base else []
+    head = target and (gitio.known(root, f"origin/{target}") or gitio.known(root, target))
+    merged = direct and head and not gitio.is_ancestor(root, commit, head) and gitio.merge_base(root, commit, head)
+    if not merged or gitio.is_ancestor(root, merged, base):
+        return direct
+    now, at_target = gitio.blobs(root, commit, direct), gitio.blobs(root, merged, direct)
+    return [name for name in direct if now[name] != at_target[name]]
+
+
 def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | None = None, discarded: bool = False,
            refused: bool = False, why: str | None = None) -> dict:
     if refused and integrated:
@@ -2265,7 +2356,35 @@ def accept(cwd: Path, objective: str | None, ident: str, *, integrated: str | No
                       "note": "provider refusal: void attempt; next dispatch will route around the refusal"}
             facts = [fact]
         else:
-            changed = gitio.changed(root, row["base"], commit) if commit and commit != row["base"] else []
+            returned = bool(writes and row.get("follows"))
+            if returned and integrated and not discarded:
+                if str(root) != state.objective.get("worktree"):
+                    raise PodError("workspace_mismatch",
+                                   f"Returned builder {ident} must be accepted from the objective's own worktree.",
+                                   fix=f"run `pod accept {ident}` from {state.objective.get('worktree')}")
+                at = gitio.commit(root, integrated)
+                head = gitio.commit(root, "HEAD")
+                discard_fix = f"reconcile the worktree or settle with `pod accept {ident} --discarded`"
+                if not commit:
+                    raise PodError("accept_invalid", f"{ident} named no valid result commit.", fix=discard_fix)
+                if commit != head or at != head:
+                    raise PodError("accept_invalid", f"{ident} must integrate its named commit at HEAD ({head[:12]}), "
+                                   f"got result {commit[:12]} and --integrated {at[:12]}.", fix=discard_fix)
+                if not gitio.is_ancestor(root, row["base"], commit):
+                    raise PodError("accept_invalid", f"{commit[:12]} does not descend from {ident}'s base {row['base'][:12]}.",
+                                   fix=discard_fix)
+                if dirty := gitio.dirty(root, untracked=True):
+                    raise PodError("accept_invalid", f"The worktree is not clean ({', '.join(dirty[:5])}).", fix=discard_fix)
+                changed = _builder_changed(root, row["base"], commit, state.objective.get("target"))
+                outside = [name for name in changed if row.get("paths") and not gitio.under(name, row["paths"])]
+                if outside:
+                    raise PodError("accept_invalid",
+                                   f"{ident} changed paths outside its declared scope: {', '.join(outside[:5])}.",
+                                   fix=discard_fix)
+            else:
+                changed = (_builder_changed(root, row["base"], commit, state.objective.get("target"))
+                           if returned and commit and gitio.is_ancestor(root, row["base"], commit)
+                           else gitio.changed(root, row["base"], commit) if commit and commit != row["base"] else [])
             fact = {"kind": "fact", "fact": "result", "assignment": ident, "role": row["role"], "outcome": outcome,
                     "commit": commit, "decision": "discarded" if discarded else "integrated" if writes else "read",
                     "summary": str(stated.get("summary") or report.get("body") or report.get("subject") or "")[:600],

@@ -254,16 +254,27 @@ class FollowUpTests(CoreCase):
         self.assertEqual(self.entries("widget"), before)
         self.assertNotIn("sends", self.orca())
 
-    def test_an_implement_step_is_dispatched_fresh_and_nothing_is_sent(self):
+    def test_an_integrated_builder_can_return_for_its_fixes(self):
         from pod import commands
         first = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.", paths_=["src"])
         one = self.commit({"src/a.py": "a\n"})
         self.finish(first["task"], {"outcome": "succeeded", "commit": one})
         commands.accept(self.repo, None, "a1", integrated=one)
-        before = self.entries("widget")
-        self.assertIn("fresh", self.refused("follow_up_role", self.follow, "a1").fix)
-        self.assertEqual(self.entries("widget"), before)
-        self.assertNotIn("sends", self.orca())
+        returned = self.follow("a1", spec="Fix the bug.")
+        self.assertEqual((returned["assignment"], returned["follows"], returned["delivery"]), ("a2", "a1", "follow_up"))
+        self.assertEqual(self.orca()["sends"][0]["to"], first["dispatch"])
+        row = self.entries_row("a2")
+        self.assertEqual((row["role"], row["route"], row["paths"], row["base"], row["worktree"], row["follows"]),
+                         ("implement", "claude/opus/high", ["src"], one, "current", "a1"))
+        listed = commands.listing(typed=True)["objectives"][0]["unaccepted"]
+        self.assertEqual([sorted(item) for item in listed], [["assignment", "browser_scope", "dispatch", "task"]])
+        two = self.commit({"src/a.py": "fixed\n"})
+        self.finish(returned["task"], {"outcome": "succeeded", "commit": two})
+        done = commands.accept(self.repo, None, "a2", integrated=two)
+        self.assertEqual((done["decision"], done["outcome"]), ("integrated", "succeeded"))
+        self.assertNotIn("note", done)
+        fact = commands.fold(self.entries("widget")).result("a2")
+        self.assertEqual((fact["integrated_at"], fact["contained"], fact["paths"]), (two, True, ["src/a.py"]))
 
     def test_a_worker_still_working_gets_no_mail_from_pod(self):
         first = self.started()
@@ -644,6 +655,378 @@ class FollowUpTests(CoreCase):
         self.write_routes(codex_only)
         settled = commands.dispatch(self.repo, None, retry="a2")
         self.assertEqual((settled["assignment"], settled["follows"]), ("a2", "a1"))
+
+    def _integrated_builder(self, *, files=None, paths=None, profile=None, worktree="current", title="write"):
+        from pod import commands
+        opts = {"profile": profile} if profile else {"role": "implement"}
+        first = commands.dispatch(self.repo, None, **opts, title=title, spec="Do it.",
+                                  paths_=paths if paths is not None else ["src"], worktree=worktree)
+        sha = self.commit(files or {"src/a.py": "a\n"})
+        self.finish(first["task"], {"outcome": "succeeded", "commit": sha})
+        commands.accept(self.repo, None, first["assignment"], integrated=sha)
+        return first, sha
+
+    def _assert_refused_cleanly(self, code, parent="a1", **options):
+        before_entries = self.entries("widget")
+        before_sends = len(self.orca().get("sends", []))
+        refusal = self.refused(code, self.follow, parent, **options)
+        self.assertEqual(self.entries("widget"), before_entries)
+        self.assertEqual(len(self.orca().get("sends", [])), before_sends)
+        return refusal
+
+    def test_builder_return_checks_owner_chain_unsettled_and_merge(self):
+        from pod import commands, log
+        # Unaccepted builder is refused without sending or recording.
+        first = commands.dispatch(self.repo, None, role="implement", title="write", spec="Do it.", paths_=["src"])
+        one = self.commit({"src/a.py": "a\n"})
+        self.finish(first["task"], {"outcome": "succeeded", "commit": one})
+        r = self._assert_refused_cleanly("follow_up_owner")
+        self.assertNotIn("fresh", r.fix)
+
+        # Accepted with --integrated but not contained is refused.
+        commands.accept(self.repo, None, "a1", integrated="HEAD~1")
+        self._assert_refused_cleanly("follow_up_owner")
+
+        # Discarded builder is refused, and fix allows a fresh builder.
+        second = commands.dispatch(self.repo, None, role="implement", title="w2", spec="Do.", paths_=["src"])
+        self.finish(second["task"], {"outcome": "succeeded", "commit": one})
+        commands.accept(self.repo, None, "a2", discarded=True)
+        r = self._assert_refused_cleanly("follow_up_owner", parent="a2")
+        self.assertIn("fresh", r.fix)
+
+        # Integrated builder a3, with an earlier merge recorded BEFORE accept (allowed) and an unsettled scout (allowed).
+        target = next(log.every())
+        with log.writer(target) as writer:
+            writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": "m1", "head": one},
+                          {"kind": "effect", "effect": "merge", "phase": "outcome", "id": "m1", "merged": True})
+        third, sha3 = self._integrated_builder(files={"src/a.py": "v3\n"})
+        scout = self.started("investigate")
+        self.assertTrue(commands.dispatch(self.repo, None, follow_up=third["assignment"], spec="Fix.", dry_run=True)["ok"])
+        self.finish(scout["task"], {"outcome": "succeeded"})
+        commands.accept(self.repo, None, scout["assignment"])
+
+        # Unsettled reviewer blocks return.
+        rev = self.started("review")
+        r = self._assert_refused_cleanly("follow_up_busy", parent=third["assignment"])
+        self.assertNotIn("fresh", r.fix)
+        self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, rev["assignment"])
+
+        # Unsettled other builder (both start-unknown and live) blocks return and never suggests fresh.
+        self.set_orca(lose_reply=True)
+        self.refused("orca_unknown", commands.dispatch, self.repo, None, role="implement", title="other", spec="x",
+                     paths_=["docs"], worktree="new-child")
+        r = self._assert_refused_cleanly("follow_up_busy", parent=third["assignment"])
+        self.assertIn("--retry", r.fix)
+        self.assertNotIn("fresh", r.fix)
+        other = commands.dispatch(self.repo, None, retry="a6")
+        r = self._assert_refused_cleanly("follow_up_busy", parent=third["assignment"])
+        self.assertNotIn("fresh", r.fix)
+        self.finish(other["task"], {"outcome": "succeeded", "commit": sha3})
+        commands.accept(self.repo, None, other["assignment"], discarded=True)
+
+        # Older implement assignment is no longer newest even after newer builder was discarded (fix allows fresh).
+        r = self._assert_refused_cleanly("follow_up_owner", parent=third["assignment"])
+        self.assertIn("fresh", r.fix)
+
+        # Chain superseded: after a returned builder is discarded, following its parent refuses and allows fresh.
+        fourth, sha4 = self._integrated_builder(files={"src/a.py": "v4\n"})
+        child = self.follow(fourth["assignment"], spec="Fix v4.")
+        self.finish(child["task"], {"outcome": "succeeded", "commit": sha4})
+        commands.accept(self.repo, None, child["assignment"], discarded=True)
+        r = self._assert_refused_cleanly("follow_up_superseded", parent=fourth["assignment"])
+        self.assertIn("fresh", r.fix)
+
+        # Merge recorded after acceptance blocks return (both pending intent and merged outcome).
+        fifth, sha5 = self._integrated_builder(files={"src/a.py": "v5\n"})
+        with log.writer(target) as writer:
+            writer.append({"kind": "effect", "effect": "merge", "phase": "intent", "id": "m2", "head": sha5})
+        self._assert_refused_cleanly("follow_up_owner", parent=fifth["assignment"])
+        with log.writer(target) as writer:
+            writer.append({"kind": "effect", "effect": "merge", "phase": "outcome", "id": "m2", "merged": True})
+        self._assert_refused_cleanly("follow_up_owner", parent=fifth["assignment"])
+
+    def test_builder_return_requires_clean_current_worktree_at_accepted_head(self):
+        from pod import commands
+        # Non-current worktree (new-child) is refused.
+        child_wt, _ = self._integrated_builder(worktree="new-child")
+        self._assert_refused_cleanly("follow_up_base", parent=child_wt["assignment"])
+
+        # Current worktree integrated builder.
+        first, sha = self._integrated_builder(files={"src/a.py": "v2\n"})
+        pid = first["assignment"]
+
+        # Passing --commit is refused.
+        self._assert_refused_cleanly("follow_up_flags", parent=pid, commit=sha)
+
+        # Invoking from another worktree of the same repository is refused.
+        other_wt = self.tmp / "sibling"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "other", str(other_wt))
+        before = self.entries("widget")
+        self.refused("follow_up_base", commands.dispatch, other_wt, "widget", follow_up=pid, spec="Fix.")
+        self.assertEqual(self.entries("widget"), before)
+
+        # Dirty tracked file is refused without suggesting stash, remove or commit.
+        (self.repo / "src/a.py").write_text("dirty\n")
+        r = self._assert_refused_cleanly("follow_up_base", parent=pid)
+        self.assertIn("find out whose changes these are", r.fix)
+        for bad in ("stash", "remove", "commit"):
+            self.assertNotIn(bad, r.fix.split("accepted commit")[0])
+        (self.repo / "src/a.py").write_text("v2\n")
+
+        # Untracked file is refused with the same rule.
+        stray = self.repo / "untracked.tmp"
+        stray.write_text("stray\n")
+        r = self._assert_refused_cleanly("follow_up_base", parent=pid)
+        self.assertIn("find out whose changes these are", r.fix)
+        stray.unlink()
+
+        # Moved HEAD is refused.
+        self.commit({"src/a.py": "extra\n"})
+        self._assert_refused_cleanly("follow_up_base", parent=pid)
+        self.git(self.repo, "reset", "-q", "--hard", sha)
+
+        # Clean tree at accepted HEAD succeeds.
+        self.assertTrue(commands.dispatch(self.repo, None, follow_up=pid, spec="Fix.", dry_run=True)["ok"])
+        self.assertEqual(self.follow(pid, spec="Fix.")["follows"], pid)
+
+    def test_builder_return_rechecks_holds_role_hold_pin_and_capacity(self):
+        from pod import commands
+        cfg = (
+            "schema: pod/v2\nroutes:\n"
+            "  claude/opus/high: enabled\n"
+            "  codex/sol/high: enabled\n"
+            "preferred: null\npinned: null\n"
+            "profiles:\n"
+            "  build-fast: implement claude/opus/high codex/sol/high\n"
+        )
+        self.write_routes(cfg)
+        first, _ = self._integrated_builder(profile="build-fast", paths=["src/app"])
+        pid = first["assignment"]
+
+        # Agent hold refuses.
+        self.write_routes(cfg + "soft_drained_agents:\n  claude: maintenance\n")
+        self._assert_refused_cleanly("follow_up_held", parent=pid)
+
+        # Implement role hold refuses.
+        self.write_routes(cfg + "role_holds:\n  implement: owner=quota\n")
+        self._assert_refused_cleanly("role_held", parent=pid)
+
+        # Different Pin refuses.
+        self.write_routes(cfg.replace("pinned: null", "pinned: codex/sol/high"))
+        self._assert_refused_cleanly("route_not_pinned", parent=pid)
+
+        # Matching Pin with paused agent refuses as pinned_agent_excluded.
+        self.write_routes(cfg.replace("pinned: null", "pinned: claude/opus/high") + "paused_agents:\n  claude: down\n")
+        self._assert_refused_cleanly("pinned_agent_excluded", parent=pid)
+
+        # Capacity cap refuses (and --dry-run agrees).
+        self.write_routes(cfg + "max_active_workers: 1\n")
+        state = self.orca()
+        state["workers"]["ctx_busy"] = {**state["workers"][first["dispatch"]], "dispatchId": "ctx_busy",
+                                        "taskId": "task_busy", "workerState": "running", "terminalState": "active"}
+        self.orca_file.write_text(__import__("json").dumps(state))
+        dry = commands.dispatch(self.repo, None, follow_up=pid, spec="Fix.", dry_run=True)
+        self.assertEqual((dry["ok"], dry["refused"]["code"]), (False, "worker_cap"))
+        self._assert_refused_cleanly("worker_cap", parent=pid)
+
+        # Clear holds and cap, with matching Pin: succeeds and preserves role, profile, route and paths.
+        del state["workers"]["ctx_busy"]
+        self.orca_file.write_text(__import__("json").dumps(state))
+        self.write_routes(cfg.replace("pinned: null", "pinned: claude/opus/high"))
+        returned = self.follow(pid, spec="Fix.")
+        row = self.entries_row(returned["assignment"])
+        self.assertEqual((row["role"], row["profile"], row["route"], row["paths"]),
+                         ("implement", "build-fast", "claude/opus/high", ["src/app"]))
+
+    def test_builder_return_start_parent_mismatch_lockout_retry_and_started_fresh(self):
+        from pod import commands
+        first, sha = self._integrated_builder()
+
+        # Same task/dispatch as parent is not a new start: stays unknown and never suggests fresh.
+        self.set_orca(send_reply={"taskId": first["task"], "dispatchId": first["dispatch"], "state": "ready",
+                                  "delivery": "follow_up", "followUpOf": first["dispatch"]})
+        same = self.refused("start_unknown", self.follow, "a1", spec="Echoed ids.")
+        self.assertIn("--retry a2", same.fix)
+        self.assertNotIn("fresh", same.fix)
+        self.set_orca(send_reply=None)
+        # Void a2 by retrying a failed receipt so we can test parent mismatch cleanly on a3.
+        state = self.orca()
+        req2 = self.entries_row("a2")["request"]
+        state["requests"][req2] = {"spec": "", "receipt": {"state": "failed"}}
+        self.orca_file.write_text(__import__("json").dumps(state))
+        self.refused("follow_up_not_started", commands.dispatch, self.repo, None, retry="a2")
+
+        # Wrong followUpOf (none) keeps started step recorded and refuses with its ids; new builder in same worktree refused.
+        self.set_orca(send_reply={"taskId": "task_9", "dispatchId": "ctx_9", "state": "ready", "delivery": "follow_up"})
+        refusal = self.refused("follow_up_parent_mismatch", self.follow, "a1", spec="Fix.")
+        self.assertIn("a3", str(refusal))
+        self.assertIn("task_9", str(refusal))
+        self.assertIn("ctx_9", str(refusal))
+        self.assertEqual((self.entries_row("a3")["task"], self.entries_row("a3")["dispatch"]), ("task_9", "ctx_9"))
+        self.assertFalse(self.entries_row("a3").get("void"))
+        self.set_orca(send_reply=None)
+        busy = self.refused("worktree_busy", commands.dispatch, self.repo, None, role="implement", title="new",
+                            spec="Do.", paths_=["docs"])
+        self.assertNotIn("--worktree new-child", busy.fix)
+        state = self.orca()
+        state["tasks"]["task_9"] = {"id": "task_9", "run_id": state["tasks"][first["task"]]["run_id"],
+                                    "task_title": "a3", "status": "completed", "result": {"outcome": "succeeded", "body": "{}"}}
+        state["workers"]["ctx_9"] = {**state["workers"][first["dispatch"]], "dispatchId": "ctx_9", "taskId": "task_9",
+                                     "workerState": "succeeded", "dispatchStatus": "completed"}
+        self.orca_file.write_text(__import__("json").dumps(state))
+        # Even after Orca marks returned builder finished, unsettled returned builder still blocks same-worktree implement.
+        self.refused("worktree_busy", commands.dispatch, self.repo, None, role="implement", title="new",
+                     spec="Do.", paths_=["docs"])
+        commands.accept(self.repo, None, "a3", discarded=True)
+
+        # Fresh integrated builder a4 -> wrong followUpOf (another parent) also keeps step recorded and refuses.
+        third, _ = self._integrated_builder(files={"src/a.py": "v3\n"})
+        self.set_orca(send_reply={"taskId": "task_11", "dispatchId": "ctx_11", "state": "ready",
+                                  "delivery": "follow_up", "followUpOf": "ctx_other"})
+        refusal = self.refused("follow_up_parent_mismatch", self.follow, third["assignment"], spec="Fix.")
+        self.assertIn("ctx_other", str(refusal))
+        self.assertIn("ctx_11", str(refusal))
+        self.set_orca(send_reply=None)
+        state = self.orca()
+        state["tasks"]["task_11"] = {"id": "task_11", "run_id": state["tasks"][third["task"]]["run_id"],
+                                     "task_title": "a5", "status": "completed", "result": {"outcome": "succeeded", "body": "{}"}}
+        state["workers"]["ctx_11"] = {**state["workers"][third["dispatch"]], "dispatchId": "ctx_11", "taskId": "task_11",
+                                      "workerState": "succeeded", "dispatchStatus": "completed"}
+        self.orca_file.write_text(__import__("json").dumps(state))
+        commands.accept(self.repo, None, "a5", discarded=True)
+
+        # Lost reply holds worktree without suggesting a second builder; --retry settles once and never sends twice;
+        # started_fresh is one start and used, not repeated.
+        fifth, _ = self._integrated_builder(files={"src/a.py": "v5\n"})
+        self.set_orca(lose_reply=True, delivery="started_fresh")
+        sends_before = len(self.orca().get("sends", []))
+        self.refused("orca_unknown", self.follow, fifth["assignment"], spec="Fix v5.")
+        self.assertEqual(len(self.orca().get("sends", [])), sends_before + 1)
+        overlap = self.refused("paths_overlap", commands.dispatch, self.repo, None, role="implement", title="new",
+                               spec="Do.", paths_=["src"])
+        self.assertIn("--retry a7", overlap.fix)
+        self.assertNotIn("declare paths", overlap.fix)
+        busy = self.refused("worktree_busy", commands.dispatch, self.repo, None, role="implement", title="new",
+                            spec="Do.", paths_=["docs"])
+        self.assertIn("--retry a7", busy.fix)
+        self.assertNotIn("--worktree new-child", busy.fix)
+        settled = commands.dispatch(self.repo, None, retry="a7")
+        self.assertEqual(len(self.orca().get("sends", [])), sends_before + 1)
+        self.assertEqual(settled["delivery"], "started_fresh")
+        self.assertIn("conversation is gone", settled["note"])
+        self.assertNotIn("or dispatch fresh", settled["note"])
+
+    def test_builder_return_packet_carries_base_paths_and_open_required_findings(self):
+        from pod import commands
+        first, one = self._integrated_builder(paths=["src/app"])
+        rev = self.started("review")
+        self.finish(rev["task"], {"outcome": "succeeded", "verdict": "fail", "findings": [
+            {"path": "src/app/a.py", "required": True, "text": "Fix null deref"},
+            {"path": "src/app/a.py", "required": False, "text": "Style nit"},
+            {"path": "src/app/b.py", "required": True, "text": "Waived issue"},
+        ]})
+        commands.accept(self.repo, None, rev["assignment"])
+        commands.record(self.repo, None, waive="a2.3", why="acceptable", words="waive a2.3")
+
+        self.set_orca(delivery="reopened", follow_new_terminal=True,
+                      follow_effects=[{"kind": "terminal", "role": "agent", "action": "created", "id": "term_ctx_2"}])
+        returned = self.follow(first["assignment"], spec="Address review.")
+        body = self.orca()["sends"][-1]["body"]
+        self.assertIn(f"- Base commit: {one}", body)
+        self.assertIn("- Change only: src/app", body)
+        self.assertIn("a2.1", body)
+        self.assertIn("Fix null deref", body)
+        self.assertNotIn("a2.2", body)
+        self.assertNotIn("a2.3", body)
+        self.assertEqual(returned["delivery"], "reopened")
+
+    def test_returned_builder_accept_enforces_head_base_clean_scope_and_target_merge(self):
+        from pod import commands
+        first, one = self._integrated_builder(files={"src/a.py": "v1\n"}, paths=["src"])
+
+        # Missing commit -> refused (not a note); --discarded stays possible.
+        ret1 = self.follow(first["assignment"], spec="Fix 1.")
+        self.finish(ret1["task"], {"outcome": "succeeded", "commit": None})
+        before = self.entries("widget")
+        self.refused("accept_invalid", commands.accept, self.repo, None, ret1["assignment"], integrated=one)
+        self.assertEqual(self.entries("widget"), before)
+        self.assertEqual(commands.accept(self.repo, None, ret1["assignment"], discarded=True)["decision"], "discarded")
+
+        # Wrong HEAD, non-descendant (amended) commit, dirty tree, and outside declared paths are all refused.
+        b2, base2 = self._integrated_builder(files={"src/a.py": "v2\n"}, paths=["src"])
+        ret2 = self.follow(b2["assignment"], spec="Fix 2.")
+        amended = self.git(self.repo, "commit", "--amend", "-q", "-m", "rewrote base") or self.git(self.repo, "rev-parse", "HEAD")
+        self.finish(ret2["task"], {"outcome": "succeeded", "commit": amended})
+        self.refused("accept_invalid", commands.accept, self.repo, None, ret2["assignment"], integrated=amended)
+        self.git(self.repo, "reset", "-q", "--hard", base2)
+        c2 = self.commit({"src/a.py": "v2-fix\n"})
+        extra = self.commit({"src/a.py": "v2-extra\n"})
+        self.finish(ret2["task"], {"outcome": "succeeded", "commit": c2})
+        self.refused("accept_invalid", commands.accept, self.repo, None, ret2["assignment"], integrated=c2)
+        self.refused("accept_invalid", commands.accept, self.repo, None, ret2["assignment"], integrated=extra)
+        self.git(self.repo, "reset", "-q", "--hard", c2)
+        (self.repo / "stray.txt").write_text("untracked\n")
+        self.refused("accept_invalid", commands.accept, self.repo, None, ret2["assignment"], integrated=c2)
+        (self.repo / "stray.txt").unlink()
+        outside_commit = self.commit({"docs/outside.md": "nope\n"})
+        self.finish(ret2["task"], {"outcome": "succeeded", "commit": outside_commit})
+        self.refused("accept_invalid", commands.accept, self.repo, None, ret2["assignment"], integrated=outside_commit)
+        self.assertEqual(commands.accept(self.repo, None, ret2["assignment"], discarded=True)["decision"], "discarded")
+
+        # Clean target merge allowed: origin/main adds docs/from_main.md; builder merges origin/main and edits src/a.py.
+        self.git(self.repo, "reset", "-q", "--hard", c2)
+        b3, _ = self._integrated_builder(files={"src/a.py": "v3\n"}, paths=["src"])
+        ret3 = self.follow(b3["assignment"], spec="Merge target and fix.")
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({"docs/from_main.md": "upstream\n"}, "upstream doc")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        merged_fix = self.commit({"src/a.py": "v3-fixed\n"})
+        self.finish(ret3["task"], {"outcome": "succeeded", "commit": merged_fix})
+        accepted = commands.accept(self.repo, None, ret3["assignment"], integrated=merged_fix)
+        self.assertEqual(accepted["decision"], "integrated")
+        self.assertNotIn("outside_declared_paths", accepted)
+        self.assertEqual(commands.fold(self.entries("widget")).result(ret3["assignment"])["paths"], ["src/a.py"])
+
+        # Edited target file during/after merge is refused.
+        ret4 = self.follow(ret3["assignment"], spec="Merge next target and fix.")
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit({"docs/from_main2.md": "upstream2\n"}, "upstream doc 2")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "work")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        bad_merge = self.commit({"docs/from_main2.md": "tampered\n", "src/a.py": "v4\n"})
+        self.finish(ret4["task"], {"outcome": "succeeded", "commit": bad_merge})
+        self.refused("accept_invalid", commands.accept, self.repo, None, ret4["assignment"], integrated=bad_merge)
+
+    def test_returned_builder_counts_as_author_and_its_session_covers_nothing(self):
+        from pod import commands, proof
+        first, _ = self._integrated_builder(files={"src/a.py": "v1\n"}, paths=["src"])
+        self.set_orca(delivery="started_fresh", follow_new_terminal=True,
+                      follow_launch={"agent": "codex", "model": "sol", "effort": "high"},
+                      follow_effects=[{"kind": "terminal", "role": "agent", "action": "created", "id": "term_ctx_2"}])
+        ret = self.follow(first["assignment"], spec="Fix in new session.")
+        two = self.commit({"src/a.py": "v2\n"})
+        self.finish(ret["task"], {"outcome": "succeeded", "commit": two})
+        commands.accept(self.repo, None, ret["assignment"], integrated=two)
+        folded = commands.fold(self.entries("widget"))
+        self.assertEqual(folded.author_families(), {"Anthropic", "OpenAI"})
+        self.assertIn(ret["dispatch"], folded.implement_dispatches())
+
+        # A review running in the returned builder's terminal covers nothing.
+        rev = self.started("review")
+        self.assertEqual(rev["review_independence"], "same_provider")
+        state = self.orca()
+        state["workers"][rev["dispatch"]]["agentTerminalHandle"] = state["workers"][ret["dispatch"]]["agentTerminalHandle"]
+        self.orca_file.write_text(__import__("json").dumps(state))
+        self.finish(rev["task"], {"outcome": "succeeded", "verdict": "pass", "findings": []})
+        commands.accept(self.repo, None, rev["assignment"])
+        folded = commands.fold(self.entries("widget"))
+        self.assertTrue(folded.of("review")[-1]["same_session"])
+        base = self.git(self.repo, "merge-base", two, "origin/main")
+        self.assertEqual(proof.coverage(self.repo, folded, two, base)["covered"], {})
 
 
 if __name__ == "__main__":

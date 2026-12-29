@@ -59,9 +59,9 @@ When a worker stops without reporting, read its pane to see why, then settle it:
 `pod accept aN --refused` when its provider refused the work, `--discarded` otherwise. Then
 dispatch again.
 
-After a lost reply, `pod dispatch --retry aN` never starts a second worker. The next step of the
-same investigation is `pod dispatch --follow-up aN --spec "…"`.
-Reviews and implement steps always start fresh.
+After a lost reply, `pod dispatch --retry aN` never starts a second worker. `pod dispatch --follow-up aN --spec "…"`
+continues an investigation or returns the newest integrated builder in this clean worktree for its fixes;
+reviews always start fresh.
 
 Work with no Git checkout, such as an analysis, runs from the terminal of an Orca folder
 workspace: `pod open --no-delivery`, then dispatch as usual. A review there reviews the plan in its

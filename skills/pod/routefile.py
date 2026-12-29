@@ -1384,11 +1384,25 @@ def _route_in_effective(effective: str, routes: tuple[str, ...]) -> bool:
 
 
 def check_follow_up(preferences: Preferences, effective: str, *, profile: str | None = None,
-                    objective: str | None = None) -> None:
-    """Check preferences, active overlay parity and holds for Orca's inherited agent and model."""
+                    objective: str | None = None, role: str | None = None) -> None:
+    """Check preferences, role holds, Pin, active overlay parity and holds for Orca's inherited agent and model."""
     if error := preferences.unavailable():
         raise error
-    if profile:
+    if role and (held := preferences.role_holds.get(role)) is not None:
+        raise PodError(
+            "role_held",
+            f"New {role} work is on hold, owned by {held.owner}" + (f" ({held.reason})" if held.reason else "")
+            + "; no route is tried.",
+            fix=f"wait until {held.owner} releases it; investigate work is still available",
+        )
+    if role == "implement" and preferences.pinned and effective != preferences.pinned:
+        raise PodError(
+            "route_not_pinned",
+            f"The Pin is {preferences.pinned}; {effective} cannot be used while it is set.",
+            fix=f"dispatch a fresh implement assignment on {_route_hint(preferences, preferences.pinned, objective=objective)}, "
+                "or clear the Pin in `pod models`",
+        )
+    if profile and not (role == "implement" and preferences.pinned):
         covering = covering_overlays(preferences, profile, objective=objective)
         if covering:
             eff_prof = effective_profiles(preferences, objective=objective).get(profile)

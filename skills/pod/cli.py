@@ -83,7 +83,7 @@ def parser() -> argparse.ArgumentParser:
                      help="explicit role label for the worker tab title (1-24 characters, no '│' or newline)")
     one.add_argument("--retry", metavar="ASSIGNMENT", help="after a lost reply: read from Orca whether it started")
     one.add_argument("--follow-up", metavar="ASSIGNMENT",
-                     help="send the next step of the same investigation to that investigate worker")
+                     help="send the next step to that investigate worker, or return an integrated builder for its fixes")
     one.add_argument("--words", help="review exception: the person's own words allowing this agent")
 
     one = command("accept", "Read a finished worker's result and record it with your decision.",

@@ -69,6 +69,18 @@ class State:
         numbers = [int(key[len(prefix):]) for key in existing if key.startswith(prefix) and key[len(prefix):].isdigit()]
         return f"{prefix}{1 + max(numbers or [0])}"
 
+    def effective_route(self, row: dict) -> str:
+        """Newest observed launch route along a follow-up chain, falling back to `row['route']`."""
+        seen: dict | None = row
+        visited: set[str] = set()
+        while seen and seen.get("id") not in visited:
+            if ident := seen.get("id"):
+                visited.add(ident)
+            if observed := seen.get("effective") or (seen.get("route") if seen.get("effective_seen") else None):
+                return observed
+            seen = self.assignments.get(seen.get("follows") or "")
+        return row.get("route") or ""
+
     def author_routes(self) -> set[str]:
         """Canonical routes with an accepted (integrated) implement assignment on this objective."""
         routes = set()
@@ -78,7 +90,7 @@ class State:
             done = self.result(row["id"])
             if not done or done.get("decision") != "integrated":
                 continue
-            route = row.get("effective") or row.get("route") or ""
+            route = self.effective_route(row)
             if route:
                 routes.add(route)
         return routes

@@ -443,26 +443,32 @@ when at least one listed objective has an active wait (`at` is epoch seconds of 
   **Known limits (0.23.4):** the recorded `author_families` (used for the factual
   `review_independence` tag) still come from the whole objective, not the reviewed commit (tracked
   in pod#348).
-- `pod dispatch --follow-up aN` sends the next step of an investigation to aN's Dispatch with
+- `pod dispatch --follow-up aN` sends the next step of an investigation, or a fix step for a
+  returning builder (`implement`), to aN's Dispatch with
   `orchestration send --to dispatch:<id>`, under a request id derived like a start's. Orca turns
   mail to a finished worker into a follow-up Task with its own Dispatch, continuing the same
   terminal (`follow_up`), reopening a closed one (`reopened`) or starting its agent fresh
   (`started_fresh`); the receipt names the Task, the Dispatch, the Dispatch it followed
   (`followUpOf`) and the launch. Pod records a start only from a receipt with a delivery, a Task
-  id and a Dispatch id, with the observed launch route, applies the same guarded tab rename only
+  id and a Dispatch id (and for a builder, a new Task and Dispatch distinct from aN's), with the
+  observed launch route, applies the same guarded tab rename only
   when the receipt shows the follow-up started in a new terminal (`reopened` or `started_fresh`
   plus `effects` containing exactly one agent-terminal entry with action `"created"`; `follow_up`,
   unknown deliveries, and any receipt—including `reopened`—without that created agent-terminal
   effect keep their title) using the effective route (falling back to the assignment's route; on
   both the first reply and `--retry`, leaving custom titles and existing worker titles untouched
-  and reporting any failure as a `note`), and notes a fresh start (the earlier
-  context is gone) or a followed Dispatch other than aN's. A refusal, a receipt whose state is
+  and reporting any failure as a `note`), and for investigations notes a fresh start (the earlier
+  context is gone) or a followed Dispatch other than aN's. For a builder follow-up, when Orca names
+  a `followUpOf` other than aN's Dispatch or none, the started step stays recorded and Pod refuses
+  with its ids because that worker may be writing; `started_fresh` is one start and is used rather
+  than repeated. A refusal, a receipt whose state is
   `failed`, or one that shows mail (a message id) and no delivery voids the assignment. Any other
-  receipt, such as a delivery without both ids or an empty message, keeps it unknown. `--retry` settles the same way from
+  receipt, such as a delivery without both ids or an empty message, keeps it unknown, never
+  suggesting a second builder while unknown. `--retry` settles the same way from
   `request-show`, and only from Orca's receipt: no title match, and a missing or
   `outcome_unknown` receipt keeps the follow-up unknown. The follow-up is a new
   assignment with `follows: aN` and aN's role, profile, `profile_routes` and `pinned` (when
-  recorded on aN), worktree and browser scope. The assignment
+  recorded on aN), worktree, paths and browser scope. The assignment
   and Task title use aN's effective route when it is a valid `agent/model/effort` route, with
   aN's requested route as the fallback. Before reading the parent's Task or logging an
   assignment, Pod refuses missing or invalid preferences with `routes_unavailable`, refuses a
@@ -471,12 +477,27 @@ when at least one listed objective has an active wait (`at` is epoch seconds of 
   dispatch), and checks holds against aN's effective agent and quota pool, including when Orca
   did not report an effort. An active agent or quota-pool pause or soft drain refuses the
   follow-up with `follow_up_held`, or `pinned_agent_excluded` on the pinned route.
-  Follow-ups keep their inherited route even if it has since been disabled or the Pin points
-  elsewhere. `--retry` reads the receipt for a start already attempted and needs no new
+  Investigate follow-ups keep their inherited route even if it has since been disabled or the Pin
+  points elsewhere. `--retry` reads the receipt for a start already attempted and needs no new
   admission check.
-  Only investigate work follows up: a review's second look by the same reviewer is not an
-  independent read (`follow_up_review`), and a writer's next step needs a base, a worktree and
-  attribution that a fresh dispatch proves (`follow_up_role`). Pod also refuses a parent a later
+  A review never follows up (`follow_up_review`): a second look by the same reviewer is not an
+  independent read. A builder follow-up is admitted only when: aN is the newest step of its chain
+  and the newest non-void `implement` assignment of the objective, accepted with `--integrated` and
+  contained, with no other builder and no reviewer unsettled and no merge recorded after aN was
+  accepted; it runs in the objective's own Git worktree (`current`, never a folder workspace or
+  child worktree), the working tree is clean (untracked files included) and `HEAD` is exactly the
+  commit at which aN was accepted; holds, the `implement` role hold, the Pin and worker capacity
+  are checked again as for a new builder; and the packet carries the base commit, the declared
+  paths and the open required findings with their ids (including when reopened or started fresh).
+  While a returned builder is unsettled or its start is unknown, a new `implement` dispatch into
+  the same worktree is refused. Accepting a returned builder with `--integrated` requires the
+  worker's named commit to be `HEAD`, descend from the base, leave the tree clean and change only
+  the declared paths (a merge of the target made by the builder does not count files brought in
+  verbatim from the target as the builder's), refusing instead of writing a note while keeping
+  `--discarded` possible. A returned builder counts as an author and a review in any of its
+  sessions covers nothing. Two sessions on one machine share one Git identity: Pod can see an
+  unexplained commit, but cannot see that somebody else typed a line which the builder then
+  committed. Pod also refuses a parent a later
   step already follows (`follow_up_superseded`, naming the newest step: Orca sends mail for a
   chain to its newest Dispatch), a parent whose Task has no worker report yet (`follow_up_busy`,
   also when Orca marked it failed without one) and any flag that would change what it inherits,
