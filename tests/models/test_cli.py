@@ -337,7 +337,8 @@ class CliTests(CliCase):
         self.write_routes(ROUTES)
         with patch.object(leaderboard, "fetch", lambda *a, **k: self.fail("status must not fetch")):
             code, out, _err = self.run_cli("status", "--json")
-        status = json.loads(out)["status"]
+        before_doc = json.loads(out)
+        status = before_doc["status"]
         self.assertEqual(code, 0)
         self.assertIsNone(status["snapshot"])
         self.assertEqual(status["preferences"]["enabled"], 2)
@@ -346,6 +347,38 @@ class CliTests(CliCase):
         self.refresh_from(page(HEADERS_WITH_UNKNOWN, ROWS_WITH_UNKNOWN))
         code, out, _err = self.run_cli("status")
         self.assertIn("Columns not known to Pod, not shown: Median Tokens/s", out)
+
+        snap_code, snap_out, snap_err = self.run_cli("status", "--json")
+        self.write_routes("not: [valid\n")
+        bad_code, bad_out, bad_err = self.run_cli("status", "--json")
+        pref_keys = {
+            "path", "status", "problem", "enabled", "preferred", "pinned",
+            "paused_agents", "paused_meta", "soft_drained_agents", "soft_drained_meta",
+            "role_holds", "max_active_workers", "max_active_workers_by_role",
+            "review_agents", "default_profiles", "profiles",
+        }
+        snap_keys = {"fetched_at", "age", "methodology", "rows", "source",
+                     "unknown_columns", "absent_metrics", "diagnostics"}
+        for label, rc, stderr, doc, pref_status, has_snap in (
+            ("no snapshot", 0, "", before_doc, "ok", False),
+            ("with snapshot", snap_code, snap_err, json.loads(snap_out), "ok", True),
+            ("unreadable preferences", bad_code, bad_err, json.loads(bad_out), "invalid", True),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual((rc, stderr), (0, ""))
+                self.assertEqual(set(doc), {"schema", "status"})
+                self.assertEqual(doc["schema"], "pod-models/v1")
+                st = doc["status"]
+                self.assertEqual(set(st), {"snapshot", "last_attempt", "registry", "adapters", "preferences", "rows_by_state", "cache"})
+                self.assertEqual(set(st["registry"]), {"models", "routes"})
+                self.assertEqual(set(st["preferences"]), pref_keys)
+                self.assertEqual(st["preferences"]["status"], pref_status)
+                if has_snap:
+                    self.assertEqual(set(st["snapshot"]), snap_keys)
+                else:
+                    self.assertIsNone(st["snapshot"])
+                if pref_status == "invalid":
+                    self.assertTrue(st["preferences"]["problem"])
 
     def test_enable_antigravity_gemini_helium_medium(self):
         self.write_routes(ROUTES)
@@ -1355,6 +1388,41 @@ class OverlayCliTests(CliCase):
         # Pause and drain with both until and ttl derive non-null `since`.
         self.assertIsNotNone(listed["temporary"][1]["since"])
         self.assertIsNotNone(listed["temporary"][2]["since"])
+
+        from pod import overlays
+        due_cfg = self.BASE + (
+            "overlays:\n  - name: expired-ro\n    kind: profile\n    scope: host\n"
+            "    until: time:2000-01-01T00:00:00Z\n"
+            '    words: "temporary"\n    set_by: alice\n    set_at: 2000-01-01T00:00:00Z\n'
+            "    change:\n      build-fast: codex/gpt-6.2-sol/medium\n"
+        )
+        self.write_routes(due_cfg)
+        with patch.object(overlays, "_end_due_locked", side_effect=PermissionError("read-only")):
+            rc_noted, out_noted, err_noted = self.run_cli("overlay", "list", "--json")
+        self.assertEqual((rc_noted, err_noted), (0, ""))
+        noted = json.loads(out_noted)
+        temp_keys = {
+            "overlay": {"kind", "name", "what", "scope", "why", "who", "since", "until"},
+            "pause": {"kind", "what", "scope", "why", "who", "since", "until", "ttl"},
+            "drain": {"kind", "what", "scope", "why", "who", "since", "until", "ttl"},
+            "role_hold": {"kind", "what", "scope", "why", "who", "since", "until"},
+            "worker_cap": {"kind", "what", "scope", "why", "who", "since", "until"},
+        }
+        for label, doc, expected_keys in (
+            ("active without notes", listed, {"schema", "overlays", "temporary"}),
+            ("due read-only with notes", noted, {"schema", "overlays", "temporary", "notes"}),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(set(doc), expected_keys)
+                self.assertEqual(doc["schema"], "pod-models/v1")
+        self.assertEqual(set(listed["overlays"][0]), {
+            "name", "kind", "change", "scope", "until", "reason", "words", "source",
+            "set_by", "set_at", "set_run", "set_handle",
+        })
+        for item in listed["temporary"]:
+            with self.subTest(temporary_kind=item["kind"]):
+                self.assertEqual(set(item), temp_keys[item["kind"]])
+        self.assertTrue(noted["notes"])
 
     def test_allow_same_family_flag_and_review_family_kind_are_refused(self):
         target = self.write_routes(self.BASE)

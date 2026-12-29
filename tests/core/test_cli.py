@@ -57,15 +57,65 @@ class CliTests(CoreCase):
         self.assertNotIn("assignment_records", out)                 # a logged assignment would render if ungated
         self.assertEqual(len(json.loads(self.run_pod("status", "--local", "--json")[1])["assignment_records"]), 1)
 
+        commands.record(self.repo, "widget", wait=["owner:oq-1"])
+        commands.open_(self.repo, text="Done", objective="done", delivery=False)
+        commands.record(self.repo, "done", met=["c1"], why="ok")
+        commands.open_(self.repo, text="Stop", objective="stopped")
+        commands.drop(self.repo, "stopped", why="not needed")
+
+        base_keys = {
+            "objective", "state", "source", "target", "branch", "run", "pr", "criteria",
+            "review_rounds", "pending_decisions", "decisions", "assignment_records",
+            "events", "coordinator_refusals", "waits",
+        }
+        open_keys = base_keys | {"candidate", "gate"}
+        for label, source, expected_keys, expected_state, has_wait in (
+            ("open local", data, open_keys, "open", False),
+            ("open local with wait", ("status", "--local", "--json"), open_keys | {"assignments"}, "open", True),
+            ("open objective", ("status", "--objective", "widget", "--json"), open_keys | {"assignments"}, "open", True),
+            ("closed objective", ("status", "--objective", "done", "--json"), base_keys, "closed", False),
+            ("dropped objective", ("status", "--objective", "stopped", "--json"), base_keys, "dropped", False),
+        ):
+            with self.subTest(case=label):
+                if isinstance(source, tuple):
+                    rc, raw, err = self.run_pod(*source)
+                    self.assertEqual((rc, err), (0, ""))
+                    payload = json.loads(raw)
+                else:
+                    payload = source
+                self.assertEqual(set(payload), expected_keys)
+                self.assertEqual(payload["state"], expected_state)
+                self.assertEqual(set(payload["review_rounds"]), {"failed", "cap", "rescope_left", "auto_round_left"})
+                if has_wait:
+                    self.assertEqual(len(payload["waits"]), 1)
+                    self.assertEqual(set(payload["waits"][0]), {"type", "value", "at"})
+                else:
+                    self.assertEqual(payload["waits"], [])
+                for absent in ("note", "role_holds", "open_required_findings", "findings_closed_earlier", "reviewer_notes", "notes"):
+                    self.assertNotIn(absent, payload)
+
     def test_a_refusal_says_what_to_change_and_json_carries_the_same(self):
-        code, out, _ = self.run_pod("status", "--json")
+        code, out, err1 = self.run_pod("status", "--json")
         refused = json.loads(out)["refused"]
         self.assertEqual((code, refused["code"]), (2, "objective_unclear"))
         self.assertIn("pod open", refused["fix"])
         self.opened()
-        code, _, err = self.run_pod("deliver")
-        self.assertEqual(code, 2)
+        code2, _, err = self.run_pod("deliver")
+        self.assertEqual(code2, 2)
         self.assertIn("needs: criterion c1 met or dropped", err)
+        dcode, dout, derr = self.run_pod("deliver", "--json")
+        for label, rc, raw, stderr, expected_code, expected_keys in (
+            ("with fix", code, out, err1, "objective_unclear", {"code", "message", "fix"}),
+            ("with fix and detail", dcode, dout, derr, "gate_closed", {"code", "message", "fix", "detail"}),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual((rc, stderr), (2, ""))
+                payload = json.loads(raw)
+                self.assertEqual(set(payload), {"refused"})
+                self.assertEqual(set(payload["refused"]), expected_keys)
+                self.assertEqual(payload["refused"]["code"], expected_code)
+                if "detail" in expected_keys:
+                    self.assertEqual(set(payload["refused"]["detail"]), {"needs"})
 
     def test_a_failing_check_only_verdict_exits_nonzero_without_being_a_refusal(self):
         self.opened()
@@ -104,6 +154,39 @@ class CliTests(CoreCase):
                     self.assertEqual((code, json.loads(out), err), (0, typed, ""))
             self.assertEqual(self.run_pod("status", "--all"), (0, cli.render(plain) + "\n", ""))
 
+        commands.open_(self.repo, text="Bare", objective="bare")
+        commands.record(self.repo, "bare", wait=["owner:oq-1"])
+        log.path("acme--widgets", "broken").write_text("malformed JSON\n")
+        code, out, err = self.run_pod("status", "--all", "--json")
+        self.assertEqual((code, err), (0, ""))
+        with_extra = json.loads(out)
+        by_id = {item["objective"]: item for item in with_extra["objectives"]}
+        row_keys = {"objective", "repository", "worktree", "branch", "run", "pr", "target", "opened",
+                    "unaccepted", "assignment_records", "events"}
+        record_keys = {"assignment", "role", "profile", "route_skips", "title", "void",
+                       "requested_route", "effective_route", "events"}
+        route_keys = {"agent", "model", "effort", "fallback_tag"}
+        event_keys = {"kind", "at", "detail"}
+        first_record = by_id[objective]["assignment_records"][0]
+        for label, item, expected_keys in (
+            ("list without wait", typed, {"schema", "objectives", "coordinator_refusals"}),
+            ("list with wait", with_extra, {"schema", "objectives", "coordinator_refusals", "waits"}),
+            ("wait row", with_extra["waits"][0], {"objective", "repository", "type", "value", "at"}),
+            ("row with assignments", by_id[objective], row_keys),
+            ("row without assignments", by_id["bare"], row_keys),
+            ("unreadable row", by_id["broken"], {"objective", "repository", "problem"}),
+            ("unaccepted item", by_id[objective]["unaccepted"][0], {"assignment", "task", "dispatch", "browser_scope"}),
+            ("assignment record", first_record, record_keys),
+            ("requested route", first_record["requested_route"], route_keys),
+            ("effective route", first_record["effective_route"], route_keys),
+            ("assignment dispatched event", first_record["events"][0], event_keys),
+            ("assignment accepted event", first_record["events"][1], event_keys),
+            ("objective merged event", by_id[objective]["events"][0], event_keys),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(set(item), expected_keys)
+        self.assertEqual(by_id["bare"]["assignment_records"], [])
+
     def test_the_list_read_omits_closed_objectives_and_keeps_problem_rows_bare(self):
         self.opened()
         commands.open_(self.repo, text="Find out why", objective="closed", delivery=False)
@@ -126,6 +209,47 @@ class CliTests(CoreCase):
         self.assertEqual((code, shown["status"], shown["enabled"], shown["merge_authorization"]),
                          (0, "ok", ["claude/opus/high", "codex/sol/high"], "person"))
         self.assertEqual(paths.route_file().read_bytes(), before)
+
+        base_keys = {
+            "path", "capabilities", "status", "enabled", "preferred", "pinned",
+            "merge_authorization", "review_cap", "review_auto_round", "review_agents",
+            "paused_agents", "soft_drained_agents", "role_holds",
+            "max_active_workers", "max_active_workers_by_role",
+            "default_profiles", "profiles", "authorization_verifier",
+        }
+        populated = (
+            "schema: pod/v2\nroutes:\n  claude/opus/high: enabled\n  codex/sol/high: enabled\n"
+            "preferred: claude/opus/high\npinned: codex/sol/high\nclose_out: true\n"
+            "profiles:\n  build-fast: implement codex/sol/high\n"
+            "paused_agents:\n  codex: owner=ops quota\n"
+            "soft_drained_agents:\n  claude-max: owner=ops maint\n"
+            "role_holds:\n  review: owner=ops hold\n"
+            "overlays:\n  - name: codex-first\n    kind: profile\n    scope: host\n    until: manual\n"
+            '    words: "pin codex"\n    set_by: alice\n    set_at: 2026-12-02T22:00:00Z\n'
+            "    change:\n      build-fast: codex/sol/high\n"
+        )
+        for label, raw_cfg, expected_keys, expected_status in (
+            ("default", None, base_keys, "ok"),
+            ("populated with active overlay", populated, base_keys | {"close_out", "paused_meta", "soft_drained_meta"}, "ok"),
+            ("invalid", "not: [valid\n", base_keys | {"problem"}, "invalid"),
+        ):
+            with self.subTest(case=label):
+                if raw_cfg is not None:
+                    self.write_routes(raw_cfg)
+                rc, raw, err = self.run_pod("config", "--json")
+                self.assertEqual((rc, err), (0, ""))
+                cfg = json.loads(raw)
+                self.assertEqual(set(cfg), expected_keys)
+                self.assertEqual(cfg["status"], expected_status)
+                self.assertEqual(set(cfg["capabilities"]), {"folder_no_delivery"})
+                for absent in ("overlays", "base_profiles", "temporary"):
+                    self.assertNotIn(absent, cfg)
+                if label == "populated with active overlay":
+                    self.assertEqual(cfg["pinned"], "codex/sol/high")
+                    self.assertEqual(cfg["profiles"], {"build-fast": "implement codex/sol/high"})
+                    self.assertEqual(set(cfg["paused_meta"]["codex"]), {"agent", "reason", "until", "ttl", "owner"})
+                    self.assertEqual(set(cfg["soft_drained_meta"]["claude-max"]), {"agent", "reason", "until", "ttl", "owner"})
+                    self.assertEqual(set(cfg["role_holds"][0]), {"role", "owner", "reason"})
 
     def test_config_json_shows_configured_and_absent_review_agents(self):
         from pod import paths
