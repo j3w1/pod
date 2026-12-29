@@ -288,6 +288,17 @@ class OverlayReplayTests(CoreCase):
         self.assertEqual(self.models_json()["profiles"]["build-fast"],
                          "implement claude/claude-sonnet-5-5/high antigravity/gemini-4-neon/medium")
         self.dispatch_implement("build-fast", "unmasked", "src/m2.py", "claude/claude-sonnet-5-5/high")
+        # Hand-edited reason_on_profiles survives --pause and overlay set/end, and blocks deleting a listed profile.
+        self.config_path.write_text(self.config_path.read_text(encoding="utf-8") + "reason_on_profiles: [build-deep]\n",
+                                    encoding="utf-8")
+        self.assertEqual(self.run_models("--pause", "codex")[0], 0)
+        self.assertEqual(self.run_models("overlay", "set", "keep-rop", "--profile", "build-fast=antigravity/gemini-4-neon/medium",
+                                         "--words", "keep reason_on_profiles")[0], 0)
+        self.assertEqual(self.run_models("overlay", "end", "keep-rop", "--words", "done")[0], 0)
+        self.assertEqual(routefile.load(self.config_path).reason_on_profiles, ["build-deep"])
+        code, _, err = self.run_models("--delete-profile", "build-deep")
+        self.assertEqual(code, 2)
+        self.assertIn("reason_on_profiles", err)
 
     def test_refusal_routing_under_profile_overlay(self):
         # Author the diff with Google so OpenAI (Codex) is an independent primary reviewer.

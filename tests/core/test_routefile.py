@@ -1796,61 +1796,37 @@ class RouteFileTests(PodCase):
             ("allow-codex-reviews", "review-family", ("codex", "claude")),
         )
 
-    def test_reason_on_profiles_loads_validates_and_requires_reason(self):
+    def test_reason_on_profiles_loads_and_validates(self):
         base = (
             "schema: pod/v2\n"
             "routes:\n"
             "  codex/gpt-6.2-sol/high: enabled\n"
-            "  antigravity/gemini-4-neon/high: enabled\n"
             "preferred: codex/gpt-6.2-sol/high\n"
             "pinned: null\n"
             "profiles:\n"
-            "  build-fast: implement codex/gpt-6.2-sol/high\n"
             "  build-deep: implement codex/gpt-6.2-sol/high\n"
             "  review-deep: review codex/gpt-6.2-sol/high\n"
-            "default_profiles:\n"
-            "  implement: build-deep\n"
         )
-        # Missing or empty list leaves defaults and routing unchanged.
-        for extra in ("", "reason_on_profiles: []\n", "reason_on_profiles: null\n"):
+        for extra, expected in (
+            ("", []),
+            ("reason_on_profiles: []\n", []),
+            ("reason_on_profiles: null\n", []),
+            ("reason_on_profiles:\n  - build-deep\n  - review-deep\n  - build-deep\n", ["build-deep", "review-deep"]),
+            ("reason_on_profiles: [build-deep, review-deep, build-deep]\n", ["build-deep", "review-deep"]),
+        ):
             with self.subTest(extra=extra):
                 prefs = routefile.load(self.write_routes(base + extra))
-                self.assertEqual((prefs.status, prefs.reason_on_profiles), ("ok", []))
-                self.assertTrue(routefile.resolve_dispatch(prefs, profile="build-deep").ok)
+                self.assertEqual((prefs.status, prefs.reason_on_profiles), ("ok", expected))
 
-        # Block sequence and inline list both parse and deduplicate.
-        for extra in ("reason_on_profiles:\n  - build-deep\n  - review-deep\n  - build-deep\n",
-                      "reason_on_profiles: [build-deep, review-deep, build-deep]\n"):
-            with self.subTest(extra=extra):
-                prefs = routefile.load(self.write_routes(base + extra))
-                self.assertEqual((prefs.status, prefs.reason_on_profiles), ("ok", ["build-deep", "review-deep"]))
-
-        # Invalid forms make the file invalid.
-        for bad in ("reason_on_profiles: build-deep\n", "reason_on_profiles: [Bad Name]\n",
-                    "reason_on_profiles: [build-deep,,review-deep]\n", "reason_on_profiles:\n  - 42\n"):
+        for bad in (
+            "reason_on_profiles: build-deep\n",
+            "reason_on_profiles: [Bad Name]\n",
+            "reason_on_profiles: [build-deep,,review-deep]\n",
+            "reason_on_profiles:\n  - 42\n",
+            "reason_on_profiles: [no-such-profile]\n",
+        ):
             with self.subTest(bad=bad):
                 prefs = routefile.load(self.write_routes(base + bad))
                 self.assertEqual((prefs.status, prefs.reason_on_profiles), ("invalid", []))
                 self.assertIn("reason_on_profiles", prefs.problem)
-
-        # Explicit --profile and default_profiles both refuse missing/blank --reason with one fix line.
-        prefs = routefile.load(self.write_routes(base + "reason_on_profiles: [build-deep, review-deep]\n"))
-        for kwargs in ({"profile": "build-deep"}, {"profile": "build-deep", "reason": "   "}, {"role": "implement"}):
-            with self.subTest(kwargs=kwargs):
-                refused = routefile.resolve_dispatch(prefs, **kwargs)
-                self.assertEqual((refused.ok, refused.error_code), (False, "profile_reason_required"))
-                self.assertIn("lighter profile", refused.error_fix)
-                self.assertIn("--reason", refused.error_fix)
-                self.assertNotIn("\n", refused.error_fix)
-
-        # Unlisted profile needs no reason; listed profile succeeds with --reason.
-        self.assertTrue(routefile.resolve_dispatch(prefs, profile="build-fast").ok)
-        ok = routefile.resolve_dispatch(prefs, profile="build-deep", reason="needs deep model")
-        self.assertEqual((ok.ok, ok.reason, ok.profile_reason), (True, "needs deep model", True))
-
-        # after_failed_review exempts implement only, not review.
-        self.assertTrue(routefile.resolve_dispatch(prefs, profile="build-deep", after_failed_review=True).ok)
-        self.assertTrue(routefile.resolve_dispatch(prefs, role="implement", after_failed_review=True).ok)
-        rev_refused = routefile.resolve_dispatch(prefs, profile="review-deep", after_failed_review=True)
-        self.assertEqual((rev_refused.ok, rev_refused.error_code), (False, "profile_reason_required"))
 

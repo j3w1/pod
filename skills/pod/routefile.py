@@ -159,7 +159,6 @@ class Resolution:
     reviewer_notes: tuple[str, ...] = ()
     reason: str | None = None
     outside_profiles: bool = False         # an explicit --route no configured profile lists, which needs a reason
-    profile_reason: bool = False           # the resolved profile is in reason_on_profiles
     review_fallback_reason: str | None = None
     claude_last_fallback: dict | None = None
     pinned: str | None = None
@@ -178,6 +177,7 @@ class Preferences:
     review_cap: int = 2                    # failed review rounds before a re-scope or the person's decision
     review_auto_round: bool = False        # one automatic extra review round at the cap, once per line of work
     close_out: bool = False                # lock an open objective's folder; close its issue and branch once landed
+    reason_on_profiles: list[str] = field(default_factory=list)
     max_active_workers: int | None = None
     max_active_workers_by_role: dict[str, int] = field(default_factory=dict)
     authorization_verifier: list | None = None
@@ -189,7 +189,6 @@ class Preferences:
     role_holds: dict[str, RoleHold] = field(default_factory=dict)
     profiles: dict[str, Profile] = field(default_factory=dict)
     default_profiles: dict[str, str] = field(default_factory=dict)
-    reason_on_profiles: list[str] = field(default_factory=list)
     overlays: list[Overlay] = field(default_factory=list)
     ended_overlays: list[Overlay] = field(default_factory=list)
 
@@ -1554,7 +1553,6 @@ def resolve_dispatch(
     refused_routes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     objective: str | None = None,
     now: datetime | None = None,
-    after_failed_review: bool = False,
 ) -> Resolution:
     """Single pure dispatch resolver used by `pod dispatch`, `--dry-run`, and `pod models` What-If."""
     raw_authors = [item for item in (*author_families, *author_routes) if item]
@@ -1626,13 +1624,6 @@ def resolve_dispatch(
                           "exclude_agent_implement",
                           f"--exclude-agent would skip a route in implement profile {profile!r}.",
                           "omit --exclude-agent",
-                          author_families=sorted_authors, reviewer_notes=kept_notes)
-    profile_reason = bool(profile and profile in preferences.reason_on_profiles)
-    if profile_reason and not cleaned_reason and not (role == "implement" and after_failed_review):
-        return Resolution(False, role, None, None, profile, mcp, None, [],
-                          "profile_reason_required",
-                          f"Profile {profile!r} requires a one-line --reason.",
-                          'use a lighter profile, or pass --reason "<one line: why this profile is needed>"',
                           author_families=sorted_authors, reviewer_notes=kept_notes)
     paused = active_holds(preferences.paused_meta, agents=preferences.paused_agents, now=now)
     drained = active_holds(preferences.soft_drained_meta, agents=preferences.soft_drained_agents, now=now)
@@ -1732,7 +1723,6 @@ def resolve_dispatch(
         return Resolution(True, role, chosen, wired, profile, mcp, tag, trace,
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
                           outside_profiles=route is not None and chosen not in profile_routes,
-                          profile_reason=profile_reason,
                           pinned=chosen if route is None else None,
                           profile_routes=prof.routes if prof is not None else ())
 
@@ -1947,7 +1937,6 @@ def resolve_dispatch(
         return Resolution(True, role, chosen, wire_route(chosen), profile, mcp, tag, trace,
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
                           outside_profiles=route is not None and chosen not in profile_routes,
-                          profile_reason=profile_reason,
                           review_fallback_reason=review_fallback_reason,
                           claude_last_fallback=claude_last_fallback,
                           profile_routes=prof.routes if prof is not None else ())
@@ -2123,8 +2112,11 @@ def load_raw(path: Path | None = None) -> Preferences:
                 names = [yamlsubset.scalar(part) for part in parts]
             else:
                 names = yamlsubset.sequence(block)
-            if any(not valid_profile_name(item) for item in names):
-                raise ValueError("reason_on_profiles must be a list of profile names")
+            for pname in names:
+                if not valid_profile_name(pname):
+                    raise ValueError("reason_on_profiles must name valid profiles")
+                if pname not in result.profiles:
+                    raise ValueError(f"reason_on_profiles names unknown profile {pname!r}")
             result.reason_on_profiles = list(dict.fromkeys(names))
         result.routes, result.status = routes, "ok"
     except (OSError, UnicodeError, ValueError, OverflowError) as exc:

@@ -3520,6 +3520,8 @@ class TaskCreateDisplayNameTests(CoreCase):
             preview = commands.dispatch(self.repo, None, dry_run=True, **kwargs)
             self.assertEqual((preview["ok"], preview["refused"]["code"]), (False, "profile_reason_required"))
             self.assertIn("lighter profile", preview["refused"]["fix"])
+        # Explicit --route without --profile is unaffected.
+        self.assertTrue(commands.dispatch(self.repo, None, role="implement", route="claude/opus/high", dry_run=True)["ok"])
 
         # Giving --reason succeeds and records it in the existing assignment `reason` field.
         started = self.start(role=None, profile="build-deep", paths_=["src/"], reason="needs deep analysis")
