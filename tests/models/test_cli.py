@@ -292,6 +292,7 @@ class CliTests(CliCase):
     def test_bare_models_prints_text_status_including_on_a_terminal_and_removed_options_fail_usage(self):
         target = self.write_routes(ROUTES)
         before = target.read_bytes()
+        before_mtime = target.stat().st_mtime_ns
         st_code, st_out, st_err = self.run_cli("status")
         self.assertEqual((st_code, st_err), (0, ""))
         self.assertIn("Registry:", st_out)
@@ -300,10 +301,14 @@ class CliTests(CliCase):
         code, out, err = self.run_cli()
         self.assertEqual((code, err, out), (0, "", st_out))
 
+        tty_out_buf, tty_err_buf = io.StringIO(), io.StringIO()
+        tty_out_buf.isatty = lambda: True
         with patch.object(sys.stdin, "isatty", return_value=True), \
-                patch.object(sys.stdout, "isatty", return_value=True):
-            tty_code, tty_out, tty_err = self.run_cli()
-        self.assertEqual((tty_code, tty_err, tty_out), (0, "", st_out))
+                contextlib.redirect_stdout(tty_out_buf), \
+                contextlib.redirect_stderr(tty_err_buf):
+            tty_code = cli.main([])
+        self.assertEqual((tty_code, tty_err_buf.getvalue(), tty_out_buf.getvalue()), (0, "", st_out))
+        self.assertEqual(target.stat().st_mtime_ns, before_mtime)
 
         for removed in (("refresh",), ("--plain",), ("--all",)):
             with self.subTest(argv=removed):
@@ -314,6 +319,12 @@ class CliTests(CliCase):
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("usage: pod models", err_buf.getvalue())
         self.assertEqual(target.read_bytes(), before)
+
+        self.write_routes("not: [valid\n")
+        bad_code, bad_out, bad_err = self.run_cli("status")
+        self.assertEqual((bad_code, bad_err), (0, ""))
+        self.assertIn("Preference file is invalid", bad_out)
+        self.assertIn("pod config edit", bad_out)
 
     def test_refresh_section_loads_unchanged_and_survives_edits(self):
         target = self.write_routes(ROUTES + "refresh:\n  last: 2026-01-01T00:00:00Z\n  source: public\n")
@@ -587,13 +598,16 @@ class IsolationTests(CliCase):
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "[]"), result.stderr)
 
     def test_the_plain_paths_never_load_curses(self):
-        code = ("import sys\nfrom pod.models import cli\ncli.main(['status'])\ncli.main([])\n"
-                "sys.stdin.isatty = lambda: True\nsys.stdout.isatty = lambda: True\ncli.main([])\n"
+        code = ("import sys\nfrom pod.models import cli\n"
+                "assert cli.main(['status']) == 0\nassert cli.main([]) == 0\n"
+                "sys.stdin.isatty = lambda: True\nsys.stdout.isatty = lambda: True\n"
+                "assert cli.main([]) == 0\n"
                 "print('curses' in sys.modules, file=sys.stderr)")
         import os
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                                 env={**os.environ, "PYTHONPATH": str(ROOT / "skills")})
         self.assertEqual((result.returncode, result.stderr.strip()), (0, "False"), result.stderr)
+        self.assertIn("Registry:", result.stdout)
 
 
 
