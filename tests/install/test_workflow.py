@@ -54,7 +54,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertIsNotNone(match)
         script = textwrap.dedent(match.group("code"))
-        git_cfg = ["-c", "user.name=Test", "-c", "user.email=test@example.com",
+        git_cfg = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                    "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
 
         def run_notice(cwd: Path) -> subprocess.CompletedProcess[str]:
