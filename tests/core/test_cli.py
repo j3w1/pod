@@ -441,6 +441,19 @@ class GuideTests(CoreCase):
             with self.subTest(command=name, moved=moved):
                 self.assertIn(moved, " ".join(subs[name].format_help().split()))
 
+    def test_the_guide_is_short_and_moved_rare_cases_stay_in_help(self):
+        guide = (ROOT / "skills/pod/SKILL.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(guide.splitlines()), 60)
+        self.assertIn("## Review", guide)
+        self.assertIn("no new worker per correction", guide)
+        subs = next(item for item in cli.parser()._actions if item.choices and "open" in item.choices).choices
+        for name, moved in (("open", "Orca folder workspace"), ("open", "before the last one ends"),
+                            ("dispatch", "never starts a second worker"),
+                            ("deliver", "never merges twice"), ("deliver", "review_risk"),
+                            ("deliver", "deletes the GitHub branch")):
+            with self.subTest(command=name, moved=moved):
+                self.assertIn(moved, " ".join(subs[name].format_help().split()))
+
 
 class ArchitectureTests(CoreCase):
     GONE = ("obligations", "ledger", "governor", "governor_effects", "governance", "handoff", "succession", "window",
