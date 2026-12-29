@@ -441,6 +441,26 @@ class GuideTests(CoreCase):
             with self.subTest(command=name, moved=moved):
                 self.assertIn(moved, " ".join(subs[name].format_help().split()))
 
+    def test_the_guide_is_short_and_moved_rare_cases_stay_in_help(self):
+        guide = (ROOT / "skills/pod/SKILL.md").read_text(encoding="utf-8")
+        flat = " ".join(guide.split())
+        self.assertLessEqual(len(guide.splitlines()), 80)
+        self.assertIn("## Review", guide)
+        self.assertIn("whoever holds the objective corrects it; there is no new worker per correction", flat)
+        self.assertIn("Commit the candidate before dispatching a review", flat)
+        self.assertIn("refuses another review with `review_cap` and no extra round is available", flat)
+        self.assertIn("non-criterion box may be ticked without adding words", flat)
+        self.assertIn("before the last one ends", flat)
+        subs = next(item for item in cli.parser()._actions if item.choices and "open" in item.choices).choices
+        for name, moved in (("open", "Orca folder workspace"), ("open", "locks the Git worktree while open"),
+                            ("dispatch", "never starts a second worker"),
+                            ("accept", "whose location names no single file counts against every path"),
+                            ("accept", "reviewing the added file"),
+                            ("deliver", "never merges twice"), ("deliver", "fails, gives an unknown answer"),
+                            ("deliver", "when no other objective is open there, deletes the GitHub branch")):
+            with self.subTest(command=name, moved=moved):
+                self.assertIn(moved, " ".join(subs[name].format_help().split()))
+
 
 class ArchitectureTests(CoreCase):
     GONE = ("obligations", "ledger", "governor", "governor_effects", "governance", "handoff", "succession", "window",
