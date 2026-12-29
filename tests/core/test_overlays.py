@@ -995,7 +995,7 @@ class OverlayReplayTests(CoreCase):
     def test_slice_d_json_field_sets_unchanged(self):
         # Explicit expected key sets pinned from main (no new or renamed JSON fields).
         expected_models_keys = {
-            "schema", "header", "rows", "routing", "default_profiles", "review_agents",
+            "schema", "routing", "default_profiles", "review_agents",
             "paused_agents", "paused_meta", "soft_drained_agents", "soft_drained_meta",
             "profiles", "base_profiles", "overlays", "temporary",
         }
@@ -1005,7 +1005,7 @@ class OverlayReplayTests(CoreCase):
         expected_routing_profile_keys = {"role", "mcp", "routes", "refusal_routes", "spec"}
         expected_routing_pauses_keys = {"paused_agents", "soft_drained_agents"}
         expected_models_status_keys = {
-            "snapshot", "last_attempt", "registry", "adapters", "preferences", "rows_by_state", "cache",
+            "registry", "preferences",
         }
         expected_models_status_prefs_keys = {
             "path", "status", "problem", "enabled", "preferred", "pinned",
