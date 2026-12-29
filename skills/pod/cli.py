@@ -70,7 +70,8 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--spec", help="the task text")
     one.add_argument("--spec-file", metavar="PATH", help="read the task text from a file, or - for standard input")
     one.add_argument("--route", metavar="AGENT/MODEL/EFFORT", help="default: the Pin, else the profile or default profile")
-    one.add_argument("--reason", metavar="TEXT", help="one line, recorded: required when --route is outside every configured profile, and for a first "
+    one.add_argument("--reason", metavar="TEXT", help="one line, recorded: required when --route is outside every configured profile, for a profile "
+                          "in reason_on_profiles (except an implement dispatch after a failed counting review), and for a first "
                           "review of more than 5 changed files")
     one.add_argument("--exclude-agent", action="append", metavar="AGENT",
                      help="exclude an agent or pool (repeatable). Cannot skip an implement profile route")
@@ -224,6 +225,7 @@ def _config(edit: bool) -> dict:
             "role_holds": routefile.role_holds_view(found),
             **routefile.worker_caps_view(found),
             "default_profiles": routefile.effective_default_profiles(found),
+            **({"reason_on_profiles": found.reason_on_profiles} if found.reason_on_profiles else {}),
             "profiles": {name: routefile.format_profile(prof) for name, prof in found.profiles.items()},
             "authorization_verifier": "configured" if found.authorization_verifier else None}
 

@@ -38,7 +38,7 @@ follow `fix:` instead of trying variations.
 ## Normal path
 
 - Start with `pod open`; mark post-merge criteria with `pod record --after-merge c1`.
-- Choose a worker's `--profile` by the task's difficulty, risk and size.
+- Choose a worker's `--profile` by the task's difficulty, risk and size; profiles listed in `reason_on_profiles` require a one-line `--reason` (except `implement` after a failed counting review).
 - Give each worker standalone task text: the goal, what is known, which files to read and what done looks like.
 - Give a writing worker its `--paths`; one runs per worktree, and a second needs other paths and `--worktree new-child`.
 - End your turn so Orca wakes you, integrate its commit, run `pod accept` and read what it flags.

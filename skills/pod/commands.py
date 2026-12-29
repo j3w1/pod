@@ -681,12 +681,12 @@ def _first_review_size(root: Path, state: State, commit: str, reason: str | None
 
 
 def _reason_fields(res: routefile.Resolution, size: int | None) -> dict:
-    """What `--reason` explained: the size of a first review, the route, or both. A gate reads `reason` as a route's."""
+    """What `--reason` explained: the size of a first review, the route/profile, or both."""
     if not res.reason:
         return {}
     if size is None or size <= SPLIT_ABOVE:
         return {"reason": res.reason}
-    return {"size_reason": res.reason, **({"reason": res.reason} if res.outside_profiles else {})}
+    return {"size_reason": res.reason, **({"reason": res.reason} if res.outside_profiles or res.profile_reason else {})}
 
 
 def _require_ready(root: Path, state: State, commit: str, rules: dict) -> str | None:
@@ -859,6 +859,7 @@ def _resolve_review_dispatch(
                 "task": prior_refusal.get("task"),
                 "dispatch": prior_refusal.get("dispatch"),
             }
+    after_failed = _last_counting_review_failed(state)
     res = routefile.resolve_dispatch(
         preferences, role=role, profile=profile, route=route, reason=reason, exclude_agents=exclude_agents,
         author_families=author_families, author_routes=author_routes,
@@ -867,6 +868,7 @@ def _resolve_review_dispatch(
         refusal_hop=bool(refusal_of),
         refused_routes=refused_routes,
         objective=scope_objective,
+        after_failed_review=after_failed,
     )
     if depth[0] and res.error_code == "profile_unknown":
         return replace(res, error_message=f"This project's rules lead to {depth[0]}, a profile your preferences do not have"
@@ -895,6 +897,7 @@ def _resolve_review_dispatch(
         reviewer_notes=reviewer_notes,
         allow_review_exception=True,
         objective=scope_objective,
+        after_failed_review=after_failed,
     )
     if res.ok and not words.strip():
         return invalid("The review exception is empty.", "pass the person's own --words")
@@ -1260,6 +1263,13 @@ def _counts(entry: dict) -> bool:
     and ran apart from the implementer."""
     return (entry.get("kind") == "fact" and entry.get("fact") == "review" and entry.get("verdict") in ("pass", "fail")
             and not entry.get("wrote") and not entry.get("same_session") and entry.get("completed", True))
+
+
+def _last_counting_review_failed(state: State | None) -> bool:
+    """Whether the newest counting review of this objective failed."""
+    if state is None:
+        return False
+    return next((entry["verdict"] for entry in reversed(state.entries) if _counts(entry)), None) == "fail"
 
 
 def _history(entries: list[dict]) -> list[tuple[str, str | None, str | None]]:

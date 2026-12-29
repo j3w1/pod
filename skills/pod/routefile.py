@@ -159,6 +159,7 @@ class Resolution:
     reviewer_notes: tuple[str, ...] = ()
     reason: str | None = None
     outside_profiles: bool = False         # an explicit --route no configured profile lists, which needs a reason
+    profile_reason: bool = False           # the resolved profile is in reason_on_profiles
     review_fallback_reason: str | None = None
     claude_last_fallback: dict | None = None
     pinned: str | None = None
@@ -188,6 +189,7 @@ class Preferences:
     role_holds: dict[str, RoleHold] = field(default_factory=dict)
     profiles: dict[str, Profile] = field(default_factory=dict)
     default_profiles: dict[str, str] = field(default_factory=dict)
+    reason_on_profiles: list[str] = field(default_factory=list)
     overlays: list[Overlay] = field(default_factory=list)
     ended_overlays: list[Overlay] = field(default_factory=list)
 
@@ -1552,6 +1554,7 @@ def resolve_dispatch(
     refused_routes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     objective: str | None = None,
     now: datetime | None = None,
+    after_failed_review: bool = False,
 ) -> Resolution:
     """Single pure dispatch resolver used by `pod dispatch`, `--dry-run`, and `pod models` What-If."""
     raw_authors = [item for item in (*author_families, *author_routes) if item]
@@ -1623,6 +1626,13 @@ def resolve_dispatch(
                           "exclude_agent_implement",
                           f"--exclude-agent would skip a route in implement profile {profile!r}.",
                           "omit --exclude-agent",
+                          author_families=sorted_authors, reviewer_notes=kept_notes)
+    profile_reason = bool(profile and profile in preferences.reason_on_profiles)
+    if profile_reason and not cleaned_reason and not (role == "implement" and after_failed_review):
+        return Resolution(False, role, None, None, profile, mcp, None, [],
+                          "profile_reason_required",
+                          f"Profile {profile!r} requires a one-line --reason.",
+                          'use a lighter profile, or pass --reason "<one line: why this profile is needed>"',
                           author_families=sorted_authors, reviewer_notes=kept_notes)
     paused = active_holds(preferences.paused_meta, agents=preferences.paused_agents, now=now)
     drained = active_holds(preferences.soft_drained_meta, agents=preferences.soft_drained_agents, now=now)
@@ -1722,6 +1732,7 @@ def resolve_dispatch(
         return Resolution(True, role, chosen, wired, profile, mcp, tag, trace,
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
                           outside_profiles=route is not None and chosen not in profile_routes,
+                          profile_reason=profile_reason,
                           pinned=chosen if route is None else None,
                           profile_routes=prof.routes if prof is not None else ())
 
@@ -1936,6 +1947,7 @@ def resolve_dispatch(
         return Resolution(True, role, chosen, wire_route(chosen), profile, mcp, tag, trace,
                           author_families=sorted_authors, reviewer_notes=kept_notes, reason=cleaned_reason,
                           outside_profiles=route is not None and chosen not in profile_routes,
+                          profile_reason=profile_reason,
                           review_fallback_reason=review_fallback_reason,
                           claude_last_fallback=claude_last_fallback,
                           profile_routes=prof.routes if prof is not None else ())
@@ -2101,6 +2113,19 @@ def load_raw(path: Path | None = None) -> Preferences:
                     raise ValueError(f"default_profiles.{role_key} names profile {pname!r} with role {prof.role}, not {role_key}")
                 parsed_defaults[role_key] = pname
             result.default_profiles = parsed_defaults
+        if "reason_on_profiles" in blocks:
+            block = blocks["reason_on_profiles"]
+            if block.value is not None and not block.lines and block.value.strip().startswith("[") and block.value.strip().endswith("]"):
+                inner = block.value.strip()[1:-1].strip()
+                parts = [part.strip() for part in inner.split(",")] if inner else []
+                if any(not part for part in parts):
+                    raise ValueError("reason_on_profiles must be a list of profile names")
+                names = [yamlsubset.scalar(part) for part in parts]
+            else:
+                names = yamlsubset.sequence(block)
+            if any(not valid_profile_name(item) for item in names):
+                raise ValueError("reason_on_profiles must be a list of profile names")
+            result.reason_on_profiles = list(dict.fromkeys(names))
         result.routes, result.status = routes, "ok"
     except (OSError, UnicodeError, ValueError, OverflowError) as exc:
         result.status, result.problem = "invalid", str(exc)
@@ -2109,7 +2134,8 @@ def load_raw(path: Path | None = None) -> Preferences:
         result.review_auto_round = result.close_out = False
         result.review_agents, result.paused_agents, result.paused_meta = [], [], {}
         result.soft_drained_agents, result.soft_drained_meta, result.profiles = [], {}, {}
-        result.default_profiles, result.role_holds, result.overlays, result.ended_overlays = {}, {}, [], []
+        result.default_profiles, result.reason_on_profiles, result.role_holds = {}, [], {}
+        result.overlays, result.ended_overlays = [], []
         result.max_active_workers, result.max_active_workers_by_role = None, {}
     return result
 
