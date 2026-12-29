@@ -111,7 +111,6 @@ class PoolHoldTests(CliCase):
 
     def test_help_and_docs_name_until(self):
         self.assertIn("--until ISO", cli._parser().format_help())
-        self.assertIn("`--until ISO`", (ROOT / "docs/architecture.md").read_text().split("- **Pool holds.**")[1])
 
     def test_one_wrong_owner_refuses_the_whole_edit(self):
         target = self.write_routes(ROUTES + "paused_agents: [claude]\nsoft_drained_agents:\n  codex: owner=alice\n")

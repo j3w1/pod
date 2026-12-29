@@ -47,7 +47,8 @@ def edit_in_editor(path: Path, editor: list[str]) -> None:
     with the same bytes it was when the editor opened (else `preferences_changed`); only then are the
     edited bytes (read before the lock and confirmed unchanged under it) checked to be readable if the
     original was, and written to a fresh file that replaces the live one with the live file's mode. A failed or missing
-    editor installs nothing. An edited copy that is not saved is kept and its path reported."""
+    editor installs nothing. An edited copy that is not saved is kept and its path reported. Known limit: an editor that
+    returns while keeping the copy open and writes again after Pod's last check is not detected."""
     import subprocess
     try:
         original, identity = _read_regular(path)

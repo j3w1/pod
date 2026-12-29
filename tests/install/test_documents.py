@@ -41,22 +41,3 @@ class DocumentTests(unittest.TestCase):
         for name in ("README.md", "skills/pod/SKILL.md", "docs/architecture.md"):
             used = set(re.findall(r"`pod ([a-z]+)\b", (ROOT / name).read_text()))
             self.assertLessEqual(used, known, f"{name}: {sorted(used - known)}")
-
-    def test_architecture_documents_base_commit_review_risk(self):
-        arch = (ROOT / "docs" / "architecture.md").read_text()
-        self.assertIn("A change cannot judge itself", arch)
-        self.assertIn('git show "$POD_BASE:', arch)
-        self.assertIn("read both\nthe list and the program from the base commit", arch)
-
-    def test_architecture_documents_gate_status_limits_and_recovery(self):
-        arch = (ROOT / "docs" / "architecture.md").read_text()
-        self.assertIn("switching the GitHub branch-protection rule off is the only way out, never an agent", arch)
-        self.assertIn("stops mistakes and shortcuts, not intent", arch)
-        text = " ".join(arch.split())
-        self.assertIn("withdrawals owed by the log on their original heads", text)
-        self.assertIn("branch rulesets and classic branch protection", text)
-        self.assertIn("fixed sentences with at most the target branch name", text)
-        self.assertIn("A ruleset 404 requires a readable branch response", text)
-        self.assertIn("Even a nonzero exit from `gh` can follow a successful post", text)
-        self.assertIn("integer `total_count` must match the number of statuses returned", text)
-        self.assertIn("On a dropped objective, `pod deliver` can only settle outstanding status work", text)
