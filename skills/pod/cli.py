@@ -94,9 +94,10 @@ def parser() -> argparse.ArgumentParser:
                   rare="A worker that stopped without reporting: read its pane to see why, then settle it with --refused when its "
                        "provider refused the work, or --discarded, and dispatch again. Pod settles it only once Orca proves "
                        "that it stopped; for a live worker with no report Pod asks Orca to stop it first. A refused attempt does "
-                       "not count as a review round. A finding under no_file counts against every path of its review until a "
-                       "single later review covers them all or marks it fixed; a mistyped path not in the commit closes only "
-                       "by a fixed mark or the person's waiver. Repeating accept returns the recorded decision.")
+                       "not count as a review round. Under no_file, a required finding whose location names no single file "
+                       "counts against every path of its review until a single later review covers them all or marks it "
+                       "fixed; a plain path missing from the commit closes by reviewing the added file, or if mistyped by "
+                       "a fixed mark or the person's waiver. Repeating accept returns the recorded decision.")
     one.add_argument("assignment")
     one.add_argument("--integrated", metavar="COMMIT", help="the commit that now holds its work")
     one.add_argument("--discarded", action="store_true",
