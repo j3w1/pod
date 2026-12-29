@@ -1415,7 +1415,7 @@ reports `schema`, `registry` (`models`, `routes`) and `preferences`. Route, prof
 hold. `--hold-role` and `--release-role` require `--owner` and edit `role_holds`.
 `--max-workers` and `--max-workers-role` edit worker caps. `pod models overlay set|end|list`
 manages temporary route overlays and shows all active temporary settings Pod owns. Existing
-preference files, including legacy sections such as `refresh:`, continue to load unchanged.
+preference files, including earlier sections such as `refresh:`, continue to load unchanged.
 
 - **Registry.** `skills/pod/models/registry.json` is the single shipped source of routable
   routes and initial defaults, scoped to Anthropic, Google and OpenAI. An entry is an id, the

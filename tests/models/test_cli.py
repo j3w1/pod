@@ -315,8 +315,8 @@ class CliTests(CliCase):
                 self.assertIn("usage: pod models", err_buf.getvalue())
         self.assertEqual(target.read_bytes(), before)
 
-    def test_legacy_refresh_section_loads_unchanged_and_survives_edits(self):
-        target = self.write_routes(ROUTES + "refresh:\n  last: 2026-01-01T00:00:00Z\n  source: legacy\n")
+    def test_refresh_section_loads_unchanged_and_survives_edits(self):
+        target = self.write_routes(ROUTES + "refresh:\n  last: 2026-01-01T00:00:00Z\n  source: public\n")
         loaded = routefile.load()
         self.assertEqual(loaded.status, "ok")
         code, out, err = self.run_cli("status", "--json")
@@ -324,7 +324,7 @@ class CliTests(CliCase):
         self.assertEqual(json.loads(out)["status"]["preferences"]["status"], "ok")
         code, out, err = self.run_cli("--enable", "codex/gpt-6.1-sol/medium")
         self.assertEqual((code, err), (0, ""), out)
-        self.assertIn("refresh:\n  last: 2026-01-01T00:00:00Z\n  source: legacy\n", target.read_text())
+        self.assertIn("refresh:\n  last: 2026-01-01T00:00:00Z\n  source: public\n", target.read_text())
 
     def test_enable_antigravity_gemini_helium_medium(self):
         self.write_routes(ROUTES)
