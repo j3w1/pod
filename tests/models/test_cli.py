@@ -1,16 +1,17 @@
 import contextlib
 import io
 import json
+import shutil
+import socket
 import subprocess
 import sys
 from dataclasses import replace
 from datetime import datetime, timezone
-from os import terminal_size
 from unittest.mock import patch
 
 from pod import paths, routefile
-from pod.models import cli, leaderboard
-from tests.models.support import FIXTURES, ModelCase, ROUTES, current_page, live_page, page, without
+from pod.models import cli, registry
+from tests.models.support import ModelCase, ROUTES
 from tests.support import ROOT
 
 
@@ -224,160 +225,116 @@ class PoolHoldTests(CliCase):
 
 
 class CliTests(CliCase):
-    def test_current_refresh_and_json_expose_new_routes_without_preferences(self):
-        with patch.object(leaderboard, "fetch", return_value=current_page()) as fetch:
-            code, out, err = self.run_cli("refresh")
-        self.assertEqual((code, err), (0, ""))
-        self.assertIn("Refreshed: 197 public rows", out)
-        fetch.assert_called_once_with()
-        code, out, err = self.run_cli("--json")
-        self.assertEqual((code, err), (0, ""))
-        rows = json.loads(out)["rows"]
-        sol = [row for row in rows if row["route"] and row["route"].startswith("codex/gpt-6.2-sol/")]
-        self.assertEqual(len(sol), 6)
-        self.assertTrue(all(row["state"] == "routable" for row in sol))
-        measured = next(row for row in sol if row["route"].endswith("/max"))
-        self.assertTrue(measured["observed_publicly"])
-        astra = [row for row in rows if row["route"] and row["route"].startswith("codex/gpt-6.3-astra/")]
-        self.assertEqual({row["route"] for row in astra},
-                         {f"codex/gpt-6.3-astra/{e}" for e in ("low", "medium", "high", "xhigh", "max")})
-        self.assertTrue(all(row["state"] == "routable" and row["provider"] == "OpenAI" and row["pool"] == "codex"
-                            for row in astra))
-        self.assertFalse(any(row["route"] and row["route"].startswith("codex/gpt-6.2-astra/") for row in rows))
-        self.assertFalse(routefile.load().path.exists())
-
-    def test_refresh_reports_success_and_failure_and_fetches_once(self):
-        calls = []
-        with patch.object(leaderboard, "fetch", lambda: calls.append(1) or live_page()):
-            code, out, _err = self.run_cli("refresh")
-        self.assertEqual((code, len(calls)), (0, 1))
-        self.assertIn("Refreshed: 284 public rows", out)
-        self.assertIn("No route was enabled", out)
-        with patch.object(leaderboard, "fetch", lambda: page(*without("Cost per Task USD"))):
-            code, out, err = self.run_cli("refresh")
-        self.assertEqual(code, 1)
-        self.assertIn("lacks required columns", err)
-        self.assertIn("earlier snapshot was kept", err)
-        with patch.object(leaderboard, "fetch", lambda: "<html></html>"):
-            code, out, _err = self.run_cli("refresh", "--json")
-        self.assertEqual((code, json.loads(out)["refresh"]["ok"]), (1, False))
-
-    def test_the_plain_table_is_used_without_a_terminal(self):
-        self.write_routes(ROUTES)
-        self.refresh_from(live_page())
-        code, out, _err = self.run_cli()
-        self.assertEqual(code, 0)
-        self.assertIn("Model and effort", out)
-        self.assertIn("enabled", out)
-        self.assertIn("Gemini 4 Carbon (high)", out)
-        self.assertNotIn("Qwen", out)
-        self.assertNotIn("Qwen", self.run_cli("--all")[1])
-
-    def test_narrow_plain_table_rounds_full_precision_indexes_and_keeps_the_estimate_marker(self):
-        source = (FIXTURES / "leaderboard-profiles.html").read_text(encoding="utf-8")
-        self.assertTrue(self.refresh_from(source.replace(">62<", ">62*<"))["ok"])
-        with patch.object(cli.shutil, "get_terminal_size", return_value=terminal_size((54, 24))):
-            code, out, err = self.run_cli("--plain")
-        self.assertEqual((code, err), (0, ""))
-        for name, index in (("GPT-6.2 Astra (max)", "62.14e"), ("GPT-6.2 Astra (xhigh)", "61.56")):
-            with self.subTest(profile=name):
-                line = next(line for line in out.splitlines() if name in line)
-                self.assertEqual(line.split()[-2], index)
-        rows = json.loads(self.run_cli("--json")[1])["rows"]
-        max_profile = next(row for row in rows if row["name"] == "GPT-6.2 Astra (max)")
-        self.assertEqual(max_profile["metrics"]["intelligence_index"], 62.1387990593969)
-        self.assertTrue(max_profile["index_estimated"])
-
-    def test_visible_catalog_shows_three_providers_only_and_preserves_routes(self):
-        target = self.write_routes(ROUTES.replace("preferred: null",
-            "  claude/claude-fable-5-2/high: enabled\npreferred: claude/claude-fable-5-2/high"))
-        before = target.read_bytes()
-        self.refresh_from(current_page())
-        for args in ((), ("--plain",), ("--plain", "--all")):
-            shown = self.run_cli(*args)[1]
-            for name in ("GPT-6.2 Astra", "GPT-6.2 Sol", "Claude Opus", "Claude Sonnet", "Claude Haiku",
-                         "Claude Fable", "Gemini 4 Neon", "Gemini 4 Carbon"):
-                self.assertIn(name, shown)
-            self.assertIn("Astra for Law 6.2", shown)  # public observation outside the registry
-            for non_three in ("Qwen", "DeepSeek", "Llama"):
-                self.assertNotIn(non_three, shown)
-        raw = json.loads(self.run_cli("--json", "--all")[1])["rows"]
-        fable = next(row for row in raw if row["route"] == "claude/claude-fable-5-2/high")
-        self.assertTrue(fable["routable"] and fable["preferred"])
-        self.assertEqual(fable["state"], "enabled")
-        self.assertEqual(target.read_bytes(), before)
-
-    def test_an_agent_name_alone_does_not_identify_the_provider(self):
-        self.codex_catalog({"deepseek-r1": ["high"]})
-        target = self.write_routes(ROUTES.replace("preferred: null", "  codex/qwen3/high: enabled\npreferred: null"))
-        before = target.read_bytes()
-        for args in (("--plain",), ("--plain", "--all")):
-            shown = self.run_cli(*args)[1].casefold()
-            self.assertNotIn("deepseek", shown)
-            self.assertNotIn("qwen3", shown)
-        raw = json.loads(self.run_cli("--json", "--all")[1])["rows"]
-        self.assertTrue(any(row["name"] == "DEEPSEEK-R1" for row in raw))
-        self.assertTrue(any(row["route"] == "codex/qwen3/high" and row["preference"] == "enabled" for row in raw))
-        self.assertEqual(target.read_bytes(), before)
-
-    def test_json_rows_keep_unavailable_as_null(self):
-        self.refresh_from(live_page())
-        code, out, _err = self.run_cli("--json")
-        document = json.loads(out)
-        self.assertEqual((code, document["schema"]), (0, "pod-models/v1"))
-        ultra = next(row for row in document["rows"] if row["route"] == "codex/gpt-6.1-sol/ultra")
-        self.assertEqual((ultra["state"], ultra["metrics"]["cost_per_task_usd"], ultra["observed_publicly"]),
-                         ("routable", None, False))
-        terra = next(row for row in document["rows"] if row["name"] == "GPT-6.1 Terra (non-reasoning)")
-        self.assertEqual((terra["route"], terra["state"]), (None, "no route"))
-        self.assertIn("non-reasoning", terra["reason"])
-
     def test_status_is_offline_and_reports_each_source(self):
-        self.write_routes(ROUTES)
-        with patch.object(leaderboard, "fetch", lambda *a, **k: self.fail("status must not fetch")):
-            code, out, _err = self.run_cli("status", "--json")
-        before_doc = json.loads(out)
-        status = before_doc["status"]
-        self.assertEqual(code, 0)
-        self.assertIsNone(status["snapshot"])
-        self.assertEqual(status["preferences"]["enabled"], 2)
-        self.assertEqual(status["adapters"], {"antigravity": "no catalog", "codex": "no catalog", "claude": "no catalog"})
-        self.assertEqual(status["registry"]["routes"], 73)
-        self.refresh_from(page(HEADERS_WITH_UNKNOWN, ROWS_WITH_UNKNOWN))
-        code, out, _err = self.run_cli("status")
-        self.assertIn("Columns not known to Pod, not shown: Median Tokens/s", out)
-
-        snap_code, snap_out, snap_err = self.run_cli("status", "--json")
-        self.write_routes("not: [valid\n")
-        bad_code, bad_out, bad_err = self.run_cli("status", "--json")
+        cache = paths.cache_home()
+        shutil.rmtree(cache, ignore_errors=True)
+        self.assertFalse(cache.exists())
         pref_keys = {
             "path", "status", "problem", "enabled", "preferred", "pinned",
             "paused_agents", "paused_meta", "soft_drained_agents", "soft_drained_meta",
             "role_holds", "max_active_workers", "max_active_workers_by_role",
             "review_agents", "default_profiles", "profiles",
         }
-        snap_keys = {"fetched_at", "age", "methodology", "rows", "source",
-                     "unknown_columns", "absent_metrics", "diagnostics"}
-        for label, rc, stderr, doc, pref_status, has_snap in (
-            ("no snapshot", 0, "", before_doc, "ok", False),
-            ("with snapshot", snap_code, snap_err, json.loads(snap_out), "ok", True),
-            ("unreadable preferences", bad_code, bad_err, json.loads(bad_out), "invalid", True),
-        ):
-            with self.subTest(case=label):
-                self.assertEqual((rc, stderr), (0, ""))
-                self.assertEqual(set(doc), {"schema", "status"})
-                self.assertEqual(doc["schema"], "pod-models/v1")
-                st = doc["status"]
-                self.assertEqual(set(st), {"snapshot", "last_attempt", "registry", "adapters", "preferences", "rows_by_state", "cache"})
-                self.assertEqual(set(st["registry"]), {"models", "routes"})
-                self.assertEqual(set(st["preferences"]), pref_keys)
-                self.assertEqual(st["preferences"]["status"], pref_status)
-                if has_snap:
-                    self.assertEqual(set(st["snapshot"]), snap_keys)
-                else:
-                    self.assertIsNone(st["snapshot"])
-                if pref_status == "invalid":
-                    self.assertTrue(st["preferences"]["problem"])
+        edit_json_keys = {
+            "schema", "routing", "default_profiles", "review_agents",
+            "paused_agents", "paused_meta", "soft_drained_agents", "soft_drained_meta",
+            "profiles", "base_profiles", "overlays", "temporary",
+        }
+        with patch.object(socket, "socket", side_effect=AssertionError("network must not be touched")):
+            with self.subTest(call="status"):
+                abs_code, abs_out, abs_err = self.run_cli("status", "--json")
+                self.assertFalse(paths.route_file().exists())
+                self.write_routes(ROUTES)
+                ok_code, ok_out, ok_err = self.run_cli("status", "--json")
+                self.write_routes("not: [valid\n")
+                bad_code, bad_out, bad_err = self.run_cli("status", "--json")
+                for label, rc, stderr, doc, pref_status in (
+                    ("absent preferences", abs_code, abs_err, json.loads(abs_out), "absent"),
+                    ("valid preferences", ok_code, ok_err, json.loads(ok_out), "ok"),
+                    ("unreadable preferences", bad_code, bad_err, json.loads(bad_out), "invalid"),
+                ):
+                    with self.subTest(case=label):
+                        self.assertEqual((rc, stderr), (0, ""))
+                        self.assertEqual(set(doc), {"schema", "status"})
+                        self.assertEqual(doc["schema"], "pod-models/v1")
+                        st = doc["status"]
+                        self.assertEqual(set(st), {"registry", "preferences"})
+                        self.assertEqual(set(st["registry"]), {"models", "routes"})
+                        self.assertEqual(st["registry"]["routes"], 73)
+                        self.assertEqual(set(st["preferences"]), pref_keys)
+                        self.assertEqual(st["preferences"]["status"], pref_status)
+                        if pref_status == "ok":
+                            self.assertEqual(st["preferences"]["enabled"], 2)
+                        if pref_status == "invalid":
+                            self.assertTrue(st["preferences"]["problem"])
+                self.assertFalse(cache.exists())
+
+            with self.subTest(call="edit"):
+                self.write_routes(ROUTES)
+                code, out, err = self.run_cli("--enable", "codex/gpt-6.1-sol/medium", "--json")
+                self.assertEqual((code, err), (0, ""), out)
+                doc = json.loads(out)
+                self.assertEqual(set(doc), edit_json_keys)
+                self.assertNotIn("header", doc)
+                self.assertNotIn("rows", doc)
+                self.assertEqual(routefile.load().routes["codex/gpt-6.1-sol/medium"], "enabled")
+                self.assertFalse(cache.exists())
+
+            with self.subTest(call="overlay"):
+                code, out, err = self.run_cli("overlay", "list", "--json")
+                self.assertEqual((code, err), (0, ""), out)
+                doc = json.loads(out)
+                self.assertEqual(set(doc), {"schema", "overlays", "temporary"})
+                self.assertEqual(doc["overlays"], [])
+                self.assertFalse(cache.exists())
+
+    def test_bare_models_prints_text_status_including_on_a_terminal_and_removed_options_fail_usage(self):
+        target = self.write_routes(ROUTES)
+        before = target.read_bytes()
+        before_mtime = target.stat().st_mtime_ns
+        st_code, st_out, st_err = self.run_cli("status")
+        self.assertEqual((st_code, st_err), (0, ""))
+        self.assertIn("Registry:", st_out)
+        self.assertIn("Preferences: ok", st_out)
+
+        code, out, err = self.run_cli()
+        self.assertEqual((code, err, out), (0, "", st_out))
+
+        tty_out_buf, tty_err_buf = io.StringIO(), io.StringIO()
+        tty_out_buf.isatty = lambda: True
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                contextlib.redirect_stdout(tty_out_buf), \
+                contextlib.redirect_stderr(tty_err_buf):
+            tty_code = cli.main([])
+        self.assertEqual((tty_code, tty_err_buf.getvalue(), tty_out_buf.getvalue()), (0, "", st_out))
+        self.assertEqual(target.stat().st_mtime_ns, before_mtime)
+
+        for removed in (("refresh",), ("--plain",), ("--all",)):
+            with self.subTest(argv=removed):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as caught:
+                        cli.main(list(removed))
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("usage: pod models", err_buf.getvalue())
+        self.assertEqual(target.read_bytes(), before)
+
+        self.write_routes("not: [valid\n")
+        bad_code, bad_out, bad_err = self.run_cli("status")
+        self.assertEqual((bad_code, bad_err), (0, ""))
+        self.assertIn("Preference file is invalid", bad_out)
+        self.assertIn("pod config edit", bad_out)
+
+    def test_refresh_section_loads_unchanged_and_survives_edits(self):
+        target = self.write_routes(ROUTES + "refresh:\n  last: 2026-01-01T00:00:00Z\n  source: public\n")
+        loaded = routefile.load()
+        self.assertEqual(loaded.status, "ok")
+        code, out, err = self.run_cli("status", "--json")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(json.loads(out)["status"]["preferences"]["status"], "ok")
+        code, out, err = self.run_cli("--enable", "codex/gpt-6.1-sol/medium")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("refresh:\n  last: 2026-01-01T00:00:00Z\n  source: public\n", target.read_text())
 
     def test_enable_antigravity_gemini_helium_medium(self):
         self.write_routes(ROUTES)
@@ -401,14 +358,12 @@ class CliTests(CliCase):
         loaded = routefile.load()
         self.assertEqual((loaded.status, loaded.enabled()), ("ok", list(removed)))
         self.assertEqual(loaded.profiles["scout-deep"].routes, removed[:2])
-        code, out, err = self.run_cli("--json")
-        self.assertEqual((code, err), (0, ""), out)
-        rows = {row["route"]: row for row in json.loads(out)["rows"] if row.get("route")}
+        known = registry.routes(registry.load())
         for route in ("claude/claude-opus-5-6/max", "claude/claude-sonnet-5-6/low", "antigravity/gemini-helium/xhigh",
                       "antigravity/claude-opus-5-5/high", "antigravity/claude-sonnet-5-5/high"):
-            self.assertTrue(rows[route]["routable"], route)
+            self.assertIn(route, known, route)
         for route in removed:
-            self.assertFalse(rows[route]["routable"], route)      # shown only because this file names it
+            self.assertNotIn(route, known, route)
         for route in removed:
             code, _out, err = self.run_cli("--disable", route)
             self.assertEqual(code, 0, err)
@@ -492,18 +447,6 @@ class CliTests(CliCase):
         code, out, err = self.run_cli("--unpause", "agy-gemini")
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(routefile.load().paused_agents, [])
-
-    def test_refresh_isolates_antigravity_adapter_errors_from_aa_snapshot(self):
-        from pod.models import adapters
-        with patch.object(leaderboard, "fetch", return_value=current_page()), \
-                patch.object(adapters, "refresh_antigravity",
-                             return_value={"ok": False, "installed": True, "failure": "agy failed"}):
-            code, out, err = self.run_cli("refresh", "--json")
-        self.assertEqual((code, err), (0, ""))
-        payload = json.loads(out)
-        self.assertTrue(payload["refresh"]["ok"])
-        self.assertFalse(payload["adapters"]["antigravity"]["ok"])
-        self.assertFalse(routefile.load().path.exists())
 
     def test_models_json_exposes_stable_routing_block_and_default_profile_cli_flag(self):
         cfg = (
@@ -643,12 +586,6 @@ class CliTests(CliCase):
         self.assertEqual(loaded.default_profiles["implement"], "build-fast")
 
 
-from tests.models.support import HEADERS, ROWS  # noqa: E402
-
-HEADERS_WITH_UNKNOWN = HEADERS[:5] + ["Median Tokens/s"] + HEADERS[5:]
-ROWS_WITH_UNKNOWN = [row[:5] + ["123"] + row[5:] for row in ROWS]
-
-
 class IsolationTests(CliCase):
     def test_coordination_loads_no_workspace_parsing_or_network_code(self):
         code = ("import sys, pod.routefile, pod.paths, pod.yamlsubset, pod.errors\n"
@@ -660,12 +597,16 @@ class IsolationTests(CliCase):
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "[]"), result.stderr)
 
     def test_the_plain_paths_never_load_curses(self):
-        code = ("import sys\nfrom pod.models import cli\ncli.main(['status'])\ncli.main(['--plain'])\n"
+        code = ("import sys\nfrom pod.models import cli\n"
+                "assert cli.main(['status']) == 0\nassert cli.main([]) == 0\n"
+                "sys.stdin.isatty = lambda: True\nsys.stdout.isatty = lambda: True\n"
+                "assert cli.main([]) == 0\n"
                 "print('curses' in sys.modules, file=sys.stderr)")
         import os
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                                 env={**os.environ, "PYTHONPATH": str(ROOT / "skills")})
         self.assertEqual((result.returncode, result.stderr.strip()), (0, "False"), result.stderr)
+        self.assertIn("Registry:", result.stdout)
 
 
 
@@ -818,11 +759,9 @@ class RoleHoldStrictnessTests(CliCase):
     def test_a_role_hold_with_another_action_or_view_option_does_nothing_and_says_so(self):
         self.write_routes(ROUTES)
         before = paths.route_file().read_bytes()
-        from pod.models import snapshot
-        with patch.object(snapshot, "refresh", side_effect=AssertionError("refresh ran")):
-            for argv in (("status",), ("refresh",), ("--plain",), ("--all",)):
-                code, out, err = self.run_cli("--json", *argv, "--hold-role", "implement", "--owner", "alice")
-                self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"), argv)
+        for argv in (("status",),):
+            code, out, err = self.run_cli("--json", *argv, "--hold-role", "implement", "--owner", "alice")
+            self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "role_hold_invalid"), argv)
         self.assertEqual(paths.route_file().read_bytes(), before)
 
     def test_quoted_reserved_words_are_refused(self):

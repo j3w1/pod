@@ -105,20 +105,16 @@ or `pod drop` again for a dropped objective.
 
 ## Models and routes
 
-`pod models` opens a browser of published models and local routes. Use ↑↓ to compare
-models by benchmark index and cost per task, and ←→ to inspect each effort or public
-profile. Enter shows sources and exact measurements. Space enables or disables the
-selected route, `p` sets Preferred, and `P` sets Pin. Press `?` for all keys.
-Press `R`, or run `pod models refresh`, to fetch the public leaderboard.
+`pod models` (or `pod models status`) shows the shipped registry counts and your current
+preferences offline, with no network access. Use CLI flags (`--enable`, `--disable`,
+`--preferred`, `--pin`, `--pause`, `--drain`, `--unpause`, `--hold-role`, `--release-role`,
+`--profile`, `--delete-profile`, `--default-profile`, `--clear-default`, `--review-agents`,
+`--max-workers`, `--max-workers-role`) to update your preference file, and
+`pod models overlay set|end|list` to manage temporary route overlays. Only you change your
+preferences.
 
-A green `*` marks a benchmark cost that is high value: no other routable route costs less
-while scoring no more than two index points lower, and its index is in the upper half. Both
-comparisons are among routable routes with a measured index and cost, whether or not you
-enabled them; rows with an estimated index or a fallback profile take no part. Benchmark cost is not a
-subscription charge, a quota or a task duration, and a public listing never makes a route
-usable or changes a preference. Only you change your preferences.
-
-`pod config` shows the preference file and what it enables.
+`pod config` shows the preference file and what it enables, and `pod config edit` opens it in
+your editor with validation.
 
 ## What's inside
 

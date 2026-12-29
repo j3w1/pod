@@ -293,10 +293,6 @@ def _preflight(stage: Path, paths: dict[str, Path], template: bytes) -> None:
     if sys.version_info.releaselevel != "final":
         raise InstallError(1, "A stable CPython (not a prerelease) is required; install the latest stable one, "
                               "then rerun the installer")
-    try:
-        import curses  # noqa: F401
-    except ImportError as exc:
-        raise InstallError(1, "Python curses is required for pod models") from exc
     if shutil.which("npx") is None or shutil.which("node") is None:
         raise InstallError(1, "Node and npx are required")
     _refuse_redirected(paths)

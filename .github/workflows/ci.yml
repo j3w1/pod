@@ -119,7 +119,7 @@ jobs:
           clean "$SMOKE/home/.local/bin/pod" --version | diff - VERSION
           clean "$SMOKE/home/.local/bin/pod" config --json
           clean "$SMOKE/home/.local/bin/pod" doctor --json
-          clean "$SMOKE/home/.local/bin/pod" models --plain | head -n 5
+          clean "$SMOKE/home/.local/bin/pod" models | head -n 5
           clean "$SMOKE/home/.local/bin/pod" status --all --json
 
   linux:

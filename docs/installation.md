@@ -5,7 +5,7 @@ Pod's one-shot installer downloads the current `main` source, validates the `ski
 ## Prerequisites
 
 - Linux and a non-root user.
-- The latest stable CPython as `python3` on PATH, with curses (used by `pod models`). The installer uses that `python3` and refuses a prerelease; it never falls back to another interpreter. Pod needs nothing beyond the standard library, so there is no virtual environment and nothing is installed from PyPI.
+- The latest stable CPython as `python3` on PATH. The installer uses that `python3` and refuses a prerelease; it never falls back to another interpreter. Pod needs nothing beyond the standard library, so there is no virtual environment and nothing is installed from PyPI.
 - Node and `npx`, plus curl or wget.
 - Network access to `raw.githubusercontent.com` for the bootstrap script, `codeload.github.com` for the source, and npm for `skills@1.7.0`.
 - Orca and an authenticated Codex or Claude Code session for live delegation. Installation itself does not require them to be running.
