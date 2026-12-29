@@ -1538,6 +1538,7 @@ def _review_point(state: State, target: Path, preferences: routefile.Preferences
     assignment at the cap (re-usable only if void, discarded or a provider refusal; spent by any other recorded
     result). A person's decision at the cap or a verified one-more-round clears the failures.
     At the cap the allowance has the status `passed` while the next review may start anyway (`_passed_last`).
+    Known limit: two open objectives continuing the same line fold under separate locks, so simultaneous `--scope` or `--auto-round` calls can each take the allowance.
     """
     trees = {} if trees is None else trees
     line = _lineage(state, target)       # every log of the line is read once for this answer

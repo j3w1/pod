@@ -5,7 +5,7 @@ Pod's one-shot installer downloads the current `main` source, validates the `ski
 ## Prerequisites
 
 - Linux and a non-root user.
-- The latest stable CPython as `python3` on PATH, with curses (used by `pod models`). The installer uses that `python3` and refuses a prerelease; it never falls back to another interpreter. Pod needs nothing beyond the standard library, so there is no virtual environment and nothing is installed from PyPI.
+- The latest stable CPython as `python3` on PATH. The installer uses that `python3` and refuses a prerelease; it never falls back to another interpreter. Pod needs nothing beyond the standard library, so there is no virtual environment and nothing is installed from PyPI.
 - Node and `npx`, plus curl or wget.
 - Network access to `raw.githubusercontent.com` for the bootstrap script, `codeload.github.com` for the source, and npm for `skills@1.7.0`.
 - Orca and an authenticated Codex or Claude Code session for live delegation. Installation itself does not require them to be running.
@@ -37,7 +37,7 @@ The script refuses root and other systems. It downloads one tarball, rejects uns
 7. Adds the PATH block where needed.
 8. Marks the receipt `installed`.
 
-An incomplete copy blocks the launcher until a rerun repairs it. Output is plain in pipes and logs; a terminal also gets one small ASCII banner.
+An incomplete copy blocks the launcher until a rerun repairs it. Output is plain lines everywhere.
 
 The bundle is whatever the skill directory holds: every Python, Markdown, JSON and YAML file under `skills/pod`, plus `VERSION`. No list names its files, so a new module is part of the bundle as soon as it is added. `python -m pod.skill_validation` checks the source tree, and `python -m pod.skill_validation --installed PATH` proves a placed copy carries the same bytes.
 

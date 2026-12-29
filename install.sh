@@ -4,34 +4,19 @@ main() {
     pod_fail() {
         pod_failure=$1
         pod_exit=$2
-        if [ -t 1 ]; then
-            pod_mark='[x]'
-            case "${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}" in
-                *UTF-8*|*utf-8*|*UTF8*|*utf8*)
-                    if [ "${TERM:-}" != dumb ]; then pod_mark='✗'; fi ;;
-            esac
-            if [ -z "${NO_COLOR+x}" ] && [ "${TERM:-}" != dumb ]; then
-                pod_mark=$(printf '\033[38;5;160m%s\033[0m' "$pod_mark")
-            fi
-            printf '\n  Install stopped ---------------------------------------------\n' >&2
-            printf '  %s  %s\n' "$pod_mark" "$pod_failure" >&2
-            printf '  State  No Pod skill or launcher was promoted.\n' >&2
-            printf '  Existing agent sessions and workers unchanged.\n' >&2
-            printf '  Next   Resolve the cause, then rerun:\n' >&2
-            printf '  curl -fsSL https://raw.githubusercontent.com/j3w1/pod/main/install.sh | sh\n' >&2
-            printf '  Exit code %s\n' "$pod_exit" >&2
-        else
-            printf 'pod-install: %s\n' "$pod_failure" >&2
-        fi
+        printf 'pod-install: %s\n' "$pod_failure" >&2
+        printf 'pod-install: State: No Pod skill or launcher was promoted; existing agent sessions and workers are unchanged.\n' >&2
+        printf 'pod-install: Next: Resolve the cause, then rerun: curl -fsSL https://raw.githubusercontent.com/j3w1/pod/main/install.sh | sh\n' >&2
+        printf 'pod-install: Exit code: %s\n' "$pod_exit" >&2
         return "$pod_exit"
     }
     if [ "$(uname -s)" != Linux ]; then pod_fail 'Linux is required' 1; return $?; fi
     if [ "$(id -u)" -eq 0 ]; then pod_fail 'refuse root; run as your user' 1; return $?; fi
     pod_python=
-    if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; assert sys.version_info.releaselevel == "final"; import curses' </dev/null >/dev/null 2>&1; then
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; assert sys.version_info.releaselevel == "final"' </dev/null >/dev/null 2>&1; then
         pod_python=$(command -v python3)
     fi
-    if [ -z "$pod_python" ]; then pod_fail 'A stable python3 (the latest CPython, not a prerelease) with curses is required' 1; return $?; fi
+    if [ -z "$pod_python" ]; then pod_fail 'A stable python3 (the latest CPython, not a prerelease) is required' 1; return $?; fi
     if ! command -v npx >/dev/null 2>&1; then pod_fail 'Node and npx are required' 1; return $?; fi
     pod_source=${POD_INSTALL_SOURCE:-https://codeload.github.com/j3w1/pod/tar.gz/refs/heads/main}
     case "$pod_source" in https://*|file://*|http://127.0.0.1:*|http://localhost:*) ;; *) pod_fail 'POD_INSTALL_SOURCE must be HTTPS, file, or local loopback HTTP' 2; return $?;; esac
