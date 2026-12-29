@@ -3515,7 +3515,7 @@ class TaskCreateDisplayNameTests(CoreCase):
         self.assertEqual(cli._config(False)["reason_on_profiles"], ["build-deep", "review-deep"])
         self.refused("profile_reason_required", self.start, role=None, profile="build-deep", paths_=["a/"])
         self.refused("profile_reason_required", self.start, role="implement", reason="  ", paths_=["a/"])
-        self.assertEqual(self.orca()["starts"], 0)
+        self.assertFalse(self.orca_file.exists())
         for kwargs in ({"profile": "build-deep"}, {"role": "implement"}):
             preview = commands.dispatch(self.repo, None, dry_run=True, **kwargs)
             self.assertEqual((preview["ok"], preview["refused"]["code"]), (False, "profile_reason_required"))
