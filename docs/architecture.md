@@ -1404,28 +1404,22 @@ Coordination reads it with `skills/pod/routefile.py` and loads nothing else abou
 
 ## Models
 
-`pod models` lives in `skills/pod/models/` (interactive TUI in `skills/pod/models/tui.py`), which
-only that command imports. The view, adapters and TUI are scoped strictly to Anthropic, Google and
-OpenAI. Every route, profile, `default_profiles`, `paused_agents` and `soft_drained_agents` edit
-has a CLI flag twin (`--enable`, `--disable`, `--preferred`, `--pin`, `--pause`, `--drain`,
-`--unpause`, `--reason`, `--ttl`, `--until`, `--profile`, `--delete-profile`, `--default-profile`,
-`--clear-default`, `--review-agents`). Use `--owner` with `--pause`, `--drain` or `--unpause`
-for an owned pool hold. `--hold-role` and `--release-role` require `--owner` and edit `role_holds`.
+`pod models` lives in `skills/pod/models/`, which only that command imports. It is completely
+offline and touches no network or cache directory. Bare `pod models` and `pod models status` print
+the registry and preference summary (including on a terminal), and `pod models status --json`
+reports `schema`, `registry` (`models`, `routes`) and `preferences`. Route, profile,
+`default_profiles`, `paused_agents` and `soft_drained_agents` edits use CLI flags (`--enable`,
+`--disable`, `--preferred`, `--pin`, `--pause`, `--drain`, `--unpause`, `--reason`, `--ttl`,
+`--until`, `--profile`, `--delete-profile`, `--default-profile`, `--clear-default`,
+`--review-agents`). Use `--owner` with `--pause`, `--drain` or `--unpause` for an owned pool
+hold. `--hold-role` and `--release-role` require `--owner` and edit `role_holds`.
 `--max-workers` and `--max-workers-role` edit worker caps. `pod models overlay set|end|list`
-manages temporary route overlays and shows all active temporary settings Pod owns.
+manages temporary route overlays and shows all active temporary settings Pod owns. Existing
+preference files, including legacy sections such as `refresh:`, continue to load unchanged.
 
-| State | Source |
-| --- | --- |
-| Observed publicly | The last good leaderboard snapshot in the cache |
-| Known to the installed adapter | The adapter's own local catalog (Codex cache, or cached `agy models` after explicit refresh), read defensively |
-| Routable | `skills/pod/models/registry.json` (also the single shipped source of initial defaults) |
-| Enabled | The preference file |
-| No route | Everything else, with the reason |
-
-- **Registry.** An entry is an id, the public name, the agent and the efforts. One rule maps
-  leaderboard row names (`Name (effort)`, optionally "with fallback" or "non-reasoning").
-  An `antigravity` model whose `id` and `provider` equal a registered model of another agent
-  also matches leaderboard rows of that model's name for its own registered efforts.
+- **Registry.** `skills/pod/models/registry.json` is the single shipped source of routable
+  routes and initial defaults, scoped to Anthropic, Google and OpenAI. An entry is an id, the
+  public name, the agent, the provider, the quota pool, the efforts and optional wire metadata.
   GPT-6.3 Astra uses the Codex ID `gpt-6.3-astra` with low, medium, high, xhigh and max
   efforts, and GPT-6.2 Sol uses `gpt-6.2-sol` with low, medium, high, xhigh, max and ultra
   efforts; `gpt-6.2-astra` was removed from the registry. An enabled unregistered route
@@ -1433,37 +1427,6 @@ manages temporary route overlays and shows all active temporary settings Pod own
   fresh install enables every registered effort except `ultra`, so all five GPT-6.3 Astra
   efforts are enabled on a fresh install. Adding a model to an existing install enables
   nothing.
-- **Refresh** is explicit (`pod models refresh` or the key in the workspace): one bounded
-  fetch, no retries, no credentials. Model, creator, the intelligence index and cost per task
-  are required; other known columns are optional metrics that read as unavailable when absent;
-  unknown columns are listed in diagnostics. A missing required column fails the whole refresh
-  and the last good snapshot stays. A snapshot records the methodology the page states.
-  The current public response includes the collapsed table and structured records for its
-  expanded profiles. Pod reads the records as bounded JSON, retaining the release, creator,
-  raw profile qualifier, full-precision measurements and units. Task duration is converted
-  from seconds to minutes. An explicitly expandable table requires complete grouped data.
-  Earlier standalone tables are still supported. Missing or unreadable grouped records and
-  snapshots exceeding the cache read limit fail the refresh before replacing the last good copy.
-  In plain and JSON output, when a route has no non-fallback leaderboard row for its model
-  and effort and exactly one fallback row, that sole fallback row links to the route
-  (`fallback_profile: true`, excluded from high-value) for grouped and table-only captures
-  alike; a non-fallback row wins when present, and the interactive browser view
-  (`separate_fallback=True`) keeps fallback profiles separate. An unpublished registry
-  effort has no public measurements. Refresh leaves enabled routes, Preferred, Pin and merge
-  authorization as the person configured them.
-- **Workspace.** The interactive browser groups public observations and routable efforts by
-  provider and model. ↑↓ moves between models. Each model starts with its first profile under
-  the active sort. ←→ cycles the selected model’s exact efforts and public profiles. The
-  browser shows each profile’s numeric intelligence index with a bar scaled to the largest
-  visible index, and the benchmark cost per task. The selection pane shows publication and
-  route state and measurements. On narrow terminals it sits below the list.
-  Enter opens scrollable details and sources, `/` searches, and `?` shows all shortcuts.
-  Only explicit route edits change preferences. The plain table keeps its OpenAI and Opus
-  selection. JSON diagnostics can include every provider with `--all`.
-- **High-value mark.** A cost is marked when no other routable route costs less while scoring
-  no more than 2 index points lower, and its index is at or above the median of routable
-  routes with both measurements. Rows with an estimated index or a fallback profile are left
-  out. It is benchmark-relative decision support and changes no state.
 
 ## Tests and CI
 

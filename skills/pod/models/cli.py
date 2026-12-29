@@ -1,29 +1,26 @@
-"""`pod models`: the TUI, the plain table, the explicit refresh and offline diagnostics."""
+"""`pod models`: offline status, preference edits and temporary route overlays."""
 
 import argparse
 from datetime import datetime, timedelta, timezone
 import getpass
 import json
 import os
-import shutil
 import sys
 
 from .. import overlays, routefile, yamlsubset
 from ..errors import PodError
-from . import adapters, edit, registry, snapshot, table, view
+from . import edit, registry
 
 SCHEMA = "pod-models/v1"
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="pod models", description="Model routes and public observations. "
-                                     "Opening this never uses the network; `refresh` does, once.")
-    parser.add_argument("action", nargs="?", choices=("refresh", "status", "overlay"),
-                        help="refresh: fetch the public leaderboard and adapter catalog once; status: offline diagnostics; "
+    parser = argparse.ArgumentParser(prog="pod models",
+                                     description="Model routes, preferences and temporary overlays.")
+    parser.add_argument("action", nargs="?", choices=("status", "overlay"),
+                        help="status: show registry and preference status; "
                              "overlay: manage temporary route overlays (set, end, list)")
     parser.add_argument("--json", action="store_true", help="print JSON instead of text")
-    parser.add_argument("--plain", action="store_true", help="print the table even on a terminal")
-    parser.add_argument("--all", action="store_true", help="include all supported providers in JSON output")
     parser.add_argument("--enable", action="append", default=[], metavar="ROUTE", help="enable agent/model/effort")
     parser.add_argument("--disable", action="append", default=[], metavar="ROUTE", help="disable agent/model/effort")
     parser.add_argument("--preferred", metavar="ROUTE|none", help="set or clear the Preferred route")
@@ -66,47 +63,12 @@ def _emit(value: dict) -> None:
     print(json.dumps({"schema": SCHEMA, **value}, indent=2, sort_keys=True))
 
 
-def _refresh(args) -> int:
-    attempt = snapshot.refresh()
-    agy = adapters.refresh_antigravity()
-    if args.json:
-        _emit({"refresh": attempt, "adapters": {"antigravity": agy}})
-    elif attempt["ok"]:
-        print(f"Refreshed: {attempt['rows']} public rows, {attempt['methodology'] or 'methodology not stated'}.")
-        for line in attempt["diagnostics"]:
-            print("  " + line)
-        if agy["ok"]:
-            extra = f" ({len(agy['ignored_unregistered'])} unregistered ignored)" if agy.get("ignored_unregistered") else ""
-            print(f"Antigravity adapter: {agy['models']} models cached{extra}.")
-        elif agy.get("installed"):
-            print(f"Antigravity adapter refresh failed: {agy['failure']}.")
-        print("No route was enabled, disabled or moved by this.")
-    else:
-        kept = snapshot.load()
-        print(f"Refresh failed: {attempt['failure']}.", file=sys.stderr)
-        print("The earlier snapshot was kept." if kept else "There is no earlier snapshot.", file=sys.stderr)
-        if agy["ok"]:
-            print(f"Antigravity adapter: {agy['models']} models cached.")
-    return 0 if attempt["ok"] else 1
-
-
 def _status(args) -> int:
-    model = view.build()
-    shot, attempt, preferences = model.snapshot, model.attempt, model.preferences
-    catalogs = adapters.catalogs()
-    counts: dict = {}
-    for row in model.rows:
-        counts[row.state] = counts.get(row.state, 0) + 1
+    models = registry.load()
+    load_notes: list[str] = []
+    preferences = routefile.load(notes=load_notes)
     report = {
-        "snapshot": None if shot is None else {
-            "fetched_at": shot.get("fetched_at"), "age": snapshot.age(shot.get("fetched_at")),
-            "methodology": shot.get("methodology"), "rows": len(shot["rows"]), "source": shot.get("source"),
-            "unknown_columns": shot.get("unknown_columns", []), "absent_metrics": shot.get("absent_metrics", []),
-            "diagnostics": shot.get("diagnostics", [])},
-        "last_attempt": attempt,
-        "registry": {"models": len(registry.load()), "routes": sum(1 for row in model.rows if row.routable)},
-        "adapters": {agent: ("no catalog" if catalog is None else f"{len(catalog)} models listed")
-                     for agent, catalog in catalogs.items()},
+        "registry": {"models": len(models), "routes": len(registry.routes(models))},
         "preferences": {"path": str(preferences.path), "status": preferences.status, "problem": preferences.problem,
                         "enabled": len(preferences.enabled()), "preferred": preferences.preferred,
                         "pinned": preferences.pinned,
@@ -118,21 +80,16 @@ def _status(args) -> int:
                         **routefile.worker_caps_view(preferences),
                         "review_agents": list(preferences.review_agents),
                         "default_profiles": routefile.effective_default_profiles(preferences),
-                        "profiles": len(preferences.profiles)},
-        "rows_by_state": counts,
-        "cache": str(snapshot.home())}
+                        "profiles": len(preferences.profiles)}}
     if args.json:
         _emit({"status": report})
         return 0
-    for line in model.header():
-        print(line)
-    if shot is not None:
-        print(f"Snapshot rows: {report['snapshot']['rows']}; source {report['snapshot']['source']}")
-        for line in report["snapshot"]["diagnostics"]:
-            print("  " + line)
+    if preferences.status == "invalid":
+        print(f"Preference file is invalid ({preferences.problem}); no route is eligible and "
+              "nothing can be changed here until it is corrected with `pod config edit`.")
+    elif preferences.status == "absent":
+        print("No preference file yet: no route is enabled.")
     print(f"Registry: {report['registry']['models']} models, {report['registry']['routes']} routes")
-    for agent, state in report["adapters"].items():
-        print(f"Installed {agent}: {state}")
     paused = ", ".join(routefile.hold_summary(v) for v in preferences.paused_meta.values()) or "none"
     drained = ", ".join(routefile.hold_summary(v) for v in preferences.soft_drained_meta.values()) or "none"
     print(f"Preferences: {preferences.status} at {preferences.path}; {len(preferences.enabled())} enabled; "
@@ -142,7 +99,8 @@ def _status(args) -> int:
           f"Profiles {len(preferences.profiles)}; Overlays {len(routefile.all_active_overlays(preferences))}")
     role_caps = ", ".join(f"{role} {cap}" for role, cap in sorted(preferences.max_active_workers_by_role.items()))
     print(f"Worker caps: host {preferences.max_active_workers or 'none'}, by role {role_caps or 'none'}")
-    print("Rows by state: " + ", ".join(f"{state} {count}" for state, count in sorted(counts.items())))
+    for note in load_notes:
+        print(f"Note: {note}")
     return 0
 
 
@@ -674,17 +632,14 @@ def main(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.action and (args.max_workers is not None or args.max_workers_role):
-            raise PodError("worker_cap_invalid", "Worker cap edits cannot be combined with status or refresh.",
-                           fix="run the cap edit without status or refresh")
-        if (args.hold_role or args.release_role) and (args.action or args.plain or args.all):
-            used = [item for item, given in ((args.action, args.action), ("--plain", args.plain), ("--all", args.all)) if given]
-            raise PodError("role_hold_invalid", f"A role hold change is made on its own, not with {', '.join(used)}.",
+            raise PodError("worker_cap_invalid", "Worker cap edits cannot be combined with status.",
+                           fix="run the cap edit without status")
+        if (args.hold_role or args.release_role) and args.action:
+            raise PodError("role_hold_invalid", f"A role hold change is made on its own, not with {args.action}.",
                            fix="run --hold-role or --release-role with only --owner, an optional --reason and --json")
         if args.owner is not None and args.action:
-            raise PodError("pool_hold_invalid", "A hold edit cannot be combined with status or refresh.",
-                           fix="run the hold edit without the view action")
-        if args.action == "refresh":
-            return _refresh(args)
+            raise PodError("pool_hold_invalid", "A hold edit cannot be combined with status.",
+                           fix="run the hold edit without status")
         if args.action == "status":
             return _status(args)
         if args.action == "overlay":
@@ -701,30 +656,25 @@ def main(argv: list[str]) -> int:
             notes = _edit(args)
             if not args.json:
                 return 0
-        if not (args.json or args.plain) and sys.stdin.isatty() and sys.stdout.isatty():
-            from . import tui
-            return tui.run()
-        model = view.build()
-        rows = view.select(model, provider="all" if args.all else "routed")
-        if args.json:
-            routing = routefile.routing_policy(model.preferences)
-            eff_profiles = routefile.effective_profiles(model.preferences)
-            all_notes = [*notes, *model.notes]
-            _emit({"header": model.header(), "rows": [view.as_json(row) for row in rows],
-                   "routing": routing,
-                   "default_profiles": routing["default_profiles"],
-                   "review_agents": routing["review_agents"],
-                   "paused_agents": list(model.preferences.paused_agents),
-                   "paused_meta": {k: routefile.hold_as_dict(v) for k, v in model.preferences.paused_meta.items()},
-                   "soft_drained_agents": list(model.preferences.soft_drained_agents),
-                   "soft_drained_meta": {k: routefile.hold_as_dict(v) for k, v in model.preferences.soft_drained_meta.items()},
-                   "profiles": {name: routefile.format_profile(prof) for name, prof in eff_profiles.items()},
-                   "base_profiles": {name: routefile.format_profile(prof) for name, prof in model.preferences.profiles.items()},
-                   "overlays": [routefile.overlay_as_dict(ov) for ov in routefile.all_active_overlays(model.preferences)],
-                   "temporary": routefile.temporary_view(model.preferences),
-                   **({"notes": all_notes} if all_notes else {})})
-        else:
-            sys.stdout.write(table.plain(model, view.visible(rows), shutil.get_terminal_size((120, 24)).columns))
+        if not args.json:
+            return _status(args)
+        load_notes: list[str] = []
+        preferences = routefile.load(notes=load_notes)
+        routing = routefile.routing_policy(preferences)
+        eff_profiles = routefile.effective_profiles(preferences)
+        all_notes = [*notes, *load_notes]
+        _emit({"routing": routing,
+               "default_profiles": routing["default_profiles"],
+               "review_agents": routing["review_agents"],
+               "paused_agents": list(preferences.paused_agents),
+               "paused_meta": {k: routefile.hold_as_dict(v) for k, v in preferences.paused_meta.items()},
+               "soft_drained_agents": list(preferences.soft_drained_agents),
+               "soft_drained_meta": {k: routefile.hold_as_dict(v) for k, v in preferences.soft_drained_meta.items()},
+               "profiles": {name: routefile.format_profile(prof) for name, prof in eff_profiles.items()},
+               "base_profiles": {name: routefile.format_profile(prof) for name, prof in preferences.profiles.items()},
+               "overlays": [routefile.overlay_as_dict(ov) for ov in routefile.all_active_overlays(preferences)],
+               "temporary": routefile.temporary_view(preferences),
+               **({"notes": all_notes} if all_notes else {})})
         return 0
     except PodError as exc:
         if args.json:

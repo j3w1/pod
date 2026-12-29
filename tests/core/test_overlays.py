@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from pod import cli, commands, gate, log, maintenance, orca, overlays, paths, routefile, yamlsubset
 from pod.errors import PodError
-from pod.models import cli as models_cli, edit as models_edit, view as models_view
+from pod.models import cli as models_cli, edit as models_edit
 from tests.core.support import CoreCase
 from tests.support import PodCase
 
@@ -656,16 +656,7 @@ class OverlayReplayTests(CoreCase):
             self.assertEqual(list_doc["temporary"], [])
             self.assertTrue(any("fix-ro" in note for note in list_doc.get("notes", [])))
 
-            # 4. view.build() (used by curses TUI) writes zero stderr and sees fix-ro ended in memory.
-            err_buf = io.StringIO()
-            with contextlib.redirect_stderr(err_buf):
-                built = models_view.build()
-            self.assertEqual(err_buf.getvalue(), "")
-            self.assertEqual(built.preferences.overlays, [])
-            self.assertTrue(any("fix-ro" in note for note in built.notes))
-            self.assertTrue(any("fix-ro" in line for line in built.header()))
-
-            # 5. pod models status --json and pod config --json stay free of stderr and keep their schemas.
+            # 4. pod models status --json and pod config --json stay free of stderr and keep their schemas.
             code, out, err = self.run_models("status", "--json")
             self.assertEqual((code, err), (0, ""), out)
             self.assertNotIn("notes", json.loads(out)["status"]["preferences"])
